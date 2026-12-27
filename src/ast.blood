@@ -1,0 +1,129 @@
+namespace bloodyduck
+
+/// What an expression node does. `Name`, `Star`, `Call` and the subquery forms come from the
+/// parser; the binder replaces them, so the evaluator never sees them.
+@derive(Copy, Eq)
+pub enum Op {
+    Name, Star, Call, Subquery, Exists, InQuery
+    Col, Const
+    Add, Sub, Mul, Div, IntDiv, Mod, Neg, Concat
+    Eq, Ne, Lt, Le, Gt, Ge, And, Or, Not
+    IsNull, IsNotNull, Distinct, NotDistinct
+    Like, ILike, InList, Case, Cast, Func, Agg, Window
+}
+
+@derive(Copy, Eq)
+pub enum AggKind { CountStar, Count, Sum, Avg, Min, Max, VarSamp, VarPop, StdSamp, StdPop, First, RowNumber, Rank, DenseRank, Lag, Lead }
+
+/// One node of an expression, parsed or bound.
+pub struct Expr {
+    pub op: Op
+    pub ty: Type = .Null
+    pub args: Vec<Expr> = []
+    /// Table qualifier of a name.
+    pub qual: str = ""
+    /// Name, function name or text constant.
+    pub text: str = ""
+    /// Integer, boolean, date or timestamp constant.
+    pub int: i64 = 0
+    pub float: f64 = 0.0
+    /// Column id, then column position once a plan is resolved.
+    pub index: u64 = 0
+    /// NOT for IN/EXISTS, DISTINCT for aggregates, ELSE present for CASE.
+    pub flag: bool = false
+    pub func: Func = .None
+    pub agg: AggKind = .CountStar
+    pub sub: Vec<Select> = []
+    /// Window: PARTITION BY and ORDER BY.
+    pub part: Vec<Expr> = []
+    pub order: Vec<OrderBy> = []
+}
+
+pub struct OrderBy { pub expr: Expr, pub desc: bool = false, pub nulls_first: bool = false }
+
+pub struct Item { pub expr: Expr, pub alias: str = "" }
+
+@derive(Copy, Eq)
+pub enum JoinKind {
+    Inner, Left, Right, Full, Cross, Semi, Anti, AntiNull
+    /// SEMI and ANTI with the inputs swapped: the hashed side is the one whose rows come out.
+    RightSemi, RightAnti
+}
+
+@derive(Copy, Eq)
+pub enum FromKind { Table, Sub, Func, Join }
+
+pub struct From {
+    pub kind: FromKind
+    pub name: str = ""
+    pub alias: str = ""
+    pub cols: Vec<str> = []
+    pub args: Vec<Expr> = []
+    pub sub: Vec<Select> = []
+    pub kids: Vec<From> = []
+    pub join: JoinKind = .Inner
+    pub on: Vec<Expr> = []
+    pub using_cols: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum SetOp { Union, UnionAll, Except, Intersect }
+
+pub struct Arm { pub op: SetOp, pub sel: Select }
+
+pub struct Cte {
+    pub name: str
+    pub cols: Vec<str>
+    pub sel: Select
+    /// Set while planning: how often the query reads it, and its rows once it has run.
+    pub uses: u64 = 0
+    /// Defined outside any correlated subquery, so it can run on its own.
+    pub free: bool = false
+    pub done: Vec<Plan> = []
+}
+
+pub struct Select {
+    pub ctes: Vec<Cte> = []
+    pub distinct: bool = false
+    pub items: Vec<Item> = []
+    pub from: Vec<From> = []
+    pub filter: Vec<Expr> = []
+    pub group: Vec<Expr> = []
+    pub group_all: bool = false
+    pub having: Vec<Expr> = []
+    pub rows: Vec<Vec<Expr>> = []
+    pub arms: Vec<Arm> = []
+    pub order: Vec<OrderBy> = []
+    pub limit: Option<u64> = .None
+    pub offset: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum StmtKind { Query, Explain, CreateTable, Insert, Drop, CopyFrom, CopyTo, Delete, Update, ShowTables, Describe, Checkpoint }
+
+pub struct ColDef { pub name: str, pub ty: Type, pub not_null: bool = false }
+
+pub struct Stmt {
+    pub kind: StmtKind
+    pub name: str = ""
+    pub path: str = ""
+    pub cols: Vec<ColDef> = []
+    pub names: Vec<str> = []
+    pub query: Vec<Select> = []
+    pub exprs: Vec<Expr> = []
+    pub filter: Vec<Expr> = []
+    pub if_exists: bool = false
+    pub replace: bool = false
+    pub header: Option<bool> = .None
+    pub delim: Option<u8> = .None
+}
+
+pub fn Expr.leaf(op: Op) -> Expr { Expr { op } }
+pub fn Expr.un(op: Op, move a: Expr) -> Expr { Expr { op, args: [move a] } }
+pub fn Expr.bin(op: Op, move a: Expr, move b: Expr) -> Expr { Expr { op, args: [move a, move b] } }
+pub fn Expr.int_const(n: i64) -> Expr { Expr { op: .Const, ty: .Int, int: n } }
+pub fn Expr.bool_const(b: bool) -> Expr { Expr { op: .Const, ty: .Bool, int: if b { 1 } else { 0 } } }
+pub fn Expr.str_const(move s: str) -> Expr { Expr { op: .Const, ty: .Str, text: s } }
+pub fn Expr.name(move qual: str, move text: str) -> Expr { Expr { op: .Name, qual, text } }
+
+pub fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }

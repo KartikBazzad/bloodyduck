@@ -1,0 +1,153 @@
+namespace bloodyduck
+
+// Power-loss tests. The simulated disk loses, keeps or tears whatever was not synced, and the
+// sweep cuts the power on both sides of every write, sync and rename an operation makes.
+
+priv const FILE: str = "data/t.bdb"
+
+/// Which operation a sweep interrupts.
+@derive(Copy, Eq)
+enum Step { Create, Change, Compact }
+
+/// Opens the file, runs SQL and saves, like the shell does.
+priv fn session(sql: str, compact: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let db = Db.new()
+    try {
+        let d = open_disk(FILE, false, mut db)?
+        try {
+            provide { Files.None } { for s in parse(sql)? { let _ = run_stmt(mut db, s)? } }
+            if compact { d.compact(mut db)? } else { d.save(mut db)? }
+        } catch { Error { msg } => { d.close(); fail Error { msg } } }
+        d.close()
+    } catch { Error { msg } => { db.close(); fail Error { msg } } }
+    db.close()
+}
+
+/// The answer to a query as text, or the error that prevented it.
+priv fn answer(sql: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let db = Db.new()
+    let out = ""
+    try {
+        let d = open_disk(FILE, false, mut db)?
+        try {
+            provide { Files.None } { for s in parse(sql)? { 
+                let o = run_stmt(mut db, s)?
+                if o.rel is .Some(r) {
+                    let b: Vec<u8> = []
+                    json_rows(mut b, r, 10)
+                    out = std.text.from_utf8_lossy(b)
+                }
+            } }
+        } catch { Error { msg } => out = msg }
+        d.close()
+    } catch { Error { msg } => out = msg }
+    db.close()
+    out
+}
+
+priv const SEED_SQL: str = "create table t as select range as id, 'name ' || (range % 7) as name from range(3000)"
+priv const CHANGE_SQL: str = "insert into t select range + 3000, 'new' from range(2000); create table u as select 1 as one"
+priv const COUNT_SQL: str = "select count(*), sum(id), min(name), max(name) from t"
+
+priv const OLD: str = "[\"3000\",\"4498500\",\"name 0\",\"name 6\"]"
+priv const NEW: str = "[\"5000\",\"12497500\",\"name 0\",\"new\"]"
+
+priv fn before(step: Step) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if step != .Create { session(SEED_SQL, false)? }
+}
+
+priv fn during(step: Step) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    match step {
+        .Create => session(SEED_SQL, false)?
+        .Change => session(CHANGE_SQL, false)?
+        .Compact => session(CHANGE_SQL, true)?
+    }
+}
+
+/// After a power cut the file holds all of the old version or all of the new one.
+priv fn intact(step: Step) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let got = answer(COUNT_SQL)
+    let other = answer("select * from u")
+    match step {
+        .Create => got == OLD || got == "Catalog Error: table \"t\" does not exist"
+        _ => (got == NEW && other == "[\"1\"]") || (got == OLD && other == "Catalog Error: table \"u\" does not exist")
+    }
+}
+
+priv fn as_io(move e: Error) -> std.sys.IoError { let _ = e; std.sys.IoError { kind: .Other { code: 5 }, path: FILE } }
+
+layer Target(step: Step): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(""))?
+        before(step) catch { Error { msg } => fail as_io(Error { msg }) }
+    }
+    fn run() fails { std.sys.IoError } { during(step) catch { Error { msg } => fail as_io(Error { msg }) } }
+    fn verify() -> bool fails { std.sys.IoError } { intact(step) }
+}
+
+test "a power cut while creating a database leaves it empty or complete" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        provide { Target(.Create) } {
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.passed() && s.edges() > 3
+        }
+    }
+}
+
+test "a power cut while saving leaves the old version or the new one" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        provide { Target(.Change) } {
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.passed() && s.edges() > 3
+        }
+    }
+}
+
+test "a power cut while compacting leaves the old version or the new one" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        provide { Target(.Compact) } {
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.passed() && s.edges() > 3
+        }
+    }
+}
+
+test "a finished save survives a power cut" {
+    for compact in [false, true] {
+        for seed in 0..32u64 {
+            provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("data")?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(""))?
+                session(SEED_SQL, false)?
+                std.sim.Disk.crash(seed)
+                assert answer(COUNT_SQL) == OLD
+                session(CHANGE_SQL, compact)?
+                std.sim.Disk.crash(seed)
+                assert answer(COUNT_SQL) == NEW
+            }
+        }
+    }
+}
+
+test "a failed write is reported and leaves a version that still works" {
+    for step in [Step.Create, Step.Change, Step.Compact] {
+        let done = if step == .Create { OLD } else { NEW }
+        let failures: u64 = 0
+        for at in 1..60u64 {
+            provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("data")?
+                before(step)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: std.u64.MAX })
+                let failed = false
+                during(step) catch { Error { msg } => { assert msg.starts_with("IO Error"); failed = true } }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX })
+                assert intact(step)
+                if failed { failures += 1; if answer(COUNT_SQL) != done { during(step)? } }
+                assert answer(COUNT_SQL) == done
+            }
+        }
+        dbg(failures)
+        assert failures > 3
+    }
+}

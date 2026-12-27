@@ -1,0 +1,784 @@
+namespace bloodyduck
+
+/// A finished result.
+pub struct Rel { pub fields: Vec<Field> = [], pub chunks: Vec<Chunk> = [] }
+
+pub fn Rel.rows(r: Rel) -> u64 {
+    let n: u64 = 0
+    for c in r.chunks { n += c.len }
+    n
+}
+
+pub fn execute(move p: Plan, db: Db) -> Rel needs { std.tasks.Tasks } fails { Error } {
+    let need: Vec<u64> = []
+    for f in p.fields { need.push(f.id) }
+    resolve(mut p, need)?
+    let chunks = run(p, db, [])?
+    Rel { fields: p.fields.clone(), chunks }
+}
+
+/// The hashed side of a join.
+priv struct JoinTable {
+    len: u64
+    cols: Vec<Column>
+    keys: Vec<Column>
+    hashes: Vec<u64>
+    heads: Vec<u32>
+    next: Vec<std.sync.Atomic<u32>>
+    mask: u64
+    exact: bool
+    has_null: bool
+    /// FULL JOIN: which rows found a partner.
+    seen: Vec<std.sync.Atomic<u32>>
+}
+
+/// A source of chunks, the streaming operators above it, and what to do with the output.
+priv struct Pipe {
+    chunks: [Chunk]
+    /// Join keys known before the scan starts; `col` is a position in `cols`.
+    hints: Vec<Hint>
+    /// The mapped database file, for chunks that are only on disk, and the types of `cols`.
+    file: [u8]
+    checked: [std.sync.Atomic<u32>]
+    types: Vec<Type>
+    /// Source columns to read. Empty with `all` set means every column, in order.
+    cols: Vec<u64>
+    stages: Vec<view Plan>
+    joins: Vec<JoinTable>
+    /// Stop reading once this many rows have come out.
+    stop: u64 = NONE
+    top: Option<view Plan> = .None
+    top_rows: u64 = 0
+    agg: Option<view Plan> = .None
+}
+
+priv struct Tagged { at: u64, chunk: Chunk }
+
+/// What one worker produced.
+priv struct Sink {
+    out: Vec<Tagged> = []
+    cur: Vec<Column> = []
+    len: u64 = 0
+    total: u64 = 0
+    groups: Vec<Groups> = []
+    error: Option<str> = .None
+}
+
+pub fn run(p: Plan, db: Db, hints: Vec<Hint>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
+    match p.kind {
+        .Limit => {
+            let want = (p.limit ?? NONE).saturating_add(p.offset)
+            let kid = p.kids[0]
+            if kid.kind == .Sort && want <= 50000 {
+                let rows = stream(kid.kids[0], db, NONE, .Some(kid), want, .None, [])?
+                return trim(sorted(kid, flat(rows))?, p.offset, p.limit)
+            }
+            trim(stream(kid, db, want, .None, 0, .None, [])?, p.offset, p.limit)
+        }
+        .Sort => sorted(p, stream(p.kids[0], db, NONE, .None, 0, .None, below(p, hints, 0))?)?
+        .Agg => aggregate(p, db, below(p, hints, 0))?
+        .UnionAll => {
+            let out = run(p.kids[0], db, hints)?
+            out.append_move(run(p.kids[1], db, hints)?)
+            out
+        }
+        .Window => windows(p, stream(p.kids[0], db, NONE, .None, 0, .None, [])?)?
+        _ => stream(p, db, NONE, .None, 0, .None, hints)?
+    }
+}
+
+priv fn flat(move x: Vec<Chunk>) -> Vec<Chunk> { x }
+
+priv fn trim(move chunks: Vec<Chunk>, offset: u64, limit: Option<u64>) -> Vec<Chunk> {
+    let skip = offset
+    let left = limit ?? NONE
+    let out: Vec<Chunk> = []
+    for c in move chunks {
+        if left == 0 { break }
+        if skip >= c.len { skip -= c.len; continue }
+        let to = std.num.min(c.len, skip.saturating_add(left))
+        if skip == 0 && to == c.len { left -= c.len; out.push(move c); continue }
+        let cols: Vec<Column> = []
+        for x in c.cols { cols.push(x.window(skip, to).to_column()) }
+        left -= to - skip
+        out.push(Chunk { len: to - skip, cols })
+        skip = 0
+    }
+    out
+}
+
+priv fn is_streaming(p: Plan) -> bool { p.kind is .Filter | .Project || (p.kind == .Join && !keeps_build(p.join)) }
+
+/// Joins that report on hashed rows after every probe is done.
+priv fn keeps_build(k: JoinKind) -> bool { k is .Full | .Right | .RightSemi | .RightAnti }
+
+/// Runs the streaming part of `p` on every core and collects rows in source order.
+priv fn stream(p: Plan, db: Db, stop: u64, top: Option<view Plan>, top_rows: u64, agg: Option<view Plan>, hints: Vec<Hint>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
+    let sinks = drive(p, db, stop, top, top_rows, agg, hints)?
+    let parts: Vec<Tagged> = []
+    for s in move sinks.0 { parts.append_move(move s.out) }
+    parts.sort_by { a, b => a.at.cmp(b.at) }
+    let out: Vec<Chunk> = []
+    for t in move parts { let Tagged { chunk, .. } = move t; if chunk.len > 0 { out.push(move chunk) } }
+    if p.kind == .Join && keeps_build(p.join) { out.append_move(unmatched(p, sinks.1)) }
+    out
+}
+
+priv fn drive(p: Plan, db: Db, stop: u64, top: Option<view Plan>, top_rows: u64, agg: Option<view Plan>, hints: Vec<Hint>) -> (Vec<Sink>, Vec<JoinTable>) needs { std.tasks.Tasks } fails { Error } {
+    let stages: Vec<view Plan> = []
+    let joins: Vec<JoinTable> = []
+    let cur: view Plan = p
+    // An aggregate reads such a join as finished chunks, so that its unmatched rows are counted too.
+    let first = agg.is_none()
+    let known = hints.clone()
+    while is_streaming(cur) || (first && cur.kind == .Join) {
+        first = false
+        if cur.kind == .Join {
+            let t = build(cur, run(cur.kids[1], db, below(cur, known, 1))?)?
+            known = below(cur, known, 0)
+            add_hints(cur, t, mut known)
+            joins.push(move t)
+        } else { known = below(cur, known, 0) }
+        stages.push(cur)
+        cur = cur.kids[0]
+    }
+    stages.reverse()
+    joins.reverse()
+    let own: Vec<Chunk> = if cur.kind is .Scan | .Rows { [] } else { run(cur, db, known)? }
+    let chunks: [Chunk] = if cur.kind == .Scan { db.tables[cur.table].groups } else if cur.kind == .Rows { cur.rows } else { own }
+    let cols: Vec<u64> = if cur.kind is .Scan | .Rows { cur.cols.clone() } else { Vec.from_fn(cur.fields.len(), { i => i }) }
+    let types: Vec<Type> = if cur.kind == .Scan { [db.tables[cur.table].cols[c].ty for c in cols] } else { [] }
+    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, types, cols, stages, joins, stop, top, top_rows, agg }
+    let next = std.sync.Atomic.new(0u64)
+    let got = std.sync.Atomic.new(0u64)
+    let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
+    let ids: Vec<u64> = Vec.from_fn(width, { i => i })
+    let sinks: Vec<Sink> = if width == 1 { [work(pipe, next, got)] } else { std.tasks.par_map(ids, { _ => work(pipe, next, got) }) }
+    for s in sinks { if s.error is .Some(m) { fail Error.new(m.clone()) } }
+    let Pipe { joins, .. } = move pipe
+    (sinks, joins)
+}
+
+/// One worker: takes chunks from a shared counter until none are left.
+priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> Sink {
+    let s = Sink {}
+    if p.agg is .Some(a) { s.groups.push(new_groups(a)) }
+    let trials = Vec.filled<(u64, u64)>(p.hints.len(), (0, 0))
+    try {
+        loop {
+            if p.stop != NONE && got.load(.Relaxed) >= p.stop { break }
+            let at = next.fetch_add(1, .Relaxed)
+            if at >= p.chunks.len() { break }
+            let c = p.chunks[at]
+            if can_skip(p, c) { continue }
+            if p.hints.len() > 0 && c.stats.len() > 0 && hints_skip(p, c) { continue }
+            let held: Vec<Column> = []
+            let stored = c.cols.len() == 0
+            if stored { for i in 0..p.cols.len() { held.push(c.load(p.file, p.checked, p.cols[i], p.types[i])?) } }
+            let from: u64 = 0
+            while from < c.len {
+                let to = std.num.min(from + VEC, c.len)
+                let cols: Vec<Arg> = []
+                for i in 0..p.cols.len() { if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) } }
+                screen(p, Batch { cols, len: to - from }, mut trials, mut s)?
+                from = to
+                if p.stop != NONE && s.len >= p.stop { break }
+            }
+            if p.top.is_none() { let _ = got.fetch_add(s.len, .Relaxed); s.flush(at) }
+        }
+        if p.top is .Some(t) { s.keep_top(t, p.top_rows)?; s.flush(0) }
+    } catch { Error { msg } => { s.error = .Some(msg) } }
+    s
+}
+
+// ---------------------------------------------------------------- key hints
+
+/// The integer keys of a finished hash table: their range and a bitmap. Rows that cannot match are
+/// dropped at the scan. False positives are fine, because the join still checks every row.
+pub struct Hint { col: u64, lo: i64, hi: i64, bits: Vec<u64>, mask: u64 }
+
+@inline
+@overflow(wrap)
+priv fn Hint.has(h: Hint, v: i64) -> bool {
+    if v < h.lo || v > h.hi { return false }
+    let i = (v - h.lo).to_u64() & h.mask
+    (h.bits[i >> 6] >> (i & 63)) & 1 == 1
+}
+
+@overflow(wrap)
+priv fn make_hint(k: Column, col: u64) -> Hint {
+    let s = k.stat()
+    let want = std.num.max(k.len * 8, 1024)
+    let size: u64 = 1024
+    while size < want { size = size * 2 }
+    let h = Hint { col, lo: s.lo, hi: s.hi, bits: Vec.filled<u64>(size / 64, 0), mask: size - 1 }
+    // An empty side matches nothing.
+    if !s.known || s.lo > s.hi { h.lo = 1; h.hi = 0; return h }
+    for i in 0..k.len {
+        if k.valid.len() > 0 && k.valid[i] == 0 { continue }
+        let at = (k.ints[i] - s.lo).to_u64() & h.mask
+        h.bits[at >> 6] = h.bits[at >> 6] | (1u64 << (at & 63))
+    }
+    h
+}
+
+/// Hints for the probe side of a join, from the keys that were just hashed.
+priv fn add_hints(p: Plan, t: JoinTable, mut out: Vec<Hint>) {
+    if p.null_eq || p.join is .Left | .Full | .Anti | .AntiNull | .Cross { return }
+    if t.len > 2000000 || t.len.to_f64() * 2.0 > p.kids[0].est { return }
+    for i in 0..t.keys.len() {
+        if p.lkeys[i].op == .Col && t.keys[i].ty.is_int_like() && t.keys[i].ty != .Null { out.push(make_hint(t.keys[i], p.lkeys[i].index)) }
+    }
+}
+
+/// Translates hints on the output of `p` to its input `side`, dropping those that do not carry over.
+priv fn below(p: Plan, hints: Vec<Hint>, side: u64) -> Vec<Hint> {
+    let out: Vec<Hint> = []
+    for h in hints {
+        let to = NONE
+        match p.kind {
+            .Filter | .Sort => to = p.cols[h.col]
+            .Project => if p.exprs[h.col].op == .Col { to = p.exprs[h.col].index }
+            .Agg => if h.col < p.nkeys && p.exprs[h.col].op == .Col { to = p.exprs[h.col].index }
+            .Join => {
+                let c = p.cols[h.col]
+                let left = p.kids[0].fields.len()
+                let at_right = p.join is .RightSemi | .RightAnti || c >= left
+                if at_right && !(p.join is .RightSemi | .RightAnti) { c -= left }
+                // Dropping a row is safe on the side whose rows all come out, or on both sides of an inner join.
+                let safe = match p.join { .Inner | .Cross => true, .Left | .Semi | .Anti | .AntiNull => !at_right, .Right | .RightSemi | .RightAnti => at_right, _ => false }
+                if safe {
+                    if at_right == (side == 1) { to = c }
+                    else if !p.null_eq {
+                        // An equal key on the other side can be limited too.
+                        for i in 0..p.lkeys.len() {
+                            let mine = if side == 1 { p.rkeys[i] } else { p.lkeys[i] }
+                            let other = if side == 1 { p.lkeys[i] } else { p.rkeys[i] }
+                            if other.op == .Col && other.index == c && mine.op == .Col && mine.ty == other.ty { to = mine.index }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if to != NONE { let x = h.clone(); x.col = to; out.push(move x) }
+    }
+    out
+}
+
+/// Drops rows whose join keys cannot match, then runs the pipeline on the rest.
+priv fn screen(p: Pipe, b: Batch, mut trials: Vec<(u64, u64)>, mut s: Sink) fails { Error } {
+    let sel: Vec<u32> = []
+    let used = false
+    for k in 0..p.hints.len() {
+        // Stop testing a hint that lets most rows through.
+        if trials[k].0 > 20000 && trials[k].1 * 10 > trials[k].0 * 7 { continue }
+        let h = p.hints[k]
+        let v = b.cols[h.col].ints
+        if v.len() != b.len { continue }
+        let seen: u64 = 0
+        let n: u64 = 0
+        if used {
+            seen = sel.len()
+            for x in 0..seen { let r = sel[x]; sel[n] = r; if h.has(v[r.to_u64()]) { n += 1 } }
+        } else {
+            seen = b.len
+            sel = Vec.filled<u32>(b.len, 0)
+            for i in 0..seen { sel[n] = i.to_u32(); if h.has(v[i]) { n += 1 } }
+        }
+        sel.truncate(n)
+        used = true
+        trials[k] = (trials[k].0 + seen, trials[k].1 + n)
+        if n == 0 { return }
+    }
+    if !used || sel.len() * 10 > b.len * 9 { push(p, 0, 0, b, mut s)?; return }
+    let own = gather_batch(b, sel)
+    push(p, 0, 0, Batch { cols: args_of(own), len: sel.len() }, mut s)?
+}
+
+/// True when a chunk's value range misses every join key.
+priv fn hints_skip(p: Pipe, c: Chunk) -> bool {
+    for h in p.hints {
+        let st = c.stats[p.cols[h.col]]
+        if st.known && (st.lo > h.hi || st.hi < h.lo) { return true }
+    }
+    false
+}
+
+priv fn Sink.flush(mut s: Sink, at: u64) {
+    if s.len == 0 { return }
+    s.out.push(Tagged { at, chunk: Chunk { len: s.len, cols: std.mem.take(mut s.cur) } })
+    s.len = 0
+}
+
+/// True when min/max values prove that no row of the chunk passes the first filter.
+priv fn can_skip(p: Pipe, c: Chunk) -> bool {
+    if p.stages.len() == 0 || c.stats.len() == 0 || p.stages[0].kind != .Filter { return false }
+    for e in p.stages[0].exprs {
+        if e.args.len() != 2 || e.args[0].op != .Col || e.args[1].op != .Const || e.args[1].flag { continue }
+        let st = c.stats[p.cols[e.args[0].index]]
+        if !st.known { continue }
+        let k = e.args[1].int
+        let none = match e.op {
+            .Eq => k < st.lo || k > st.hi
+            .Lt => st.lo >= k
+            .Le => st.lo > k
+            .Gt => st.hi <= k
+            .Ge => st.hi < k
+            _ => false
+        }
+        if none { return true }
+    }
+    false
+}
+
+/// Sends a batch through stage `st` and everything above it.
+priv fn push(p: Pipe, st: u64, joined: u64, b: Batch, mut s: Sink) fails { Error } {
+    if b.len == 0 { return }
+    if st == p.stages.len() { consume(p, b, mut s)?; return }
+    let plan = p.stages[st]
+    match plan.kind {
+        .Filter => filter(p, plan, st, joined, b, mut s)?
+        .Project => {
+            let own: Vec<Column> = []
+            for e in plan.exprs { own.push(eval_own(e, b)?) }
+            let cols: Vec<Arg> = []
+            for i in 0..own.len() { cols.push(pick(plan.exprs[i], b, own[i])) }
+            push(p, st + 1, joined, Batch { cols, len: b.len }, mut s)?
+        }
+        _ => probe(p, plan, st, joined, b, mut s)?
+    }
+}
+
+/// Cheap conditions that cannot fail, evaluated together before anything is copied.
+priv fn is_simple(e: Expr) -> bool {
+    if e.op is .Cast | .Func | .Add | .Sub | .Mul | .Div | .IntDiv | .Mod | .Neg | .Like | .ILike | .Case | .Concat { return false }
+    for a in e.args { if !is_simple(a) { return false } }
+    true
+}
+
+priv fn filter(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, mut s: Sink) fails { Error } {
+    let sel = Vec.filled<u32>(b.len, 0)
+    let mask: Vec<u8> = []
+    for e in plan.exprs {
+        if !is_simple(e) { continue }
+        let own = eval_own(e, b)?
+        let a = pick(e, b, own)
+        if mask.len() == 0 { mask = a.bools.to_vec() } else { let m = Vec.filled<u8>(b.len, 0); and_bytes(mask, a.bools, mut m); mask = move m }
+        if a.valid.len() > 0 { let m = Vec.filled<u8>(b.len, 0); and_bytes(mask, a.valid, mut m); mask = move m }
+    }
+    let hits = if mask.len() == 0 { b.len } else { select_set(mask, mut sel) }
+    if hits == 0 { return }
+    let own: Vec<Column> = []
+    let cols: Vec<Arg> = b.cols.clone()
+    let len = b.len
+    if hits < b.len { sel.truncate(hits); own = gather_batch(b, sel); len = hits }
+    let cur = Batch { cols: if hits < b.len { args_of(own) } else { move cols }, len }
+    narrow(p, plan, st, joined, 0, cur, mut s)?
+}
+
+/// Applies the remaining conditions one at a time, each only to rows that passed the last.
+priv fn narrow(p: Pipe, plan: Plan, st: u64, joined: u64, from: u64, b: Batch, mut s: Sink) fails { Error } {
+    let i = from
+    while i < plan.exprs.len() && is_simple(plan.exprs[i]) { i += 1 }
+    if i == plan.exprs.len() {
+        let cols: Vec<Arg> = []
+        for c in plan.cols { cols.push(b.cols[c].clone()) }
+        push(p, st + 1, joined, Batch { cols, len: b.len }, mut s)?
+        return
+    }
+    let sel = Vec.filled<u32>(b.len, 0)
+    let hits = eval_filter(plan.exprs[i], b, mut sel)?
+    if hits == 0 { return }
+    if hits == b.len { narrow(p, plan, st, joined, i + 1, b, mut s)?; return }
+    sel.truncate(hits)
+    let own = gather_batch(b, sel)
+    narrow(p, plan, st, joined, i + 1, Batch { cols: args_of(own), len: hits }, mut s)?
+}
+
+// ---------------------------------------------------------------- joins
+
+pub fn concat(move chunks: Vec<Chunk>, fields: [Field]) -> Chunk {
+    if chunks.len() == 1 { return chunks.try_pop() ?? Chunk { len: 0, cols: [] } }
+    let out = Chunk { len: 0, cols: [] }
+    for f in fields { out.cols.push(Column.new(f.ty)) }
+    for c in chunks {
+        for i in 0..fields.len() { out.cols[i].append(c.cols[i].arg()) }
+        out.len += c.len
+    }
+    // Empty text columns still need their first offset.
+    for i in 0..out.cols.len() { if out.cols[i].ty == .Str && out.cols[i].offs.len() == 0 { out.cols[i].offs.push(0) } }
+    out
+}
+
+priv fn eval_all(es: Vec<Expr>, c: Chunk) -> Vec<Column> fails { Error } {
+    let b = Batch { cols: args_of(c.cols), len: c.len }
+    let out: Vec<Column> = []
+    for e in es { out.push(eval(e, b)?) }
+    out
+}
+
+const BUILD_STEP: u64 = 65536
+
+/// Like `concat`, one column per worker.
+priv fn concat_wide(move chunks: Vec<Chunk>, fields: Vec<Field>) -> Chunk needs { std.tasks.Tasks } {
+    let rows: u64 = 0
+    for c in chunks { rows += c.len }
+    if rows < BUILD_STEP || fields.len() < 2 { return concat(move chunks, fields) }
+    let ids: Vec<u64> = Vec.from_fn(fields.len(), { i => i })
+    let cols = std.tasks.par_map_dynamic(ids, 1, { i =>
+        let out = Column.new(fields[i].ty)
+        for c in chunks { out.append(c.cols[i].arg()) }
+        if out.ty == .Str && out.offs.len() == 0 { out.offs.push(0) }
+        out
+    })
+    Chunk { len: rows, cols }
+}
+
+@overflow(wrap)
+priv fn build(plan: Plan, move chunks: Vec<Chunk>) -> JoinTable needs { std.tasks.Tasks } fails { Error } {
+    let c = concat_wide(move chunks, plan.kids[1].fields)
+    if c.len >= 4294967295 { fail Error.new("Out of Range Error: the hashed side of a join has too many rows") }
+    let keys = eval_all(plan.rkeys, c)?
+    let cap: u64 = 1024
+    while cap < c.len * 2 { cap = cap * 2 }
+    let mask = cap - 1
+    let hashes = Vec.filled<u64>(c.len, 0)
+    let heads = Vec.filled<u32>(cap, 0)
+    let next = Vec.zeroed_atomic_u32(c.len)
+    let has_null = false
+    if keys.len() > 0 {
+        let strict = !plan.null_eq
+        for x in keys { if strict && x.valid.len() > 0 { for v in x.valid { if v == 0 { has_null = true; break } } } }
+        std.tasks.par_for_chunks_mut(mut hashes, BUILD_STEP, { k, mut part =>
+            for i in 0..keys.len() { hash_column(keys[i].window(k * BUILD_STEP, k * BUILD_STEP + part.len()), i == 0, mut part) }
+        })
+        let nulls = has_null
+        // Each worker owns a range of slots and links only the rows that fall in it.
+        let ranges: u64 = if c.len < BUILD_STEP { 1 } else { 16 }
+        let width = cap / ranges
+        std.tasks.par_for_chunks_mut(mut heads, width, { k, mut part =>
+            // Backwards, so that each chain lists rows in their original order.
+            for j in 0..c.len {
+                let i = c.len - 1 - j
+                let slot = hashes[i] & mask
+                if slot / width != k { continue }
+                if nulls && any_null(keys, i) { continue }
+                next[i].store(part[slot - k * width], .Relaxed)
+                part[slot - k * width] = i.to_u32() + 1
+            }
+        })
+    }
+    let exact = keys.len() == 1 && keys[0].ty.is_int_like() && !plan.null_eq
+    let seen: Vec<std.sync.Atomic<u32>> = if keeps_build(plan.join) { Vec.zeroed_atomic_u32(c.len) } else { [] }
+    JoinTable { len: c.len, cols: move c.cols, keys, hashes, heads, next, mask, exact, has_null, seen }
+}
+
+priv fn any_null(keys: Vec<Column>, i: u64) -> bool {
+    for x in keys { if x.valid.len() > 0 && x.valid[i] == 0 { return true } }
+    false
+}
+
+@overflow(wrap)
+priv fn probe(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, mut s: Sink) fails { Error } {
+    let t = p.joins[joined]
+    let own: Vec<Column> = []
+    for e in plan.lkeys { own.push(eval_own(e, b)?) }
+    let keys: Vec<Arg> = []
+    for i in 0..own.len() { keys.push(pick(plan.lkeys[i], b, own[i])) }
+    let hit = Vec.filled<u8>(b.len, 0)
+    let only_check = plan.join is .Semi | .Anti | .AntiNull && plan.exprs.len() == 0
+    let only_mark = plan.join is .RightSemi | .RightAnti && plan.exprs.len() == 0
+    let ls = Vec.with_capacity<u32>(VEC)
+    let rs = Vec.with_capacity<u32>(VEC)
+    if keys.len() == 0 {
+        if only_check { if t.len > 0 { for i in 0..b.len { hit[i] = 1 } } }
+        else {
+            for i in 0..b.len {
+                for r in 0..t.len {
+                    ls.push(i.to_u32())
+                    rs.push(r.to_u32())
+                    if ls.len() == VEC { emit(p, plan, st, joined, b, ls, rs, mut hit, mut s)?; ls.clear(); rs.clear() }
+                }
+            }
+        }
+    } else {
+        let hashes = hash_keys(keys, b.len)
+        for i in 0..b.len {
+            let h = hashes[i]
+            let r = t.heads[h & t.mask]
+            if r == 0 { continue }
+            if !plan.null_eq {
+                let ok = true
+                for k in keys { if !k.is_valid(i) { ok = false } }
+                if !ok { continue }
+            }
+            while r != 0 {
+                let at = r.to_u64() - 1
+                if t.hashes[at] == h && (t.exact || keys_match(t.keys, at, keys, i)) {
+                    if only_check { hit[i] = 1; break }
+                    if only_mark { if t.seen[at].load(.Relaxed) == 0 { t.seen[at].store(1, .Relaxed) }; r = t.next[at].load(.Relaxed); continue }
+                    ls.push(i.to_u32())
+                    rs.push(at.to_u32())
+                    if ls.len() == VEC { emit(p, plan, st, joined, b, ls, rs, mut hit, mut s)?; ls.clear(); rs.clear() }
+                }
+                r = t.next[at].load(.Relaxed)
+            }
+        }
+    }
+    if ls.len() > 0 { emit(p, plan, st, joined, b, ls, rs, mut hit, mut s)? }
+    if plan.join is .Inner | .Cross | .Right | .RightSemi | .RightAnti { return }
+    // What happens to left rows depends on whether they found a partner.
+    let keep: Vec<u32> = []
+    for i in 0..b.len {
+        let take = match plan.join {
+            .Semi => hit[i] == 1
+            .AntiNull => t.len == 0 || (hit[i] == 0 && !t.has_null && keys[0].is_valid(i))
+            _ => hit[i] == 0
+        }
+        if take { keep.push(i.to_u32()) }
+    }
+    if keep.len() == 0 { return }
+    let blank = Vec.filled<u32>(if plan.join is .Left | .Full { keep.len() } else { 0 }, NO_ROW)
+    forward(p, plan, st, joined, b, keep, blank, mut s)?
+}
+
+/// Checks extra conditions on candidate pairs, then passes the survivors on.
+priv fn emit(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, ls: Vec<u32>, rs: Vec<u32>, mut hit: Vec<u8>, mut s: Sink) fails { Error } {
+    let t = p.joins[joined]
+    let l = ls.clone()
+    let r = rs.clone()
+    if plan.exprs.len() > 0 {
+        let own = gather_batch(b, l)
+        for c in t.cols { own.push(gather(c.arg(), r)) }
+        let pairs = Batch { cols: args_of(own), len: l.len() }
+        let ok = Vec.filled<u8>(l.len(), 1)
+        for e in plan.exprs {
+            let x = eval(e, pairs)?
+            for i in 0..ok.len() { if x.bools[i] == 0 || (x.valid.len() > 0 && x.valid[i] == 0) { ok[i] = 0 } }
+        }
+        let l2: Vec<u32> = []
+        let r2: Vec<u32> = []
+        for i in 0..ok.len() { if ok[i] == 1 { l2.push(l[i]); r2.push(r[i]) } }
+        l = move l2
+        r = move r2
+    }
+    for i in l { hit[i] = 1 }
+    if t.seen.len() > 0 { for i in r { t.seen[i].store(1, .Relaxed) } }
+    if plan.join is .Semi | .Anti | .AntiNull | .RightSemi | .RightAnti || l.len() == 0 { return }
+    forward(p, plan, st, joined, b, l, r, mut s)?
+}
+
+priv fn forward(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, ls: Vec<u32>, rs: Vec<u32>, mut s: Sink) fails { Error } {
+    let t = p.joins[joined]
+    // When every left row matched exactly once, its columns can be borrowed as they are.
+    let whole = ls.len() == b.len
+    if whole { for i in 0..ls.len() { if ls[i].to_u64() != i { whole = false; break } } }
+    let own: Vec<Column> = []
+    for c in plan.cols {
+        if c < b.cols.len() { own.push(if whole { Column.new(b.cols[c].ty) } else { gather(b.cols[c], ls) }) }
+        else { own.push(gather_or_null(t.cols[c - b.cols.len()].arg(), rs)) }
+    }
+    let cols: Vec<Arg> = []
+    for i in 0..own.len() { if whole && plan.cols[i] < b.cols.len() { cols.push(b.cols[plan.cols[i]].clone()) } else { cols.push(own[i].arg()) } }
+    push(p, st + 1, joined + 1, Batch { cols, len: ls.len() }, mut s)?
+}
+
+priv fn unmatched(plan: Plan, joins: Vec<JoinTable>) -> Vec<Chunk> {
+    let t = joins[joins.len() - 1]
+    let sel: Vec<u32> = []
+    let want: u32 = if plan.join == .RightSemi { 1 } else { 0 }
+    for i in 0..t.len { if t.seen[i].load(.Relaxed) == want { sel.push(i.to_u32()) } }
+    if sel.len() == 0 { return [] }
+    let left = if plan.join is .RightSemi | .RightAnti { 0 } else { plan.kids[0].fields.len() }
+    let cols: Vec<Column> = []
+    for i in 0..plan.cols.len() {
+        let c = plan.cols[i]
+        cols.push(if c < left { Column.nulls(plan.fields[i].ty, sel.len()) } else { gather(t.cols[c - left].arg(), sel) })
+    }
+    split_large([Chunk { len: sel.len(), cols }])
+}
+
+// ---------------------------------------------------------------- sinks
+
+priv fn consume(p: Pipe, b: Batch, mut s: Sink) fails { Error } {
+    if p.agg is .Some(a) {
+        let own: Vec<Column> = []
+        for e in a.exprs { own.push(eval_own(e, b)?) }
+        let vals: Vec<Arg> = []
+        for i in 0..own.len() { vals.push(pick(a.exprs[i], b, own[i])) }
+        let blank = Column.new(.Int)
+        let args: Vec<Arg> = []
+        for x in a.aggs { if x.arg == NONE { args.push(blank.arg()) } else { args.push(vals[x.arg].clone()) } }
+        s.groups[0].add(vals.view_of()[0..a.nkeys], args, b.len)
+        return
+    }
+    if s.cur.len() == 0 { for a in b.cols { s.cur.push(Column.new(a.ty)) } }
+    for i in 0..b.cols.len() { s.cur[i].append(b.cols[i]) }
+    s.len += b.len
+    if p.top is .Some(t) { if s.len > std.num.max(p.top_rows * 4, 16384) { s.keep_top(t, p.top_rows)? } }
+}
+
+/// Keeps only the first `k` rows in sort order.
+priv fn Sink.keep_top(mut s: Sink, plan: Plan, k: u64) fails { Error } {
+    if s.len <= k { return }
+    let c = Chunk { len: s.len, cols: std.mem.take(mut s.cur) }
+    let es: Vec<Expr> = []
+    for o in plan.sort { es.push(o.expr.clone()) }
+    let keys = eval_all(es, c)?
+    let order = provide { std.tasks.Tasks.Deterministic } { sort_rows(keys, plan.sort, c.len) }
+    order.truncate(k)
+    for x in c.cols { s.cur.push(gather(x.arg(), order)) }
+    s.len = k
+}
+
+priv fn sorted(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
+    let c = concat(move chunks, p.kids[0].fields)
+    if c.len == 0 { return [] }
+    let es: Vec<Expr> = []
+    for o in p.sort { es.push(o.expr.clone()) }
+    let keys = eval_all(es, c)?
+    let order = sort_rows(keys, p.sort, c.len)
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < c.len { starts.push(at); at += GROUP_ROWS }
+    std.tasks.par_map_dynamic(starts, 1, { from =>
+        let sel = order.view_of()[from..std.num.min(from + GROUP_ROWS, order.len())]
+        let cols: Vec<Column> = []
+        for i in p.cols { cols.push(gather(c.cols[i].arg(), sel)) }
+        Chunk { len: sel.len(), cols }
+    })
+}
+
+priv fn new_groups(a: Plan) -> Groups {
+    let types: Vec<Type> = []
+    for i in 0..a.nkeys { types.push(a.exprs[i].ty) }
+    let aggs: Vec<AggCol> = []
+    for x in a.aggs { aggs.push(AggCol { kind: x.kind, input: if x.arg == NONE { .Int } else { a.exprs[x.arg].ty }, ty: x.ty, distinct: x.distinct }) }
+    Groups.new(types, aggs)
+}
+
+const PARTITIONS: u64 = 64
+
+priv fn aggregate(p: Plan, db: Db, hints: Vec<Hint>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
+    let sinks = drive(p.kids[0], db, NONE, .None, 0, .Some(p), hints)?
+    let parts: Vec<Groups> = []
+    for s in move sinks.0 { parts.append_move(move s.groups) }
+    let total: u64 = 0
+    for g in parts { total += g.n }
+    let out: Vec<Chunk> = []
+    if parts.len() == 1 || p.nkeys == 0 || total < 20000 {
+        let g = parts.try_pop() ?? new_groups(p)
+        for o in parts { let all: Vec<u32> = Vec.from_fn(o.n, { i => i.to_u32() }); g.merge(o, all) }
+        out.push(g.into_chunk()?)
+    } else {
+        // Split every worker's groups by hash, then merge the partitions independently.
+        let split = std.tasks.par_map_dynamic(parts, 1, { g => partition(g) })
+        let ids: Vec<u64> = Vec.from_fn(PARTITIONS, { i => i })
+        let done = std.tasks.par_map_dynamic(ids, 1, { k => merge_partition(p, parts, split, k) })
+        for d in move done { let Merged { chunk, error } = move d; if error is .Some(m) { fail Error.new(m.clone()) }; out.push(move chunk) }
+    }
+    split_large(move out)
+}
+
+priv struct Merged { chunk: Chunk, error: Option<str> = .None }
+
+priv fn merge_partition(p: Plan, parts: Vec<Groups>, split: Vec<Vec<Vec<u32>>>, k: u64) -> Merged {
+    let g = new_groups(p)
+    for i in 0..parts.len() { if split[i][k].len() > 0 { g.merge(parts[i], split[i][k]) } }
+    try { Merged { chunk: g.into_chunk()? } } catch { Error { msg } => Merged { chunk: Chunk { len: 0, cols: [] }, error: .Some(msg) } }
+}
+
+priv fn partition(g: Groups) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.from_fn(PARTITIONS, { _ => Vec.with_capacity<u32>(g.n / PARTITIONS + 16) })
+    for i in 0..g.n { out[g.hashes[i] >> 58].push(i.to_u32()) }
+    out
+}
+
+/// Keeps chunks small enough to share between workers.
+priv fn split_large(move chunks: Vec<Chunk>) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    for c in move chunks {
+        if c.len <= GROUP_ROWS { if c.len > 0 { out.push(move c) }; continue }
+        let at: u64 = 0
+        while at < c.len {
+            let to = std.num.min(at + GROUP_ROWS, c.len)
+            let cols: Vec<Column> = []
+            for x in c.cols { cols.push(x.window(at, to).to_column()) }
+            out.push(Chunk { len: to - at, cols })
+            at = to
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- window functions
+
+priv fn windows(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
+    let c = concat(move chunks, p.kids[0].fields)
+    if c.len == 0 { return [] }
+    let made: Vec<Column> = []
+    for w in p.exprs { made.push(window(w, c)?) }
+    c.cols.append_move(move made)
+    split_large([move c])
+}
+
+/// Computes one window function; results are in input row order.
+priv fn window(w: Expr, c: Chunk) -> Column needs { std.tasks.Tasks } fails { Error } {
+    let spec: Vec<OrderBy> = []
+    for e in w.part { spec.push(OrderBy { expr: e.clone() }) }
+    for o in w.order { spec.push(o.clone()) }
+    let es: Vec<Expr> = []
+    for o in spec { es.push(o.expr.clone()) }
+    let keys = eval_all(es, c)?
+    let rows: Vec<u32> = if keys.len() == 0 { Vec.from_fn(c.len, { i => i.to_u32() }) } else { sort_rows(keys, spec, c.len) }
+    let input: Vec<Column> = if w.args.len() > 0 { eval_all(w.args, c)? } else { [Column.new(.Int)] }
+    let x = input[0].arg()
+    let nparts = w.part.len()
+    // Value for each sorted position, then moved back to input order.
+    let out = Column.new(w.ty)
+    let blank = Column.nulls(w.ty, 1)
+    let at: u64 = 0
+    while at < c.len {
+        let end = at + 1
+        while end < c.len && same_keys(keys, rows[at], rows[end], 0, nparts) { end += 1 }
+        if w.agg is .Lag | .Lead {
+            for i in at..end {
+                let to = if w.agg == .Lag { i.to_i64() - w.int } else { i.to_i64() + w.int }
+                if to >= at.to_i64() && to < end.to_i64() { out.push_from(x, rows[to.to_u64()].to_u64()) } else { out.push_from(blank.arg(), 0) }
+            }
+            at = end
+            continue
+        }
+        let acc = Groups.new([], [AggCol { kind: w.agg, input: x.ty, ty: w.ty }])
+        let dense: i64 = 0
+        let i = at
+        while i < end {
+            // Rows that tie on ORDER BY share one result.
+            let peers = i + 1
+            if w.order.len() == 0 { peers = end } else { while peers < end && same_keys(keys, rows[i], rows[peers], nparts, keys.len()) { peers += 1 } }
+            dense += 1
+            if w.agg is .RowNumber | .Rank | .DenseRank {
+                for k in i..peers {
+                    out.ints.push(if w.agg == .RowNumber { (k - at).to_i64() + 1 } else if w.agg == .Rank { (i - at).to_i64() + 1 } else { dense })
+                    out.len += 1
+                }
+            } else {
+                for k in i..peers { let r = rows[k].to_u64(); if w.agg == .CountStar { acc.aggs[0].count[0] += 1 } else if x.is_valid(r) { acc.aggs[0].step(x, r, 0) } }
+                let one = Column.new(w.ty)
+                acc.aggs[0].finish(0, mut one)?
+                for _ in i..peers { out.push_from(one.arg(), 0) }
+            }
+            i = peers
+        }
+        at = end
+    }
+    let back = Vec.filled<u32>(c.len, 0)
+    for i in 0..c.len { back[rows[i]] = i.to_u32() }
+    gather(out.arg(), back)
+}
+
+priv fn same_keys(keys: Vec<Column>, a: u32, b: u32, from: u64, to: u64) -> bool {
+    for k in from..to { if !row_eq(keys[k].arg(), a.to_u64(), keys[k].arg(), b.to_u64()) { return false } }
+    true
+}

@@ -1,0 +1,253 @@
+namespace bloodyduck
+
+@derive(Copy)
+pub struct CsvOptions { pub header: Option<bool> = .None, pub delim: Option<u8> = .None }
+
+/// Rows looked at when guessing column types.
+const SAMPLE: u64 = 2000
+
+/// One field: where its text is, and whether it was quoted.
+@derive(Copy)
+priv struct Cell { from: u64, to: u64, quoted: bool, escaped: bool }
+
+/// Reads one record starting at `at` and moves `at` past it.
+priv fn record(d: [u8], mut at: u64, delim: u8, mut out: Vec<Cell>) fails { Error } {
+    out.clear()
+    let n = d.len()
+    loop {
+        if at < n && d[at] == '"' {
+            let start = at
+            let from = at + 1
+            let escaped = false
+            at = from
+            loop {
+                at = std.bytes.find_byte(d, at, n, '"')
+                if at >= n { fail Error.new("Invalid Input Error: CSV quote opened at byte $start is never closed") }
+                if at + 1 < n && d[at + 1] == '"' { escaped = true; at += 2; continue }
+                break
+            }
+            out.push(Cell { from, to: at, quoted: true, escaped })
+            at += 1
+            if at < n && d[at] != delim && d[at] != '\n' && d[at] != '\r' { fail Error.new("Invalid Input Error: unexpected text after a closing quote at byte $at of the CSV file") }
+        } else {
+            let from = at
+            at = std.bytes.find_byte3(d, at, n, delim, '\n', '\r')
+            out.push(Cell { from, to: at, quoted: false, escaped: false })
+        }
+        if at < n && d[at] == delim { at += 1; continue }
+        if at < n && d[at] == '\r' { at += 1 }
+        if at < n && d[at] == '\n' { at += 1 }
+        return
+    }
+}
+
+priv fn guess_delim(d: [u8]) -> u8 {
+    let end = std.bytes.find_byte(d, 0, d.len(), '\n')
+    let best: u8 = ','
+    let most: u64 = 0
+    let options: Vec<u8> = [',', '\t', '|', ';']
+    for c in options {
+        let k: u64 = 0
+        let quoted = false
+        for i in 0..end { if d[i] == '"' { quoted = !quoted } else if d[i] == c && !quoted { k += 1 } }
+        if k > most { most = k; best = c }
+    }
+    best
+}
+
+/// The narrowest type that fits, given the type so far.
+priv fn fit(ty: Type, s: [u8]) -> Type {
+    let t = ty
+    loop {
+        let ok = match t {
+            .Null | .Bool => { let w = std.text.from_utf8_lossy(s).lower(); w == "true" || w == "false" }
+            .Int => { let v: Option<i64> = try std.num.parse_i64_bytes(s); v.is_some() }
+            .Float => { let v: Option<f64> = try std.num.parse_f64_bytes(s); v.is_some() }
+            .Date => parse_date(s).is_some()
+            .Time => parse_time(s).is_some()
+            .Str => true
+        }
+        if ok { return if t == .Null { .Bool } else { t } }
+        t = match t {
+            // Once a type has matched something, only a compatible widening may follow.
+            .Null => .Int
+            .Int => if ty == .Null { .Date } else { .Float }
+            .Float => .Str
+            .Date => .Time
+            .Time => if ty == .Null { .Float } else { .Str }
+            _ => .Str
+        }
+    }
+}
+
+/// Parses CSV into a table. With `want`, columns get those names and types; otherwise they are guessed.
+pub fn read_csv(data: Vec<u8>, opts: CsvOptions, want: Vec<ColDef>) -> Table needs { std.tasks.Tasks } fails { Error } {
+    let d: [u8] = data
+    let start: u64 = if d.len() >= 3 && d[0] == 239 && d[1] == 187 && d[2] == 191 { 3 } else { 0 }
+    let delim = opts.delim ?? guess_delim(d[start..])
+    let cells: Vec<Cell> = []
+    let at = start
+    if at >= d.len() { return Table { name: "", cols: want.clone() } }
+    record(d, mut at, delim, mut cells)?
+    let first = cells.clone()
+    let body = at
+    let width = first.len()
+    if want.len() > 0 && width != want.len() { fail Error.new("Invalid Input Error: the CSV file has $width columns but the table has ${want.len()}") }
+
+    let types = Vec.filled<Type>(width, .Null)
+    let seen: u64 = 0
+    while at < d.len() && seen < SAMPLE {
+        record(d, mut at, delim, mut cells)?
+        if cells.len() != width { if cells.len() == 1 && cells[0].from == cells[0].to { continue }; fail Error.new("Invalid Input Error: expected $width CSV columns but found ${cells.len()} near byte ${cells[0].from}") }
+        for i in 0..width { if cells[i].to > cells[i].from { types[i] = fit(types[i], d[cells[i].from..cells[i].to]) } }
+        seen += 1
+    }
+    // A header is a first row that does not fit the types of the rows below it.
+    let header = opts.header ?? guess_header(d, first, types, want)
+    let cols: Vec<ColDef> = want.clone()
+    if want.len() == 0 {
+        for i in 0..width {
+            let raw = std.text.from_utf8_lossy(d[first[i].from..first[i].to])
+            if !header && first[i].to > first[i].from { types[i] = fit(types[i], d[first[i].from..first[i].to]) }
+            cols.push(ColDef { name: if header && raw.trim().len() > 0 { raw.trim() } else { "column$i" }, ty: if types[i] == .Null { .Str } else { types[i] } })
+        }
+    }
+    let from = if header { body } else { start }
+
+    // Files without quotes can be cut at any line break and parsed in parallel.
+    let quotes = std.bytes.find_byte(d, from, d.len(), '"') < d.len()
+    let pieces: Vec<(u64, u64)> = []
+    let size: u64 = 8388608
+    let a = from
+    while a < d.len() {
+        let z = if quotes || d.len() - a <= size { d.len() } else { std.num.min(std.bytes.find_byte(d, a + size, d.len(), '\n') + 1, d.len()) }
+        pieces.push((a, z))
+        a = z
+    }
+    let parts = std.tasks.par_map_dynamic(pieces, 1, { p => parse_piece(d, p.0, p.1, delim, cols) })
+    let t = Table { name: "", cols: cols.clone() }
+    for p in move parts {
+        let Piece { chunks, error } = move p
+        if error is .Some(m) { fail Error.new(if want.len() == 0 { "$m; name the column types with CREATE TABLE and COPY if the guess was wrong" } else { m.clone() }) }
+        t.groups.append_move(move chunks)
+    }
+    t
+}
+
+priv fn guess_header(d: [u8], first: Vec<Cell>, types: Vec<Type>, want: Vec<ColDef>) -> bool {
+    let all_text = true
+    for i in 0..first.len() {
+        let s = d[first[i].from..first[i].to]
+        let ty = if want.len() > 0 { want[i].ty } else { types[i] }
+        if want.len() > 0 && same(std.text.from_utf8_lossy(s).trim(), want[i].name) { return true }
+        if s.len() == 0 { all_text = false; continue }
+        if !(fit(.Null, s) == .Str) { all_text = false }
+        if !(ty is .Str | .Null) && fit(ty, s) != ty { return true }
+    }
+    // All-text files: assume a header when the first row has no numbers in it.
+    all_text && want.len() == 0
+}
+
+priv struct Piece { chunks: Vec<Chunk>, error: Option<str> = .None }
+
+priv fn parse_piece(d: [u8], from: u64, to: u64, delim: u8, cols: Vec<ColDef>) -> Piece {
+    let out: Vec<Chunk> = []
+    try {
+        let part = d[..to]
+        let at = from
+        let cells: Vec<Cell> = []
+        let cur: Vec<Column> = []
+        let len: u64 = 0
+        for c in cols { cur.push(Column.new(c.ty)) }
+        while at < to {
+            record(part, mut at, delim, mut cells)?
+            if cells.len() != cols.len() {
+                if cells.len() == 1 && cells[0].from == cells[0].to { continue }
+                fail Error.new("Invalid Input Error: expected ${cols.len()} CSV columns but found ${cells.len()} near byte ${cells[0].from}")
+            }
+            for i in 0..cells.len() { store(mut cur[i], part, cells[i], cols[i])? }
+            len += 1
+            if len == GROUP_ROWS {
+                out.push(Chunk { len, cols: std.mem.take(mut cur) }.with_stats())
+                for c in cols { cur.push(Column.new(c.ty)) }
+                len = 0
+            }
+        }
+        if len > 0 { out.push(Chunk { len, cols: cur }.with_stats()) }
+        Piece { chunks: out }
+    } catch { Error { msg } => Piece { chunks: [], error: .Some(msg) } }
+}
+
+/// Appends one field. An empty unquoted field is null.
+priv fn store(mut c: Column, d: [u8], cell: Cell, def: ColDef) fails { Error } {
+    let s = d[cell.from..cell.to]
+    if s.len() == 0 && !cell.quoted {
+        if def.not_null { fail Error.new("Constraint Error: column \"${def.name}\" cannot be null") }
+        c.push_from(Column.nulls(c.ty, 1).arg(), 0)
+        return
+    }
+    match c.ty {
+        .Str => {
+            if cell.escaped {
+                let v: Vec<u8> = []
+                let i: u64 = 0
+                while i < s.len() { v.push(s[i]); i += if s[i] == '"' { 2 } else { 1 } }
+                c.push_text(v)
+            } else { c.push_text(s) }
+        }
+        .Float => {
+            let v: Option<f64> = try std.num.parse_f64_bytes(s)
+            c.floats.push(v ?? fail bad_cell(s, def))
+        }
+        .Bool => c.bools.push(if parse_bool(s) ?? fail bad_cell(s, def) { 1 } else { 0 })
+        _ => c.ints.push(parse_int_like(s, c.ty) ?? fail bad_cell(s, def))
+    }
+    if c.valid.len() > 0 { c.valid.push(1) }
+    c.len += 1
+}
+
+priv fn bad_cell(s: [u8], def: ColDef) -> Error {
+    Error.new("Conversion Error: could not read '${std.text.from_utf8_lossy(s)}' as ${def.ty.name()} for column \"${def.name}\"")
+}
+
+/// Writes a result as CSV.
+pub fn write_csv(r: Rel, header: bool, delim: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if header {
+        for i in 0..r.fields.len() { if i > 0 { out.push(delim) }; quote(mut out, r.fields[i].name, delim, false) }
+        out.push('\n')
+    }
+    let cell: Vec<u8> = []
+    for c in r.chunks {
+        for i in 0..c.len {
+            for k in 0..c.cols.len() {
+                if k > 0 { out.push(delim) }
+                let a = c.cols[k].arg()
+                if a.ty == .Str { if a.is_valid(i) { quote(mut out, a.text(i), delim, true) } }
+                else { cell.clear(); write_value(mut cell, a, i); out.push_bytes(cell) }
+            }
+            out.push('\n')
+        }
+    }
+    out
+}
+
+/// Empty text is quoted so that it does not read back as null.
+priv fn quote(mut out: Vec<u8>, s: [u8], delim: u8, mark_empty: bool) {
+    let plain = !(s.len() == 0 && mark_empty)
+    for c in s { if c == delim || c == '"' || c == '\n' || c == '\r' { plain = false; break } }
+    if plain { out.push_bytes(s); return }
+    out.push('"')
+    for c in s { if c == '"' { out.push('"') }; out.push(c) }
+    out.push('"')
+}
+
+test "CSV guesses names and types and handles quotes" {
+    let text = "id,name,when,score\n1,\"Ann, \"\"A\"\"\",2024-01-02,1.5\n2,,2024-01-03,2\n"
+    let data = std.bytes.of_str(text)
+    let t = provide { std.tasks.Tasks.Deterministic } { read_csv(data, CsvOptions {}, [])? }
+    assert t.cols.len() == 4 && t.cols[1].name == "name"
+    assert t.cols[0].ty == .Int && t.cols[2].ty == .Date && t.cols[3].ty == .Float
+    let a = t.groups[0].cols[1].arg()
+    assert std.bytes.eq(a.text(0), b"Ann, \"A\"") && !a.is_valid(1)
+}

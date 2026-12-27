@@ -1,0 +1,90 @@
+# BloodyDuck design
+
+BloodyDuck is an embedded analytical SQL database in the style of DuckDB, written in Blood.
+It runs in one process, stores tables by column, and executes queries in small vectors on
+every core.
+
+## What the measurements decided
+
+Throwaway loops, 24.6M rows, Apple M4, Blood 0.0.25 against DuckDB 2.0.0, one run at a time.
+The Blood side has no SQL layer, so it is a ceiling for the engine, not a result.
+
+| Query | Blood loop | DuckDB | Decision |
+|---|---|---|---|
+| `sum(v)` | 1.9 ms | 3 ms | Plain wrapping loops vectorize. No hand-written `i64` SIMD is needed. |
+| filter + group, 100 groups | 6 ms | 10 ms | Find group ids first, then update aggregates in separate loops. |
+| filter + group, 1M groups | 235 ms | 68 ms | 86% was one serial merge. Merge must be partitioned and parallel. |
+
+Per 2,048 values: a checked sum took 507 ns, a wrapping sum 118 ns and a sum split into two
+halves 194 ns. `SUM` uses the split form, which detects overflow without slowing down.
+The standard `Map` took 2.5 times as long as a purpose-built group table.
+
+## Layers
+
+```text
+SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
+                                 |                        |
+                              catalog  <-------------  storage
+```
+
+- **Types:** BOOLEAN, BIGINT, DOUBLE, VARCHAR, DATE, TIMESTAMP. Smaller integer names map to
+  BIGINT. DECIMAL is refused, not silently approximated.
+- **Columns:** one flat struct holding typed vectors plus a validity vector that is empty when
+  nothing is null. Tables are split into row groups of 122,880 rows with min/max per column.
+- **Expressions:** a tree evaluated one vector (2,048 rows) at a time. Column references borrow
+  the stored data and copy nothing.
+- **Pipelines:** workers take row groups from a shared counter and push vectors through filters,
+  projections and join probes into a sink. Aggregation, join build and sort end a pipeline.
+- **Aggregation:** each worker has its own table. Large results are split by hash into 64
+  partitions, and the partitions are merged in parallel.
+- **Joins:** hash joins built in parallel on the smaller input, for inner, left, right, full,
+  semi and anti. A finished build sends its key range, and a bitmap when the range is small,
+  down to the scan on the other side, which skips row groups and rows that cannot match.
+- **Text:** stays as dictionary codes through scans, filters, grouping and joins where it can,
+  so a comparison runs once per distinct value instead of once per row.
+- **Optimizer:** filter pushdown, including per-table filters taken out of an OR that spans
+  tables; join order by estimated size; column pruning; row-group skipping; top-N; and
+  subqueries turned into joins. A common table expression read more than once runs once, which
+  is also needed for correctness: two runs can add floating-point numbers in different orders.
+
+## Storage
+
+A database is one file, at format version `BDUCK001`:
+
+```text
+header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | catalog
+```
+
+- **Saving** appends new blocks, then a new catalog, syncs, and only then writes the older of the
+  two header slots and syncs again. A header is valid only if its checksum matches, so an
+  interrupted save leaves the previous version in place.
+- **The first save** and **compaction** write a temporary file and rename it when it is complete.
+  Compaction runs on `CHECKPOINT`, and by itself once a file over 32 MB is more than half
+  unused.
+- **Blocks:** integers are packed to 1, 2, 4 or 8 bytes above their minimum. Doubles are stored
+  as scaled integers when that is exact. Text uses a dictionary when that is smaller.
+- **Reading** maps the file into memory and decodes the columns a query needs. Each block's
+  checksum is verified the first time a session reads it.
+- **Locking:** one process can write, or several can read with `-readonly`.
+
+The browser build uses the same format in memory, so a database made there opens in the shell.
+
+## How it is tested
+
+| Check | What it covers |
+|---|---|
+| `blood test` | Units, and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save and a compaction, 16 ways each. Failed writes too. |
+| `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
+| `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB. |
+| `tests/fuzz.py` | Random queries, compared with DuckDB. |
+| `tests/durability.py` | Kills the real program mid-write, and damages a block on purpose. |
+
+## Limits of this version
+
+- Imports, join tables, sorts and results must fit in memory.
+- One writing process, one statement at a time. No multi-statement transactions.
+- Correlated subqueries must be linked by equality, and cannot sit inside an OR or CASE.
+- No DECIMAL, nested types, Parquet, window frames, `string_agg` or `FULL JOIN USING`.
+- Files are about twice the size of DuckDB's on TPC-H.
+- Q1 and Q18 of TPC-H take 2.2 and 2.7 times as long as in DuckDB. Both are heavy aggregations.
+- The shell has no line editing or history.

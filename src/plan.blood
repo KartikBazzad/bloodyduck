@@ -1,0 +1,454 @@
+namespace bloodyduck
+
+/// An output column of a plan. `id` is unique within a query.
+pub struct Field {
+    pub id: u64
+    pub name: str
+    pub qual: str = ""
+    pub ty: Type
+    /// Hidden from `*` and unqualified lookup: the second copy of a USING column.
+    pub hidden: bool = false
+    /// Estimated distinct values.
+    pub ndv: f64 = 1000.0
+}
+
+@derive(Copy, Eq)
+pub enum PlanKind { Scan, Rows, Filter, Project, Join, Agg, Sort, Limit, UnionAll, Window }
+
+pub const NONE: u64 = 0xffffffffffffffff
+
+/// `arg` is a position in the Agg node's expressions, or `NONE` for COUNT(*).
+@derive(Copy)
+pub struct AggCall { pub kind: AggKind, pub arg: u64, pub distinct: bool = false, pub ty: Type }
+
+pub struct Plan {
+    pub kind: PlanKind
+    pub kids: Vec<Plan> = []
+    pub fields: Vec<Field> = []
+    /// Filter: conjuncts. Project: outputs. Agg: group keys, then arguments. Join: extra conditions.
+    pub exprs: Vec<Expr> = []
+    pub table: u64 = 0
+    /// Input positions this node passes on. Scan: table columns.
+    pub cols: Vec<u64> = []
+    pub rows: Vec<Chunk> = []
+    pub join: JoinKind = .Inner
+    pub lkeys: Vec<Expr> = []
+    pub rkeys: Vec<Expr> = []
+    /// Join keys treat null as equal to null (INTERSECT, EXCEPT).
+    pub null_eq: bool = false
+    pub nkeys: u64 = 0
+    pub aggs: Vec<AggCall> = []
+    pub sort: Vec<OrderBy> = []
+    pub limit: Option<u64> = .None
+    pub offset: u64 = 0
+    pub est: f64 = 1.0
+}
+
+pub fn Field.col(f: Field) -> Expr { Expr { op: .Col, ty: f.ty, index: f.id, text: f.name.clone() } }
+
+pub fn has_id(fields: [Field], id: u64) -> bool {
+    for f in fields { if f.id == id { return true } }
+    false
+}
+
+/// Ids of every column `e` reads.
+pub fn col_ids(e: Expr, mut out: Vec<u64>) {
+    if e.op == .Col && !out.contains(e.index) { out.push(e.index) }
+    for a in e.args { col_ids(a, mut out) }
+    for a in e.part { col_ids(a, mut out) }
+    for o in e.order { col_ids(o.expr, mut out) }
+}
+
+pub fn covered(e: Expr, fields: [Field]) -> bool {
+    let ids: Vec<u64> = []
+    col_ids(e, mut ids)
+    for i in ids { if !has_id(fields, i) { return false } }
+    true
+}
+
+pub fn reads_any(e: Expr, fields: [Field]) -> bool {
+    let ids: Vec<u64> = []
+    col_ids(e, mut ids)
+    for i in ids { if has_id(fields, i) { return true } }
+    false
+}
+
+pub fn expr_eq(a: Expr, b: Expr) -> bool {
+    if a.op != b.op || a.ty != b.ty || a.flag != b.flag || a.args.len() != b.args.len() { return false }
+    match a.op {
+        .Col => { return a.index == b.index }
+        .Const => { return a.int == b.int && a.float == b.float && a.text == b.text }
+        _ => {}
+    }
+    // Expressions are also compared before binding, when names and subqueries are still in them.
+    if a.sub.len() > 0 || b.sub.len() > 0 || !same(a.text, b.text) || !same(a.qual, b.qual) { return false }
+    if a.func != b.func || a.agg != b.agg || a.int != b.int || a.part.len() != b.part.len() || a.order.len() != b.order.len() { return false }
+    for i in 0..a.args.len() { if !expr_eq(a.args[i], b.args[i]) { return false } }
+    for i in 0..a.part.len() { if !expr_eq(a.part[i], b.part[i]) { return false } }
+    for i in 0..a.order.len() { if a.order[i].desc != b.order[i].desc || !expr_eq(a.order[i].expr, b.order[i].expr) { return false } }
+    true
+}
+
+pub fn contains_op(e: Expr, op: Op) -> bool {
+    if e.op == op { return true }
+    for a in e.args { if contains_op(a, op) { return true } }
+    for a in e.part { if contains_op(a, op) { return true } }
+    for o in e.order { if contains_op(o.expr, op) { return true } }
+    false
+}
+
+/// Splits `a AND b AND c`, and pulls conditions shared by every branch of an OR out of it.
+pub fn split_and(move e: Expr, mut out: Vec<Expr>) {
+    if e.op == .And {
+        for a in move e.args { split_and(move a, mut out) }
+        return
+    }
+    if e.op == .Or {
+        let branches: Vec<Expr> = []
+        split_or(e, mut branches)
+        let first: Vec<Expr> = []
+        split_and(branches[0].clone(), mut first)
+        for c in first {
+            let everywhere = for k in 1..branches.len() {
+                let parts: Vec<Expr> = []
+                split_and(branches[k].clone(), mut parts)
+                if !parts.any({ x => expr_eq(x, c) }) { break false }
+            } else { true }
+            if everywhere { out.push(c.clone()) }
+        }
+    }
+    out.push(move e)
+}
+
+priv fn split_or(e: Expr, mut out: Vec<Expr>) {
+    if e.op == .Or { for a in e.args { split_or(a, mut out) } } else { out.push(e.clone()) }
+}
+
+/// Replaces columns of `fields` with the matching expression.
+pub fn substitute(mut e: Expr, fields: [Field], with: [Expr]) {
+    if e.op == .Col {
+        for i in 0..fields.len() { if fields[i].id == e.index { e = with[i].clone(); return } }
+        return
+    }
+    for i in 0..e.args.len() { substitute(mut e.args[i], fields, with) }
+}
+
+pub fn selectivity(e: Expr, fields: [Field]) -> f64 {
+    match e.op {
+        .Eq => {
+            for i in 0..2u64 {
+                if e.args[i].op == .Col { for f in fields { if f.id == e.args[i].index { return 1.0 / std.num.max(f.ndv, 1.0) } } }
+            }
+            0.1
+        }
+        .Lt | .Le | .Gt | .Ge => 0.35
+        .And => selectivity(e.args[0], fields) * selectivity(e.args[1], fields)
+        .Or => std.num.min(selectivity(e.args[0], fields) + selectivity(e.args[1], fields), 1.0)
+        .Like | .ILike => 0.1
+        .InList => {
+            let one = 0.1
+            if e.args[0].op == .Col { for f in fields { if f.id == e.args[0].index { one = 1.0 / std.num.max(f.ndv, 1.0) } } }
+            std.num.min(one * (e.args.len() - 1).to_f64(), 1.0)
+        }
+        .Not | .Ne => 0.9
+        _ => 0.3
+    }
+}
+
+/// Moves one condition as far down the plan as it can go.
+pub fn push_filter(move p: Plan, move cond: Expr) -> Plan {
+    match p.kind {
+        .Filter => {
+            let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
+            if kid.kind is .Join | .Project | .Agg {
+                p.kids.push(push_filter(move kid, move cond))
+                p.est = p.kids[0].est * 0.5
+                return p
+            }
+            p.est = p.est * selectivity(cond, kid.fields)
+            p.kids.push(move kid)
+            p.exprs.push(move cond)
+            return p
+        }
+        .Project => {
+            // Safe only when the outputs it reads are plain expressions.
+            if !contains_op(cond, .Window) {
+                let c = cond.clone()
+                substitute(mut c, p.fields, p.exprs)
+                let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
+                let est = kid.est
+                p.kids.push(push_filter(move kid, move c))
+                p.est = std.num.min(p.est, est)
+                return p
+            }
+        }
+        .Agg => {
+            let ids: Vec<u64> = []
+            col_ids(cond, mut ids)
+            let on_keys = ids.len() > 0 && p.nkeys > 0
+            for i in ids { if !has_id(p.fields.view_of()[0..p.nkeys], i) { on_keys = false } }
+            if on_keys {
+                let c = cond.clone()
+                substitute(mut c, p.fields.view_of()[0..p.nkeys], p.exprs.view_of()[0..p.nkeys])
+                let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
+                p.kids.push(push_filter(move kid, move c))
+                return p
+            }
+        }
+        .Join => {
+            let left = covered(cond, p.kids[0].fields)
+            let right = covered(cond, p.kids[1].fields)
+            if left && (p.join is .Inner | .Cross | .Left | .Semi | .Anti | .AntiNull) {
+                let r = p.kids.try_pop() ?? Plan { kind: .Rows }
+                let l = p.kids.try_pop() ?? Plan { kind: .Rows }
+                p.kids.push(push_filter(move l, move cond))
+                p.kids.push(move r)
+                return p
+            }
+            if right && (p.join is .Inner | .Cross) {
+                let r = p.kids.try_pop() ?? Plan { kind: .Rows }
+                p.kids.push(push_filter(move r, move cond))
+                return p
+            }
+        }
+        _ => {}
+    }
+    let est = std.num.max(p.est * selectivity(cond, p.fields), 1.0)
+    let fields = p.fields.clone()
+    Plan { kind: .Filter, exprs: [move cond], fields, est, kids: [move p] }
+}
+
+/// An equality with one side from each input becomes a join key.
+priv fn as_key(e: Expr, l: [Field], r: [Field]) -> Option<(Expr, Expr)> {
+    if e.op != .Eq { return .None }
+    let a = e.args[0]
+    let b = e.args[1]
+    if reads_any(a, l) && covered(a, l) && reads_any(b, r) && covered(b, r) { return .Some((a.clone(), b.clone())) }
+    if reads_any(b, l) && covered(b, l) && reads_any(a, r) && covered(a, r) { return .Some((b.clone(), a.clone())) }
+    .None
+}
+
+priv fn ndv_of(e: Expr, fields: [Field], est: f64) -> f64 {
+    if e.op == .Col { for f in fields { if f.id == e.index { return std.num.min(f.ndv, est) } } }
+    std.num.min(est, 1000.0)
+}
+
+/// Joins two plans, splitting `conds` into hash keys and leftover conditions.
+pub fn make_join(kind: JoinKind, move l: Plan, move r: Plan, move conds: Vec<Expr>) -> Plan {
+    let p = Plan { kind: .Join, join: kind }
+    let width = 1.0
+    for c in move conds {
+        if as_key(c, l.fields, r.fields) is .Some(k) {
+            width = width * std.num.max(std.num.max(ndv_of(k.0, l.fields, l.est), ndv_of(k.1, r.fields, r.est)), 1.0)
+            p.lkeys.push(k.0.clone())
+            p.rkeys.push(k.1.clone())
+        } else { p.exprs.push(move c) }
+    }
+    width = std.num.min(width, std.num.max(l.est, r.est))
+    p.est = std.num.max(l.est * r.est / std.num.max(width, 1.0), 1.0)
+    if kind is .Semi | .Anti | .AntiNull { p.est = std.num.max(l.est * 0.5, 1.0) }
+    if kind is .Left | .Full { p.est = std.num.max(p.est, l.est) }
+    p.fields = l.fields.clone()
+    if !(kind is .Semi | .Anti | .AntiNull) { p.fields.append_cloned(r.fields) }
+    p.kids = [move l, move r]
+    p
+}
+
+/// What an OR over several tables says about one of them, if every branch says something.
+priv fn part_of_or(c: Expr, fields: [Field]) -> Option<Expr> {
+    let branches: Vec<Expr> = []
+    split_or(c, mut branches)
+    let out: Option<Expr> = .None
+    for x in branches {
+        let conds: Vec<Expr> = []
+        split_and(x.clone(), mut conds)
+        let mine: Option<Expr> = .None
+        for e in move conds {
+            if !covered(e, fields) || !reads_any(e, fields) { continue }
+            mine = .Some(if mine is .Some(m) { Expr { op: .And, ty: .Bool, args: [m.clone(), move e] } } else { move e })
+        }
+        if mine is .Some(m) { out = .Some(if out is .Some(o) { Expr { op: .Or, ty: .Bool, args: [o.clone(), m.clone()] } } else { m.clone() }) } else { return .None }
+    }
+    out
+}
+
+/// Orders inner joins greedily: always the pair with the smallest estimated result, hashing the
+/// smaller side.
+pub fn join_all(move rels: Vec<Plan>, move conds: Vec<Expr>) -> Plan {
+    let parts = move rels
+    let rest: Vec<Expr> = []
+    for c in move conds {
+        let home = NONE
+        for i in 0..parts.len() { if covered(c, parts[i].fields) { home = i; break } }
+        if home == NONE { rest.push(move c); continue }
+        let p = std.mem.replace(mut parts[home], Plan { kind: .Rows })
+        parts[home] = push_filter(move p, move c)
+    }
+    // `(a.x = 1 AND b.y = 2) OR (a.x = 3 AND b.y = 4)` also means `a.x = 1 OR a.x = 3`.
+    for c in rest {
+        if c.op != .Or { continue }
+        for i in 0..parts.len() {
+            if part_of_or(c, parts[i].fields) is .Some(e) {
+                let p = std.mem.replace(mut parts[i], Plan { kind: .Rows })
+                parts[i] = push_filter(move p, e.clone())
+            }
+        }
+    }
+    while parts.len() > 1 {
+        let best = (0u64, 1u64)
+        let best_cost = std.f64.INFINITY
+        let linked = false
+        for i in 0..parts.len() {
+            for j in i + 1..parts.len() {
+                let width = 1.0
+                let hit = false
+                for c in rest {
+                    if as_key(c, parts[i].fields, parts[j].fields) is .Some(k) {
+                        hit = true
+                        width = width * std.num.max(std.num.max(ndv_of(k.0, parts[i].fields, parts[i].est), ndv_of(k.1, parts[j].fields, parts[j].est)), 1.0)
+                    }
+                }
+                width = std.num.min(width, std.num.max(parts[i].est, parts[j].est))
+                let cost = parts[i].est * parts[j].est / width
+                if (hit && !linked) || (hit == linked && cost < best_cost) { best = (i, j); best_cost = cost; linked = hit }
+            }
+        }
+        let b = parts.try_remove(best.1) ?? Plan { kind: .Rows }
+        let a = parts.try_remove(best.0) ?? Plan { kind: .Rows }
+        let use_now: Vec<Expr> = []
+        let later: Vec<Expr> = []
+        let both = a.fields.clone()
+        both.append_cloned(b.fields)
+        for c in move rest { if covered(c, both) { use_now.push(move c) } else { later.push(move c) } }
+        rest = move later
+        parts.push(if a.est >= b.est { make_join(.Inner, move a, move b, move use_now) } else { make_join(.Inner, move b, move a, move use_now) })
+    }
+    let out = parts.try_pop() ?? Plan { kind: .Rows }
+    for c in move rest { out = push_filter(move out, move c) }
+    out
+}
+
+/// Turns column ids into input positions.
+priv fn locate(mut e: Expr, fields: [Field]) fails { Error } {
+    if e.op == .Col {
+        for i in 0..fields.len() { if fields[i].id == e.index { e.index = i; return } }
+        fail Error.new("Internal Error: column \"${e.text}\" was lost during planning")
+    }
+    for i in 0..e.args.len() { locate(mut e.args[i], fields)? }
+    for i in 0..e.part.len() { locate(mut e.part[i], fields)? }
+    for i in 0..e.order.len() { locate(mut e.order[i].expr, fields)? }
+}
+
+priv fn keep_needed(fields: [Field], need: [u64], mut cols: Vec<u64>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in 0..fields.len() {
+        for n in need { if n == fields[i].id { cols.push(i); out.push(fields[i].clone()); break } }
+    }
+    out
+}
+
+/// Hashes the left input instead when it is much smaller than the right one.
+priv fn swap_sides(mut p: Plan) {
+    if p.kids[0].est * 2.0 > p.kids[1].est || p.lkeys.len() == 0 { return }
+    let kind: JoinKind = match p.join { .Left => .Right, .Semi => .RightSemi, .Anti => .RightAnti, _ => return }
+    p.join = kind
+    p.kids.swap(0, 1)
+    std.mem.swap(mut p.lkeys, mut p.rkeys)
+}
+
+/// Drops columns nobody above needs, then replaces ids with positions. Run once, from the root.
+pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
+    match p.kind {
+        .Scan => {
+            let at: Vec<u64> = []
+            let kept = keep_needed(p.fields, need, mut at)
+            let cols: Vec<u64> = []
+            for i in at { cols.push(p.cols[i]) }
+            p.cols = move cols
+            p.fields = move kept
+        }
+        .Rows => {
+            p.cols = []
+            p.fields = keep_needed(p.fields, need, mut p.cols)
+        }
+        .Filter | .Sort => {
+            let below = need.clone()
+            for e in p.exprs { col_ids(e, mut below) }
+            for o in p.sort { col_ids(o.expr, mut below) }
+            resolve(mut p.kids[0], below)?
+            for i in 0..p.exprs.len() { locate(mut p.exprs[i], p.kids[0].fields)? }
+            for i in 0..p.sort.len() { locate(mut p.sort[i].expr, p.kids[0].fields)? }
+            p.cols = []
+            p.fields = keep_needed(p.kids[0].fields, need, mut p.cols)
+        }
+        .Project => {
+            let below: Vec<u64> = []
+            let exprs: Vec<Expr> = []
+            let fields: Vec<Field> = []
+            for i in 0..p.fields.len() {
+                if need.contains(p.fields[i].id) {
+                    col_ids(p.exprs[i], mut below)
+                    exprs.push(p.exprs[i].clone())
+                    fields.push(p.fields[i].clone())
+                }
+            }
+            resolve(mut p.kids[0], below)?
+            for i in 0..exprs.len() { locate(mut exprs[i], p.kids[0].fields)? }
+            p.exprs = move exprs
+            p.fields = move fields
+        }
+        .Join => {
+            swap_sides(mut p)
+            let below = need.clone()
+            for e in p.exprs { col_ids(e, mut below) }
+            for e in p.lkeys { col_ids(e, mut below) }
+            for e in p.rkeys { col_ids(e, mut below) }
+            resolve(mut p.kids[0], below)?
+            resolve(mut p.kids[1], below)?
+            for i in 0..p.lkeys.len() { locate(mut p.lkeys[i], p.kids[0].fields)? }
+            for i in 0..p.rkeys.len() { locate(mut p.rkeys[i], p.kids[1].fields)? }
+            let both = p.kids[0].fields.clone()
+            if p.join is .Semi | .Anti | .AntiNull {
+                p.cols = []
+                p.fields = keep_needed(p.kids[0].fields, need, mut p.cols)
+                both.append_cloned(p.kids[1].fields)
+            } else if p.join is .RightSemi | .RightAnti {
+                p.cols = []
+                p.fields = keep_needed(p.kids[1].fields, need, mut p.cols)
+                both.append_cloned(p.kids[1].fields)
+            } else {
+                both.append_cloned(p.kids[1].fields)
+                p.cols = []
+                p.fields = keep_needed(both, need, mut p.cols)
+            }
+            for i in 0..p.exprs.len() { locate(mut p.exprs[i], both)? }
+        }
+        .Agg => {
+            let below: Vec<u64> = []
+            for e in p.exprs { col_ids(e, mut below) }
+            resolve(mut p.kids[0], below)?
+            for i in 0..p.exprs.len() { locate(mut p.exprs[i], p.kids[0].fields)? }
+        }
+        .Window => {
+            let below: Vec<u64> = []
+            for n in need { if has_id(p.kids[0].fields, n) { below.push(n) } }
+            for e in p.exprs { col_ids(e, mut below) }
+            resolve(mut p.kids[0], below)?
+            for i in 0..p.exprs.len() { locate(mut p.exprs[i], p.kids[0].fields)? }
+            let made = p.fields.slice(p.fields.len() - p.exprs.len(), p.fields.len())
+            p.fields = p.kids[0].fields.clone()
+            p.fields.append_move(move made)
+        }
+        .Limit => {
+            resolve(mut p.kids[0], need)?
+            p.fields = p.kids[0].fields.clone()
+        }
+        .UnionAll => {
+            for k in 0..p.kids.len() {
+                let all: Vec<u64> = []
+                for f in p.kids[k].fields { all.push(f.id) }
+                resolve(mut p.kids[k], all)?
+            }
+        }
+    }
+}

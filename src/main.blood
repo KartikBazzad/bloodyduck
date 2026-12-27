@@ -1,0 +1,220 @@
+namespace bloodyduck
+
+const VERSION: str = "0.1.0"
+
+const HELP: str = "BloodyDuck, an analytical SQL database.
+
+Usage: bloodyduck [options] [DATABASE]
+
+With no DATABASE, tables live in memory. SQL comes from -c, or from standard input.
+
+  -c SQL       run SQL and exit (may be repeated)
+  -box         draw results as tables (default)
+  -csv         write results as CSV
+  -json        write results as JSON
+  -timer       print how long each statement took
+  -readonly    open DATABASE without changing it; several readers can share it
+  -rows N      show at most N rows in tables (default 40)
+  -version     print the version
+  -help        print this
+
+Inside the shell: .tables  .schema [TABLE]  .timer on|off  .mode box|csv|json  .rows N  .read FILE  .quit
+"
+
+@derive(Copy)
+enum Mode { Box, Csv, Json }
+
+linear struct Shell {
+    db: Db
+    disk: Option<Disk>
+    mode: Mode = .Box
+    timer: bool = false
+    rows: u64 = 40
+    dirty: bool = false
+    /// Save after every statement; scripts save once at the end.
+    interactive: bool = false
+    failed: bool = false
+    done: bool = false
+}
+
+priv fn Shell.print(mut s: Shell, b: [u8]) needs { std.sys.Stdio } {
+    // A closed pipe (`bloodyduck ... | head`) ends the session quietly.
+    let ok = std.sys.Stdio.write_out_or_broken_pipe(b) catch { std.sys.IoError { .. } => false }
+    if !ok { s.done = true }
+}
+
+priv fn Shell.fail_with(mut s: Shell, msg: str) needs { std.sys.Stdio } {
+    s.failed = true
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn Shell.save(mut s: Shell) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } {
+    if !s.dirty { return }
+    s.dirty = false
+    try { s.write(false)? } catch { Error { msg } => s.fail_with(msg) }
+}
+
+/// Saves changes to the database file, or rewrites the whole file when `compact` is set.
+priv fn Shell.write(mut s: Shell, compact: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let problem = ""
+    match move std.mem.replace(mut s.disk, .None) {
+        .None => {}
+        .Some(d) => {
+            try { if compact { d.compact(mut s.db)? } else { d.save(mut s.db)? } } catch { Error { msg } => { problem = msg } }
+            match move std.mem.replace(mut s.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+        }
+    }
+    if problem.len() > 0 { fail Error.new(problem) }
+}
+
+priv fn Shell.show(mut s: Shell, r: Rel) needs { std.sys.Stdio } {
+    match s.mode {
+        .Box => { let t = render(r, s.rows); s.print(t) }
+        .Csv => s.print(write_csv(r, true, ','))
+        .Json => s.print(to_json(r))
+    }
+}
+
+/// Runs every statement in `sql`, stopping at the first error.
+priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files } {
+    let problem = ""
+    try {
+        for q in parse(sql)? {
+            let t0 = std.perf.now_ns()
+            if q.kind == .Checkpoint {
+                s.write(true)?
+                s.dirty = false
+                continue
+            }
+            let o = run_stmt(mut s.db, q)?
+            if o.file is .Some(f) { std.sys.Fs.write(f.0, f.1) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot write \"${f.0}\"") } }
+            if o.dirty { s.dirty = true }
+            if o.rel is .Some(r) { s.show(r) }
+            else if s.interactive {
+                if o.changed is .Some(n) { s.print("$n ${if n == 1 { "row" } else { "rows" }}\n") }
+                else if o.note.len() > 0 { s.print("${o.note}\n") }
+            }
+            if s.interactive { s.save() }
+            let t1 = std.perf.now_ns()
+            if s.timer { std.sys.Stdio.eprintln("Run Time: ${((t1 - t0).to_f64() / 1000.0).round() / 1000.0} ms") }
+            if s.done { break }
+        }
+    } catch { Error { msg } => { problem = msg } }
+    if problem.len() > 0 { s.fail_with(problem); return false }
+    true
+}
+
+/// Runs a line that starts with a dot.
+priv fn Shell.command(mut s: Shell, line: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files } {
+    let words: Vec<str> = [w.clone() for w in line.trim().split(" ") if w.len() > 0]
+    let arg = if words.len() > 1 { words[1].clone() } else { "" }
+    match words[0] {
+        ".quit" | ".exit" => s.done = true
+        ".help" => s.print(HELP)
+        ".tables" => { let _ = s.run("SHOW TABLES") }
+        ".timer" => s.timer = arg != "off"
+        ".mode" => match arg {
+            "box" => s.mode = .Box
+            "csv" => s.mode = .Csv
+            "json" => s.mode = .Json
+            _ => s.fail_with(".mode takes box, csv or json")
+        }
+        ".rows" => { let n: Option<u64> = try std.num.parse_u64(arg); if n is .Some(v) { s.rows = v } else { s.fail_with(".rows takes a number") } }
+        ".schema" => {
+            let out = ""
+            for t in s.db.tables {
+                if arg.len() > 0 && !same(arg, t.name) { continue }
+                let cols: Vec<str> = ["${c.name} ${c.ty.name()}${if c.not_null { " NOT NULL" } else { "" }}" for c in t.cols]
+                out.push("CREATE TABLE ${t.name} (${std.text.join(cols, ", ")});\n")
+            }
+            s.print(out)
+        }
+        ".read" => {
+            let text: Option<str> = try std.sys.Fs.read_text(arg)
+            if text is .Some(t) { let _ = s.run(t) } else { s.fail_with("IO Error: cannot read \"$arg\"") }
+        }
+        _ => s.fail_with("unknown command ${words[0]}; try .help")
+    }
+}
+
+priv fn Shell.stdin(mut s: Shell) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files } {
+    if !s.interactive {
+        let all: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
+        let text = if all is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+        let sql = ""
+        for line in text.split("\n") {
+            if line.starts_with(".") && sql.trim().len() == 0 {
+                s.command(line)
+                if s.failed || s.done { return }
+                continue
+            }
+            sql.push(line)
+            sql.push("\n")
+            if line.trim_end().ends_with(";") {
+                if !s.run(sql) || s.done { return }
+                sql = ""
+            }
+        }
+        if sql.trim().len() > 0 { let _ = s.run(sql) }
+        return
+    }
+    s.print("BloodyDuck $VERSION. End statements with ;  Type .help for help.\n")
+    let pending = ""
+    let input = std.bytes.Bytes.new()
+    s.print(b"duck> ")
+    while !s.done {
+        let n = std.sys.Stdio.read_in(mut input) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { s.print(b"\n"); break }
+        let text = std.text.from_utf8_lossy(input.view_of())
+        input.clear()
+        if pending.trim().len() == 0 && text.starts_with(".") { s.command(text) } else {
+            pending.push(text)
+            if pending.trim_end().ends_with(";") { let _ = s.run(pending); pending = "" }
+        }
+        if !s.done { s.print(if pending.trim().len() == 0 { b"duck> " } else { b"  ..> " }) }
+    }
+    s.failed = false
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { std.tasks.PoolTasks, Files.Disk } {
+        let args = std.os.args()
+        let s = Shell { db: Db.new(), disk: .None }
+        let sql: Vec<str> = []
+        let path = ""
+        let readonly = false
+        let i: u64 = 0
+        while i < args.len() && !s.done {
+            let a = if args[i].starts_with("--") { args[i][1..].clone() } else { args[i].clone() }
+            let takes = a == "-c" || a == "-rows"
+            if takes && i + 1 >= args.len() { s.fail_with("$a needs a value"); s.done = true; break }
+            match a {
+                "-c" => sql.push(args[i + 1].clone())
+                "-rows" => { let n: Option<u64> = try std.num.parse_u64(args[i + 1]); s.rows = n ?? 40 }
+                "-box" => s.mode = .Box
+                "-csv" => s.mode = .Csv
+                "-json" => s.mode = .Json
+                "-timer" => s.timer = true
+                "-readonly" => readonly = true
+                "-version" => { s.print("bloodyduck $VERSION\n"); s.done = true }
+                "-help" | "-h" => { s.print(HELP); s.done = true }
+                _ => if a.starts_with("-") || path.len() > 0 { s.fail_with("unexpected argument ${args[i]}; try -help"); s.done = true } else { path = a }
+            }
+            i += if takes { 2 } else { 1 }
+        }
+        if !s.done && path.len() > 0 {
+            let problem = ""
+            try { let d = open_disk(path, readonly, mut s.db)?; match move std.mem.replace(mut s.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
+            if problem.len() > 0 { s.fail_with(problem); s.done = true }
+        }
+        if !s.done {
+            if sql.len() > 0 { for q in sql { if q.starts_with(".") { s.command(q) } else { let _ = s.run(q) }; if s.failed || s.done { break } } }
+            else { s.interactive = std.sys.Stdio.is_tty(0); s.stdin() }
+            s.save()
+        }
+        let Shell { db, disk, failed, .. } = move s
+        db.close()
+        match move disk { .Some(d) => d.close(), .None => {} }
+        if failed { 1 } else { 0 }
+    }
+}

@@ -1,0 +1,58 @@
+namespace bloodyduck
+
+/// Rows sent to the page; the total is reported separately.
+const SHOWN: u64 = 500
+
+const EMIT_RESULT: u32 = 1
+const EMIT_IMAGE: u32 = 2
+const EMIT_ERROR: u32 = 3
+
+extern service Page {
+    fn emit(kind: u32, bytes: [u8]) = "bduck_emit"
+}
+
+/// Runs `sql` against a database image and emits one JSON object per statement, then the new image
+/// if anything changed. An empty image is an empty database.
+@export("bduck_run")
+pub fn bduck_run(image: [u8], sql: [u8]) -> i32 needs { Page } {
+    provide { std.tasks.Tasks.Deterministic, Files.None } {
+        let db = Db.new()
+        let code: i32 = 0
+        try {
+            if image.len() > 0 { let _ = db.read_image(std.ReadMap.from_vec(image.to_vec()), "the image")? }
+            let dirty = false
+            for s in parse(std.text.from_utf8_lossy(sql))? {
+                let o = run_stmt(mut db, s)?
+                if o.dirty { dirty = true }
+                if o.file.is_some() { fail Error.new("IO Error: COPY TO writes files, which a web page cannot do") }
+                Page.emit(EMIT_RESULT, outcome_json(o))
+            }
+            if dirty { Page.emit(EMIT_IMAGE, db.to_image()) }
+        } catch { Error { msg } => { Page.emit(EMIT_ERROR, msg); code = 1 } }
+        db.close()
+        code
+    }
+}
+
+priv fn outcome_json(o: Outcome) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if o.rel is .Some(r) {
+        out.push_str("{\"cols\":[")
+        for i in 0..r.fields.len() {
+            if i > 0 { out.push(',') }
+            out.push_str("[")
+            json_text(mut out, r.fields[i].name)
+            out.push(',')
+            json_text(mut out, r.fields[i].ty.name())
+            out.push(']')
+        }
+        out.push_str("],\"total\":${r.rows()},\"rows\":[")
+        json_rows(mut out, r, SHOWN)
+        out.push_str("]}")
+        return out
+    }
+    out.push_str("{\"note\":")
+    json_text(mut out, if o.changed is .Some(n) { "$n ${if n == 1 { "row" } else { "rows" }}" } else { o.note })
+    out.push('}')
+    out
+}

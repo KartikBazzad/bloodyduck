@@ -1,0 +1,68 @@
+# BloodyDuck
+
+An analytical SQL database in the style of DuckDB, written in
+[Blood](https://github.com/anomalyco/blood). One 1.3 MB program, one file per database.
+
+This is version 0.1 and Blood is pre-alpha. Use it to explore data, and keep the originals.
+
+## Build and run
+
+You need Blood 0.0.25.
+
+```bash
+blood build bloodyduck.main -o bin/bloodyduck
+```
+
+```bash
+bin/bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
+```
+
+```bash
+bin/bloodyduck birds.bdb
+```
+
+The last one opens a shell; `.help` lists its commands. Without a file name, the database lives in
+memory. `-csv` and `-json` change the output, `-timer` times each query, and `-readonly` lets
+several processes read one file.
+
+## Speed
+
+TPC-H at scale 1 on an Apple M4, best of 10 warm runs, against DuckDB 2.0.0: BloodyDuck takes
+1.10 times as long (geometric mean), 322 ms against 253 ms for all 22 queries. It is clearly
+faster on 7 queries and more than twice as slow on Q1 and Q18. Money columns are DOUBLE in both.
+Its files are about twice as large.
+
+## Website
+
+`site/` is a static page that runs the engine in the browser. It needs an HTTP server:
+
+```bash
+python3 -m http.server 4173 -d site
+```
+
+`tools/build-web.sh` rebuilds `site/bloodyduck.wasm` after a change to the engine. It needs
+`wasm-ld` from Homebrew's `lld@22`.
+
+## Tests
+
+```bash
+blood test
+```
+
+```bash
+python3 tests/compare.py sql
+```
+
+```bash
+python3 tests/fuzz.py 1500 1
+```
+
+```bash
+python3 tests/durability.py
+```
+
+The Python checks compare against the `duckdb` command, so it must be installed.
+`bench/tpch_data.sh` makes the TPC-H data (about 2 GB) for `tests/compare.py tpch` and
+`bench/run.py`.
+
+[docs/DESIGN.md](docs/DESIGN.md) explains how it works, and lists what is missing.

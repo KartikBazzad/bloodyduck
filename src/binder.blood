@@ -1,0 +1,1179 @@
+namespace bloodyduck
+
+/// A subquery turned into a join that still has to be attached to the outer plan.
+priv struct Pending { plan: Plan, conds: Vec<Expr>, kind: JoinKind }
+
+/// State for planning one statement.
+pub struct Ctx {
+    next: u64 = 1
+    ctes: Vec<Cte> = []
+    /// Columns of enclosing queries, innermost last.
+    outer: Vec<Vec<Field>> = []
+    /// Conditions of the subquery being planned that also read an enclosing query.
+    corr: Vec<Expr> = []
+    pending: Vec<Pending> = []
+    depth: u64 = 0
+    /// Columns a subquery that runs on its own cannot read; kept to explain the error.
+    sealed: Vec<Field> = []
+}
+
+pub fn Ctx.id(mut c: Ctx) -> u64 { c.next += 1; c.next - 1 }
+
+/// What names mean while an expression is bound.
+priv struct Scope { fields: Vec<Field>, items: Vec<Item> = [], subqueries: bool = true }
+
+pub fn bad(move m: str) -> Error { Error.new("Binder Error: $m") }
+
+// ---------------------------------------------------------------- expressions
+
+priv fn find_field(fields: [Field], qual: str, name: str) -> Option<Field> fails { Error } {
+    let hit = NONE
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if !same(f.name, name) { continue }
+        if qual.len() > 0 { if !same(f.qual, qual) { continue } } else if f.hidden { continue }
+        if hit != NONE && fields[hit].id != f.id {
+            fail bad("column \"$name\" is ambiguous: it could be ${fields[hit].qual}.$name or ${f.qual}.$name")
+        }
+        hit = i
+    }
+    if hit == NONE { .None } else { .Some(fields[hit].clone()) }
+}
+
+pub fn null_const(ty: Type) -> Expr { Expr { op: .Const, ty, flag: ty != .Null } }
+
+pub fn is_null_const(e: Expr) -> bool { e.op == .Const && (e.ty == .Null || e.flag) }
+
+/// Reads row 0 of a column as a constant.
+pub fn const_of(a: Arg) -> Expr {
+    if a.len == 0 || !a.is_valid(0) { return null_const(a.ty) }
+    let e = Expr { op: .Const, ty: a.ty }
+    match a.ty {
+        .Float => { e.float = a.floats[0] }
+        .Bool => { e.int = a.bools[0].to_i64() }
+        .Str => { e.text = std.text.from_utf8_lossy(a.text(0)) }
+        _ => { e.int = a.ints[0] }
+    }
+    e
+}
+
+/// Evaluates an expression with only constant inputs.
+priv fn fold(move e: Expr) -> Expr {
+    if e.op is .Const | .Col | .Agg | .Window { return e }
+    for a in e.args { if a.op != .Const { return e } }
+    // An error belongs to the row that causes it, so leave failing expressions for run time.
+    let r = try eval(e, Batch { cols: [], len: 1 })
+    match r {
+        .Ok(c) => const_of(c.arg())
+        .Err(_) => e
+    }
+}
+
+pub fn coerce(move e: Expr, ty: Type) -> Expr fails { Error } {
+    if e.ty == ty { return e }
+    if is_null_const(e) { return null_const(ty) }
+    let is_const = e.op == .Const
+    let made = Expr { op: .Cast, ty, args: [move e] }
+    // A bad literal is reported now, not when the first row arrives.
+    if is_const { return const_of(eval(made, Batch { cols: [], len: 1 })?.arg()) }
+    made
+}
+
+/// The type two values are compared or combined in.
+pub fn common(a: Expr, b: Expr) -> Type fails { Error } {
+    let x = a.ty
+    let y = b.ty
+    if x == y || y == .Null { return x }
+    if x == .Null { return y }
+    if x is .Int | .Float && y is .Int | .Float { return .Float }
+    if x is .Date | .Time && y is .Date | .Time { return .Time }
+    if x == .Str && a.op == .Const { return y }
+    if y == .Str && b.op == .Const { return x }
+    if x == .Bool && y is .Int | .Float { return y }
+    if y == .Bool && x is .Int | .Float { return x }
+    fail bad("cannot combine ${x.name()} with ${y.name()}; add an explicit CAST")
+}
+
+priv fn boolean(move e: Expr, place: str) -> Expr fails { Error } {
+    if e.ty is .Bool | .Null | .Int { return coerce(move e, .Bool)? }
+    fail bad("$place needs a BOOLEAN, not ${e.ty.name()}")
+}
+
+/// A TIMESTAMP constant at midnight compared with a DATE stays a DATE, so min/max skipping works.
+priv fn narrow_dates(move l: Expr, move r: Expr) -> (Expr, Expr) {
+    let flat = l.op == .Cast && l.ty == .Time && l.args[0].ty == .Date && r.op == .Const && !r.flag && r.int.rem_floor(DAY_US) == 0
+    if !flat { return (l, r) }
+    r.ty = .Date
+    r.int = r.int.div_floor(DAY_US)
+    (l.args[0].clone(), r)
+}
+
+priv fn bind_compare(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
+    let ty = common(a, b)?
+    let l = coerce(move a, ty)?
+    let r = coerce(move b, ty)?
+    let flipped = op
+    // Constants go on the right, where the kernels expect them.
+    if l.op == .Const && r.op != .Const {
+        let t = move l
+        l = move r
+        r = move t
+        flipped = match op { .Lt => .Gt, .Gt => .Lt, .Le => .Ge, .Ge => .Le, _ => op }
+    }
+    let p = narrow_dates(move l, move r)
+    if (is_null_const(p.0) || is_null_const(p.1)) && !(op is .Distinct | .NotDistinct) { return null_const(.Bool) }
+    fold(Expr { op: flipped, ty: .Bool, args: [p.0.clone(), p.1.clone()] })
+}
+
+/// `date +/- INTERVAL`. The parser leaves the interval as a call with a count and a unit.
+priv fn add_interval(move base: Expr, iv: Expr, move amount: Expr, sign: i64) -> Expr fails { Error } {
+    if !(base.ty is .Date | .Time | .Null) { fail bad("cannot add an INTERVAL to ${base.ty.name()}") }
+    let count = coerce(move amount, .Int)?
+    let unit = iv.args[1].text
+    let ts = coerce(move base, .Time)?
+    let part = match_part(unit) ?? fail bad("unknown interval unit \"$unit\"")
+    let months: i64 = match part { .Year => 12, .Quarter => 3, .Month => 1, _ => 0 }
+    if months > 0 { return fold(Expr { op: .Func, func: .AddMonths, ty: .Time, args: [move ts, times(move count, months * sign)?] }) }
+    let us: i64 = match part {
+        .Week => DAY_US * 7
+        .Day => DAY_US
+        .Hour => 3600000000
+        .Minute => 60000000
+        .Second => 1000000
+        .Milli => 1000
+        .Micro => 1
+        _ => fail bad("unknown interval unit \"$unit\"")
+    }
+    fold(Expr { op: .Add, ty: .Time, args: [move ts, times(move count, us * sign)?] })
+}
+
+priv fn times(move e: Expr, by: i64) -> Expr fails { Error } { fold(Expr { op: .Mul, ty: .Int, args: [move e, Expr.int_const(by)] }) }
+
+priv fn is_interval(e: Expr) -> bool { e.op == .Call && e.text == "interval" }
+
+priv fn bind_arith(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
+    if a.ty is .Date | .Time || b.ty is .Date | .Time {
+        if op is .Add | .Sub && a.ty == .Date && b.ty == .Int { return fold(Expr { op, ty: .Date, args: [move a, move b] }) }
+        if op == .Add && a.ty == .Int && b.ty == .Date { return fold(Expr { op, ty: .Date, args: [move b, move a] }) }
+        if op == .Sub && a.ty == .Date && (b.ty == .Date || (b.ty == .Str && b.op == .Const)) { return fold(Expr { op, ty: .Int, args: [move a, coerce(move b, .Date)?] }) }
+        fail bad("no arithmetic between ${a.ty.name()} and ${b.ty.name()}; use INTERVAL or date_diff")
+    }
+    let ty = common(a, b)?
+    if ty == .Str { ty = .Float }
+    if ty is .Bool | .Null { ty = .Int }
+    if op == .Div { ty = .Float }
+    fold(Expr { op, ty, args: [coerce(move a, ty)?, coerce(move b, ty)?] })
+}
+
+pub fn match_agg(w: str) -> Option<AggKind> {
+    match w {
+        "count" => .Some(.Count)
+        "sum" => .Some(.Sum)
+        "avg" | "mean" => .Some(.Avg)
+        "min" => .Some(.Min)
+        "max" => .Some(.Max)
+        "variance" | "var_samp" => .Some(.VarSamp)
+        "var_pop" => .Some(.VarPop)
+        "stddev" | "stddev_samp" => .Some(.StdSamp)
+        "stddev_pop" => .Some(.StdPop)
+        "first" | "any_value" | "arbitrary" => .Some(.First)
+        _ => .None
+    }
+}
+
+priv fn agg_type(k: AggKind, arg: Type) -> Type fails { Error } {
+    match k {
+        .CountStar | .Count | .RowNumber | .Rank | .DenseRank => .Int
+        .Sum => if arg == .Float { .Float } else if arg is .Int | .Bool | .Null { .Int } else { fail bad("sum() needs a number, not ${arg.name()}") }
+        .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop => if arg is .Int | .Float | .Bool | .Null { .Float } else { fail bad("this aggregate needs a number, not ${arg.name()}") }
+        _ => arg
+    }
+}
+
+priv fn bind_all(mut c: Ctx, db: Db, es: Vec<Expr>, s: Scope) -> Vec<Expr> needs { std.tasks.Tasks, Files } fails { Error } {
+    let out: Vec<Expr> = []
+    for e in es { out.push(bind(mut c, db, e, s)?) }
+    out
+}
+
+/// Resolves names, picks types and inserts casts.
+priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+    match e.op {
+        .Const => e.clone()
+        .Name => {
+            if find_field(s.fields, e.qual, e.text)? is .Some(f) { return f.col() }
+            if e.qual.len() == 0 {
+                for i in 0..s.items.len() {
+                    if s.items[i].alias.len() > 0 && same(s.items[i].alias, e.text) {
+                        // The alias itself must not be visible while binding its own definition.
+                        return bind(mut c, db, s.items[i].expr, Scope { fields: s.fields.clone(), subqueries: s.subqueries })?
+                    }
+                }
+            }
+            for k in 0..c.outer.len() {
+                if find_field(c.outer[c.outer.len() - 1 - k], e.qual, e.text)? is .Some(f) { return f.col() }
+            }
+            if find_field(c.sealed, e.qual, e.text)?.is_some() {
+                fail Error.new("Not implemented: a subquery inside OR, CASE or the select list's IN cannot read \"${e.text}\" from the enclosing query")
+            }
+            let near: Vec<str> = []
+            for f in s.fields { if near.len() < 5 && !f.hidden && (f.name.lower().starts_with(head_of(e.text.lower(), 2)) || e.text.lower().starts_with(f.name.lower())) { near.push(f.name.clone()) } }
+            let shown = if e.qual.len() > 0 { "${e.qual}.${e.text}" } else { e.text.clone() }
+            fail bad(if near.len() > 0 { "column \"$shown\" not found; similar columns: ${std.text.join(near, ", ")}" } else { "column \"$shown\" not found" })
+        }
+        .Star => fail bad("* is only allowed in SELECT and count(*)")
+        .And | .Or => {
+            let l = boolean(bind(mut c, db, e.args[0], s)?, "AND/OR")?
+            let r = boolean(bind(mut c, db, e.args[1], s)?, "AND/OR")?
+            fold(Expr { op: e.op, ty: .Bool, args: [move l, move r] })
+        }
+        .Not => fold(Expr { op: .Not, ty: .Bool, args: [boolean(bind(mut c, db, e.args[0], s)?, "NOT")?] })
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .Distinct | .NotDistinct => {
+            let l = bind(mut c, db, e.args[0], s)?
+            let r = bind(mut c, db, e.args[1], s)?
+            bind_compare(e.op, move l, move r)?
+        }
+        .Add | .Sub | .Mul | .Div | .IntDiv | .Mod => {
+            if is_interval(e.args[1]) && e.op is .Add | .Sub { return add_interval(bind(mut c, db, e.args[0], s)?, e.args[1], bind(mut c, db, e.args[1].args[0], s)?, if e.op == .Add { 1 } else { -1 })? }
+            if is_interval(e.args[0]) && e.op == .Add { return add_interval(bind(mut c, db, e.args[1], s)?, e.args[0], bind(mut c, db, e.args[0].args[0], s)?, 1)? }
+            let l = bind(mut c, db, e.args[0], s)?
+            let r = bind(mut c, db, e.args[1], s)?
+            bind_arith(e.op, move l, move r)?
+        }
+        .Neg => {
+            let x = bind(mut c, db, e.args[0], s)?
+            if !(x.ty is .Int | .Float | .Null) { fail bad("cannot negate ${x.ty.name()}") }
+            let ty: Type = if x.ty == .Null { .Int } else { x.ty }
+            fold(Expr { op: .Neg, ty, args: [coerce(move x, ty)?] })
+        }
+        .Concat => {
+            let l = coerce(bind(mut c, db, e.args[0], s)?, .Str)?
+            let r = coerce(bind(mut c, db, e.args[1], s)?, .Str)?
+            fold(Expr { op: .Concat, ty: .Str, args: [move l, move r] })
+        }
+        .IsNull | .IsNotNull => fold(Expr { op: e.op, ty: .Bool, args: [bind(mut c, db, e.args[0], s)?] })
+        .Like | .ILike => {
+            let l = bind(mut c, db, e.args[0], s)?
+            if !(l.ty is .Str | .Null) { fail bad("LIKE needs text, not ${l.ty.name()}") }
+            let r = coerce(bind(mut c, db, e.args[1], s)?, .Str)?
+            fold(Expr { op: e.op, ty: .Bool, args: [coerce(move l, .Str)?, move r] })
+        }
+        .InList => {
+            let args = bind_all(mut c, db, e.args, s)?
+            let ty = args[0].ty
+            for i in 1..args.len() { ty = common(Expr { op: args[0].op, ty }, args[i])? }
+            let out: Vec<Expr> = []
+            for a in move args { out.push(if is_null_const(a) { null_const(.Null) } else { coerce(move a, ty)? }) }
+            fold(Expr { op: .InList, ty: .Bool, args: out })
+        }
+        .Case => {
+            let args = bind_all(mut c, db, e.args, s)?
+            let pairs = if e.flag { (args.len() - 1) / 2 } else { args.len() / 2 }
+            let seed = null_const(.Null)
+            for i in 0..args.len() {
+                if i >= pairs * 2 || i % 2 == 1 { let ty = common(seed, args[i])?; seed = if ty == args[i].ty { args[i].clone() } else { Expr { op: .Name, ty } } }
+            }
+            let ty: Type = if seed.ty == .Null { .Int } else { seed.ty }
+            let out: Vec<Expr> = []
+            let i: u64 = 0
+            for a in move args {
+                out.push(if i < pairs * 2 && i % 2 == 0 { boolean(move a, "WHEN")? } else { coerce(move a, ty)? })
+                i += 1
+            }
+            Expr { op: .Case, ty, args: out, flag: e.flag }
+        }
+        .Cast => {
+            let x = bind(mut c, db, e.args[0], s)?
+            if x.ty == e.ty { return x }
+            if is_null_const(x) { return null_const(e.ty) }
+            if !e.flag && x.op == .Const { return coerce(move x, e.ty)? }
+            Expr { op: .Cast, ty: e.ty, args: [move x], flag: e.flag }
+        }
+        .Call => bind_call(mut c, db, e, s)?
+        .Window => bind_window(mut c, db, e, s)?
+        .Subquery => scalar_subquery(mut c, db, e.sub[0], s)?
+        .Exists => {
+            let q = e.sub[0].clone()
+            q.limit = .Some(1)
+            let rel = run_alone(mut c, db, q, s)?
+            Expr.bool_const(rel.rows() > 0)
+        }
+        .InQuery => {
+            let x = bind(mut c, db, e.args[0], s)?
+            let rel = run_alone(mut c, db, e.sub[0], s)?
+            if rel.fields.len() != 1 { fail bad("a subquery after IN must return one column") }
+            let args: Vec<Expr> = [move x]
+            for ch in rel.chunks { for i in 0..ch.len { args.push(const_of(ch.cols[0].window(i, i + 1))) } }
+            if args.len() == 1 { return Expr.bool_const(false) }
+            let ty = common(args[0], args[1])?
+            let out: Vec<Expr> = []
+            for a in move args { out.push(if is_null_const(a) { null_const(.Null) } else { coerce(move a, ty)? }) }
+            fold(Expr { op: .InList, ty: .Bool, args: out })
+        }
+        _ => e.clone()
+    }
+}
+
+/// First `n` bytes of text, for "similar column" hints.
+priv fn head_of(s: str, n: u64) -> str { s[0..s.floor_char_boundary(std.num.min(n, s.len()))].clone() }
+
+priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+    if match_agg(e.text) is .Some(kind) { return bind_agg(mut c, db, e, kind, s)? }
+    if e.text == "interval" { fail bad("INTERVAL can only be added to or subtracted from a date") }
+    if e.text == "count_if" && e.args.len() == 1 {
+        let x = boolean(bind(mut c, db, e.args[0], s)?, "count_if")?
+        return Expr { op: .Agg, agg: .Count, ty: .Int, args: [Expr { op: .Case, ty: .Int, args: [move x, Expr.int_const(1)] }] }
+    }
+    if one_of(e.text, ["current_date", "today", "now", "current_timestamp", "random"]) { fail bad("${e.text}() is not supported") }
+    // year(d), month(d) and so on are date_part in disguise.
+    if e.args.len() == 1 && match_part(e.text) is .Some(p) {
+        let x = bind(mut c, db, e.args[0], s)?
+        return date_call(.DatePart, p, move x, .Int)?
+    }
+    let info = match_func(e.text) ?? fail Error.new("Catalog Error: function \"${e.text}\" does not exist")
+    if e.args.len() < info.min || e.args.len() > info.max {
+        fail bad("${e.text}() takes ${if info.min == info.max { "${info.min}" } else { "${info.min} to ${info.max}" }} arguments, not ${e.args.len()}")
+    }
+    let args = bind_all(mut c, db, e.args, s)?
+    if info.func is .DatePart | .DateTrunc | .DateDiff {
+        if args[0].op != .Const || args[0].ty != .Str { fail bad("the first argument of ${e.text}() must be a unit such as 'month'") }
+        let p = match_part(args[0].text) ?? fail bad("unknown date unit \"${args[0].text}\"")
+        if info.func == .DateDiff {
+            let x = coerce(args[1].clone(), .Time)?
+            return fold(Expr { op: .Func, func: .DateDiff, ty: .Int, int: part_code(p), args: [args[0].clone(), move x, coerce(args[2].clone(), .Time)?] })
+        }
+        if info.func == .DateTrunc { return date_call(info.func, p, coerce(args[1].clone(), .Time)?, .Time)? }
+        return date_call(info.func, p, args[1].clone(), .Int)?
+    }
+    let want: Vec<Type> = []
+    let ty: Type = .Int
+    match info.func {
+        .Abs | .Floor | .Ceil | .Sign => { ty = if args[0].ty == .Float { .Float } else { .Int }; want.push(ty); if info.func == .Sign { ty = .Int } }
+        .Round => { ty = if args[0].ty is .Int | .Bool && args.len() == 1 { .Int } else { .Float }; want = [ty, .Int] }
+        .Sqrt | .Ln | .Log10 | .Log2 | .Exp | .Pow => { ty = .Float; want = [.Float, .Float] }
+        .Greatest | .Least | .Coalesce | .NullIf => {
+            let seed = args[0].clone()
+            for i in 1..args.len() { let t = common(seed, args[i])?; seed = if t == seed.ty { move seed } else { Expr { op: args[i].op, ty: t } } }
+            ty = if seed.ty == .Null { .Int } else { seed.ty }
+            for _ in args { want.push(ty) }
+        }
+        .Lower | .Upper | .Trim | .LTrim | .RTrim | .Reverse => { ty = .Str; want = [.Str] }
+        .Length => { want = [.Str] }
+        .StrPos => { want = [.Str, .Str] }
+        .StartsWith | .EndsWith | .Contains => { ty = .Bool; want = [.Str, .Str] }
+        .Substr => { ty = .Str; want = [.Str, .Int, .Int] }
+        .Left | .Right | .Repeat => { ty = .Str; want = [.Str, .Int] }
+        .Replace => { ty = .Str; want = [.Str, .Str, .Str] }
+        .SplitPart => { ty = .Str; want = [.Str, .Str, .Int] }
+        .LPad | .RPad => { ty = .Str; want = [.Str, .Int, .Str] }
+        .MakeDate => { ty = .Date; want = [.Int, .Int, .Int] }
+        _ => {}
+    }
+    let out: Vec<Expr> = []
+    let i: u64 = 0
+    for a in move args {
+        if want[i] == .Str && !(a.ty is .Str | .Null) { fail bad("${e.text}() needs text for argument ${i + 1}, not ${a.ty.name()}") }
+        if want[i] is .Int | .Float && a.ty is .Str && a.op != .Const { fail bad("${e.text}() needs a number for argument ${i + 1}, not VARCHAR") }
+        out.push(coerce(move a, want[i])?)
+        i += 1
+    }
+    fold(Expr { op: .Func, func: info.func, ty, args: out, text: e.text.clone() })
+}
+
+priv fn date_call(f: Func, p: Part, move x: Expr, ty: Type) -> Expr fails { Error } {
+    let v = move x
+    if v.ty is .Str | .Null { v = coerce(move v, .Time)? }
+    if !(v.ty is .Date | .Time) { fail bad("expected a DATE or TIMESTAMP, not ${v.ty.name()}") }
+    let out: Type = if ty is .Int { .Int } else { v.ty }
+    fold(Expr { op: .Func, func: f, ty: out, int: part_code(p), args: [Expr.str_const("part"), move v] })
+}
+
+priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+    if kind == .Count && (e.args.len() == 0 || e.args[0].op == .Star) { return Expr { op: .Agg, agg: .CountStar, ty: .Int } }
+    if e.args.len() != 1 { fail bad("${e.text}() takes one argument") }
+    let x = bind(mut c, db, e.args[0], s)?
+    // `int` marks a window function's argument, where sum(sum(x)) is fine.
+    if e.int == 0 && contains_op(x, .Agg) { fail bad("aggregate calls cannot be nested") }
+    if contains_op(x, .Window) { fail bad("a window function cannot be inside an aggregate") }
+    let ty = agg_type(kind, x.ty)?
+    let floaty = kind is .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop && x.ty != .Int
+    let arg = if x.ty is .Bool | .Null && kind is .Sum | .Avg { coerce(move x, .Int)? } else if floaty { coerce(move x, .Float)? } else { move x }
+    // DISTINCT changes nothing for MIN and MAX.
+    Expr { op: .Agg, agg: kind, ty, args: [move arg], flag: e.flag && !(kind is .Min | .Max | .First) }
+}
+
+priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+    let out = Expr { op: .Window }
+    let named: Option<AggKind> = match e.text {
+        "row_number" => .Some(.RowNumber)
+        "rank" => .Some(.Rank)
+        "dense_rank" => .Some(.DenseRank)
+        "lag" => .Some(.Lag)
+        "lead" => .Some(.Lead)
+        "first_value" => .Some(.First)
+        _ => .None
+    }
+    if named is .Some(k) {
+        out.agg = k
+        out.args = bind_all(mut c, db, e.args, s)?
+        if k is .RowNumber | .Rank | .DenseRank { if e.args.len() > 0 { fail bad("${e.text}() takes no arguments") } }
+        else if e.args.len() == 0 || e.args.len() > 2 { fail bad("${e.text}() takes a value and an optional offset") }
+        out.ty = if k is .RowNumber | .Rank | .DenseRank { .Int } else { out.args[0].ty }
+        if out.args.len() == 2 {
+            if out.args[1].op != .Const || out.args[1].ty != .Int { fail bad("the offset of ${e.text}() must be a whole number") }
+            out.int = out.args[1].int
+            out.args.truncate(1)
+        } else { out.int = 1 }
+    } else if match_agg(e.text) is .Some(k) {
+        if e.flag { fail bad("DISTINCT is not supported in window functions") }
+        let a = bind_agg(mut c, db, Expr { op: .Call, text: e.text.clone(), args: e.args.clone(), int: 1 }, k, s)?
+        out.agg = a.agg
+        out.ty = a.ty
+        out.args = move a.args
+    } else { fail Error.new("Catalog Error: window function \"${e.text}\" does not exist") }
+    out.part = bind_all(mut c, db, e.part, s)?
+    for o in e.order { out.order.push(OrderBy { expr: bind(mut c, db, o.expr, s)?, desc: o.desc, nulls_first: o.nulls_first }) }
+    if contains_op(Expr { op: .Case, args: out.args.clone() }, .Window) { fail bad("window functions cannot be nested") }
+    out
+}
+
+// ---------------------------------------------------------------- subqueries
+
+/// Runs a subquery that may not read the enclosing query.
+priv fn run_alone(mut c: Ctx, db: Db, q: Select, s: Scope) -> Rel needs { std.tasks.Tasks, Files } fails { Error } {
+    let saved = std.mem.take(mut c.outer)
+    let before = std.mem.replace(mut c.sealed, s.fields.clone())
+    let p = plan_select(mut c, db, q)?
+    c.outer = move saved
+    c.sealed = move before
+    execute(move p, db)?
+}
+
+/// A scalar subquery becomes a constant, or a left join when it reads the enclosing query.
+priv fn scalar_subquery(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+    let saved = std.mem.take(mut c.corr)
+    c.outer.push(s.fields.clone())
+    let p = plan_select(mut c, db, q)?
+    let _ = c.outer.try_pop()
+    let conds = std.mem.replace(mut c.corr, move saved)
+    if conds.len() == 0 {
+        if p.fields.len() != 1 { fail bad("a scalar subquery must return one column, not ${p.fields.len()}") }
+        let rel = execute(move p, db)?
+        if rel.rows() > 1 { fail Error.new("Invalid Input Error: a scalar subquery returned more than one row") }
+        for ch in rel.chunks { if ch.len > 0 { return const_of(ch.cols[0].arg()) } }
+        return null_const(rel.fields[0].ty)
+    }
+    if !s.subqueries { fail Error.new("Not implemented: a correlated subquery is not supported here") }
+    if p.kind != .Project || p.kids[0].kind != .Agg { fail Error.new("Not implemented: a correlated scalar subquery must compute an aggregate") }
+    let out = p.fields[0].col()
+    let counts = contains_op_count(q)
+    c.pending.push(Pending { plan: move p, conds, kind: .Left })
+    // count() over no rows is 0, but the left join gives null.
+    if counts { return Expr { op: .Func, func: .Coalesce, ty: out.ty, args: [out.clone(), coerce(Expr.int_const(0), out.ty)?] } }
+    out
+}
+
+priv fn contains_op_count(q: Select) -> bool {
+    q.items.len() > 0 && q.items[0].expr.op == .Call && q.items[0].expr.text == "count"
+}
+
+/// Removes pairs of NOT, so that `NOT (NOT EXISTS ...)` is seen as EXISTS.
+priv fn plain_not(move e: Expr) -> Expr {
+    if e.op == .Not && e.args[0].op == .Not { return plain_not(e.args[0].args[0].clone()) }
+    if e.op == .And { return Expr.bin(.And, plain_not(e.args[0].clone()), plain_not(e.args[1].clone())) }
+    e
+}
+
+/// EXISTS and IN become semi or anti joins.
+priv fn bind_membership(mut c: Ctx, db: Db, e: Expr, negated: bool, s: Scope) needs { std.tasks.Tasks, Files } fails { Error } {
+    let q = e.sub[0].clone()
+    let saved = std.mem.take(mut c.corr)
+    let lhs: Vec<Expr> = if e.op == .InQuery { [bind(mut c, db, e.args[0], s)?] } else { [] }
+    c.outer.push(s.fields.clone())
+    let simple = q.arms.len() == 0 && q.group.len() == 0 && !q.group_all && q.having.len() == 0 && q.rows.len() == 0 && q.limit.is_none() && q.ctes.len() == 0
+    if e.op == .Exists && simple && !q.items.any({ i => i.expr.op == .Call && match_agg(i.expr.text).is_some() }) {
+        // Only the rows matter, so skip the select list.
+        let p = plan_source(mut c, db, q, true)?
+        let _ = c.outer.try_pop()
+        let conds = std.mem.replace(mut c.corr, move saved)
+        c.pending.push(Pending { plan: p.0.clone(), conds, kind: if negated { .Anti } else { .Semi } })
+        return
+    }
+    let p = plan_select(mut c, db, q)?
+    let _ = c.outer.try_pop()
+    let linked = std.mem.replace(mut c.corr, move saved)
+    let conds: Vec<Expr> = []
+    if e.op == .InQuery {
+        if p.fields.len() < 1 || (linked.len() == 0 && p.fields.len() != 1) { fail bad("a subquery after IN must return one column") }
+        conds.push(bind_compare(.Eq, lhs[0].clone(), p.fields[0].col())?)
+    }
+    conds.append_move(move linked)
+    c.pending.push(Pending { plan: move p, conds, kind: if negated { if e.op == .InQuery { .AntiNull } else { .Anti } } else { .Semi } })
+}
+
+// ---------------------------------------------------------------- FROM
+
+priv fn est_rows(t: Table) -> f64 { std.num.max(t.rows().to_f64(), 1.0) }
+
+priv fn scan(mut c: Ctx, t: Table, at: u64, alias: str) -> Plan {
+    let p = Plan { kind: .Scan, table: at, est: est_rows(t) }
+    for i in 0..t.cols.len() {
+        let ndv = est_rows(t)
+        if t.cols[i].ty == .Bool { ndv = 2.0 }
+        if t.cols[i].ty == .Str {
+            let most: u32 = 0
+            let all = true
+            for g in t.groups { if g.stats.len() > i && g.stats[i].ndv > 0 { most = std.num.max(most, g.stats[i].ndv) } else { all = false } }
+            if all && most > 0 { ndv = std.num.min(ndv, most.to_f64()) }
+        }
+        let lo = std.i64.MAX
+        let hi = std.i64.MIN
+        for g in t.groups { if g.stats.len() > i && g.stats[i].known { lo = std.num.min(lo, g.stats[i].lo); hi = std.num.max(hi, g.stats[i].hi) } }
+        if lo <= hi { ndv = std.num.min(ndv, hi.to_f64() - lo.to_f64() + 1.0) }
+        p.fields.push(Field { id: c.id(), name: t.cols[i].name.clone(), qual: alias.clone(), ty: t.cols[i].ty, ndv })
+        p.cols.push(i)
+    }
+    p
+}
+
+priv fn requalify(mut p: Plan, alias: str, cols: Vec<str>) fails { Error } {
+    if cols.len() > p.fields.len() { fail bad("\"$alias\" has ${p.fields.len()} columns but ${cols.len()} names were given") }
+    for i in 0..p.fields.len() {
+        p.fields[i].qual = alias.clone()
+        p.fields[i].hidden = false
+        if i < cols.len() { p.fields[i].name = cols[i].clone() }
+    }
+}
+
+/// Gives a repeated subplan its own column ids.
+priv fn wrap_project(mut c: Ctx, move p: Plan) -> Plan {
+    let out = Plan { kind: .Project, est: p.est }
+    for f in p.fields {
+        out.exprs.push(f.col())
+        let g = f.clone()
+        g.id = c.id()
+        out.fields.push(move g)
+    }
+    out.kids.push(move p)
+    out
+}
+
+priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+    let alias = if f.alias.len() > 0 { f.alias.clone() } else { f.name.clone() }
+    match f.kind {
+        .Sub => {
+            let p = plan_select(mut c, db, f.sub[0])?
+            let w = wrap_project(mut c, move p)
+            requalify(mut w, alias, f.cols)?
+            w
+        }
+        .Func => {
+            let empty = Scope { fields: [] }
+            let args = bind_all(mut c, db, f.args, empty)?
+            for a in args { if a.op != .Const { fail bad("arguments of ${f.name}() must be constants") } }
+            let p = table_function(mut c, f.name, args)?
+            requalify(mut p, alias, f.cols)?
+            p
+        }
+        _ => {
+            for i in 0..c.ctes.len() {
+                let k = c.ctes.len() - 1 - i
+                if same(c.ctes[k].name, f.name) {
+                    if c.ctes[k].uses > 1 && c.ctes[k].free { return shared_cte(mut c, db, k, alias, f.cols)? }
+                    let q = c.ctes[k].clone()
+                    // A CTE sees only the ones defined before it.
+                    let later = c.ctes.slice(k, c.ctes.len())
+                    c.ctes.truncate(k)
+                    let p = plan_select(mut c, db, q.sel)?
+                    c.ctes.append_move(move later)
+                    let w = wrap_project(mut c, move p)
+                    requalify(mut w, alias, if f.cols.len() > 0 { f.cols } else { q.cols })?
+                    return w
+                }
+            }
+            let at = db.need(f.name)?
+            let p = scan(mut c, db.tables[at], at, alias)
+            if f.cols.len() > 0 { requalify(mut p, alias, f.cols)? }
+            p
+        }
+    }
+}
+
+priv fn table_function(mut c: Ctx, name: str, args: Vec<Expr>) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+    if same(name, "range") || same(name, "generate_series") {
+        let nums: Vec<i64> = []
+        for a in args { if a.ty != .Int || a.flag { fail bad("$name() takes whole numbers") }; nums.push(a.int) }
+        if nums.len() == 0 || nums.len() > 3 { fail bad("$name() takes 1 to 3 arguments") }
+        let from = if nums.len() > 1 { nums[0] } else { 0 }
+        let to = if nums.len() > 1 { nums[1] } else { nums[0] }
+        let step = if nums.len() > 2 { nums[2] } else { 1 }
+        if step == 0 { fail bad("$name() needs a step other than 0") }
+        let closed = same(name, "generate_series")
+        let p = Plan { kind: .Rows, fields: [Field { id: c.id(), name: name.lower(), ty: .Int }] }
+        let x = from
+        let done = false
+        while !done {
+            let col = Column.new(.Int)
+            while col.len < GROUP_ROWS {
+                if (step > 0 && (x > to || (x == to && !closed))) || (step < 0 && (x < to || (x == to && !closed))) { done = true; break }
+                col.ints.push(x)
+                col.len += 1
+                let next = x.saturating_add(step)
+                if next == x { done = true; break }
+                x = next
+            }
+            if col.len > 0 { p.est += col.len.to_f64(); p.rows.push(Chunk { len: col.len, cols: [move col] }.with_stats()) }
+        }
+        p.fields[0].ndv = p.est
+        return p
+    }
+    if same(name, "read_csv") || same(name, "read_csv_auto") {
+        if args.len() != 1 || args[0].ty != .Str { fail bad("read_csv() takes one file name") }
+        let t = read_csv(Files.read(args[0].text)?, CsvOptions {}, [])?
+        let p = Plan { kind: .Rows, est: est_rows(t) }
+        for d in t.cols { p.fields.push(Field { id: c.id(), name: d.name.clone(), ty: d.ty }) }
+        p.rows = move t.groups
+        return p
+    }
+    fail Error.new("Catalog Error: table function \"$name\" does not exist")
+}
+
+/// A CTE that is read more than once runs once, and every reader gets the same rows.
+priv fn shared_cte(mut c: Ctx, db: Db, k: u64, alias: str, names: Vec<str>) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+    if c.ctes[k].done.len() == 0 {
+        let later = c.ctes.slice(k, c.ctes.len())
+        c.ctes.truncate(k)
+        let outer = std.mem.take(mut c.outer)
+        let p = plan_select(mut c, db, later[0].sel)?
+        c.outer = move outer
+        let fields = p.fields.clone()
+        let r = execute(move p, db)?
+        let Rel { chunks, .. } = move r
+        let rows: u64 = 0
+        let ready: Vec<Chunk> = []
+        for x in move chunks { rows += x.len; ready.push(x.with_stats()) }
+        for f in mut fields { f.ndv = std.num.min(f.ndv, rows.to_f64()) }
+        later[0].done.push(Plan { kind: .Rows, fields, est: rows.to_f64(), rows: ready })
+        c.ctes.append_move(move later)
+    }
+    let p = c.ctes[k].done[0].clone()
+    for f in mut p.fields { f.id = c.id() }
+    let own = c.ctes[k].cols.clone()
+    requalify(mut p, alias, if names.len() > 0 { names } else { own })?
+    p
+}
+
+/// How often `q` reads a table called `name`, including inside subqueries.
+priv fn uses(q: Select, name: str) -> u64 {
+    let n: u64 = 0
+    for f in q.from { n += from_uses(f, name) }
+    for x in q.items { n += expr_uses(x.expr, name) }
+    for e in q.filter { n += expr_uses(e, name) }
+    for e in q.having { n += expr_uses(e, name) }
+    for o in q.order { n += expr_uses(o.expr, name) }
+    for a in q.arms { n += uses(a.sel, name) }
+    for x in q.ctes { n += uses(x.sel, name) }
+    n
+}
+
+priv fn from_uses(f: From, name: str) -> u64 {
+    let n: u64 = if f.kind == .Table && same(f.name, name) { 1 } else { 0 }
+    for k in f.kids { n += from_uses(k, name) }
+    for s in f.sub { n += uses(s, name) }
+    for e in f.on { n += expr_uses(e, name) }
+    n
+}
+
+priv fn expr_uses(e: Expr, name: str) -> u64 {
+    let n: u64 = 0
+    for a in e.args { n += expr_uses(a, name) }
+    for s in e.sub { n += uses(s, name) }
+    n
+}
+
+/// Flattens inner joins into `rels` and `conds`; outer joins become a single input.
+priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds: Vec<Expr>) needs { std.tasks.Tasks, Files } fails { Error } {
+    if f.kind != .Join { rels.push(plan_table(mut c, db, f)?); return }
+    let inner = f.join is .Inner | .Cross
+    let lr: Vec<Plan> = []
+    let rr: Vec<Plan> = []
+    let below: Vec<Expr> = []
+    collect_from(mut c, db, f.kids[0], mut lr, mut below)?
+    if !inner && (lr.len() > 1 || below.len() > 0) { lr = [join_all(move lr, std.mem.take(mut below))] }
+    collect_from(mut c, db, f.kids[1], mut rr, mut below)?
+    if !inner && (rr.len() > 1 || below.len() > 0) { rr = [join_all(move rr, std.mem.take(mut below))] }
+    let on: Vec<Expr> = []
+    for name in f.using_cols {
+        if f.join == .Full { fail Error.new("Not implemented: FULL JOIN with USING; write ON instead") }
+        let l = find_field(all_fields(lr), "", name)? ?? fail bad("column \"$name\" is not in the left side of the join")
+        let r = find_field(all_fields(rr), "", name)? ?? fail bad("column \"$name\" is not in the right side of the join")
+        // One copy stays visible: the side that always has a value.
+        if f.join == .Right { hide(mut lr, l.id) } else { hide(mut rr, r.id) }
+        on.push(bind_compare(.Eq, l.col(), r.col())?)
+    }
+    let fields = all_fields(lr)
+    fields.append_move(all_fields(rr))
+    for e in f.on {
+        let b = boolean(bind(mut c, db, e, Scope { fields: fields.clone(), subqueries: false })?, "ON")?
+        split_and(move b, mut on)
+    }
+    if inner {
+        rels.append_move(move lr)
+        rels.append_move(move rr)
+        conds.append_move(move below)
+        conds.append_move(move on)
+        return
+    }
+    let l = lr.try_pop() ?? Plan { kind: .Rows }
+    let r = rr.try_pop() ?? Plan { kind: .Rows }
+    let kind = f.join
+    if kind == .Right {
+        let t = move l
+        l = move r
+        r = move t
+        kind = .Left
+    }
+    // A condition on the nullable side alone can filter it before the join.
+    let keep: Vec<Expr> = []
+    for e in move on {
+        if kind is .Left | .Semi | .Anti && covered(e, r.fields) && reads_any(e, r.fields) { r = push_filter(move r, move e) } else { keep.push(move e) }
+    }
+    rels.push(make_join(kind, move l, move r, move keep))
+}
+
+priv fn all_fields(ps: Vec<Plan>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for p in ps { out.append_cloned(p.fields) }
+    out
+}
+
+priv fn hide(mut ps: Vec<Plan>, id: u64) {
+    for i in 0..ps.len() { for k in 0..ps[i].fields.len() { if ps[i].fields[k].id == id { ps[i].fields[k].hidden = true } } }
+}
+
+/// FROM and WHERE. Conditions that read an enclosing query go to `c.corr`.
+priv fn plan_source(mut c: Ctx, db: Db, q: Select, subqueries: bool) -> (Plan, Vec<Field>) needs { std.tasks.Tasks, Files } fails { Error } {
+    let rels: Vec<Plan> = []
+    let conds: Vec<Expr> = []
+    for f in q.from { collect_from(mut c, db, f, mut rels, mut conds)? }
+    if rels.len() == 0 { rels.push(Plan { kind: .Rows, rows: [Chunk { len: 1, cols: [] }] }) }
+    let fields = all_fields(rels)
+    let scope = Scope { fields: fields.clone(), items: q.items.clone(), subqueries }
+    let held = std.mem.take(mut c.pending)
+    let raw: Vec<Expr> = []
+    for e in q.filter { split_and(plain_not(e.clone()), mut raw) }
+    let late: Vec<Expr> = []
+    let corr: Vec<Expr> = []
+    for e in raw {
+        let inner = if e.op == .Not { e.args[0].clone() } else { e.clone() }
+        if inner.op is .InQuery | .Exists { bind_membership(mut c, db, inner, e.op == .Not, scope)?; continue }
+        let b = boolean(bind(mut c, db, e, scope)?, "WHERE")?
+        if contains_op(b, .Agg) { fail bad("aggregates are not allowed in WHERE; use HAVING") }
+        if contains_op(b, .Window) { fail bad("window functions are not allowed in WHERE; use a subquery") }
+        if b.op == .Const && b.int == 1 && !b.flag { continue }
+        let made = all_pending(c.pending)
+        if covered(b, fields) { conds.push(move b) }
+        else if reads_any(b, made) { late.push(move b) }
+        else { corr.push(move b) }
+    }
+    let p = join_all(move rels, move conds)
+    p = attach_pending(mut c, move p)
+    c.pending = move held
+    for e in move late { p = push_filter(move p, move e) }
+    c.corr.append_move(move corr)
+    (p, fields)
+}
+
+priv fn all_pending(ps: Vec<Pending>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for p in ps { out.append_cloned(p.plan.fields) }
+    out
+}
+
+priv fn attach_pending(mut c: Ctx, move p: Plan) -> Plan {
+    let out = move p
+    for j in move std.mem.take(mut c.pending) {
+        let Pending { plan, conds, kind } = move j
+        out = make_join(kind, move out, move plan, move conds)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- SELECT
+
+priv fn item_name(it: Item) -> str {
+    if it.alias.len() > 0 { return it.alias.clone() }
+    show_expr(it.expr)
+}
+
+priv fn show_list(xs: Vec<Expr>) -> str {
+    let parts = [show_expr(x) for x in xs]
+    std.text.join(parts, ", ")
+}
+
+/// Text for an unnamed output column, such as `sum(x)`.
+pub fn show_expr(e: Expr) -> str {
+    match e.op {
+        .Name => e.text.clone()
+        .Col => e.text.clone()
+        .Star => "*"
+        .Const => { let v: Vec<u8> = []; let k = splat(e, 1); write_value(mut v, k.arg(), 0); if is_null_const(e) { "NULL" } else if e.ty == .Str { "'${std.text.from_utf8_lossy(v)}'" } else { std.text.from_utf8_lossy(v) } }
+        .Call | .Window => {
+            let d = if e.flag { "DISTINCT " } else { "" }
+            let a = if e.text == "count" && e.args.len() == 1 && e.args[0].op == .Star { "" } else { show_list(e.args) }
+            let n = if e.text == "count" && a.len() == 0 { "count_star" } else { e.text.clone() }
+            "$n($d$a)${if e.op == .Window { " OVER (...)" } else { "" }}"
+        }
+        .Agg => if e.agg == .CountStar { "count_star()" } else { "${agg_name(e.agg)}(${if e.flag { "DISTINCT " } else { "" }}${show_list(e.args)})" }
+        .Func => "${if e.text.len() > 0 { e.text.clone() } else { "fn" }}(${show_list(e.args)})"
+        .Cast => "CAST(${show_expr(e.args[0])} AS ${e.ty.name()})"
+        .Not => "(NOT ${show_expr(e.args[0])})"
+        .Neg => "-${show_expr(e.args[0])}"
+        .IsNull => "(${show_expr(e.args[0])} IS NULL)"
+        .IsNotNull => "(${show_expr(e.args[0])} IS NOT NULL)"
+        .Case => "CASE"
+        .InList => "(${show_expr(e.args[0])} IN (...))"
+        .Subquery | .Exists | .InQuery => "subquery"
+        _ => "(${show_expr(e.args[0])} ${op_text(e.op)} ${show_expr(e.args[1])})"
+    }
+}
+
+pub fn agg_name(k: AggKind) -> str {
+    match k {
+        .CountStar | .Count => "count", .Sum => "sum", .Avg => "avg", .Min => "min", .Max => "max"
+        .VarSamp => "var_samp", .VarPop => "var_pop", .StdSamp => "stddev", .StdPop => "stddev_pop", .First => "first"
+        .RowNumber => "row_number", .Rank => "rank", .DenseRank => "dense_rank", .Lag => "lag", .Lead => "lead"
+    }
+}
+
+priv fn op_text(op: Op) -> str {
+    match op {
+        .Add => "+", .Sub => "-", .Mul => "*", .Div => "/", .IntDiv => "//", .Mod => "%", .Concat => "||"
+        .Eq => "=", .Ne => "!=", .Lt => "<", .Le => "<=", .Gt => ">", .Ge => ">=", .And => "AND", .Or => "OR"
+        .Like => "LIKE", .ILike => "ILIKE", .Distinct => "IS DISTINCT FROM", .NotDistinct => "IS NOT DISTINCT FROM", _ => "?"
+    }
+}
+
+/// Collects each different node of kind `op` and replaces it with a new column.
+priv fn extract(mut c: Ctx, mut e: Expr, op: Op, mut found: Vec<Expr>, mut fields: Vec<Field>) {
+    if e.op == op {
+        for i in 0..found.len() { if expr_eq(found[i], e) { e = fields[i].col(); return } }
+        let f = Field { id: c.id(), name: show_expr(e), ty: e.ty }
+        let col = f.col()
+        found.push(std.mem.replace(mut e, move col))
+        fields.push(move f)
+        return
+    }
+    for i in 0..e.args.len() { extract(mut c, mut e.args[i], op, mut found, mut fields) }
+    for i in 0..e.part.len() { extract(mut c, mut e.part[i], op, mut found, mut fields) }
+    for i in 0..e.order.len() { extract(mut c, mut e.order[i].expr, op, mut found, mut fields) }
+}
+
+/// Replaces group expressions with the group's column.
+priv fn use_groups(mut e: Expr, keys: [Expr], fields: [Field]) {
+    if e.op == .Agg { return }
+    for i in 0..keys.len() { if expr_eq(keys[i], e) { e = fields[i].col(); return } }
+    for i in 0..e.args.len() { use_groups(mut e.args[i], keys, fields) }
+    for i in 0..e.part.len() { use_groups(mut e.part[i], keys, fields) }
+    for i in 0..e.order.len() { use_groups(mut e.order[i].expr, keys, fields) }
+}
+
+priv fn check_grouped(e: Expr, fields: [Field]) fails { Error } {
+    if e.op == .Col && !has_id(fields, e.index) { fail bad("column \"${e.text}\" must appear in GROUP BY or be used in an aggregate") }
+    for a in e.args { check_grouped(a, fields)? }
+    for a in e.part { check_grouped(a, fields)? }
+    for o in e.order { check_grouped(o.expr, fields)? }
+}
+
+priv fn expand_items(q: Select, fields: [Field]) -> Vec<Item> fails { Error } {
+    let out: Vec<Item> = []
+    for it in q.items {
+        if it.expr.op != .Star { out.push(it.clone()); continue }
+        let n = out.len()
+        for f in fields {
+            if it.expr.qual.len() > 0 { if !same(f.qual, it.expr.qual) { continue } } else if f.hidden { continue }
+            // Bound already: the id says which column it is, even when names repeat.
+            out.push(Item { expr: f.col(), alias: f.name.clone() })
+        }
+        if out.len() == n { fail bad(if it.expr.qual.len() > 0 { "table \"${it.expr.qual}\" not found" } else { "SELECT * needs a FROM clause" }) }
+    }
+    out
+}
+
+/// DISTINCT over every column.
+priv fn dedupe(mut c: Ctx, move p: Plan) -> Plan {
+    let out = Plan { kind: .Agg, nkeys: p.fields.len(), est: std.num.max(p.est * 0.5, 1.0) }
+    for f in p.fields {
+        out.exprs.push(f.col())
+        let g = f.clone()
+        g.id = c.id()
+        out.fields.push(move g)
+    }
+    out.kids.push(move p)
+    out
+}
+
+priv fn plan_values(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+    let width = q.rows[0].len()
+    let grid: Vec<Vec<Expr>> = []
+    for r in q.rows {
+        if r.len() != width { fail bad("VALUES rows must all have the same number of columns") }
+        let b = bind_all(mut c, db, r, Scope { fields: [] })?
+        for e in b { if e.op != .Const { fail bad("VALUES must be constants") } }
+        grid.push(move b)
+    }
+    let p = Plan { kind: .Rows, est: q.rows.len().to_f64() }
+    let cols: Vec<Column> = []
+    for k in 0..width {
+        let seed = null_const(.Null)
+        for r in grid { let t = common(seed, r[k])?; seed = Expr { op: r[k].op, ty: t } }
+        let ty = seed.ty
+        let col = Column.new(ty)
+        for r in grid { col.append(splat(coerce(r[k].clone(), ty)?, 1).arg()) }
+        cols.push(move col)
+        p.fields.push(Field { id: c.id(), name: "col$k", ty })
+    }
+    p.rows.push(Chunk { len: grid.len(), cols })
+    p
+}
+
+/// A whole query: core, set operations, ORDER BY, LIMIT.
+pub fn plan_select(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+    c.depth += 1
+    if c.depth > 100 { fail bad("the query is nested too deeply") }
+    let base = c.ctes.len()
+    for x in q.ctes { c.ctes.push(x.clone()) }
+    for i in base..c.ctes.len() {
+        let n: u64 = 0
+        for k in i + 1..c.ctes.len() { n += uses(c.ctes[k].sel, c.ctes[i].name) }
+        let rest = Select { items: q.items.clone(), from: q.from.clone(), filter: q.filter.clone(), having: q.having.clone(), order: q.order.clone(), arms: q.arms.clone() }
+        c.ctes[i].free = c.outer.all({ f => f.len() == 0 })
+        c.ctes[i].uses = n + uses(rest, c.ctes[i].name)
+    }
+    let p = if q.arms.len() == 0 { plan_core(mut c, db, q, q.order)? } else { plan_arms(mut c, db, q)? }
+    c.ctes.truncate(base)
+    c.depth -= 1
+    if q.limit.is_some() || q.offset > 0 {
+        let est = std.num.min(p.est, (q.limit ?? 1000000000).to_f64())
+        p = Plan { kind: .Limit, fields: p.fields.clone(), limit: q.limit, offset: q.offset, est, kids: [move p] }
+    }
+    p
+}
+
+priv fn plan_arms(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+    let core = q.clone()
+    core.arms = []
+    core.order = []
+    core.limit = .None
+    core.offset = 0
+    core.ctes = []
+    let left = plan_core(mut c, db, core, [])?
+    for a in q.arms {
+        let right = plan_select(mut c, db, a.sel)?
+        if left.fields.len() != right.fields.len() { fail bad("set operations need the same number of columns on both sides (${left.fields.len()} and ${right.fields.len()})") }
+        let types: Vec<Type> = []
+        for i in 0..left.fields.len() { types.push(common(left.fields[i].col(), right.fields[i].col())?) }
+        left = retype(mut c, move left, types)?
+        right = retype(mut c, move right, types)?
+        if a.op is .Union | .UnionAll {
+            let fields: Vec<Field> = []
+            for f in left.fields { let g = f.clone(); g.id = c.id(); fields.push(move g) }
+            left = Plan { kind: .UnionAll, fields, est: left.est + right.est, kids: [move left, move right] }
+            if a.op == .Union { left = dedupe(mut c, move left) }
+        } else {
+            let d = dedupe(mut c, move left)
+            let j = Plan { kind: .Join, join: if a.op == .Except { .Anti } else { .Semi }, null_eq: true, fields: d.fields.clone(), est: d.est }
+            for i in 0..d.fields.len() { j.lkeys.push(d.fields[i].col()); j.rkeys.push(right.fields[i].col()) }
+            j.kids = [move d, move right]
+            left = move j
+        }
+    }
+    if q.order.len() == 0 { return left }
+    let sort: Vec<OrderBy> = []
+    for o in q.order {
+        let e = if o.expr.op == .Const && o.expr.ty == .Int { output_at(left.fields, o.expr.int)?.col() } else { bind(mut c, db, o.expr, Scope { fields: left.fields.clone(), subqueries: false })? }
+        sort.push(OrderBy { expr: move e, desc: o.desc, nulls_first: o.nulls_first })
+    }
+    Plan { kind: .Sort, fields: left.fields.clone(), sort, est: left.est, kids: [move left] }
+}
+
+priv fn output_at(fields: [Field], n: i64) -> Field fails { Error } {
+    if n < 1 || n.to_u64() > fields.len() { fail bad("position $n is not in the select list (it has ${fields.len()} columns)") }
+    fields[n.to_u64() - 1].clone()
+}
+
+priv fn retype(mut c: Ctx, move p: Plan, types: Vec<Type>) -> Plan fails { Error } {
+    let out = Plan { kind: .Project, est: p.est }
+    for i in 0..p.fields.len() {
+        out.exprs.push(coerce(p.fields[i].col(), types[i])?)
+        let g = p.fields[i].clone()
+        g.id = c.id()
+        g.ty = types[i]
+        out.fields.push(move g)
+    }
+    out.kids.push(move p)
+    out
+}
+
+/// One SELECT without set operations.
+priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+    if q.rows.len() > 0 {
+        let v = plan_values(mut c, db, q)?
+        if order.len() == 0 { return v }
+        let sort: Vec<OrderBy> = []
+        for o in order {
+            let e = if o.expr.op == .Const && o.expr.ty == .Int { output_at(v.fields, o.expr.int)?.col() } else { bind(mut c, db, o.expr, Scope { fields: v.fields.clone(), subqueries: false })? }
+            sort.push(OrderBy { expr: move e, desc: o.desc, nulls_first: o.nulls_first })
+        }
+        return Plan { kind: .Sort, fields: v.fields.clone(), sort, est: v.est, kids: [move v] }
+    }
+    let corr_from = c.corr.len()
+    let src = plan_source(mut c, db, q, true)?
+    let p = src.0.clone()
+    let items = expand_items(q, src.1)?
+    let held = std.mem.take(mut c.pending)
+    let scope = Scope { fields: src.1.clone(), items: q.items.clone() }
+
+    // Bind outputs, then ORDER BY and HAVING against the same scope.
+    let outs: Vec<Expr> = []
+    let names: Vec<str> = []
+    for i in 0..items.len() {
+        outs.push(bind(mut c, db, items[i].expr, Scope { fields: src.1.clone(), items: if i == 0 { [] } else { items.slice(0, i) } })?)
+        names.push(item_name(items[i]))
+    }
+    let visible = outs.len()
+    let sort: Vec<OrderBy> = []
+    for o in order {
+        let at = NONE
+        if o.expr.op == .Const && o.expr.ty == .Int {
+            if o.expr.int < 1 || o.expr.int.to_u64() > visible { fail bad("ORDER BY position ${o.expr.int} is not in the select list (it has $visible columns)") }
+            at = o.expr.int.to_u64() - 1
+        } else if o.expr.op == .Name && o.expr.qual.len() == 0 {
+            for i in 0..visible { if same(names[i], o.expr.text) { at = i; break } }
+        }
+        if at == NONE {
+            let e = bind(mut c, db, o.expr, scope)?
+            for i in 0..outs.len() { if expr_eq(outs[i], e) { at = i; break } }
+            if at == NONE {
+                if q.distinct { fail bad("with SELECT DISTINCT, ORDER BY expressions must be in the select list") }
+                outs.push(move e)
+                at = outs.len() - 1
+            }
+        }
+        sort.push(OrderBy { expr: Expr { op: .Col, index: at }, desc: o.desc, nulls_first: o.nulls_first })
+    }
+    let having: Vec<Expr> = []
+    for e in q.having { split_and(boolean(bind(mut c, db, e, scope)?, "HAVING")?, mut having) }
+
+    let keys: Vec<Expr> = []
+    for g in q.group {
+        if g.op == .Const && g.ty == .Int {
+            if g.int < 1 || g.int.to_u64() > visible { fail bad("GROUP BY position ${g.int} is not in the select list (it has $visible columns)") }
+            keys.push(outs[g.int.to_u64() - 1].clone())
+        } else { keys.push(bind(mut c, db, g, scope)?) }
+        if contains_op(keys[keys.len() - 1], .Agg) { fail bad("aggregates are not allowed in GROUP BY") }
+    }
+    let has_agg = having.len() > 0 || keys.len() > 0 || q.group_all
+    for e in outs { if contains_op(e, .Agg) { has_agg = true } }
+    if q.group_all { for i in 0..visible { if !contains_op(outs[i], .Agg) { keys.push(outs[i].clone()) } } }
+
+    p = attach_pending(mut c, move p)
+    c.pending = move held
+
+    let extra: Vec<Field> = []
+    if has_agg {
+        // Rows of a correlated subquery are grouped by the columns that link it to the outer query.
+        let links = c.corr.slice(corr_from, c.corr.len())
+        let link_keys: Vec<Expr> = []
+        for i in 0..links.len() {
+            let l = links[i]
+            let ok = l.op == .Eq
+            if ok {
+                let k: u64 = if covered(l.args[0], src.1) { 0 } else { 1 }
+                ok = covered(l.args[k], src.1) && !reads_any(l.args[1 - k], src.1)
+                if ok { link_keys.push(l.args[k].clone()) }
+            }
+            if !ok { fail Error.new("Not implemented: a correlated aggregate can only be linked with column = column") }
+        }
+        let a = Plan { kind: .Agg }
+        for k in keys { a.fields.push(Field { id: c.id(), name: show_expr(k), ty: k.ty }) }
+        for k in link_keys { let f = Field { id: c.id(), name: show_expr(k), ty: k.ty }; extra.push(f.clone()); a.fields.push(move f) }
+        for i in 0..links.len() {
+            let k: u64 = if covered(links[i].args[0], src.1) { 0 } else { 1 }
+            c.corr[corr_from + i].args[k] = extra[i].col()
+        }
+        a.exprs = keys.clone()
+        a.exprs.append_move(move link_keys)
+        a.nkeys = a.exprs.len()
+        for i in 0..outs.len() { use_groups(mut outs[i], keys, a.fields) }
+        for i in 0..having.len() { use_groups(mut having[i], keys, a.fields) }
+        let calls: Vec<Expr> = []
+        let made: Vec<Field> = []
+        for i in 0..outs.len() { extract(mut c, mut outs[i], .Agg, mut calls, mut made) }
+        for i in 0..having.len() { extract(mut c, mut having[i], .Agg, mut calls, mut made) }
+        for x in calls {
+            let arg = NONE
+            if x.args.len() > 0 {
+                for i in a.nkeys..a.exprs.len() { if expr_eq(a.exprs[i], x.args[0]) { arg = i } }
+                if arg == NONE { arg = a.exprs.len(); a.exprs.push(x.args[0].clone()) }
+            }
+            a.aggs.push(AggCall { kind: x.agg, arg, distinct: x.flag, ty: x.ty })
+        }
+        a.fields.append_move(move made)
+        for e in outs { check_grouped(e, a.fields)? }
+        for e in having { check_grouped(e, a.fields)? }
+        a.est = if a.nkeys == 0 { 1.0 } else { group_est(a.exprs.view_of()[0..a.nkeys], p.fields, p.est) }
+        a.kids.push(move p)
+        p = move a
+        for e in move having { p = push_filter(move p, move e) }
+    } else if c.corr.len() > corr_from {
+        // A plain correlated subquery passes its linking columns through.
+        for i in corr_from..c.corr.len() {
+            let ids: Vec<u64> = []
+            col_ids(c.corr[i], mut ids)
+            for f in p.fields { if ids.contains(f.id) && !has_id(extra, f.id) { extra.push(f.clone()) } }
+        }
+    }
+
+    let calls: Vec<Expr> = []
+    let made: Vec<Field> = []
+    for i in 0..outs.len() { extract(mut c, mut outs[i], .Window, mut calls, mut made) }
+    if calls.len() > 0 {
+        let fields = p.fields.clone()
+        fields.append_move(move made)
+        p = Plan { kind: .Window, fields, exprs: calls, est: p.est, kids: [move p] }
+    }
+
+    let proj = Plan { kind: .Project, est: p.est }
+    for i in 0..outs.len() {
+        let ndv = 1000.0
+        if outs[i].op == .Col { for f in p.fields { if f.id == outs[i].index { ndv = f.ndv } } }
+        proj.fields.push(Field { id: c.id(), name: if i < visible { names[i].clone() } else { "" }, ty: outs[i].ty, ndv })
+    }
+    for f in extra { proj.fields.push(f.clone()); outs.push(f.col()) }
+    proj.exprs = move outs
+    proj.kids.push(move p)
+    p = move proj
+    if q.distinct {
+        if extra.len() > 0 { fail Error.new("Not implemented: DISTINCT in a correlated subquery") }
+        p = dedupe(mut c, move p)
+    }
+    if sort.len() > 0 {
+        for i in 0..sort.len() { sort[i].expr = p.fields[sort[i].expr.index].col() }
+        // Columns used only for ordering are dropped here.
+        let fields: Vec<Field> = []
+        for i in 0..p.fields.len() { if i < visible || i >= p.fields.len() - extra.len() { fields.push(p.fields[i].clone()) } }
+        p = Plan { kind: .Sort, fields, sort, est: p.est, kids: [move p] }
+    }
+    p
+}
+
+priv fn group_est(keys: [Expr], fields: [Field], rows: f64) -> f64 {
+    let n = 1.0
+    for k in keys {
+        let d = 100.0
+        if k.op == .Col { for f in fields { if f.id == k.index { d = f.ndv } } }
+        n = n * d
+    }
+    std.num.max(std.num.min(n, rows * 0.7), 1.0)
+}

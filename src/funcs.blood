@@ -1,0 +1,387 @@
+namespace bloodyduck
+
+/// Scalar functions the evaluator knows.
+@derive(Copy, Eq)
+pub enum Func {
+    None
+    Abs, Round, Floor, Ceil, Sqrt, Ln, Log10, Log2, Exp, Pow, Sign, Greatest, Least
+    Lower, Upper, Length, Trim, LTrim, RTrim, Substr, Replace, StartsWith, EndsWith, Contains, StrPos, Left, Right, Reverse, SplitPart, LPad, RPad, Repeat
+    Coalesce, NullIf
+    DatePart, DateTrunc, AddMonths, MakeDate, DateDiff
+}
+
+@derive(Copy)
+pub struct FuncInfo { pub func: Func, pub min: u64, pub max: u64 }
+
+pub fn match_func(w: str) -> Option<FuncInfo> {
+    let f = match w {
+        "abs" => FuncInfo { func: .Abs, min: 1, max: 1 }
+        "round" => FuncInfo { func: .Round, min: 1, max: 2 }
+        "floor" => FuncInfo { func: .Floor, min: 1, max: 1 }
+        "ceil" | "ceiling" => FuncInfo { func: .Ceil, min: 1, max: 1 }
+        "sqrt" => FuncInfo { func: .Sqrt, min: 1, max: 1 }
+        "ln" => FuncInfo { func: .Ln, min: 1, max: 1 }
+        "log" | "log10" => FuncInfo { func: .Log10, min: 1, max: 1 }
+        "log2" => FuncInfo { func: .Log2, min: 1, max: 1 }
+        "exp" => FuncInfo { func: .Exp, min: 1, max: 1 }
+        "pow" | "power" => FuncInfo { func: .Pow, min: 2, max: 2 }
+        "sign" => FuncInfo { func: .Sign, min: 1, max: 1 }
+        "greatest" => FuncInfo { func: .Greatest, min: 1, max: 64 }
+        "least" => FuncInfo { func: .Least, min: 1, max: 64 }
+        "lower" | "lcase" => FuncInfo { func: .Lower, min: 1, max: 1 }
+        "upper" | "ucase" => FuncInfo { func: .Upper, min: 1, max: 1 }
+        "length" | "len" | "char_length" => FuncInfo { func: .Length, min: 1, max: 1 }
+        "trim" => FuncInfo { func: .Trim, min: 1, max: 1 }
+        "ltrim" => FuncInfo { func: .LTrim, min: 1, max: 1 }
+        "rtrim" => FuncInfo { func: .RTrim, min: 1, max: 1 }
+        "substr" | "substring" => FuncInfo { func: .Substr, min: 2, max: 3 }
+        "replace" => FuncInfo { func: .Replace, min: 3, max: 3 }
+        "starts_with" | "prefix" => FuncInfo { func: .StartsWith, min: 2, max: 2 }
+        "ends_with" | "suffix" => FuncInfo { func: .EndsWith, min: 2, max: 2 }
+        "contains" => FuncInfo { func: .Contains, min: 2, max: 2 }
+        "strpos" | "instr" => FuncInfo { func: .StrPos, min: 2, max: 2 }
+        "left" => FuncInfo { func: .Left, min: 2, max: 2 }
+        "right" => FuncInfo { func: .Right, min: 2, max: 2 }
+        "reverse" => FuncInfo { func: .Reverse, min: 1, max: 1 }
+        "split_part" => FuncInfo { func: .SplitPart, min: 3, max: 3 }
+        "lpad" => FuncInfo { func: .LPad, min: 3, max: 3 }
+        "rpad" => FuncInfo { func: .RPad, min: 3, max: 3 }
+        "repeat" => FuncInfo { func: .Repeat, min: 2, max: 2 }
+        "coalesce" | "ifnull" => FuncInfo { func: .Coalesce, min: 1, max: 64 }
+        "nullif" => FuncInfo { func: .NullIf, min: 2, max: 2 }
+        "date_part" | "datepart" => FuncInfo { func: .DatePart, min: 2, max: 2 }
+        "date_trunc" | "datetrunc" => FuncInfo { func: .DateTrunc, min: 2, max: 2 }
+        "make_date" => FuncInfo { func: .MakeDate, min: 3, max: 3 }
+        "date_diff" | "datediff" => FuncInfo { func: .DateDiff, min: 3, max: 3 }
+        _ => return .None
+    }
+    .Some(f)
+}
+
+pub const PARTS: [Part; 14] = [.Year, .Quarter, .Month, .Week, .Day, .Hour, .Minute, .Second, .DayOfWeek, .DayOfYear, .Epoch, .IsoDow, .Milli, .Micro]
+
+/// Code carried in `Expr.int` for a date part.
+pub fn part_code(p: Part) -> i64 {
+    for i in 0..PARTS.len() { if PARTS[i] == p { return i.to_i64() } }
+    0
+}
+
+/// Counts characters, not bytes.
+pub fn char_count(s: [u8]) -> i64 {
+    let n: i64 = 0
+    for c in s { if c < 128 || c >= 192 { n += 1 } }
+    n
+}
+
+/// Byte offset of character `k`, or the end.
+priv fn char_at(s: [u8], k: i64) -> u64 {
+    let i: u64 = 0
+    let left = k
+    while left > 0 && i < s.len() { i = next_char(s, i); left -= 1 }
+    i
+}
+
+/// SQL `substr`: 1-based, and a negative start counts from the end.
+priv fn substr(s: [u8], start: i64, count: i64) -> [u8] {
+    let n = char_count(s)
+    let from = if start > 0 { start - 1 } else if start < 0 { n + start } else { -1 }
+    let to = if count < 0 { from } else if count > n { n } else { from.saturating_add(count) }
+    let a = std.num.max(from, 0)
+    let z = std.num.min(std.num.max(to, a), n)
+    if a >= n { return s[0..0] }
+    s[char_at(s, a)..char_at(s, z)]
+}
+
+priv fn round_to(x: f64, places: i64) -> f64 {
+    if places == 0 { return x.round() }
+    let m = std.f64.pow(10.0, places.to_f64())
+    let r = (x * m).round() / m
+    if r.is_finite() { r } else { x }
+}
+
+priv fn map_float(a: Arg, f: f64 -> f64) -> Column {
+    let c = Column { ty: .Float, len: a.len, valid: a.valid.to_vec(), floats: Vec.filled<f64>(a.len, 0.0) }
+    for i in 0..a.len { c.floats[i] = f(a.floats[i]) }
+    c
+}
+
+priv fn map_int(a: Arg, ty: Type, f: i64 -> i64) -> Column {
+    let c = Column { ty, len: a.len, valid: a.valid.to_vec(), ints: Vec.filled<i64>(a.len, 0) }
+    for i in 0..a.len { if a.is_valid(i) { c.ints[i] = f(a.ints[i]) } }
+    c
+}
+
+pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
+    if e.func == .Coalesce { return coalesce(e, b)? }
+    let own: Vec<Column> = []
+    for x in e.args { own.push(eval_own(x, b)?) }
+    let v: Vec<Arg> = []
+    for i in 0..own.len() { v.push(pick(e.args[i], b, own[i])) }
+    let a = v[0]
+    let n = b.len
+    match e.func {
+        .Abs => {
+            if a.ty == .Float { return map_float(a, { x => x.abs() }) }
+            for i in 0..n { if a.ints[i] == std.i64.MIN { fail Error.new("Out of Range Error: overflow in abs of BIGINT") } }
+            map_int(a, .Int, { x => x.abs() })
+        }
+        .Round => {
+            if a.ty == .Int { return a.to_column() }
+            if v.len() == 1 { return map_float(a, { x => x.round() }) }
+            let c = Column { ty: .Float, len: n, valid: both_valid(a, v[1]), floats: Vec.filled<f64>(n, 0.0) }
+            for i in 0..n { c.floats[i] = round_to(a.floats[i], v[1].ints[i]) }
+            c
+        }
+        .Floor => if a.ty == .Int { a.to_column() } else { map_float(a, { x => x.floor() }) }
+        .Ceil => if a.ty == .Int { a.to_column() } else { map_float(a, { x => x.ceil() }) }
+        .Sqrt => {
+            map_float(a, { x => x.sqrt() })
+        }
+        .Ln => { map_float(a, { x => std.f64.ln(x) }) }
+        .Log10 => { map_float(a, { x => std.f64.log10(x) }) }
+        .Log2 => { map_float(a, { x => std.f64.log2(x) }) }
+        .Exp => map_float(a, { x => std.f64.exp(x) })
+        .Pow => {
+            let c = Column { ty: .Float, len: n, valid: both_valid(a, v[1]), floats: Vec.filled<f64>(n, 0.0) }
+            for i in 0..n { c.floats[i] = std.f64.pow(a.floats[i], v[1].floats[i]) }
+            c
+        }
+        .Sign => {
+            let c = Column { ty: .Int, len: n, valid: a.valid.to_vec(), ints: Vec.filled<i64>(n, 0) }
+            for i in 0..n {
+                c.ints[i] = if a.ty == .Float { if a.floats[i] > 0.0 { 1 } else if a.floats[i] < 0.0 { -1 } else { 0 } }
+                    else { if a.ints[i] > 0 { 1 } else if a.ints[i] < 0 { -1 } else { 0 } }
+            }
+            c
+        }
+        .Greatest | .Least => {
+            // Nulls are skipped, as in DuckDB.
+            let want: Ordering = if e.func == .Greatest { .Greater } else { .Less }
+            let c = Column { ty: e.ty }
+            for i in 0..n {
+                let best: u64 = 0
+                for k in 1..v.len() {
+                    if v[k].is_valid(i) && (!v[best].is_valid(i) || row_cmp(v[k], i, v[best], i) == want) { best = k }
+                }
+                c.push_from(v[best], i)
+            }
+            c
+        }
+        .NullIf => {
+            let c = Column { ty: e.ty }
+            let blank = Column.nulls(e.ty, 1)
+            for i in 0..n { if a.is_valid(i) && row_eq(a, i, v[1], i) { c.push_from(blank.arg(), 0) } else { c.push_from(a, i) } }
+            c
+        }
+        .Lower => map_text(a, { mut out, s => out.push_str(std.text.from_utf8_lossy(s).lower()) })
+        .Upper => map_text(a, { mut out, s => out.push_str(std.text.from_utf8_lossy(s).upper()) })
+        .Trim => map_text(a, { mut out, s => out.push_bytes(strip(s, true, true)) })
+        .LTrim => map_text(a, { mut out, s => out.push_bytes(strip(s, true, false)) })
+        .RTrim => map_text(a, { mut out, s => out.push_bytes(strip(s, false, true)) })
+        .Reverse => map_text(a, { mut out, s =>
+            let k = s.len()
+            while k > 0 {
+                let end = k
+                k -= 1
+                while k > 0 && s[k] >= 128 && s[k] < 192 { k -= 1 }
+                out.push_bytes(s[k..end])
+            }
+        })
+        .Length => {
+            let c = Column { ty: .Int, len: n, valid: a.valid.to_vec(), ints: Vec.filled<i64>(n, 0) }
+            for i in 0..n { c.ints[i] = char_count(a.text(i)) }
+            c
+        }
+        .StrPos | .StartsWith | .EndsWith | .Contains => {
+            let t = v[1]
+            let c = Column { ty: e.ty, len: n, valid: both_valid(a, t) }
+            for i in 0..n {
+                let s = a.text(i)
+                let k = t.text(i)
+                let at = if k.len() == 0 { 0 } else if k.len() > s.len() { s.len() } else { std.bytes.find(s, 0, s.len(), k) }
+                let found = k.len() == 0 || (k.len() <= s.len() && at < s.len())
+                match e.func {
+                    .StrPos => c.ints.push(if found { char_count(s[0..at]) + 1 } else { 0 })
+                    .StartsWith => c.bools.push(if found && at == 0 { 1 } else { 0 })
+                    .EndsWith => c.bools.push(if k.len() <= s.len() && std.bytes.eq(s[s.len() - k.len()..], k) { 1 } else { 0 })
+                    _ => c.bools.push(if found { 1 } else { 0 })
+                }
+            }
+            c
+        }
+        .Substr | .Left | .Right | .Replace | .SplitPart | .LPad | .RPad | .Repeat => text_rows(e, v, n)?
+        .DatePart => {
+            let t = v[1]
+            let p = PARTS[e.int.to_u64()]
+            let scale = if t.ty == .Date { DAY_US } else { 1 }
+            map_int(t, .Int, { x => date_part(p, x.wrapping_mul(scale)) })
+        }
+        .DateTrunc => {
+            let t = v[1]
+            let p = PARTS[e.int.to_u64()]
+            if t.ty == .Date { map_int(t, .Date, { x => date_trunc(p, x.wrapping_mul(DAY_US)).div_floor(DAY_US) }) }
+            else { map_int(t, .Time, { x => date_trunc(p, x) }) }
+        }
+        .AddMonths => {
+            let m = v[1]
+            let c = Column { ty: .Time, len: n, valid: both_valid(a, m), ints: Vec.filled<i64>(n, 0) }
+            for i in 0..n {
+                if c.valid.len() > 0 && c.valid[i] == 0 { continue }
+                let days = a.ints[i].div_floor(DAY_US)
+                c.ints[i] = add_months(days, m.ints[i]) * DAY_US + a.ints[i].rem_floor(DAY_US)
+            }
+            c
+        }
+        .MakeDate => {
+            let c = Column { ty: .Date }
+            let blank = Column.nulls(.Date, 1)
+            for i in 0..n {
+                if !a.is_valid(i) || !v[1].is_valid(i) || !v[2].is_valid(i) { c.push_from(blank.arg(), 0); continue }
+                let y = a.ints[i]
+                let m = v[1].ints[i]
+                let d = v[2].ints[i]
+                if y.abs() > 200000 || m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) { fail Error.new("Conversion Error: $y-$m-$d is not a date") }
+                c.ints.push(days_from_civil(y, m, d))
+                if c.valid.len() > 0 { c.valid.push(1) }
+                c.len += 1
+            }
+            c
+        }
+        .DateDiff => {
+            let p = PARTS[e.int.to_u64()]
+            let x = v[1]
+            let y = v[2]
+            let c = Column { ty: .Int, len: n, valid: both_valid(x, y), ints: Vec.filled<i64>(n, 0) }
+            for i in 0..n {
+                if c.valid.len() > 0 && c.valid[i] == 0 { continue }
+                c.ints[i] = boundaries(p, y.ints[i]) - boundaries(p, x.ints[i])
+            }
+            c
+        }
+        _ => fail Error.new("Internal Error: unknown function")
+    }
+}
+
+/// How many boundaries of this unit lie before a timestamp.
+priv fn boundaries(p: Part, us: i64) -> i64 {
+    let day = us.div_floor(DAY_US)
+    match p {
+        .Year => civil_from_days(day).y
+        .Quarter => { let c = civil_from_days(day); c.y * 4 + (c.m - 1) / 3 }
+        .Month => { let c = civil_from_days(day); c.y * 12 + c.m - 1 }
+        .Week => (day + 3).div_floor(7)
+        .Hour => us.div_floor(3600000000)
+        .Minute => us.div_floor(60000000)
+        .Second | .Epoch => us.div_floor(1000000)
+        .Milli => us.div_floor(1000)
+        .Micro => us
+        _ => day
+    }
+}
+
+priv fn strip(s: [u8], front: bool, back: bool) -> [u8] {
+    let from: u64 = 0
+    let to = s.len()
+    while front && from < to && s[from] == ' ' { from += 1 }
+    while back && to > from && s[to - 1] == ' ' { to -= 1 }
+    s[from..to]
+}
+
+const MAX_TEXT: u64 = 1073741824
+
+priv fn text_rows(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
+    let c = Column { ty: .Str, len: n, offs: [0] }
+    for i in 0..n {
+        let ok = true
+        for a in v { if !a.is_valid(i) { ok = false } }
+        if !ok { clear_valid(mut c, i); c.offs.push(c.bytes.len().to_u32()); continue }
+        let s = v[0].text(i)
+        match e.func {
+            .Substr => c.bytes.push_bytes(substr(s, v[1].ints[i], if v.len() > 2 { v[2].ints[i] } else { std.i64.MAX }))
+            .Left => {
+                let k = v[1].ints[i]
+                let take = if k < 0 { std.num.max(char_count(s) + k, 0) } else { k }
+                c.bytes.push_bytes(s[0..char_at(s, take)])
+            }
+            .Right => {
+                let len = char_count(s)
+                let k = v[1].ints[i]
+                let skip = if k < 0 { std.num.min(-k, len) } else { std.num.max(len - k, 0) }
+                c.bytes.push_bytes(s[char_at(s, skip)..])
+            }
+            .Replace => {
+                let from = v[1].text(i)
+                if from.len() == 0 { c.bytes.push_bytes(s) }
+                else {
+                    let at: u64 = 0
+                    while at < s.len() {
+                        let hit = if s.len() - at < from.len() { s.len() } else { std.bytes.find(s, at, s.len(), from) }
+                        c.bytes.push_bytes(s[at..hit])
+                        if hit >= s.len() { break }
+                        c.bytes.push_bytes(v[2].text(i))
+                        at = hit + from.len()
+                    }
+                }
+            }
+            .SplitPart => {
+                let sep = v[1].text(i)
+                let want = v[2].ints[i]
+                let at: u64 = 0
+                let k: i64 = 1
+                loop {
+                    let hit = if sep.len() == 0 || s.len() - at < sep.len() { s.len() } else { std.bytes.find(s, at, s.len(), sep) }
+                    if k == want { c.bytes.push_bytes(s[at..hit]); break }
+                    if hit >= s.len() { break }
+                    at = hit + sep.len()
+                    k += 1
+                }
+            }
+            .Repeat => {
+                let k = std.num.max(v[1].ints[i], 0).to_u64()
+                if s.len() > 0 && k > MAX_TEXT / s.len() { fail Error.new("Out of Range Error: repeat() result is too long") }
+                for _ in 0..k { c.bytes.push_bytes(s) }
+            }
+            _ => {
+                let want = v[1].ints[i]
+                let fill = v[2].text(i)
+                let have = char_count(s)
+                if want > 1000000 { fail Error.new("Out of Range Error: padded text is too long") }
+                if want <= have { c.bytes.push_bytes(s[0..char_at(s, std.num.max(want, 0))]) }
+                else {
+                    if fill.len() == 0 { fail Error.new("Invalid Input Error: cannot pad with empty text") }
+                    if e.func == .RPad { c.bytes.push_bytes(s) }
+                    let at: u64 = 0
+                    for _ in 0..(want - have).to_u64() {
+                        let end = next_char(fill, at)
+                        c.bytes.push_bytes(fill[at..end])
+                        at = if end >= fill.len() { 0 } else { end }
+                    }
+                    if e.func == .LPad { c.bytes.push_bytes(s) }
+                }
+            }
+        }
+        if c.valid.len() > 0 { c.valid[i] = 1 }
+        c.offs.push(c.bytes.len().to_u32())
+    }
+    c
+}
+
+/// Later arguments run only on rows still null.
+priv fn coalesce(e: Expr, b: Batch) -> Column fails { Error } {
+    let first = eval(e.args[0], b)?
+    for k in 1..e.args.len() {
+        if first.valid.len() == 0 { break }
+        let miss: Vec<u32> = []
+        for i in 0..b.len { if first.valid[i] == 0 { miss.push(i.to_u32()) } }
+        if miss.len() == 0 { break }
+        let sub = gather_batch(b, miss)
+        let alt = eval(e.args[k], Batch { cols: args_of(sub), len: miss.len() })?
+        let c = Column { ty: e.ty }
+        let at: u64 = 0
+        for i in 0..b.len {
+            if first.valid[i] != 0 { c.push_from(first.arg(), i) } else { c.push_from(alt.arg(), at); at += 1 }
+        }
+        first = move c
+    }
+    first
+}

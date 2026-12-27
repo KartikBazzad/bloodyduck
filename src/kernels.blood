@@ -1,0 +1,328 @@
+namespace bloodyduck
+
+// Vectorized loops over plain slices. Each checks lengths once, up front, so the compiler can
+// drop bounds checks and vectorize the body.
+
+pub fn eq_ints(a: [i64], b: [i64], flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n || b.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] == b[i] { 1u8 } else { 0u8 }) ^ flip }
+}
+
+pub fn lt_ints(a: [i64], b: [i64], flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n || b.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] < b[i] { 1u8 } else { 0u8 }) ^ flip }
+}
+
+pub fn eq_int(a: [i64], k: i64, flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] == k { 1u8 } else { 0u8 }) ^ flip }
+}
+
+pub fn lt_int(a: [i64], k: i64, flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] < k { 1u8 } else { 0u8 }) ^ flip }
+}
+
+pub fn gt_int(a: [i64], k: i64, flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] > k { 1u8 } else { 0u8 }) ^ flip }
+}
+
+pub fn eq_floats(a: [f64], b: [f64], flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n || b.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] == b[i] { 1u8 } else { 0u8 }) ^ flip }
+}
+
+pub fn lt_floats(a: [f64], b: [f64], flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n || b.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] < b[i] { 1u8 } else { 0u8 }) ^ flip }
+}
+
+pub fn eq_float(a: [f64], k: f64, flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] == k { 1u8 } else { 0u8 }) ^ flip }
+}
+
+pub fn lt_float(a: [f64], k: f64, flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] < k { 1u8 } else { 0u8 }) ^ flip }
+}
+
+pub fn gt_float(a: [f64], k: f64, flip: u8, mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n { return }
+    for i in 0..n { out[i] = (if a[i] > k { 1u8 } else { 0u8 }) ^ flip }
+}
+
+/// Wrapping sum; the result is negative when any row overflowed.
+@overflow(wrap)
+pub fn add_ints(a: [i64], b: [i64], mut out: [i64]) -> i64 {
+    let n = out.len()
+    let bad: i64 = 0
+    if a.len() != n || b.len() != n { return 0 }
+    for i in 0..n {
+        let r = a[i] + b[i]
+        bad = bad | ((a[i] ^ r) & (b[i] ^ r))
+        out[i] = r
+    }
+    bad
+}
+
+@overflow(wrap)
+pub fn sub_ints(a: [i64], b: [i64], mut out: [i64]) -> i64 {
+    let n = out.len()
+    let bad: i64 = 0
+    if a.len() != n || b.len() != n { return 0 }
+    for i in 0..n {
+        let r = a[i] - b[i]
+        bad = bad | ((a[i] ^ b[i]) & (a[i] ^ r))
+        out[i] = r
+    }
+    bad
+}
+
+/// Multiplies when both sides fit in 32 bits, which cannot overflow. Returns false otherwise.
+@overflow(wrap)
+pub fn mul_ints_small(a: [i64], b: [i64], mut out: [i64]) -> bool {
+    let n = out.len()
+    let big: i64 = 0
+    if a.len() != n || b.len() != n { return false }
+    for i in 0..n {
+        big = big | ((a[i] + 0x40000000) >> 31) | ((b[i] + 0x40000000) >> 31)
+        out[i] = a[i] * b[i]
+    }
+    big == 0
+}
+
+pub fn add_floats(a: [f64], b: [f64], mut out: [f64]) {
+    let n = out.len()
+    if a.len() != n || b.len() != n { return }
+    for i in 0..n { out[i] = a[i] + b[i] }
+}
+
+pub fn sub_floats(a: [f64], b: [f64], mut out: [f64]) {
+    let n = out.len()
+    if a.len() != n || b.len() != n { return }
+    for i in 0..n { out[i] = a[i] - b[i] }
+}
+
+pub fn mul_floats(a: [f64], b: [f64], mut out: [f64]) {
+    let n = out.len()
+    if a.len() != n || b.len() != n { return }
+    for i in 0..n { out[i] = a[i] * b[i] }
+}
+
+pub fn and_bytes(a: [u8], b: [u8], mut out: [u8]) {
+    let n = out.len()
+    if a.len() != n || b.len() != n { return }
+    for i in 0..n { out[i] = a[i] & b[i] }
+}
+
+/// Positions of set bytes, branch-free. `sel` must be at least as long as `mask`.
+@overflow(wrap)
+pub fn select_set(mask: [u8], mut sel: [u32]) -> u64 {
+    let n: u64 = 0
+    let len = mask.len()
+    if sel.len() < len { return 0 }
+    for i in 0..len {
+        sel[n] = i.to_u32()
+        n += mask[i].to_u64()
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn mix(x: u64) -> u64 {
+    let h = x ^ (x >> 32)
+    h = h * 0xd6e8feb86659fd93
+    h = h ^ (h >> 32)
+    h = h * 0xd6e8feb86659fd93
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+pub fn hash_bytes(s: [u8]) -> u64 {
+    let h: u64 = 0x9e3779b97f4a7c15 ^ (s.len() * 0xff51afd7ed558ccd)
+    let i: u64 = 0
+    while i + 8 <= s.len() {
+        h = mix(h ^ load8(s, i))
+        i += 8
+    }
+    let tail: u64 = 0
+    let sh: u64 = 0
+    while i < s.len() {
+        tail = tail | (s[i].to_u64() << sh)
+        sh += 8
+        i += 1
+    }
+    mix(h ^ tail)
+}
+
+@inline
+priv fn load8(s: [u8], i: u64) -> u64 { std.bytes.load_u64_le(s, i) }
+
+pub const NULL_HASH: u64 = 0x7fb5d329728ea185
+
+/// Hashes a column into `out`, combining with what is there unless `first`.
+@overflow(wrap)
+pub fn hash_column(a: Arg, first: bool, mut out: [u64]) {
+    let n = out.len()
+    match a.ty {
+        .Str => if a.has_small_dict() {
+            let d = a.dict()
+            let h: Vec<u64> = Vec.from_fn(d.len, { i => hash_bytes(d.text(i)) })
+            for i in 0..n { out[i] = join_hash(out[i], h[a.codes[i]], first) }
+        } else { for i in 0..n { out[i] = join_hash(out[i], hash_bytes(a.text(i)), first) } }
+        .Float => {
+            let f: [f64] = a.floats
+            if f.len() != n { return }
+            // -0.0 and 0.0 are equal, so they must hash alike.
+            for i in 0..n { out[i] = join_hash(out[i], mix((f[i] + 0.0).to_bits()), first) }
+        }
+        .Bool => { for i in 0..n { out[i] = join_hash(out[i], mix(a.bools[i].to_u64()), first) } }
+        _ => {
+            let v: [i64] = a.ints
+            if v.len() != n { return }
+            if first { for i in 0..n { out[i] = mix(v[i].to_u64()) } }
+            else { for i in 0..n { out[i] = join_hash(out[i], mix(v[i].to_u64()), false) } }
+        }
+    }
+    if a.valid.len() == n {
+        for i in 0..n { if a.valid[i] == 0 { out[i] = NULL_HASH } }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn join_hash(old: u64, h: u64, first: bool) -> u64 { if first { h } else { (old.rotate_left(23) * 0x9fb21c651e98df25) ^ h } }
+
+/// Copies the chosen rows into a new column.
+pub fn gather(a: Arg, sel: [u32]) -> Column {
+    let n = sel.len()
+    let c = Column { ty: a.ty, len: n }
+    match a.ty {
+        .Float => {
+            c.floats = Vec.filled<f64>(n, 0.0)
+            let out = c.floats.view_of_mut()
+            let src: [f64] = a.floats
+            for i in 0..n { out[i] = src[sel[i]] }
+        }
+        .Bool => {
+            c.bools = Vec.filled<u8>(n, 0)
+            for i in 0..n { c.bools[i] = a.bools[sel[i]] }
+        }
+        .Str => if a.codes.len() > 0 && a.offs.len() <= 256 && a.offs.len() * 4 <= n && a.bytes.len() <= n * 8 {
+            c.codes = Vec.filled<u32>(n, 0)
+            for i in 0..n { c.codes[i] = a.codes[sel[i]] }
+            c.offs = a.offs.to_vec()
+            c.bytes = a.bytes.to_vec()
+        } else {
+            let total: u64 = 0
+            for s in sel { total += a.text(s.to_u64()).len() }
+            c.offs = Vec.with_capacity<u32>(n + 1)
+            c.bytes = Vec.with_capacity<u8>(total)
+            c.offs.push(0)
+            for s in sel {
+                c.bytes.push_bytes(a.text(s.to_u64()))
+                c.offs.push(c.bytes.len().to_u32())
+            }
+        }
+        _ => {
+            c.ints = Vec.filled<i64>(n, 0)
+            let out = c.ints.view_of_mut()
+            let src: [i64] = a.ints
+            for i in 0..n { out[i] = src[sel[i]] }
+        }
+    }
+    if a.valid.len() > 0 {
+        c.valid = Vec.filled<u8>(n, 0)
+        for i in 0..n { c.valid[i] = a.valid[sel[i]] }
+    }
+    c
+}
+
+pub const NO_ROW: u32 = 0xffffffff
+
+/// Like `gather`, but `NO_ROW` produces a null. Outer joins use it.
+pub fn gather_or_null(a: Arg, sel: [u32]) -> Column {
+    let misses = for s in sel { if s == NO_ROW { break true } } else { false }
+    if !misses { return gather(a, sel) }
+    let c = Column { ty: a.ty }
+    let blank = Column.nulls(a.ty, 1)
+    let none = blank.arg()
+    for s in sel { if s == NO_ROW { c.push_from(none, 0) } else { c.push_from(a, s.to_u64()) } }
+    c
+}
+
+pub fn Column.nulls(ty: Type, n: u64) -> Column {
+    let c = Column { ty, len: n, valid: Vec.filled<u8>(n, 0) }
+    match ty {
+        .Float => { c.floats = Vec.filled<f64>(n, 0.0) }
+        .Bool => { c.bools = Vec.filled<u8>(n, 0) }
+        .Str => { c.offs = Vec.filled<u32>(n + 1, 0) }
+        _ => { c.ints = Vec.filled<i64>(n, 0) }
+    }
+    c
+}
+
+/// Appends every row of `a`.
+pub fn Column.append(mut c: Column, a: Arg) {
+    if a.len == 0 { return }
+    if a.valid.len() > 0 || c.valid.len() > 0 {
+        if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
+        if a.valid.len() > 0 { c.valid.push_bytes(a.valid) } else { c.valid.resize_u8(c.len + a.len, 1) }
+    }
+    match c.ty {
+        .Float => { c.floats.reserve(a.len); for x in a.floats { c.floats.push(x) } }
+        .Bool => { c.bools.push_bytes(a.bools) }
+        .Str => {
+            if c.offs.len() == 0 { c.offs.push(0) }
+            if a.codes.len() > 0 {
+                c.offs.reserve(a.len)
+                for i in 0..a.len { c.bytes.push_bytes(a.text(i)); c.offs.push(c.bytes.len().to_u32()) }
+                c.len += a.len
+                return
+            }
+            let from = a.offs[0]
+            let base = c.bytes.len().to_u32()
+            c.bytes.push_bytes(a.bytes[from.to_u64()..a.offs[a.len].to_u64()])
+            c.offs.reserve(a.len)
+            for i in 1..a.len + 1 { c.offs.push(a.offs[i] - from + base) }
+        }
+        _ => { c.ints.reserve(a.len); for x in a.ints { c.ints.push(x) } }
+    }
+    c.len += a.len
+}
+
+pub fn Arg.to_column(a: Arg) -> Column {
+    let c = Column { ty: a.ty }
+    c.append(a)
+    c
+}
+
+test "gather keeps nulls and text" {
+    let c = Column { ty: .Str }
+    c.append(Column.nulls(.Str, 1).arg())
+    c.push_text(b"abc")
+    c.valid.push(1)
+    c.len += 1
+    let g = gather(c.arg(), [1, 0, 1])
+    let a = g.arg()
+    assert a.is_valid(0) && !a.is_valid(1) && std.slice.eq(a.text(2), b"abc")
+}
+
+test "adding past the end of BIGINT is noticed" {
+    let out = Vec.filled<i64>(2, 0)
+    assert add_ints([1, 2], [3, 4], mut out) >= 0
+    assert add_ints([1, std.i64.MAX], [3, 1], mut out) < 0
+    assert !mul_ints_small([5000000000, 1], [2, 1], mut out)
+}

@@ -1,0 +1,617 @@
+namespace bloodyduck
+
+/// Up to `VEC` rows flowing through a pipeline. Columns are borrowed.
+pub struct Batch { pub cols: Vec<Arg>, pub len: u64 }
+
+/// Evaluates `e` for every row of `b` into a new column.
+pub fn eval(e: Expr, b: Batch) -> Column fails { Error } {
+    match e.op {
+        .Col => b.cols[e.index].to_column()
+        .Const => splat(e, b.len)
+        .Add | .Sub | .Mul | .Div | .IntDiv | .Mod => arith(e, b)?
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => compare(e, b)?
+        .Distinct | .NotDistinct => distinct_from(e, b)?
+        .And | .Or => logic(e, b)?
+        .Not => {
+            let c = eval(e.args[0], b)?
+            for i in 0..c.bools.len() { c.bools[i] = c.bools[i] ^ 1 }
+            c
+        }
+        .IsNull | .IsNotNull => {
+            let own = eval_own(e.args[0], b)?
+            let a = pick(e.args[0], b, own)
+            let want: u8 = if e.op == .IsNull { 0 } else { 1 }
+            let c = Column { ty: .Bool, len: b.len, bools: Vec.filled<u8>(b.len, want) }
+            if a.valid.len() > 0 { for i in 0..b.len { c.bools[i] = if (a.valid[i] != 0) == (want == 1) { 1 } else { 0 } } }
+            c
+        }
+        .Neg => negate(e, b)?
+        .Concat => {
+            let lo = eval_own(e.args[0], b)?
+            let ro = eval_own(e.args[1], b)?
+            let l = pick(e.args[0], b, lo)
+            let r = pick(e.args[1], b, ro)
+            let c = Column { ty: .Str, len: b.len, valid: both_valid(l, r), offs: [0] }
+            for i in 0..b.len {
+                c.bytes.push_bytes(l.text(i))
+                c.bytes.push_bytes(r.text(i))
+                c.offs.push(c.bytes.len().to_u32())
+            }
+            c
+        }
+        .Like | .ILike => like(e, b)?
+        .InList => in_list(e, b)?
+        .Case => case_when(e, b)?
+        .Cast => {
+            let own = eval_own(e.args[0], b)?
+            cast(pick(e.args[0], b, own), e.ty, e.flag)?
+        }
+        .Func => call_func(e, b)?
+        _ => fail Error.new("Internal Error: an unbound expression reached the evaluator")
+    }
+}
+
+/// Evaluates `e` unless it is a plain column, which `pick` can borrow instead.
+pub fn eval_own(e: Expr, b: Batch) -> Column fails { Error } {
+    if e.op == .Col { return Column.new(e.ty) }
+    eval(e, b)?
+}
+
+pub fn pick(e: Expr, b: Batch, own: Column) -> Arg { if e.op == .Col { b.cols[e.index] } else { own.arg() } }
+
+/// Rows where `e` is true, as positions in `sel`. Null counts as false.
+pub fn eval_filter(e: Expr, b: Batch, mut sel: Vec<u32>) -> u64 fails { Error } {
+    let own = eval_own(e, b)?
+    let a = pick(e, b, own)
+    if a.valid.len() == 0 { return select_set(a.bools, mut sel) }
+    let both = Vec.filled<u8>(b.len, 0)
+    and_bytes(a.bools, a.valid, mut both)
+    select_set(both, mut sel)
+}
+
+pub fn splat(e: Expr, n: u64) -> Column {
+    if e.ty == .Null { return Column.nulls(.Null, n) }
+    if e.flag { return Column.nulls(e.ty, n) }
+    let c = Column { ty: e.ty, len: n }
+    match e.ty {
+        .Float => { c.floats = Vec.filled<f64>(n, e.float) }
+        .Bool => { c.bools = Vec.filled<u8>(n, e.int.to_u8()) }
+        .Str => { c.offs.push(0); for _ in 0..n { c.bytes.push_str(e.text); c.offs.push(c.bytes.len().to_u32()) } }
+        _ => { c.ints = Vec.filled<i64>(n, e.int) }
+    }
+    c
+}
+
+pub fn both_valid(l: Arg, r: Arg) -> Vec<u8> {
+    if l.valid.len() == 0 && r.valid.len() == 0 { return [] }
+    if l.valid.len() == 0 { return r.valid.to_vec() }
+    if r.valid.len() == 0 { return l.valid.to_vec() }
+    let out = Vec.filled<u8>(l.len, 0)
+    and_bytes(l.valid, r.valid, mut out)
+    out
+}
+
+/// A non-null constant, which the comparison kernels take as a scalar.
+priv fn is_scalar(e: Expr) -> bool { e.op == .Const && e.ty != .Null && !e.flag }
+
+/// Applies a test to each text, or once per dictionary entry when that is less work.
+priv fn test_text(a: Arg, mut out: [u8], f: [u8] -> u8) {
+    if a.has_small_dict() {
+        let d = a.dict()
+        let r: Vec<u8> = Vec.from_fn(d.len, { i => f(d.text(i)) })
+        for i in 0..a.len { out[i] = r[a.codes[i]] }
+        return
+    }
+    for i in 0..a.len { out[i] = f(a.text(i)) }
+}
+
+priv fn compare(e: Expr, b: Batch) -> Column fails { Error } {
+    let x = e.args[0]
+    let y = e.args[1]
+    let lo = eval_own(x, b)?
+    let l = pick(x, b, lo)
+    let c = Column { ty: .Bool, len: b.len, bools: Vec.filled<u8>(b.len, 0) }
+    // Ne, Ge and Le are the opposites of Eq, Lt and Gt.
+    let flip: u8 = if e.op is .Ne | .Ge | .Le { 1 } else { 0 }
+    if is_scalar(y) && x.ty != .Bool {
+        c.valid = l.valid.to_vec()
+        if x.ty == .Float {
+            match e.op {
+                .Eq | .Ne => eq_float(l.floats, y.float, flip, mut c.bools)
+                .Lt | .Ge => lt_float(l.floats, y.float, flip, mut c.bools)
+                _ => gt_float(l.floats, y.float, flip, mut c.bools)
+            }
+        } else if x.ty == .Str {
+            let k: [u8] = y.text
+            if e.op is .Eq | .Ne { test_text(l, mut c.bools, { s => if std.bytes.eq(s, k) { 1u8 ^ flip } else { flip } }) }
+            else { test_text(l, mut c.bools, { s => order_byte(std.bytes.cmp(s, k), e.op) ^ flip }) }
+        } else {
+            match e.op {
+                .Eq | .Ne => eq_int(l.ints, y.int, flip, mut c.bools)
+                .Lt | .Ge => lt_int(l.ints, y.int, flip, mut c.bools)
+                _ => gt_int(l.ints, y.int, flip, mut c.bools)
+            }
+        }
+        return c
+    }
+    let ro = eval_own(y, b)?
+    let r = pick(y, b, ro)
+    c.valid = both_valid(l, r)
+    match x.ty {
+        .Float => match e.op {
+            .Eq | .Ne => eq_floats(l.floats, r.floats, flip, mut c.bools)
+            .Lt | .Ge => lt_floats(l.floats, r.floats, flip, mut c.bools)
+            _ => lt_floats(r.floats, l.floats, flip, mut c.bools)
+        }
+        .Str => { for i in 0..b.len { c.bools[i] = order_byte(std.bytes.cmp(l.text(i), r.text(i)), e.op) ^ flip } }
+        .Bool => { for i in 0..b.len { c.bools[i] = order_byte(l.bools[i].cmp(r.bools[i]), e.op) ^ flip } }
+        _ => match e.op {
+            .Eq | .Ne => eq_ints(l.ints, r.ints, flip, mut c.bools)
+            .Lt | .Ge => lt_ints(l.ints, r.ints, flip, mut c.bools)
+            _ => lt_ints(r.ints, l.ints, flip, mut c.bools)
+        }
+    }
+    c
+}
+
+/// 1 when the ordering satisfies the un-negated form of `op`.
+@inline
+priv fn order_byte(o: Ordering, op: Op) -> u8 {
+    let hit = match op {
+        .Eq | .Ne => o == .Equal
+        .Lt | .Ge => o == .Less
+        _ => o == .Greater
+    }
+    if hit { 1 } else { 0 }
+}
+
+priv fn distinct_from(e: Expr, b: Batch) -> Column fails { Error } {
+    let lo = eval_own(e.args[0], b)?
+    let ro = eval_own(e.args[1], b)?
+    let l = pick(e.args[0], b, lo)
+    let r = pick(e.args[1], b, ro)
+    let same_is: u8 = if e.op == .NotDistinct { 1 } else { 0 }
+    let c = Column { ty: .Bool, len: b.len, bools: Vec.filled<u8>(b.len, 0) }
+    for i in 0..b.len { c.bools[i] = if row_eq(l, i, r, i) { same_is } else { same_is ^ 1 } }
+    c
+}
+
+/// Grouping equality: nulls equal each other.
+pub fn row_eq(l: Arg, i: u64, r: Arg, j: u64) -> bool {
+    let a = l.is_valid(i)
+    let b = r.is_valid(j)
+    if !a || !b { return a == b }
+    match l.ty {
+        .Float => l.floats[i] == r.floats[j] || (l.floats[i].is_nan() && r.floats[j].is_nan())
+        .Bool => l.bools[i] == r.bools[j]
+        .Str => std.bytes.eq(l.text(i), r.text(j))
+        _ => l.ints[i] == r.ints[j]
+    }
+}
+
+/// Orders two non-null values. NaN sorts above every number, as in DuckDB.
+pub fn row_cmp(l: Arg, i: u64, r: Arg, j: u64) -> Ordering {
+    match l.ty {
+        .Float => {
+            let x = l.floats[i]
+            let y = r.floats[j]
+            if x < y { .Less } else if x > y { .Greater } else if x == y { .Equal }
+            else if x.is_nan() { if y.is_nan() { .Equal } else { .Greater } } else { .Less }
+        }
+        .Bool => l.bools[i].cmp(r.bools[j])
+        .Str => std.bytes.cmp(l.text(i), r.text(j))
+        _ => l.ints[i].cmp(r.ints[j])
+    }
+}
+
+/// Three-valued AND and OR.
+priv fn logic(e: Expr, b: Batch) -> Column fails { Error } {
+    let lo = eval_own(e.args[0], b)?
+    let ro = eval_own(e.args[1], b)?
+    let l = pick(e.args[0], b, lo)
+    let r = pick(e.args[1], b, ro)
+    let n = b.len
+    let c = Column { ty: .Bool, len: n, bools: Vec.filled<u8>(n, 0) }
+    if l.valid.len() == 0 && r.valid.len() == 0 {
+        if e.op == .And { and_bytes(l.bools, r.bools, mut c.bools) }
+        else { for i in 0..n { c.bools[i] = l.bools[i] | r.bools[i] } }
+        return c
+    }
+    c.valid = Vec.filled<u8>(n, 1)
+    // The deciding value (false for AND, true for OR) wins even against null.
+    let win: u8 = if e.op == .And { 0 } else { 1 }
+    for i in 0..n {
+        let lv = l.is_valid(i)
+        let rv = r.is_valid(i)
+        if (lv && l.bools[i] == win) || (rv && r.bools[i] == win) { c.bools[i] = win }
+        else if lv && rv { c.bools[i] = win ^ 1 }
+        else { c.valid[i] = 0 }
+    }
+    c
+}
+
+priv fn out_of_range(op: Op) -> Error {
+    let w = match op { .Add => "addition", .Sub => "subtraction", .Mul => "multiplication", _ => "arithmetic" }
+    Error.new("Out of Range Error: overflow in $w of BIGINT")
+}
+
+priv fn arith(e: Expr, b: Batch) -> Column fails { Error } {
+    let lo = eval_own(e.args[0], b)?
+    let ro = eval_own(e.args[1], b)?
+    let l = pick(e.args[0], b, lo)
+    let r = pick(e.args[1], b, ro)
+    let n = b.len
+    let c = Column { ty: e.ty, len: n, valid: both_valid(l, r) }
+    if e.args[0].ty == .Float {
+        c.floats = Vec.filled<f64>(n, 0.0)
+        match e.op {
+            .Add => add_floats(l.floats, r.floats, mut c.floats)
+            .Sub => sub_floats(l.floats, r.floats, mut c.floats)
+            .Mul => mul_floats(l.floats, r.floats, mut c.floats)
+            _ => {
+                for i in 0..n {
+                    let d = r.floats[i]
+                    let q = l.floats[i] / d
+                    if d == 0.0 && e.op != .Div {
+                        if l.is_valid(i) && r.is_valid(i) { fail zero_division() }
+                        continue
+                    }
+                    c.floats[i] = if e.op == .Div { q } else if e.op == .IntDiv { q.trunc() } else { l.floats[i] - q.trunc() * d }
+                }
+            }
+        }
+        return c
+    }
+    c.ints = Vec.filled<i64>(n, 0)
+    match e.op {
+        .Add => { if add_ints(l.ints, r.ints, mut c.ints) < 0 { checked_rows(e.op, l, r, mut c)? } }
+        .Sub => { if sub_ints(l.ints, r.ints, mut c.ints) < 0 { checked_rows(e.op, l, r, mut c)? } }
+        .Mul => { if !mul_ints_small(l.ints, r.ints, mut c.ints) { checked_rows(e.op, l, r, mut c)? } }
+        _ => {
+            for i in 0..n {
+                let d = r.ints[i]
+                if d == 0 { if l.is_valid(i) && r.is_valid(i) { fail zero_division() }; continue }
+                if d == -1 {
+                    if e.op == .IntDiv {
+                        if l.ints[i] == std.i64.MIN { fail out_of_range(e.op) }
+                        c.ints[i] = -l.ints[i]
+                    }
+                    continue
+                }
+                c.ints[i] = if e.op == .IntDiv { l.ints[i] / d } else { l.ints[i] % d }
+            }
+        }
+    }
+    c
+}
+
+priv fn zero_division() -> Error { Error.new("Invalid Input Error: division by zero") }
+
+/// The slow path: one checked operation per row, ignoring nulls.
+priv fn checked_rows(op: Op, l: Arg, r: Arg, mut c: Column) fails { Error } {
+    for i in 0..c.len {
+        if c.valid.len() > 0 && c.valid[i] == 0 { c.ints[i] = 0; continue }
+        let x = l.ints[i]
+        let y = r.ints[i]
+        c.ints[i] = try {
+            match op {
+                .Add => x.checked_add(y)?
+                .Sub => x.checked_sub(y)?
+                _ => x.checked_mul(y)?
+            }
+        } catch { std.Overflow { .. } => fail out_of_range(op) }
+    }
+}
+
+pub fn clear_valid(mut c: Column, i: u64) {
+    if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
+    c.valid[i] = 0
+}
+
+priv fn negate(e: Expr, b: Batch) -> Column fails { Error } {
+    let c = eval(e.args[0], b)?
+    if c.ty == .Float { for i in 0..c.len { c.floats[i] = -c.floats[i] }; return c }
+    for i in 0..c.len {
+        if c.ints[i] == std.i64.MIN { fail Error.new("Out of Range Error: overflow in negation of BIGINT") }
+        c.ints[i] = -c.ints[i]
+    }
+    c
+}
+
+/// Rows `sel` of a batch, copied.
+pub fn gather_batch(b: Batch, sel: [u32]) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for a in b.cols { out.push(gather(a, sel)) }
+    out
+}
+
+pub fn args_of(cols: Vec<Column>) -> Vec<Arg> from { cols } {
+    let out: Vec<Arg> = []
+    for i in 0..cols.len() { out.push(cols[i].arg()) }
+    out
+}
+
+/// Each branch runs only on the rows that reach it, so `CASE WHEN x <> '' THEN CAST(x AS INT) END`
+/// never casts an empty string.
+priv fn case_when(e: Expr, b: Batch) -> Column fails { Error } {
+    let pairs = if e.flag { (e.args.len() - 1) / 2 } else { e.args.len() / 2 }
+    let n = b.len
+    // For each row: which result column, and which row of it.
+    let which = Vec.filled<u32>(n, NO_ROW)
+    let place = Vec.filled<u32>(n, 0)
+    let results: Vec<Column> = []
+    let left = Vec.with_capacity<u32>(n)
+    for i in 0..n { left.push(i.to_u32()) }
+    for k in 0..pairs + 1 {
+        if left.len() == 0 { break }
+        let last = k == pairs
+        if last && !e.flag { break }
+        let all = left.len() == n
+        let own: Vec<Column> = if all { [] } else { gather_batch(b, left) }
+        let part = Batch { cols: if all { b.cols.clone() } else { args_of(own) }, len: left.len() }
+        if last {
+            results.push(eval(e.args[e.args.len() - 1], part)?)
+            for i in 0..left.len() { which[left[i]] = results.len().to_u32() - 1; place[left[i]] = i.to_u32() }
+            break
+        }
+        let sel = Vec.filled<u32>(part.len, 0)
+        let hits = eval_filter(e.args[k * 2], part, mut sel)?
+        if hits == 0 { continue }
+        sel.truncate(hits)
+        if hits == part.len { results.push(eval(e.args[k * 2 + 1], part)?) }
+        else {
+            let sub = gather_batch(part, sel)
+            results.push(eval(e.args[k * 2 + 1], Batch { cols: args_of(sub), len: hits })?)
+        }
+        let id = results.len().to_u32() - 1
+        for i in 0..hits { which[left[sel[i]]] = id; place[left[sel[i]]] = i.to_u32() }
+        let rest = Vec.with_capacity<u32>(left.len() - hits)
+        for r in left { if which[r] == NO_ROW { rest.push(r) } }
+        left = move rest
+    }
+    let c = Column { ty: e.ty }
+    let blank = Column.nulls(e.ty, 1)
+    for i in 0..n {
+        if which[i] == NO_ROW { c.push_from(blank.arg(), 0) }
+        else { c.push_from(results[which[i]].arg(), place[i].to_u64()) }
+    }
+    c
+}
+
+priv fn in_list(e: Expr, b: Batch) -> Column fails { Error } {
+    let own = eval_own(e.args[0], b)?
+    let a = pick(e.args[0], b, own)
+    let c = Column { ty: .Bool, len: b.len, bools: Vec.filled<u8>(b.len, 0), valid: a.valid.to_vec() }
+    let saw_null = false
+    for k in 1..e.args.len() {
+        if e.args[k].ty == .Null { saw_null = true; continue }
+        if a.ty.is_int_like() && is_scalar(e.args[k]) {
+            let want = e.args[k].int
+            let x: [i64] = a.ints
+            for i in 0..b.len { if x[i] == want { c.bools[i] = 1 } }
+            continue
+        }
+        if a.ty == .Str && is_scalar(e.args[k]) {
+            let want: [u8] = e.args[k].text
+            let m = Vec.filled<u8>(b.len, 0)
+            test_text(a, mut m, { s => if std.bytes.eq(s, want) { 1 } else { 0 } })
+            for i in 0..b.len { c.bools[i] = c.bools[i] | m[i] }
+            continue
+        }
+        let ko = eval_own(e.args[k], b)?
+        let r = pick(e.args[k], b, ko)
+        for i in 0..b.len {
+            if !r.is_valid(i) { saw_null = true } else if c.bools[i] == 0 && a.is_valid(i) && row_eq(a, i, r, i) { c.bools[i] = 1 }
+        }
+    }
+    // `x IN (1, NULL)` is null, not false, when nothing matched.
+    if saw_null { for i in 0..b.len { if c.bools[i] == 0 { clear_valid(mut c, i) } } }
+    c
+}
+
+/// Matches SQL LIKE: `%` is any run, `_` any one character.
+pub fn like_match(s: [u8], p: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = std.u64.MAX
+    let mark: u64 = 0
+    while i < s.len() {
+        if j < p.len() && p[j] == '%' { star = j; mark = i; j += 1; continue }
+        if j < p.len() && p[j] == '_' { i = next_char(s, i); j += 1; continue }
+        if j < p.len() && p[j] == s[i] { i += 1; j += 1; continue }
+        if star == std.u64.MAX { return false }
+        j = star + 1
+        mark += 1
+        i = mark
+    }
+    while j < p.len() && p[j] == '%' { j += 1 }
+    j == p.len()
+}
+
+@inline
+pub fn next_char(s: [u8], i: u64) -> u64 {
+    let k = i + 1
+    while k < s.len() && s[k] >= 128 && s[k] < 192 { k += 1 }
+    k
+}
+
+priv fn like_const(l: Arg, p: [u8], mut out: [u8]) {
+    let inner = if p.len() >= 2 { p[1..p.len() - 1] } else { p }
+    // '%text%' is a plain substring search.
+    if p.len() >= 2 && p[0] == '%' && p[p.len() - 1] == '%' && std.bytes.find_any2(inner, '%', '_').is_none() {
+        test_text(l, mut out, { s => if inner.len() == 0 || (s.len() >= inner.len() && std.bytes.find(s, 0, s.len(), inner) < s.len()) { 1 } else { 0 } })
+        return
+    }
+    test_text(l, mut out, { s => if like_match(s, p) { 1 } else { 0 } })
+}
+
+priv fn like(e: Expr, b: Batch) -> Column fails { Error } {
+    let lo = eval_own(e.args[0], b)?
+    if is_scalar(e.args[1]) && e.op == .Like {
+        let l = pick(e.args[0], b, lo)
+        let c = Column { ty: .Bool, len: b.len, bools: Vec.filled<u8>(b.len, 0), valid: l.valid.to_vec() }
+        like_const(l, e.args[1].text, mut c.bools)
+        return c
+    }
+    let ro = eval_own(e.args[1], b)?
+    let ls = Column.new(.Str)
+    let rs = Column.new(.Str)
+    let fold = e.op == .ILike
+    if fold {
+        ls = map_text(pick(e.args[0], b, lo), { mut out, s => out.push_str(std.text.from_utf8_lossy(s).lower()) })
+        rs = map_text(pick(e.args[1], b, ro), { mut out, s => out.push_str(std.text.from_utf8_lossy(s).lower()) })
+    }
+    let l = if fold { ls.arg() } else { pick(e.args[0], b, lo) }
+    let r = if fold { rs.arg() } else { pick(e.args[1], b, ro) }
+    let c = Column { ty: .Bool, len: b.len, bools: Vec.filled<u8>(b.len, 0), valid: both_valid(l, r) }
+    if is_scalar(e.args[1]) && b.len > 0 { like_const(l, r.text(0), mut c.bools); return c }
+    for i in 0..b.len { c.bools[i] = if like_match(l.text(i), r.text(i)) { 1 } else { 0 } }
+    c
+}
+
+/// Builds a text column row by row; `f` appends the output for one input.
+pub fn map_text(a: Arg, f: (mut Vec<u8>, [u8]) -> ()) -> Column {
+    let c = Column { ty: .Str, len: a.len, valid: a.valid.to_vec(), offs: [0] }
+    for i in 0..a.len {
+        if a.is_valid(i) { f(mut c.bytes, a.text(i)) }
+        c.offs.push(c.bytes.len().to_u32())
+    }
+    c
+}
+
+pub fn write_float(mut out: Vec<u8>, x: f64) {
+    if x.is_nan() { out.push_str("nan"); return }
+    if x.is_infinite() { out.push_str(if x > 0.0 { "inf" } else { "-inf" }); return }
+    let s = ""
+    s.push_f64_shortest(x)
+    out.push_str(s)
+    if !s.contains(".") && !s.contains("e") { out.push_str(".0") }
+}
+
+/// Appends the text form of one value. Nulls write nothing.
+pub fn write_value(mut out: Vec<u8>, a: Arg, i: u64) {
+    if !a.is_valid(i) { return }
+    match a.ty {
+        .Null => {}
+        .Int => out.push_i64(a.ints[i])
+        .Float => write_float(mut out, a.floats[i])
+        .Bool => out.push_str(if a.bools[i] != 0 { "true" } else { "false" })
+        .Str => out.push_bytes(a.text(i))
+        .Date => write_date(mut out, a.ints[i])
+        .Time => write_time(mut out, a.ints[i])
+    }
+}
+
+priv fn trim_bytes(s: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && s[from] <= ' ' { from += 1 }
+    while to > from && s[to - 1] <= ' ' { to -= 1 }
+    s[from..to]
+}
+
+/// Parses text into the integer vector's form of `ty`.
+pub fn parse_int_like(s0: [u8], ty: Type) -> Option<i64> {
+    let s = trim_bytes(s0)
+    match ty {
+        .Int => {
+            let n: Option<i64> = try std.num.parse_i64_bytes(s)
+            if n.is_some() { return n }
+            // "12.0" and "1e3" are accepted when they are whole numbers in range.
+            let f: Option<f64> = try std.num.parse_f64_bytes(s)
+            if f is .Some(x) && x.is_finite() && x.abs() < 9.2e18 { .Some(x.round_ties_even().to_i64()) } else { .None }
+        }
+        .Date => parse_date(s)
+        .Time => parse_time(s)
+        _ => .None
+    }
+}
+
+pub fn parse_bool(s0: [u8]) -> Option<bool> {
+    let t = std.text.from_utf8_lossy(trim_bytes(s0)).lower()
+    if one_of(t, ["true", "t", "1", "yes"]) { return .Some(true) }
+    if one_of(t, ["false", "f", "0", "no"]) { return .Some(false) }
+    .None
+}
+
+/// Converts a column. With `soft` (TRY_CAST) bad values become null instead of an error.
+pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
+    if a.ty == to { return a.to_column() }
+    if a.ty == .Null { return Column.nulls(to, a.len) }
+    let n = a.len
+    let c = Column { ty: to, len: n, valid: a.valid.to_vec() }
+    if to == .Str {
+        c.offs.push(0)
+        for i in 0..n { write_value(mut c.bytes, a, i); c.offs.push(c.bytes.len().to_u32()) }
+        return c
+    }
+    match to {
+        .Float => { c.floats = Vec.filled<f64>(n, 0.0) }
+        .Bool => { c.bools = Vec.filled<u8>(n, 0) }
+        _ => { c.ints = Vec.filled<i64>(n, 0) }
+    }
+    if a.ty == .Str {
+        for i in 0..n {
+            if !a.is_valid(i) { continue }
+            let s = a.text(i)
+            let ok = true
+            if to == .Float {
+                let v: Option<f64> = try std.num.parse_f64_bytes(trim_bytes(s))
+                if v is .Some(x) { c.floats[i] = x } else { ok = false }
+            } else if to == .Bool {
+                if parse_bool(s) is .Some(x) { c.bools[i] = if x { 1 } else { 0 } } else { ok = false }
+            } else if parse_int_like(s, to) is .Some(x) { c.ints[i] = x } else { ok = false }
+            if !ok {
+                if !soft { fail Error.new("Conversion Error: could not convert '${std.text.from_utf8_lossy(s)}' to ${to.name()}") }
+                clear_valid(mut c, i)
+            }
+        }
+        return c
+    }
+    if a.ty == .Int && to == .Float { for i in 0..n { c.floats[i] = a.ints[i].to_f64() }; return c }
+    if a.ty == .Float && to == .Int {
+        for i in 0..n {
+            if !a.is_valid(i) { continue }
+            let x = a.floats[i].round_ties_even()
+            if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { c.ints[i] = x.to_i64() }
+            else if soft { clear_valid(mut c, i) }
+            else { fail Error.new("Conversion Error: ${a.floats[i]} is out of range for BIGINT") }
+        }
+        return c
+    }
+    if a.ty == .Bool && to == .Int { for i in 0..n { c.ints[i] = a.bools[i].to_i64() }; return c }
+    if a.ty == .Bool && to == .Float { for i in 0..n { c.floats[i] = a.bools[i].to_f64() }; return c }
+    if a.ty == .Int && to == .Bool { for i in 0..n { c.bools[i] = if a.ints[i] != 0 { 1 } else { 0 } }; return c }
+    if a.ty == .Date && to == .Time { for i in 0..n { c.ints[i] = a.ints[i].wrapping_mul(DAY_US) }; return c }
+    if a.ty == .Time && to == .Date { for i in 0..n { c.ints[i] = a.ints[i].div_floor(DAY_US) }; return c }
+    fail Error.new("Conversion Error: cannot cast ${a.ty.name()} to ${to.name()}")
+}
+
+test "LIKE handles wildcards and multi-byte characters" {
+    assert like_match(b"bloodyduck", b"blood%k")
+    assert like_match("a\u{e9}b", "a_b")
+    assert !like_match(b"abc", b"a_")
+    assert like_match(b"", b"%") && !like_match(b"x", b"")
+    assert like_match(b"mississippi", b"%iss%ppi")
+}
+
+test "AND and OR follow three-valued logic" {
+    let t = Column { ty: .Bool, len: 3, bools: [1, 0, 0], valid: [1, 1, 0] }
+    let b = Batch { cols: [t.arg()], len: 3 }
+    let x = Expr { op: .Col, ty: .Bool }
+    let null = Expr { op: .Const, ty: .Bool, flag: true }
+    let a = eval(Expr.bin(.And, x.clone(), null.clone()), b)?
+    assert a.valid[0] == 0 && a.valid[1] == 1 && a.bools[1] == 0 && a.valid[2] == 0
+    let o = eval(Expr.bin(.Or, x.clone(), null.clone()), b)?
+    assert o.valid[0] == 1 && o.bools[0] == 1 && o.valid[1] == 0
+}
+
+test "integer overflow and division by zero are errors" {
+    let c = Column { ty: .Int, len: 1, ints: [std.i64.MAX] }
+    let b = Batch { cols: [c.arg()], len: 1 }
+    let x = Expr { op: .Col, ty: .Int }
+    let r = try eval(Expr { op: .Add, ty: .Int, args: [x.clone(), Expr.int_const(1)] }, b)
+    assert r.is_err()
+    let z = try eval(Expr { op: .Mod, ty: .Int, args: [x.clone(), Expr.int_const(0)] }, b)
+    assert z.is_err()
+}

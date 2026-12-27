@@ -1,0 +1,429 @@
+namespace bloodyduck
+
+/// State of one aggregate, one slot per group. Which vectors are used depends on the kind.
+pub struct AggCol {
+    pub kind: AggKind
+    pub input: Type
+    pub ty: Type
+    pub distinct: bool = false
+    pub count: Vec<i64> = []
+    /// Integer sums are split so that they cannot overflow: low 32 bits here, the rest in `hi`.
+    pub lo: Vec<i64> = []
+    pub hi: Vec<i64> = []
+    pub f: Vec<f64> = []
+    pub f2: Vec<f64> = []
+    pub text: Vec<Vec<u8>> = []
+    /// Distinct (group, value) pairs seen so far.
+    pub seen: Vec<Groups> = []
+}
+
+/// A hash table from group keys to group numbers, with aggregate state by column.
+pub struct Groups {
+    pub n: u64 = 0
+    pub keys: Vec<Column> = []
+    pub hashes: Vec<u64> = []
+    /// High half: hash tag. Low half: group number + 1, or 0 when empty.
+    slots: Vec<u64> = []
+    mask: u64 = 0
+    pub aggs: Vec<AggCol> = []
+}
+
+pub fn Groups.new(key_types: [Type], move aggs: Vec<AggCol>) -> Groups {
+    let g = Groups { slots: Vec.filled<u64>(1024, 0), mask: 1023, aggs }
+    for t in key_types { g.keys.push(Column.new(t)) }
+    // Without keys there is always exactly one group.
+    if key_types.len() == 0 { g.n = 1; g.widen() }
+    g
+}
+
+/// Gives every aggregate a slot for each group.
+priv fn Groups.widen(mut g: Groups) {
+    let n = g.n
+    for a in mut g.aggs {
+        let from = a.count.len()
+        for _ in from..n { a.count.push(0) }
+        if a.input == .Float || a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop | .Avg { for _ in from..n { a.f.push(0.0) } }
+        if a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop { for _ in from..n { a.f2.push(0.0) } }
+        if a.input == .Str { for _ in from..n { a.text.push([]) } }
+        else if a.input != .Float { for _ in from..n { a.lo.push(0); a.hi.push(0) } }
+    }
+}
+
+@overflow(wrap)
+priv fn Groups.reserve(mut g: Groups, more: u64) {
+    let cap = g.mask + 1
+    if (g.n + more) * 2 <= cap { return }
+    while (g.n + more) * 2 > cap { cap = cap * 2 }
+    let mask = cap - 1
+    let slots = Vec.filled<u64>(cap, 0)
+    for i in 0..g.n {
+        let h = g.hashes[i]
+        let p = h & mask
+        while slots[p] != 0 { p = (p + 1) & mask }
+        slots[p] = (h & 0xffffffff00000000) | (i + 1)
+    }
+    g.slots = move slots
+    g.mask = mask
+}
+
+pub fn keys_match(g: Vec<Column>, row: u64, keys: [Arg], i: u64) -> bool {
+    for k in 0..keys.len() { if !row_eq(g[k].arg(), row, keys[k], i) { return false } }
+    true
+}
+
+/// Finds or creates the group of each row and writes its number to `gid`.
+@overflow(wrap)
+pub fn Groups.find(mut g: Groups, keys: [Arg], hashes: [u64], mut gid: [u32]) {
+    let n = hashes.len()
+    if gid.len() < n { return }
+    g.reserve(n)
+    // One fixed-size key without nulls: `mix` is reversible, so equal hashes mean equal keys.
+    let exact = keys.len() == 1 && keys[0].ty.is_int_like() && keys[0].valid.len() == 0 && g.keys[0].valid.len() == 0
+    let mask = g.mask
+    for i in 0..n {
+        let h = hashes[i]
+        let tag = h >> 32
+        let p = h & mask
+        loop {
+            let s = g.slots[p]
+            if s == 0 {
+                g.slots[p] = (h & 0xffffffff00000000) | (g.n + 1)
+                gid[i] = g.n.to_u32()
+                g.n += 1
+                g.hashes.push(h)
+                if exact { g.keys[0].ints.push(keys[0].ints[i]); g.keys[0].len += 1 }
+                else { for k in 0..keys.len() { g.keys[k].push_from(keys[k], i) } }
+                break
+            }
+            if s >> 32 == tag {
+                let at = (s & 0xffffffff) - 1
+                if g.hashes[at] == h && (exact || keys_match(g.keys, at, keys, i)) { gid[i] = at.to_u32(); break }
+            }
+            p = (p + 1) & mask
+        }
+    }
+}
+
+pub fn hash_keys(keys: [Arg], n: u64) -> Vec<u64> {
+    let h = Vec.filled<u64>(n, 0)
+    for k in 0..keys.len() { hash_column(keys[k], k == 0, mut h) }
+    h
+}
+
+/// When every key is a short dictionary, looks up each combination of codes once per batch.
+priv fn Groups.find_coded(mut g: Groups, keys: [Arg], n: u64, mut gid: [u32]) -> bool {
+    let size: u64 = 1
+    for k in keys { if !k.has_small_dict() { return false }; size = size * (k.offs.len()); if size > n { return false } }
+    let combo = Vec.filled<u32>(n, 0)
+    for k in keys {
+        // One extra code per key stands for null.
+        let base = k.offs.len().to_u32()
+        for i in 0..n { combo[i] = combo[i] * base + (if k.valid.len() > 0 && k.valid[i] == 0 { base - 1 } else { k.codes[i] }) }
+    }
+    let first = Vec.filled<u32>(size, 0)
+    let rows: Vec<u32> = []
+    for i in 0..n { let c = combo[i]; if first[c] == 0 { rows.push(i.to_u32()); first[c] = rows.len().to_u32() } }
+    let own: Vec<Column> = [gather(k, rows) for k in keys]
+    let few: Vec<Arg> = []
+    for i in 0..own.len() { few.push(own[i].arg()) }
+    let ids = Vec.filled<u32>(rows.len(), 0)
+    let h = hash_keys(few, rows.len())
+    g.find(few, h, mut ids)
+    for i in 0..n { gid[i] = ids[first[combo[i]] - 1] }
+    true
+}
+
+/// Adds rows. `args[k]` is the input of aggregate `k`, ignored for COUNT(*).
+pub fn Groups.add(mut g: Groups, keys: [Arg], args: [Arg], n: u64) {
+    let gid: Vec<u32> = []
+    if keys.len() > 0 {
+        gid = Vec.filled<u32>(n, 0)
+        if !g.find_coded(keys, n, mut gid) {
+            let h = hash_keys(keys, n)
+            g.find(keys, h, mut gid)
+        }
+        g.widen()
+    }
+    for k in 0..g.aggs.len() { g.aggs[k].update(args[k], gid, n) }
+}
+
+/// Adds `n` values. An empty `gid` means every row belongs to group 0.
+pub fn AggCol.update(mut a: AggCol, x: Arg, gid: [u32], n: u64) {
+    if a.distinct { a.remember(x, gid, n); return }
+    let nulls = x.valid.len() > 0 && a.kind != .CountStar
+    if a.kind is .CountStar | .Count {
+        if gid.len() == 0 {
+            if nulls { let c: i64 = 0; for v in x.valid { c += v.to_i64() }; a.count[0] += c } else { a.count[0] += n.to_i64() }
+        } else if nulls { for i in 0..n { a.count[gid[i]] += x.valid[i].to_i64() } }
+        else { for g in gid[0..n] { a.count[g] += 1 } }
+        return
+    }
+    if !nulls && a.kind is .Sum | .Avg {
+        if a.input == .Float {
+            if gid.len() == 0 { a.f[0] += sum_floats(x.floats); a.count[0] += n.to_i64() }
+            else { add_float_groups(x.floats, gid, mut a.f, mut a.count) }
+        } else if gid.len() == 0 {
+            let s = sum_split(x.ints)
+            a.hi[0] = a.hi[0].wrapping_add(s.0)
+            a.lo[0] = a.lo[0].wrapping_add(s.1)
+            a.count[0] += n.to_i64()
+        } else { add_int_groups(x.ints, gid, mut a.lo, mut a.hi, mut a.count) }
+        return
+    }
+    for i in 0..n { if x.is_valid(i) { a.step(x, i, if gid.len() == 0 { 0 } else { gid[i].to_u64() }) } }
+}
+
+@overflow(wrap)
+priv fn sum_split(xs: [i64]) -> (i64, i64) {
+    let lo: i64 = 0
+    let hi: i64 = 0
+    for x in xs { lo += x & 0xffffffff; hi += x >> 32 }
+    (hi, lo)
+}
+
+/// Four running sums, so the loop vectorizes. DuckDB also sums floats in no fixed order.
+priv fn sum_floats(xs: [f64]) -> f64 {
+    let a = std.simd.f64x4.splat(0.0)
+    let b = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        a = std.simd.f64x4.add(a, std.simd.f64x4.load_slice(xs, i))
+        b = std.simd.f64x4.add(b, std.simd.f64x4.load_slice(xs, i + 4))
+        i += 8
+    }
+    let s = std.simd.f64x4.reduce_add(std.simd.f64x4.add(a, b))
+    while i < xs.len() { s += xs[i]; i += 1 }
+    s
+}
+
+priv fn add_float_groups(xs: [f64], gid: [u32], mut f: [f64], mut count: [i64]) {
+    let n = xs.len()
+    if gid.len() < n { return }
+    for i in 0..n { f[gid[i]] += xs[i]; count[gid[i]] += 1 }
+}
+
+@overflow(wrap)
+priv fn add_int_groups(xs: [i64], gid: [u32], mut lo: [i64], mut hi: [i64], mut count: [i64]) {
+    let n = xs.len()
+    if gid.len() < n { return }
+    for i in 0..n {
+        let g = gid[i]
+        lo[g] += xs[i] & 0xffffffff
+        hi[g] += xs[i] >> 32
+        count[g] += 1
+    }
+}
+
+/// Adds one non-null value to group `g`.
+pub fn AggCol.step(mut a: AggCol, x: Arg, i: u64, g: u64) {
+    let first = a.count[g] == 0
+    a.count[g] += 1
+    match a.kind {
+        .CountStar | .Count => {}
+        .Sum | .Avg => {
+            if a.input == .Float { a.f[g] += x.floats[i] }
+            else { a.lo[g] = a.lo[g].wrapping_add(x.ints[i] & 0xffffffff); a.hi[g] = a.hi[g].wrapping_add(x.ints[i] >> 32) }
+        }
+        .Min | .Max | .First => {
+            let want: Ordering = if a.kind == .Min { .Less } else { .Greater }
+            match a.input {
+                .Float => {
+                    let v = x.floats[i]
+                    let o = float_cmp(v, a.f[g])
+                    if first || (a.kind != .First && o == want) { a.f[g] = v }
+                }
+                .Str => {
+                    if first || (a.kind != .First && std.bytes.cmp(x.text(i), a.text[g]) == want) { a.text[g] = x.text(i).to_vec() }
+                }
+                .Bool => { let v = x.bools[i].to_i64(); if first || (a.kind != .First && v.cmp(a.lo[g]) == want) { a.lo[g] = v } }
+                _ => { let v = x.ints[i]; if first || (a.kind != .First && v.cmp(a.lo[g]) == want) { a.lo[g] = v } }
+            }
+        }
+        _ => {
+            // Welford's running variance.
+            let v = if a.input == .Float { x.floats[i] } else { x.ints[i].to_f64() }
+            let d = v - a.f[g]
+            a.f[g] += d / a.count[g].to_f64()
+            a.f2[g] += d * (v - a.f[g])
+        }
+    }
+}
+
+pub fn float_cmp(x: f64, y: f64) -> Ordering {
+    if x < y { .Less } else if x > y { .Greater } else if x == y { .Equal }
+    else if x.is_nan() { if y.is_nan() { .Equal } else { .Greater } } else { .Less }
+}
+
+/// Records values for a DISTINCT aggregate.
+priv fn AggCol.remember(mut a: AggCol, x: Arg, gid: [u32], n: u64) {
+    if a.seen.len() == 0 { a.seen.push(Groups.new([.Int, a.input], [])) }
+    let owner = Column { ty: .Int, len: n, ints: Vec.with_capacity<i64>(n) }
+    for i in 0..n { owner.ints.push(if gid.len() == 0 { 0 } else { gid[i].to_i64() }) }
+    a.remember_pairs(owner.arg(), x)
+}
+
+priv fn AggCol.remember_pairs(mut a: AggCol, owner: Arg, x: Arg) {
+    if a.seen.len() == 0 { a.seen.push(Groups.new([.Int, a.input], [])) }
+    if x.valid.len() > 0 {
+        let sel = Vec.filled<u32>(x.len, 0)
+        sel.truncate(select_set(x.valid, mut sel))
+        if sel.len() < x.len {
+            let o = gather(owner, sel)
+            let v = gather(x, sel)
+            v.valid = []
+            a.seen[0].add([o.arg(), v.arg()], [], sel.len())
+            return
+        }
+    }
+    a.seen[0].add([owner, x], [], x.len)
+}
+
+/// Folds the distinct values into ordinary state once every row has been seen.
+priv fn AggCol.settle(mut a: AggCol) {
+    if !a.distinct { return }
+    a.distinct = false
+    let s = a.seen.try_pop() ?? return
+    let gid = Vec.with_capacity<u32>(s.n)
+    if s.n == 0 { return }
+    for g in s.keys[0].ints { gid.push(g.to_u32()) }
+    a.update(s.keys[1].arg(), gid, s.n)
+}
+
+/// Adds groups `ids` of `o` to `g`.
+pub fn Groups.merge(mut g: Groups, o: Groups, ids: [u32]) {
+    let to = Vec.filled<u32>(o.n, NO_ROW)
+    if o.keys.len() == 0 { to[0] = 0 }
+    else {
+        let at: u64 = 0
+        while at < ids.len() {
+            let end = std.num.min(at + VEC, ids.len())
+            let part = ids[at..end]
+            let own: Vec<Column> = []
+            for k in o.keys { own.push(gather(k.arg(), part)) }
+            let h = Vec.with_capacity<u64>(part.len())
+            for i in part { h.push(o.hashes[i]) }
+            let gid = Vec.filled<u32>(part.len(), 0)
+            g.find(args_of(own), h, mut gid)
+            for i in 0..part.len() { to[part[i]] = gid[i] }
+            at = end
+        }
+        g.widen()
+    }
+    for k in 0..g.aggs.len() { g.aggs[k].merge(o.aggs[k], to) }
+}
+
+priv fn AggCol.merge(mut a: AggCol, o: AggCol, to: [u32]) {
+    if o.distinct {
+        if o.seen.len() == 0 { return }
+        let s = o.seen[0]
+        let at: u64 = 0
+        while at < s.n {
+            let end = std.num.min(at + VEC, s.n)
+            let owner = Column { ty: .Int }
+            let sel: Vec<u32> = []
+            for i in at..end {
+                let t = to[s.keys[0].ints[i].to_u64()]
+                if t != NO_ROW { owner.ints.push(t.to_i64()); owner.len += 1; sel.push(i.to_u32()) }
+            }
+            if sel.len() > 0 { let v = gather(s.keys[1].arg(), sel); a.remember_pairs(owner.arg(), v.arg()) }
+            at = end
+        }
+        return
+    }
+    for i in 0..to.len() {
+        if to[i] == NO_ROW || o.count[i] == 0 { continue }
+        let g = to[i].to_u64()
+        match a.kind {
+            .Sum | .Avg => {
+                if a.input == .Float { a.f[g] += o.f[i] }
+                else { a.lo[g] = a.lo[g].wrapping_add(o.lo[i]); a.hi[g] = a.hi[g].wrapping_add(o.hi[i]) }
+            }
+            .Min | .Max | .First => {
+                let want: Ordering = if a.kind == .Min { .Less } else { .Greater }
+                let first = a.count[g] == 0
+                let any = a.kind != .First
+                match a.input {
+                    .Float => { if first || (any && float_cmp(o.f[i], a.f[g]) == want) { a.f[g] = o.f[i] } }
+                    .Str => { if first || (any && std.bytes.cmp(o.text[i], a.text[g]) == want) { a.text[g] = o.text[i].clone() } }
+                    _ => { if first || (any && o.lo[i].cmp(a.lo[g]) == want) { a.lo[g] = o.lo[i] } }
+                }
+            }
+            .VarSamp | .VarPop | .StdSamp | .StdPop => {
+                let n1 = a.count[g].to_f64()
+                let n2 = o.count[i].to_f64()
+                let d = o.f[i] - a.f[g]
+                a.f2[g] += o.f2[i] + d * d * n1 * n2 / (n1 + n2)
+                a.f[g] += d * n2 / (n1 + n2)
+            }
+            _ => {}
+        }
+        a.count[g] += o.count[i]
+    }
+}
+
+/// Appends the final value of group `g`.
+pub fn AggCol.finish(a: AggCol, g: u64, mut out: Column) fails { Error } {
+    let n = a.count[g]
+    if a.kind is .CountStar | .Count { out.ints.push(n); out.len += 1; return }
+    let few: i64 = if a.kind is .VarSamp | .StdSamp { 1 } else { 0 }
+    if n <= few { out.push_from(Column.nulls(out.ty, 1).arg(), 0); return }
+    if out.valid.len() > 0 { out.valid.push(1) }
+    out.len += 1
+    match a.kind {
+        .Sum => {
+            if a.input == .Float { out.floats.push(a.f[g]) }
+            else {
+                let hi = a.hi[g].wrapping_add(a.lo[g] >> 32)
+                if hi < -2147483648 || hi > 2147483647 { fail Error.new("Out of Range Error: sum() does not fit in BIGINT; cast the input to DOUBLE") }
+                out.ints.push((hi << 32) | (a.lo[g] & 0xffffffff))
+            }
+        }
+        .Avg => {
+            let s = if a.input == .Float { a.f[g] } else { a.hi[g].to_f64() * 4294967296.0 + a.lo[g].to_f64() }
+            out.floats.push(s / n.to_f64())
+        }
+        .VarSamp => out.floats.push(a.f2[g] / (n - 1).to_f64())
+        .VarPop => out.floats.push(a.f2[g] / n.to_f64())
+        .StdSamp => out.floats.push((a.f2[g] / (n - 1).to_f64()).sqrt())
+        .StdPop => out.floats.push((a.f2[g] / n.to_f64()).sqrt())
+        _ => match a.input {
+            .Float => out.floats.push(a.f[g])
+            .Str => out.push_text(a.text[g])
+            .Bool => out.bools.push(a.lo[g].to_u8())
+            _ => out.ints.push(a.lo[g])
+        }
+    }
+}
+
+/// Turns the table into rows: keys, then aggregates.
+pub fn Groups.into_chunk(move g: Groups) -> Chunk fails { Error } {
+    let c = Chunk { len: g.n, cols: move g.keys }
+    for i in 0..g.aggs.len() {
+        g.aggs[i].settle()
+        let out = Column.new(g.aggs[i].ty)
+        for k in 0..g.n { g.aggs[i].finish(k, mut out)? }
+        c.cols.push(move out)
+    }
+    c
+}
+
+test "groups count, sum and keep nulls apart" {
+    let k = Column { ty: .Int, len: 4, ints: [7, 0, 7, 0], valid: [1, 0, 1, 1] }
+    let v = Column { ty: .Int, len: 4, ints: [std.i64.MAX, 5, 1, 9] }
+    let g = Groups.new([.Int], [AggCol { kind: .Count, input: .Int, ty: .Int }, AggCol { kind: .Min, input: .Int, ty: .Int }])
+    g.add([k.arg()], [v.arg(), v.arg()], 4)
+    assert g.n == 3
+    let c = g.into_chunk()?
+    assert c.cols[1].ints[0] == 2 && c.cols[2].ints[0] == 1 && c.cols[2].ints[1] == 5
+}
+
+test "a sum past BIGINT is an error, and one that comes back is not" {
+    let big = Column { ty: .Int, len: 3, ints: [std.i64.MAX, 1, -1] }
+    let g = Groups.new([], [AggCol { kind: .Sum, input: .Int, ty: .Int }])
+    g.add([], [big.arg()], 3)
+    let c = g.clone().into_chunk()?
+    assert c.cols[0].ints[0] == std.i64.MAX
+    g.add([], [big.window(0, 1)], 1)
+    let r = try g.into_chunk()
+    assert r.is_err()
+}

@@ -1,0 +1,115 @@
+namespace bloodyduck
+
+/// What is known about one column of a chunk: the value range of integer-like columns, and an
+/// estimate of the distinct values of text columns (0 when nearly every row differs).
+@derive(Copy)
+pub struct Stat { pub known: bool = false, pub lo: i64 = 0, pub hi: i64 = 0, pub ndv: u32 = 0 }
+
+/// A horizontal slice of a table or an intermediate result.
+/// A table's chunk that is only on disk has `places` but no `cols`.
+pub struct Chunk { pub len: u64, pub cols: Vec<Column>, pub stats: Vec<Stat> = [], pub places: Vec<Place> = [] }
+
+pub struct Table { pub name: str, pub cols: Vec<ColDef>, pub groups: Vec<Chunk> = [] }
+
+/// All tables, and the mapped database file their saved row groups are read from.
+pub linear struct Db {
+    pub tables: Vec<Table>
+    pub file: std.ReadMap
+    /// One flag per stored block: 1 once its checksum has been verified.
+    pub checked: Vec<std.sync.Atomic<u32>> = []
+}
+
+pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty() } }
+
+pub fn Db.close(move db: Db) {
+    let Db { file, .. } = move db
+    file.close() catch { std.os.Errno { .. } => {} }
+}
+
+pub fn Db.set_file(mut db: Db, move file: std.ReadMap) {
+    let old = std.mem.replace(mut db.file, move file)
+    old.close() catch { std.os.Errno { .. } => {} }
+}
+
+/// Where files come from. Native programs use the disk; the browser build has none.
+pub service Files {
+    fn read(path: str) -> Vec<u8> fails { Error }
+}
+
+pub layer Files.Disk: Files needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { Error } {
+        std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot read file \"$path\"") }
+    }
+}
+
+pub layer Files.None: Files {
+    fn read(path: str) -> Vec<u8> fails { Error } { fail Error.new("IO Error: \"$path\" cannot be opened: files are not available here") }
+}
+
+pub fn Table.rows(t: Table) -> u64 {
+    let n: u64 = 0
+    for g in t.groups { n += g.len }
+    n
+}
+
+pub fn Db.find(db: Db, name: str) -> Option<u64> {
+    for i in 0..db.tables.len() { if same(db.tables[i].name, name) { return .Some(i) } }
+    .None
+}
+
+pub fn Db.need(db: Db, name: str) -> u64 fails { Error } {
+    db.find(name) ?? fail Error.new("Catalog Error: table \"$name\" does not exist")
+}
+
+/// Distinct texts in a sample of `c`, or 0 when most of the sample is distinct.
+priv fn sample_ndv(c: Column) -> u32 {
+    let seen: Set<u64> = Set.new()
+    let step = std.num.max(c.len / 2048, 1)
+    let a = c.arg()
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < c.len { let _ = seen.insert(hash_bytes(a.text(i))); n += 1; i += step }
+    if seen.len() * 4 > n * 3 && n > 16 { 0 } else { seen.len().to_u32() }
+}
+
+pub fn Column.stat(c: Column) -> Stat {
+    if c.ty == .Str && c.len > 0 { return Stat { ndv: sample_ndv(c) } }
+    if !c.ty.is_int_like() || c.ty == .Null || c.len == 0 { return Stat {} }
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    let v: [i64] = c.ints
+    if c.valid.len() == 0 {
+        for x in v { lo = std.num.min(lo, x); hi = std.num.max(hi, x) }
+    } else {
+        for i in 0..v.len() { if c.valid[i] != 0 { lo = std.num.min(lo, v[i]); hi = std.num.max(hi, v[i]) } }
+    }
+    Stat { known: true, lo, hi }
+}
+
+pub fn Chunk.with_stats(move c: Chunk) -> Chunk {
+    let stats: Vec<Stat> = []
+    for x in c.cols { stats.push(x.stat()) }
+    c.stats = move stats
+    c
+}
+
+/// Appends rows, topping up the last row group before starting another.
+pub fn Table.append(mut t: Table, src: Chunk) {
+    let at: u64 = 0
+    while at < src.len {
+        let last = t.groups.len()
+        if last == 0 || t.groups[last - 1].len >= GROUP_ROWS {
+            let cols: Vec<Column> = []
+            for d in t.cols { cols.push(Column.new(d.ty)) }
+            t.groups.push(Chunk { len: 0, cols })
+            last += 1
+        }
+        let g = std.mem.replace(mut t.groups[last - 1], Chunk { len: 0, cols: [] })
+        g.places = []
+        let take = std.num.min(GROUP_ROWS - g.len, src.len - at)
+        for k in 0..src.cols.len() { g.cols[k].append(src.cols[k].window(at, at + take)) }
+        g.len += take
+        at += take
+        t.groups[last - 1] = g.with_stats()
+    }
+}

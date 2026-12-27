@@ -1,0 +1,122 @@
+namespace bloodyduck
+
+/// Draws a result as a table, at most `most` rows.
+pub fn render(r: Rel, most: u64) -> str {
+    let cells: Vec<Vec<str>> = []
+    let widths: Vec<u64> = []
+    for f in r.fields { widths.push(std.num.max(char_count(f.name).to_u64(), f.ty.name().len())) }
+    let shown: u64 = 0
+    let buf: Vec<u8> = []
+    for c in r.chunks {
+        for i in 0..c.len {
+            if shown == most { break }
+            let row: Vec<str> = []
+            for k in 0..c.cols.len() {
+                buf.clear()
+                let a = c.cols[k].arg()
+                if a.is_valid(i) { write_value(mut buf, a, i) } else { buf.push_str("NULL") }
+                let t = std.text.from_utf8_lossy(buf).replace("\n", "\\n")
+                widths[k] = std.num.max(widths[k], char_count(t).to_u64())
+                row.push(move t)
+            }
+            cells.push(move row)
+            shown += 1
+        }
+    }
+    let out = ""
+    rule(mut out, widths, "\u{250c}", "\u{252c}", "\u{2510}\n")
+    line(mut out, widths, [f.name.clone() for f in r.fields], r.fields, false)
+    line(mut out, widths, [f.ty.name().lower() for f in r.fields], r.fields, false)
+    rule(mut out, widths, "\u{251c}", "\u{253c}", "\u{2524}\n")
+    for row in cells { line(mut out, widths, row, r.fields, true) }
+    rule(mut out, widths, "\u{2514}", "\u{2534}", "\u{2518}\n")
+    let total = r.rows()
+    if total > shown { out.push("$total rows ($shown shown)\n") } else { out.push("$total ${if total == 1 { "row" } else { "rows" }}\n") }
+    out
+}
+
+priv fn rule(mut out: str, widths: Vec<u64>, a: str, b: str, c: str) {
+    out.push(a)
+    for i in 0..widths.len() {
+        if i > 0 { out.push(b) }
+        for _ in 0..widths[i] + 2 { out.push("\u{2500}") }
+    }
+    out.push(c)
+}
+
+priv fn line(mut out: str, widths: Vec<u64>, row: Vec<str>, fields: Vec<Field>, align: bool) {
+    out.push("\u{2502}")
+    for i in 0..row.len() {
+        let pad = widths[i] - char_count(row[i]).to_u64()
+        let right = align && fields[i].ty is .Int | .Float
+        out.push(" ")
+        if right { for _ in 0..pad { out.push(" ") } }
+        out.push(row[i])
+        if !right { for _ in 0..pad { out.push(" ") } }
+        out.push(" \u{2502}")
+    }
+    out.push("\n")
+}
+
+/// Writes a result as a JSON array of objects.
+pub fn to_json(r: Rel) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push('[')
+    let first = true
+    let cell: Vec<u8> = []
+    for c in r.chunks {
+        for i in 0..c.len {
+            if first { first = false } else { out.push(',') }
+            out.push_str("\n{")
+            for k in 0..c.cols.len() {
+                if k > 0 { out.push(',') }
+                json_text(mut out, r.fields[k].name)
+                out.push(':')
+                let a = c.cols[k].arg()
+                if !a.is_valid(i) { out.push_str("null"); continue }
+                cell.clear()
+                write_value(mut cell, a, i)
+                let bare = a.ty is .Int | .Bool || (a.ty == .Float && a.floats[i].is_finite())
+                if bare { out.push_bytes(cell) } else { json_text(mut out, cell) }
+            }
+            out.push('}')
+        }
+    }
+    out.push_str("\n]\n")
+    out
+}
+
+pub fn json_text(mut out: Vec<u8>, s: [u8]) {
+    let hex = "0123456789abcdef"
+    out.push('"')
+    for c in s {
+        if c == '"' || c == '\\' { out.push('\\'); out.push(c) }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c < 32 { out.push_str("\\u00"); out.push(hex.byte((c >> 4).to_u64())); out.push(hex.byte((c & 15).to_u64())) }
+        else { out.push(c) }
+    }
+    out.push('"')
+}
+
+/// Rows as JSON arrays of text, with null for NULL.
+pub fn json_rows(mut out: Vec<u8>, r: Rel, most: u64) {
+    let shown: u64 = 0
+    let cell: Vec<u8> = []
+    for c in r.chunks {
+        for i in 0..c.len {
+            if shown == most { return }
+            if shown > 0 { out.push(',') }
+            out.push('[')
+            for k in 0..c.cols.len() {
+                if k > 0 { out.push(',') }
+                let a = c.cols[k].arg()
+                if !a.is_valid(i) { out.push_str("null"); continue }
+                cell.clear()
+                write_value(mut cell, a, i)
+                json_text(mut out, cell)
+            }
+            out.push(']')
+            shown += 1
+        }
+    }
+}

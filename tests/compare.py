@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Runs the same SQL in BloodyDuck and DuckDB and compares the results.
+
+compare.py tpch            the 22 TPC-H queries (needs bench/tpch_data.sh first)
+compare.py sql FILE...     files of statements; each `-- check` starts a new query
+"""
+import csv, io, math, pathlib, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DUCK = str(ROOT / "bin/bloodyduck")
+
+def ours(db, sql, write=False):
+    p = subprocess.run([DUCK, *(["-readonly", db] if db and not write else []), *([db] if db and write else []), "-csv", "-c", sql], capture_output=True, text=True, timeout=120)
+    return p.stdout, p.stderr.strip(), p.returncode
+
+def theirs(db, sql):
+    p = subprocess.run(["duckdb", "-no-agent", "-csv", "-nullvalue", "", *([db] if db else []), "-c", sql], capture_output=True, text=True, timeout=120)
+    return p.stdout, p.stderr.strip(), p.returncode
+
+def theirs_ro(db, sql):
+    p = subprocess.run(["duckdb", "-no-agent", "-readonly", "-csv", "-nullvalue", "", db, "-c", sql], capture_output=True, text=True, timeout=120)
+    return p.stdout, p.stderr.strip(), p.returncode
+
+def rows(text):
+    return list(csv.reader(io.StringIO(text)))[1:]
+
+def same_cell(a, b):
+    if a == b: return True
+    # Booleans and empty lists print alike; numbers may differ in the last digits.
+    try: x, y = float(a), float(b)
+    except ValueError: return False
+    return (math.isnan(x) and math.isnan(y)) or math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-9)
+
+def differ(a, b, ordered):
+    a, b = ([r or [''] for r in t] for t in (a, b))
+    if len(a) != len(b): return f"{len(a)} rows, DuckDB has {len(b)}"
+    if not ordered: a, b = sorted(a), sorted(b)
+    for i, (x, y) in enumerate(zip(a, b)):
+        if len(x) != len(y) or not all(map(same_cell, x, y)): return f"row {i}: {x}\n      DuckDB: {y}"
+    return None
+
+show_errors = False
+
+def check(name, sql, ours_db=None, theirs_db=None, may_fail=False):
+    ordered = "order by" in sql.lower().rsplit(")", 1)[-1]
+    a, ea, ca = ours(ours_db, sql)
+    b, eb, cb = theirs(theirs_db, sql)
+    if ca and cb:
+        if not may_fail: print(f'FAIL {name}: both fail: {ea} / {eb.splitlines()[0]}'); return False
+        if show_errors: print(f'     {name}: {ea}')
+        return True
+    if ca or cb: print(f"FAIL {name}: {'ours: ' + ea if ca else 'only DuckDB fails: ' + eb.splitlines()[0]}\n     {sql.split('-- end setup')[-1].strip()[-300:]}"); return False
+    d = differ(rows(a), rows(b), ordered)
+    if d: print(f"FAIL {name}: {d}\n     {sql.split('-- end setup')[-1].strip()[-300:]}"); return False
+    return True
+
+def main():
+    global show_errors
+    if '-v' in sys.argv: sys.argv.remove('-v'); show_errors = True
+    ok = total = 0
+    if sys.argv[1] == "tpch":
+        for q in sorted((ROOT / "bench/tpch").glob("q*.sql")):
+            total += 1
+            ok += check(q.stem, q.read_text(), str(ROOT / "data/tpch/tpch.bdb"), str(ROOT / "data/tpch/tpch.duckdb"))
+    else:
+        jobs = []
+        for f in sys.argv[2:] or sorted((ROOT / "tests/sql").glob("*.sql")):
+            setup, *queries = pathlib.Path(f).read_text().split("-- check\n")
+            for i, q in enumerate(x for part in queries for x in re.split(r";[^;\n]*(?:\n|$)", part.strip() + "\n") if x.strip()):
+                jobs.append((f"{pathlib.Path(f).stem}#{i + 1}", setup, q))
+        total = len(jobs)
+        with ThreadPoolExecutor(4) as pool: ok = sum(pool.map(lambda j: check(j[0], j[1] + j[2], may_fail='error' in j[0]), jobs))
+    print(f"{ok} of {total} match DuckDB")
+    sys.exit(ok != total or total == 0)
+
+if __name__ == "__main__": main()

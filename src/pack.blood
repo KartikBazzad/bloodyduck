@@ -1,0 +1,275 @@
+namespace bloodyduck
+
+/// Where one encoded column of a row group sits in the database file.
+@derive(Copy)
+pub struct Place {
+    pub at: u64
+    pub size: u64
+    pub crc: u32
+    /// Position in `Db.checked`.
+    pub id: u64
+}
+
+// Block layout: kind, width, has-nulls, scale, then four zero bytes, then the body.
+// Integers and scaled doubles hold an i64 base followed by unsigned offsets of `width` bytes.
+const K_INT: u8 = 1
+const K_RAW: u8 = 2
+const K_SCALED: u8 = 3
+const K_BOOL: u8 = 4
+const K_TEXT: u8 = 5
+const K_DICT: u8 = 6
+
+priv fn head(mut out: Vec<u8>, kind: u8, width: u8, nulls: bool, scale: u8) {
+    out.push(kind)
+    out.push(width)
+    out.push(if nulls { 1 } else { 0 })
+    out.push(scale)
+    out.push_u32_le(0)
+}
+
+/// Bytes needed for offsets up to `span`.
+priv fn width_for(span: u64) -> u8 { if span == 0 { 0 } else if span < 256 { 1 } else if span < 65536 { 2 } else if span < 4294967296 { 4 } else { 8 } }
+
+@overflow(wrap)
+priv fn distance(hi: i64, lo: i64) -> u64 { (hi - lo).to_u64() }
+
+priv fn put_ints(mut out: Vec<u8>, v: [i64], lo: i64, width: u8) {
+    out.push_u64_le(lo.to_u64())
+    match width {
+        0 => {}
+        1 => for x in v { out.push(distance(x, lo).to_u8()) }
+        2 => for x in v { let d = distance(x, lo); out.push(d.to_u8()); out.push((d >> 8).to_u8()) }
+        4 => for x in v { out.push_u32_le(distance(x, lo).to_u32()) }
+        _ => for x in v { out.push_u64_le(distance(x, lo)) }
+    }
+}
+
+priv fn bounds(v: [i64]) -> (i64, i64) {
+    if v.len() == 0 { return (0, 0) }
+    let lo = v[0]
+    let hi = v[0]
+    for x in v { lo = std.num.min(lo, x); hi = std.num.max(hi, x) }
+    (lo, hi)
+}
+
+/// Doubles that are really whole numbers or cents, as scaled integers; empty when they are not.
+priv fn as_scaled(v: [f64], by: f64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in v {
+        let s = x * by
+        if !(s > -1000000000000.0 && s < 1000000000000.0) { return [] }
+        let r = s.round()
+        if std.f64.to_bits(r / by) != std.f64.to_bits(x) { return [] }
+        out.push(r.to_i64())
+    }
+    out
+}
+
+/// Encodes a column. Null slots hold zero or empty values, so they compress like any other value.
+pub fn pack(c: Column) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let nulls = c.valid.len() > 0
+    match c.ty {
+        .Bool | .Null => { head(mut out, K_BOOL, 1, nulls, 0); out.push_bytes(c.bools); if c.ty == .Null { for _ in 0..c.len { out.push(0) } } }
+        .Int | .Date | .Time => {
+            let (lo, hi) = bounds(c.ints)
+            let w = width_for(distance(hi, lo))
+            head(mut out, K_INT, w, nulls, 0)
+            put_ints(mut out, c.ints, lo, w)
+        }
+        .Float => {
+            let scale: u8 = 1
+            let v = as_scaled(c.floats, 1.0)
+            if v.len() == 0 { v = as_scaled(c.floats, 100.0); scale = 100 }
+            if v.len() == 0 {
+                head(mut out, K_RAW, 8, nulls, 0)
+                for x in c.floats { out.push_u64_le(std.f64.to_bits(x)) }
+            } else {
+                let (lo, hi) = bounds(v)
+                let w = width_for(distance(hi, lo))
+                head(mut out, K_SCALED, w, nulls, scale)
+                put_ints(mut out, v, lo, w)
+            }
+        }
+        .Str => pack_text(mut out, c, nulls)
+    }
+    if nulls {
+        let bits: u8 = 0
+        for i in 0..c.len {
+            if c.valid[i] != 0 { bits = bits | (1u8 << (i % 8).to_u8()) }
+            if i % 8 == 7 || i + 1 == c.len { out.push(bits); bits = 0 }
+        }
+    }
+    out
+}
+
+priv fn pack_text(mut out: Vec<u8>, c: Column, nulls: bool) {
+    let a = c.arg()
+    // Up to 65,536 distinct values, a dictionary; past that, plain text.
+    let slots = Vec.filled<u32>(262144, 0)
+    let first: Vec<u64> = []
+    let codes: Vec<i64> = []
+    for i in 0..c.len {
+        let s = a.text(i)
+        let h = hash_bytes(s) & 262143
+        loop {
+            let at = slots[h]
+            if at == 0 {
+                if first.len() == 65536 { break }
+                first.push(i)
+                slots[h] = first.len().to_u32()
+                codes.push(first.len().to_i64() - 1)
+                break
+            }
+            if std.bytes.eq(a.text(first[at.to_u64() - 1]), s) { codes.push(at.to_i64() - 1); break }
+            h = (h + 1) & 262143
+        }
+        if codes.len() <= i || (i == 8192 && first.len() > 6144) { codes.clear(); break }
+    }
+    let dict = codes.len() == c.len && first.len() * 2 < c.len
+    if dict {
+        head(mut out, K_DICT, width_for(first.len() - 1), nulls, 0)
+        out.push_u64_le(first.len())
+        put_texts(mut out, a, first)
+        put_ints(mut out, codes, 0, width_for(first.len() - 1))
+    } else {
+        head(mut out, K_TEXT, 0, nulls, 0)
+        put_texts(mut out, a, Vec.from_fn(c.len, { i => i }))
+    }
+}
+
+/// End offsets (4 bytes each), then the text itself.
+priv fn put_texts(mut out: Vec<u8>, a: Arg, rows: Vec<u64>) {
+    let end: u64 = 0
+    for i in rows { end += a.text(i).len(); out.push_u32_le(end.to_u32()) }
+    for i in rows { out.push_bytes(a.text(i)) }
+}
+
+priv fn broken() -> Error { Error.new("IO Error: the database file is damaged") }
+
+/// Reads `len` integers written by `put_ints` at `at` and moves `at` past them.
+priv fn get_ints(d: [u8], mut at: u64, width: u8, len: u64) -> Vec<i64> fails { Error } {
+    if at + 8 + len * width.to_u64() > d.len() { fail broken() }
+    let lo = std.bytes.load_i64_le(d, at)
+    let b = d[at + 8..at + 8 + len * width.to_u64()]
+    at += 8 + b.len()
+    match width {
+        0 => Vec.filled<i64>(len, lo)
+        1 => Vec.from_fn(len, { i => add(lo, b[i].to_u64()) })
+        2 => Vec.from_fn(len, { i => add(lo, std.bytes.load_u16_le(b, i * 2).to_u64()) })
+        4 => Vec.from_fn(len, { i => add(lo, std.bytes.load_u32_le(b, i * 4).to_u64()) })
+        _ => Vec.from_fn(len, { i => add(lo, std.bytes.load_u64_le(b, i * 8)) })
+    }
+}
+
+@overflow(wrap)
+priv fn add(lo: i64, d: u64) -> i64 { lo + d.to_i64() }
+
+/// Rebuilds a column from its block.
+pub fn unpack(d: [u8], ty: Type, len: u64) -> Column fails { Error } {
+    if d.len() < 8 { fail broken() }
+    let c = Column { ty, len }
+    let width = d[1]
+    let at: u64 = 8
+    match d[0] {
+        K_BOOL => { if at + len > d.len() { fail broken() }; c.bools.push_bytes(d[at..at + len]); at += len }
+        K_INT => c.ints = get_ints(d, mut at, width, len)?
+        K_RAW => {
+            if at + len * 8 > d.len() { fail broken() }
+            let b = d[at..at + len * 8]
+            c.floats = Vec.from_fn(len, { i => std.f64.from_bits(std.bytes.load_u64_le(b, i * 8)) })
+            at += len * 8
+        }
+        K_SCALED => {
+            let v = get_ints(d, mut at, width, len)?
+            let by = d[3].to_f64()
+            c.floats = if by == 1.0 { Vec.from_fn(len, { i => v[i].to_f64() }) } else { Vec.from_fn(len, { i => v[i].to_f64() / by }) }
+        }
+        K_TEXT => {
+            c.offs = get_offsets(d, mut at, len)?
+            let size = c.offs[len].to_u64()
+            c.bytes.push_bytes(d[at..at + size])
+            at += size
+        }
+        K_DICT => {
+            if at + 8 > d.len() { fail broken() }
+            let n = std.bytes.load_u64_le(d, at)
+            at += 8
+            c.offs = get_offsets(d, mut at, n)?
+            let size = c.offs[n].to_u64()
+            c.bytes.push_bytes(d[at..at + size])
+            at += size
+            c.codes = get_codes(d, mut at, width, len, n)?
+        }
+        _ => fail broken()
+    }
+    if d[2] != 0 {
+        if at + (len + 7) / 8 > d.len() { fail broken() }
+        c.valid = Vec.from_fn(len, { i => (d[at + i / 8] >> (i % 8).to_u8()) & 1 })
+    }
+    c
+}
+
+/// Dictionary positions, all checked to be below `n`.
+priv fn get_codes(d: [u8], mut at: u64, width: u8, len: u64, n: u64) -> Vec<u32> fails { Error } {
+    let size = len * width.to_u64()
+    if at + 8 + size > d.len() || width > 2 { fail broken() }
+    let b = d[at + 8..at + 8 + size]
+    at += 8 + size
+    let out: Vec<u32> = match width {
+        0 => Vec.filled<u32>(len, 0)
+        1 => Vec.from_fn(len, { i => b[i].to_u32() })
+        _ => Vec.from_fn(len, { i => std.bytes.load_u16_le(b, i * 2).to_u32() })
+    }
+    let top: u32 = 0
+    for x in out { top = std.num.max(top, x) }
+    if top.to_u64() >= n { fail broken() }
+    out
+}
+
+priv fn get_offsets(d: [u8], mut at: u64, n: u64) -> Vec<u32> fails { Error } {
+    if n > d.len() || at + n * 4 > d.len() { fail broken() }
+    let out: Vec<u32> = [0]
+    out.reserve(n + 1)
+    let last: u32 = 0
+    for i in 0..n {
+        let e = std.bytes.load_u32_le(d, at + i * 4)
+        if e < last { fail broken() }
+        last = e
+        out.push(e)
+    }
+    at += n * 4
+    if at + last.to_u64() > d.len() { fail broken() }
+    out
+}
+
+/// One column of a chunk, read from the database file.
+/// The checksum is verified the first time only.
+pub fn Chunk.load(g: Chunk, file: [u8], checked: [std.sync.Atomic<u32>], col: u64, ty: Type) -> Column fails { Error } {
+    let p = g.places[col]
+    if p.at + p.size > file.len() { fail broken() }
+    let d = file[p.at..p.at + p.size]
+    if checked[p.id].load(.Relaxed) == 0 {
+        if std.hash.crc32c(d) != p.crc { fail broken() }
+        checked[p.id].store(1, .Relaxed)
+    }
+    unpack(d, ty, g.len)?
+}
+
+test "columns survive packing" {
+    let c = Column { ty: .Str, offs: [0] }
+    for i in 0..3000u64 { c.push_text(if i % 3 == 0 { "red" } else if i % 3 == 1 { "" } else { "a longer value" }); c.len += 1 }
+    c.valid = Vec.from_fn(3000, { i => if i % 7 == 0 { 0 } else { 1 } })
+    let b = pack(c)
+    assert b.len() < 5000
+    let r = unpack(b, .Str, 3000)?
+    for i in 0..3000u64 { assert std.bytes.eq(r.arg().text(i), c.arg().text(i)); assert r.valid[i] == c.valid[i] }
+    let ints: Vec<i64> = [std.i64.MIN, std.i64.MAX, 0, -1]
+    let r = unpack(pack(Column { ty: .Int, len: 4, ints }), .Int, 4)?
+    assert r.ints[0] == std.i64.MIN && r.ints[1] == std.i64.MAX && r.ints[3] == -1
+    let floats: Vec<f64> = [1.25, 3.99, -7.5, 0.1]
+    let b = pack(Column { ty: .Float, len: 4, floats })
+    let r = unpack(b, .Float, 4)?
+    assert r.floats[0] == 1.25 && r.floats[1] == 3.99 && r.floats[3] == 0.1
+    assert b[0] == K_SCALED
+}

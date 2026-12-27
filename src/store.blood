@@ -1,0 +1,344 @@
+namespace bloodyduck
+
+const MAGIC: u64 = 3544386006550922306
+const SLOT: u64 = 4096
+/// Row groups encoded before each write, which bounds the memory a save needs.
+const SAVE_BATCH: u64 = 40
+
+/// An open database file. The lock is held until it is closed.
+pub linear struct Disk { path: str, fd: std.os.Fd, version: u64, end: u64, readonly: bool = false }
+
+priv fn io_error(path: str, what: str) -> Error { Error.new("IO Error: cannot $what \"$path\"") }
+
+/// Opens or creates a database file and reads its catalog.
+/// Read-only files must exist already, and can be shared with other readers.
+pub fn open_disk(path: str, readonly: bool, mut db: Db) -> Disk needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, if readonly { .Read } else { .ReadWriteCreate }) catch { std.sys.IoError { .. } => fail io_error(path, "open") }
+    let disk = Disk { path: path.clone(), fd, version: 0, end: SLOT * 2, readonly }
+    try {
+        disk.lock()?
+        disk.read_catalog(mut db)?
+    } catch { Error { msg } => { disk.close(); fail Error { msg } } }
+    disk
+}
+
+priv fn Disk.lock(d: Disk) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.lock(d.fd, if d.readonly { .SharedNonBlocking } else { .ExclusiveNonBlocking }) catch { std.sys.IoError { .. } => fail Error.new("IO Error: \"${d.path}\" is open in another process") }
+}
+
+pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
+    let Disk { fd, .. } = move d
+    close_fd(move fd)
+}
+
+priv fn Disk.map(d: Disk) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.mmap_ro_fd(d.fd) catch { std.sys.IoError { .. } => fail io_error(d.path, "read") }
+}
+
+priv fn Disk.read_catalog(mut d: Disk, mut db: Db) needs { std.sys.Fs } fails { Error } {
+    let size = std.sys.Fs.size(d.fd) catch { std.sys.IoError { .. } => fail io_error(d.path, "read") }
+    if size == 0 { return }
+    let got = db.read_image(d.map()?, d.path)?
+    d.version = got.0
+    d.end = got.1
+}
+
+/// Takes over a database file's bytes: the newest valid header slot, then the catalog it points to.
+/// Returns the version and where the catalog ends.
+pub fn Db.read_image(mut db: Db, move map: std.ReadMap, name: str) -> (u64, u64) fails { Error } {
+    db.set_file(move map)
+    let file = db.file.view_of()
+    let version: u64 = 0
+    let at: u64 = 0
+    let len: u64 = 0
+    let crc: u64 = 0
+    for k in 0..2u64 {
+        if file.len() < (k + 1) * SLOT { break }
+        let h = file[k * SLOT..k * SLOT + 48]
+        if std.bytes.load_u64_le(h, 0) != MAGIC || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
+        let v = std.bytes.load_u64_le(h, 8)
+        if v <= version { continue }
+        version = v
+        at = std.bytes.load_u64_le(h, 16)
+        len = std.bytes.load_u64_le(h, 24)
+        crc = std.bytes.load_u64_le(h, 32)
+    }
+    if version == 0 { fail Error.new("IO Error: \"$name\" is not a BloodyDuck database") }
+    if at > file.len() || len > file.len() - at || std.hash.crc32c(file[at..at + len]).to_u64() != crc { fail broken() }
+    let blocks: u64 = 0
+    let tables = parse_catalog(file[at..at + len], mut blocks)?
+    db.checked = Vec.zeroed_atomic_u32(blocks)
+    // A part-filled last group is kept in memory, so that inserts can top it up.
+    for t in mut tables {
+        let n = t.groups.len()
+        if n == 0 || t.groups[n - 1].len >= GROUP_ROWS { continue }
+        let cols: Vec<Column> = []
+        for i in 0..t.cols.len() { cols.push(t.groups[n - 1].load(file, db.checked, i, t.cols[i].ty)?.arg().to_column()) }
+        t.groups[n - 1].cols = move cols
+    }
+    db.tables = move tables
+    (version, at + len)
+}
+
+/// The whole database as the bytes of a fresh file.
+pub fn Db.to_image(mut db: Db) -> Vec<u8> {
+    let out = Vec.filled<u8>(SLOT * 2, 0)
+    for t in 0..db.tables.len() {
+        for g in 0..db.tables[t].groups.len() {
+            let c = db.tables[t].groups[g].clone()
+            let places: Vec<Place> = []
+            for i in 0..db.tables[t].cols.len() {
+                let at = out.len()
+                if c.places.len() > 0 {
+                    let p = c.places[i]
+                    out.push_bytes(db.file.view_of()[p.at..p.at + p.size])
+                    places.push(Place { at, size: p.size, crc: p.crc, id: p.id })
+                } else {
+                    let b = pack(c.cols[i])
+                    out.push_bytes(b)
+                    places.push(Place { at, size: b.len(), crc: std.hash.crc32c(b), id: 0 })
+                }
+            }
+            db.tables[t].groups[g].places = move places
+        }
+    }
+    let cat = write_catalog(db)
+    let h = header(1, out.len(), cat)
+    for i in 0..h.len() { out[SLOT + i] = h[i] }
+    out.push_bytes(cat)
+    out
+}
+
+/// Writes everything that is not on disk yet, then switches the header to the new catalog.
+pub fn Disk.save(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let live: u64 = 0
+    for t in db.tables { for g in t.groups { for p in g.places { live += p.size } } }
+    if !d.readonly && d.end > 33554432 && live * 2 < d.end { d.compact(mut db)?; return }
+    if d.version == 0 { d.create(mut db)?; return }
+    d.write_all(mut db)?
+}
+
+/// The first save goes to a temporary file that takes the real name once it is complete, so an
+/// interrupted one never leaves a file that cannot be opened.
+priv fn Disk.create(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if d.readonly { fail Error.new("IO Error: \"${d.path}\" was opened read-only, so the change was not saved") }
+    let temp = "${d.path}.tmp"
+    let fd = std.sys.Fs.open(temp, .ReadWriteCreateTrunc) catch { std.sys.IoError { .. } => fail io_error(temp, "create") }
+    let empty = std.mem.replace(mut d.fd, move fd)
+    try {
+        d.lock()?
+        d.write_all(mut db)?
+        std.sys.Fs.rename(temp, d.path) catch { std.sys.IoError { .. } => fail io_error(d.path, "create") }
+    } catch { Error { msg } => {
+        let bad = std.mem.replace(mut d.fd, move empty)
+        close_fd(move bad)
+        remove_temp(temp)
+        d.version = 0
+        d.end = SLOT * 2
+        for t in mut db.tables { for g in mut t.groups { g.places = [] } }
+        fail Error { msg }
+    } }
+    close_fd(move empty)
+    d.sync_name()?
+}
+
+/// Everything in the file was synced before this, so a failure to close it loses nothing.
+priv fn close_fd(move fd: std.os.Fd) needs { std.sys.Fs } { std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => {} } }
+
+/// Leftovers are harmless: the next save that needs the name overwrites them.
+priv fn remove_temp(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
+
+priv fn Disk.write_all(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if d.readonly { fail Error.new("IO Error: \"${d.path}\" was opened read-only, so the change was not saved") }
+    let todo: Vec<(u64, u64)> = []
+    for t in 0..db.tables.len() { for g in 0..db.tables[t].groups.len() { if db.tables[t].groups[g].places.len() == 0 { todo.push((t, g)) } } }
+    let from: u64 = 0
+    while from < todo.len() {
+        let some = todo[from..std.num.min(from + SAVE_BATCH, todo.len())].to_vec()
+        let tables = db.tables.view_of()
+        let blocks = std.tasks.par_map_dynamic(some, 1, { at =>
+            let out: Vec<Vec<u8>> = []
+            for c in tables[at.0].groups[at.1].cols { out.push(pack(c)) }
+            out
+        })
+        for i in 0..some.len() {
+            let places: Vec<Place> = []
+            for b in blocks[i] {
+                d.put(d.end, b)?
+                places.push(Place { at: d.end, size: b.len(), crc: std.hash.crc32c(b), id: db.checked.len() })
+                db.checked.push(std.sync.Atomic.new(1u32))
+                d.end += b.len()
+            }
+            db.tables[some[i].0].groups[some[i].1].places = move places
+        }
+        from += some.len()
+    }
+    d.commit(db)?
+}
+
+priv fn Disk.put(d: Disk, at: u64, b: [u8]) needs { std.sys.Fs } fails { Error } {
+    let done: u64 = 0
+    while done < b.len() {
+        let n = std.sys.Fs.write_at(d.fd, at + done, b[done..]) catch { std.sys.IoError { .. } => fail io_error(d.path, "write to") }
+        if n == 0 { fail io_error(d.path, "write to") }
+        done += n
+    }
+}
+
+/// The data and catalog reach the disk before the header that points at them does.
+priv fn Disk.commit(mut d: Disk, db: Db) needs { std.sys.Fs } fails { Error } {
+    let cat = write_catalog(db)
+    d.put(d.end, cat)?
+    d.sync()?
+    d.put(((d.version + 1) % 2) * SLOT, header(d.version + 1, d.end, cat))?
+    d.sync()?
+    d.version += 1
+    d.end += cat.len()
+}
+
+/// One header slot, pointing at a catalog.
+priv fn header(version: u64, at: u64, cat: [u8]) -> Vec<u8> {
+    let h: Vec<u8> = []
+    h.push_u64_le(MAGIC)
+    h.push_u64_le(version)
+    h.push_u64_le(at)
+    h.push_u64_le(cat.len())
+    h.push_u64_le(std.hash.crc32c(cat).to_u64())
+    h.push_u64_le(std.hash.crc32c(h).to_u64())
+    h.resize_u8(SLOT, 0)
+    h
+}
+
+/// Makes a new or renamed file's name survive a power cut, as `sync` does for its contents.
+priv fn Disk.sync_name(d: Disk) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.OsPath.from_str(d.path)
+    let dir = if path.parent() is .Some(p) { std.path.OsPath.from_bytes(p) } else { std.path.OsPath.from_str("") }
+    std.sys.Fs.sync_dir_os(dir) catch { std.sys.IoError { .. } => fail io_error(d.path, "sync the folder of") }
+}
+
+priv fn Disk.sync(d: Disk) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync(d.fd, .Stable) catch { std.sys.IoError { .. } => fail io_error(d.path, "sync") }
+}
+
+/// Rewrites the file without the space left by old versions, then swaps it in.
+pub fn Disk.compact(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if d.version == 0 { d.create(mut db)?; return }
+    d.write_all(mut db)?
+    db.set_file(d.map()?)
+    let temp = "${d.path}.tmp"
+    let fd = std.sys.Fs.open(temp, .ReadWriteCreateTrunc) catch { std.sys.IoError { .. } => fail io_error(temp, "create") }
+    let next = Disk { path: temp.clone(), fd, version: 0, end: SLOT * 2 }
+    let before: Vec<Vec<Place>> = []
+    for t in db.tables { for g in t.groups { before.push(g.places.clone()) } }
+    try {
+        next.lock()?
+        for t in 0..db.tables.len() {
+            for g in 0..db.tables[t].groups.len() {
+                for i in 0..db.tables[t].groups[g].places.len() {
+                    let p = db.tables[t].groups[g].places[i]
+                    next.put(next.end, db.file.view_of()[p.at..p.at + p.size])?
+                    db.tables[t].groups[g].places[i].at = next.end
+                    next.end += p.size
+                }
+            }
+        }
+        next.commit(db)?
+        std.sys.Fs.rename(temp, d.path) catch { std.sys.IoError { .. } => fail io_error(d.path, "replace") }
+    } catch { Error { msg } => {
+        let k: u64 = 0
+        for t in mut db.tables { for g in mut t.groups { g.places = before[k].clone(); k += 1 } }
+        next.close()
+        remove_temp(temp)
+        fail Error { msg }
+    } }
+    let Disk { fd, version, end, .. } = move next
+    let old = std.mem.replace(mut d.fd, move fd)
+    close_fd(move old)
+    d.version = version
+    d.end = end
+    db.set_file(d.map()?)
+    d.sync_name()?
+}
+
+// ---------------------------------------------------------------- catalog
+
+priv fn put_str(mut out: Vec<u8>, s: str) { out.push_u64_le(s.len()); out.push_str(s) }
+
+priv fn type_code(t: Type) -> u8 { match t { .Bool => 1, .Int => 2, .Float => 3, .Str => 4, .Date => 5, .Time => 6, .Null => 0 } }
+
+priv fn write_catalog(db: Db) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(db.tables.len())
+    for t in db.tables {
+        put_str(mut out, t.name)
+        out.push_u64_le(t.cols.len())
+        for c in t.cols { put_str(mut out, c.name); out.push(type_code(c.ty)); out.push(if c.not_null { 1 } else { 0 }) }
+        out.push_u64_le(t.groups.len())
+        for g in t.groups {
+            out.push_u64_le(g.len)
+            for i in 0..t.cols.len() {
+                let p = g.places[i]
+                out.push_u64_le(p.at)
+                out.push_u64_le(p.size)
+                out.push_u32_le(p.crc)
+                out.push(if g.stats[i].known { 1 } else { 0 })
+                out.push_u64_le(g.stats[i].lo.to_u64())
+                out.push_u64_le(g.stats[i].hi.to_u64())
+                out.push_u32_le(g.stats[i].ndv)
+            }
+        }
+    }
+    out
+}
+
+priv fn next_u64(d: [u8], mut at: u64) -> u64 fails { Error } {
+    if at + 8 > d.len() { fail broken() }
+    at += 8
+    std.bytes.load_u64_le(d, at - 8)
+}
+
+priv fn next_byte(d: [u8], mut at: u64) -> u8 fails { Error } {
+    if at >= d.len() { fail broken() }
+    at += 1
+    d[at - 1]
+}
+
+priv fn next_str(d: [u8], mut at: u64) -> str fails { Error } {
+    let n = next_u64(d, mut at)?
+    if n > d.len() || at + n > d.len() { fail broken() }
+    at += n
+    std.text.from_utf8_lossy(d[at - n..at])
+}
+
+priv fn parse_catalog(d: [u8], mut blocks: u64) -> Vec<Table> fails { Error } {
+    let at: u64 = 0
+    let out: Vec<Table> = []
+    for _ in 0..next_u64(d, mut at)? {
+        let t = Table { name: next_str(d, mut at)?, cols: [] }
+        for _ in 0..next_u64(d, mut at)? {
+            let name = next_str(d, mut at)?
+            let ty: Type = match next_byte(d, mut at)? { 1 => .Bool, 2 => .Int, 3 => .Float, 4 => .Str, 5 => .Date, 6 => .Time, _ => fail broken() }
+            t.cols.push(ColDef { name, ty, not_null: next_byte(d, mut at)? != 0 })
+        }
+        for _ in 0..next_u64(d, mut at)? {
+            let g = Chunk { len: next_u64(d, mut at)?, cols: [] }
+            for _ in 0..t.cols.len() {
+                let start = next_u64(d, mut at)?
+                let size = next_u64(d, mut at)?
+                if at + 4 > d.len() { fail broken() }
+                g.places.push(Place { at: start, size, crc: std.bytes.load_u32_le(d, at), id: blocks })
+                blocks += 1
+                at += 4
+                let known = next_byte(d, mut at)? != 0
+                let lo = next_u64(d, mut at)?.to_i64()
+                let hi = next_u64(d, mut at)?.to_i64()
+                if at + 4 > d.len() { fail broken() }
+                g.stats.push(Stat { known, lo, hi, ndv: std.bytes.load_u32_le(d, at) })
+                at += 4
+            }
+            t.groups.push(move g)
+        }
+        out.push(move t)
+    }
+    out
+}

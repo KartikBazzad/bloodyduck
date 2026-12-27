@@ -1,0 +1,89 @@
+namespace bloodyduck
+
+/// One row to sort: a class that places nulls, a prefix that orders like the first key, and the row.
+@derive(Copy)
+pub struct SortRow { class: u8, key: u64, row: u32 }
+
+priv fn order_bits(a: Arg, i: u64) -> u64 {
+    match a.ty {
+        .Float => {
+            let x = a.floats[i]
+            if x.is_nan() { return std.u64.MAX }
+            let b = (x + 0.0).to_bits()
+            if b >> 63 == 1 { ~b } else { b | 0x8000000000000000 }
+        }
+        .Bool => a.bools[i].to_u64()
+        .Str => {
+            let s = a.text(i)
+            let k: u64 = 0
+            for j in 0..8u64 { k = (k << 8) | (if j < s.len() { s[j].to_u64() } else { 0 }) }
+            k
+        }
+        _ => a.ints[i].to_u64() ^ 0x8000000000000000
+    }
+}
+
+/// Compares two rows on every key.
+priv fn compare_rows(keys: [Column], spec: [OrderBy], x: SortRow, y: SortRow) -> Ordering {
+    if x.class != y.class { return x.class.cmp(y.class) }
+    if x.key != y.key { return x.key.cmp(y.key) }
+    let i = x.row.to_u64()
+    let j = y.row.to_u64()
+    for k in 0..keys.len() {
+        if k == 0 && keys[0].ty != .Str { continue }
+        let a = keys[k].arg()
+        let va = a.is_valid(i)
+        let vb = a.is_valid(j)
+        if va != vb { return if va == spec[k].nulls_first { .Greater } else { .Less } }
+        if !va { continue }
+        let o = row_cmp(a, i, a, j)
+        if o != .Equal { return if spec[k].desc { o.reverse() } else { o } }
+    }
+    // Ties keep their input order.
+    x.row.cmp(y.row)
+}
+
+/// Row numbers of `keys` in sorted order.
+pub fn sort_rows(keys: Vec<Column>, spec: Vec<OrderBy>, n: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let rows = Vec.with_capacity<SortRow>(n)
+    let a = keys[0].arg()
+    let desc = spec[0].desc
+    for i in 0..n {
+        let ok = a.is_valid(i)
+        let class: u8 = if ok { 1 } else if spec[0].nulls_first { 0 } else { 2 }
+        let bits = if ok { order_bits(a, i) } else { 0 }
+        rows.push(SortRow { class, key: if desc && ok { ~bits } else { bits }, row: i.to_u32() })
+    }
+    let width = std.num.max(std.tasks.Tasks.width(), 1)
+    if n < 32768 || width == 1 {
+        rows.sort_unstable_by { x, y => compare_rows(keys, spec, x, y) }
+        return [r.row for r in rows]
+    }
+    // Sort one run per core, then merge pairs of runs in parallel.
+    let len = n / width + 1
+    std.tasks.par_for_chunks_mut(mut rows, len, { _, mut part => std.slice.sort_unstable_by(mut part, { x, y => compare_rows(keys, spec, x, y) }) })
+    let runs: Vec<Vec<SortRow>> = []
+    let at: u64 = 0
+    while at < n { let end = std.num.min(at + len, n); runs.push(rows.slice(at, end)); at = end }
+    while runs.len() > 1 {
+        let pairs: Vec<u64> = []
+        for i in 0..(runs.len() + 1) / 2 { pairs.push(i * 2) }
+        let next = std.tasks.par_map_dynamic(pairs, 1, { i =>
+            if i + 1 < runs.len() { merge_runs(runs[i], runs[i + 1], keys, spec) } else { runs[i].clone() }
+        })
+        runs = move next
+    }
+    [r.row for r in runs[0]]
+}
+
+priv fn merge_runs(a: [SortRow], b: [SortRow], keys: Vec<Column>, spec: Vec<OrderBy>) -> Vec<SortRow> {
+    let out = Vec.with_capacity<SortRow>(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if compare_rows(keys, spec, b[j], a[i]) == .Less { out.push(b[j]); j += 1 } else { out.push(a[i]); i += 1 }
+    }
+    while i < a.len() { out.push(a[i]); i += 1 }
+    while j < b.len() { out.push(b[j]); j += 1 }
+    out
+}

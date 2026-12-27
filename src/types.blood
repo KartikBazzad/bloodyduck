@@ -1,0 +1,144 @@
+namespace bloodyduck
+
+/// Rows processed at a time inside an operator.
+pub const VEC: u64 = 2048
+/// Rows in a full row group.
+pub const GROUP_ROWS: u64 = 122880
+
+/// Everything the engine can refuse, with the message shown to the user.
+pub struct Error { pub msg: str }
+
+pub fn Error.new(move msg: str) -> Error { Error { msg } }
+
+@derive(Copy, Eq)
+pub enum Type { Null, Bool, Int, Float, Str, Date, Time }
+
+pub fn Type.name(t: Type) -> str {
+    match t {
+        .Null => "NULL"
+        .Bool => "BOOLEAN"
+        .Int => "BIGINT"
+        .Float => "DOUBLE"
+        .Str => "VARCHAR"
+        .Date => "DATE"
+        .Time => "TIMESTAMP"
+    }
+}
+
+/// Types stored in the integer vector.
+pub fn Type.is_int_like(t: Type) -> bool { t is .Int | .Date | .Time | .Null }
+
+pub fn Type.is_num(t: Type) -> bool { t is .Int | .Float | .Null }
+
+/// One column of values. Only the vector for `ty` is used. An empty `valid` means no nulls.
+pub struct Column {
+    pub ty: Type
+    pub len: u64 = 0
+    pub ints: Vec<i64> = []
+    pub floats: Vec<f64> = []
+    pub bools: Vec<u8> = []
+    pub offs: Vec<u32> = []
+    pub bytes: Vec<u8> = []
+    pub valid: Vec<u8> = []
+    /// Text only: when set, `offs` and `bytes` hold a dictionary and row `i` is entry `codes[i]`.
+    pub codes: Vec<u32> = []
+}
+
+pub fn Column.new(ty: Type) -> Column { Column { ty } }
+
+/// A borrowed window onto a column. `base` is where row 0 sits in the string offsets.
+@derive(Copy)
+pub struct Arg {
+    pub ty: Type
+    pub len: u64
+    pub ints: [i64]
+    pub floats: [f64]
+    pub bools: [u8]
+    pub offs: [u32]
+    pub bytes: [u8]
+    pub valid: [u8]
+    pub codes: [u32]
+}
+
+pub fn Column.arg(c: Column) -> Arg {
+    Arg { ty: c.ty, len: c.len, ints: c.ints, floats: c.floats, bools: c.bools, offs: c.offs, bytes: c.bytes, valid: c.valid, codes: c.codes }
+}
+
+/// Rows `from..to` without copying.
+pub fn Column.window(c: Column, from: u64, to: u64) -> Arg {
+    let whole = c.arg()
+    whole.slice(from, to)
+}
+
+pub fn Arg.slice(a: Arg, from: u64, to: u64) -> Arg {
+    let i: [i64] = a.ints
+    let f: [f64] = a.floats
+    let b: [u8] = a.bools
+    let o: [u32] = a.offs
+    let v: [u8] = a.valid
+    let k: [u32] = a.codes
+    Arg {
+        ty: a.ty
+        len: to - from
+        ints: if i.len() > 0 { i[from..to] } else { i }
+        floats: if f.len() > 0 { f[from..to] } else { f }
+        bools: if b.len() > 0 { b[from..to] } else { b }
+        offs: if o.len() > 0 && k.len() == 0 { o[from..to + 1] } else { o }
+        bytes: a.bytes
+        valid: if v.len() > 0 { v[from..to] } else { v }
+        codes: if k.len() > 0 { k[from..to] } else { k }
+    }
+}
+
+@inline
+pub fn Arg.is_valid(a: Arg, i: u64) -> bool { a.valid.len() == 0 || a.valid[i] != 0 }
+
+@inline
+pub fn Arg.text(a: Arg, i: u64) -> [u8] {
+    let k = if a.codes.len() == 0 { i } else { a.codes[i].to_u64() }
+    a.bytes[a.offs[k].to_u64()..a.offs[k + 1].to_u64()]
+}
+
+/// The distinct texts behind `codes`.
+pub fn Arg.dict(a: Arg) -> Arg from { a } {
+    Arg { ty: .Str, len: a.offs.len() - 1, ints: a.ints, floats: a.floats, bools: a.bools, offs: a.offs, bytes: a.bytes, valid: a.valid[0..0], codes: a.codes[0..0] }
+}
+
+/// Whether working on the dictionary is cheaper than working on the rows.
+pub fn Arg.has_small_dict(a: Arg) -> bool { a.codes.len() > 0 && a.offs.len() <= a.len }
+
+pub fn Column.push_text(mut c: Column, s: [u8]) {
+    if c.offs.len() == 0 { c.offs.push(0) }
+    c.bytes.push_bytes(s)
+    c.offs.push(c.bytes.len().to_u32())
+}
+
+/// Appends one row of `a`, converting nothing: the types must already agree.
+pub fn Column.push_from(mut c: Column, a: Arg, i: u64) {
+    let ok = a.is_valid(i)
+    if !ok && c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
+    if c.valid.len() > 0 || !ok { c.valid.push(if ok { 1 } else { 0 }) }
+    match c.ty {
+        .Float => { c.floats.push(if ok { a.floats[i] } else { 0.0 }) }
+        .Bool => { c.bools.push(if ok { a.bools[i] } else { 0 }) }
+        .Str => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
+        _ => { c.ints.push(if ok { a.ints[i] } else { 0 }) }
+    }
+    c.len += 1
+}
+
+test "columns keep nulls and text" {
+    let src = Column.new(.Str)
+    src.push_text(b"duck")
+    src.push_text(b"")
+    src.len = 2
+    src.valid = [1, 0]
+    let dst = Column.new(.Str)
+    dst.push_from(src.arg(), 0)
+    dst.push_from(src.arg(), 1)
+    let a = dst.arg()
+    assert a.is_valid(0) && !a.is_valid(1)
+    assert std.slice.eq(a.text(0), b"duck")
+    let w = dst.window(1, 2)
+    assert w.len == 1 && !w.is_valid(0)
+}
