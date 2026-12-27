@@ -3,6 +3,8 @@
 An analytical SQL database in the style of DuckDB, written in
 [Blood](https://github.com/anomalyco/blood). One 1.3 MB program, one file per database.
 
+[Try it in your browser](https://kartikbazzad.github.io/bloodyduck/).
+
 This is version 0.1 and Blood is pre-alpha. Use it to explore data, and keep the originals.
 
 ## Build and run
@@ -34,7 +36,8 @@ Its files are about twice as large.
 
 ## Website
 
-`site/` is a static page that runs the engine in the browser. It needs an HTTP server:
+`site/` is a static page that runs the engine in the browser. A push to `main` that
+changes it publishes it to GitHub Pages. To run it locally it needs an HTTP server:
 
 ```bash
 python3 -m http.server 4173 -d site
