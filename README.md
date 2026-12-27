@@ -66,3 +66,7 @@ The Python checks compare against the `duckdb` command, so it must be installed.
 `bench/run.py`.
 
 [docs/DESIGN.md](docs/DESIGN.md) explains how it works, and lists what is missing.
+
+## Licence
+
+[MIT](LICENSE)
