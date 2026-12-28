@@ -32,8 +32,22 @@ def num(a, depth=0):
     if k < .9: return f"({num(a, depth + 1)} {R.choice('+-*')} {num(a, depth + 1)})"
     return R.choice([f"abs({num(a, depth + 1)})", f"round({a}.{R.choice('mr')}, {R.randint(-2, 3)})", f"cast({num(a, depth + 1)} as decimal(18,{R.randint(0, 4)}))", f"{a}.m % 7.5",
                      f"coalesce({a}.i, {num(a, depth + 1)})", f"length({a}.s)", f"year({a}.d)",
-                     f"case when {cond(a, depth + 2)} then {num(a, depth + 1)} else {num(a, depth + 1)} end"])
-def text(a): return R.choice([f"{a}.s", f"{a}.s", f"upper({a}.s)", f"coalesce({a}.s, 'none')", f"substring({a}.s, 1, 2)", f"{a}.s || 'x'"])
+                     f"case when {cond(a, depth + 2)} then {num(a, depth + 1)} else {num(a, depth + 1)} end", maths(a, depth), maths(a, depth), from_text(a), from_date(a)])
+def maths(a, depth):
+    x = lambda: num(a, depth + 1)
+    return R.choice([lambda: f"{R.choice(['sin', 'cos', 'atan', 'tanh', 'cbrt', 'radians', 'asinh'])}({x()})", lambda: f"trunc({x()})", lambda: f"even({a}.{R.choice('fmrj')})",
+        lambda: f"trunc({a}.{R.choice('mr')}, {R.randint(-2, 3)})", lambda: f"trunc({a}.f, 1)", lambda: f"atan2({a}.f, {a}.j)", lambda: f"fmod({x()}, {R.choice(['3', '-7.5', '0.3'])})", lambda: f"fdiv({x()}, {R.choice([4, -9])})",
+        lambda: f"({a}.{R.choice(INTS)} {R.choice('&|')} {R.choice(['7', '-16', a + '.j'])})", lambda: f"xor({a}.i, {a}.j)", lambda: f"~{a}.j", lambda: f"({a}.id << {R.randint(0, 20)})", lambda: f"({a}.j >> {R.randint(0, 9)})",
+        lambda: f"bit_count({a}.j)", lambda: f"gcd({a}.i, {a}.j)", lambda: f"lcm({a}.i, 12)", lambda: f"{a}.j ^ 2", lambda: f"log(2, {a}.id + 1)", lambda: f"if({cond(a, 3)}, {x()}, {x()})", lambda: f"factorial(({a}.id % 15)::int)"])()
+def from_text(a): return R.choice([f"strpos({a}.s, '1')", f"levenshtein({a}.s, 'k12')", f"ascii({a}.s)", f"strlen({a}.s || 'é')", f"unicode(right({a}.s, 1))", f"bit_length({a}.s)"])
+def from_date(a):
+    unit = R.choice(["year", "quarter", "month", "week", "day", "hour", "decade", "isoyear", "yearweek"])
+    return R.choice([f"date_diff('{unit}', {a}.d, date '2021-02-28')", f"date_sub('{unit}', {a}.d, date '2021-02-28')", f"date_part('{R.choice(['yearweek', 'isoyear', 'doy', 'isodow', 'epoch', 'julian', 'century', 'week'])}', {a}.d)", f"epoch_ms({a}.d)", f"day(last_day({a}.d))"])
+def text(a):
+    if R.random() < .5: return R.choice([f"{a}.s", f"{a}.s", f"upper({a}.s)", f"coalesce({a}.s, 'none')", f"substring({a}.s, 1, 2)", f"{a}.s || 'x'"])
+    return R.choice([f"reverse({a}.s)", f"left({a}.s, {R.randint(-2, 3)})", f"right({a}.s, {R.randint(-2, 3)})", f"lpad({a}.s, {R.randint(0, 6)}, 'é-')", f"rpad({a}.s, ({a}.id % 5)::int, 'xy')", f"split_part({a}.s, '1', {R.choice([1, 2, -1])})",
+        f"replace({a}.s, 'k', '<k>')", f"translate({a}.s, '012k', 'ab')", f"concat_ws('-', {a}.s, {a}.i, {a}.d)", f"trim({a}.s, 'k1')", f"substr({a}.s, {a}.j % 4, {R.choice([2, -2])})", f"md5({a}.s)", f"hex({a}.s)", f"to_base({a}.id, {R.choice([2, 7, 36])})", f"chr((97 + {a}.id % 26)::int)",
+        f"dayname({a}.d)", f"monthname({a}.d)", f"strftime({a}.d, '{R.choice(['%Y-%m', '%d %b %y', '%G-W%V', '%U|%W|%j', '%A %-d'])}')", f"date_trunc('{R.choice(['week', 'month', 'quarter', 'isoyear', 'decade'])}', {a}.d)::varchar", f"time_bucket(interval {R.choice(['5 day', '2 week', '5 month'])}, {a}.d)::varchar", f"strptime(strftime({a}.d, '%d/%m/%Y'), '%d/%m/%Y')::varchar"])
 def cond(a, depth=0):
     k = R.random()
     if depth < 3 and k < .3: return f"({cond(a, depth + 1)} {R.choice(['and', 'or'])} {cond(a, depth + 1)})"
@@ -56,7 +70,13 @@ def cond(a, depth=0):
 def agg(a):
     return R.choice([lambda: "count(*)", lambda: f"count({a}.{R.choice(['i', 's', 'f'])})", lambda: f"sum({num(a, 2)})", lambda: f"avg({num(a, 2)})",
         lambda: f"min({R.choice([text, num])(a)})", lambda: f"max({R.choice([text, num])(a)})", lambda: f"count(distinct {a}.{R.choice(['i', 's', 'f', 'd'])})",
-        lambda: f"max({a}.d)", lambda: f"sum(case when {cond(a, 2)} then 1 else 0 end)"])()
+        lambda: f"max({a}.d)", lambda: f"sum(case when {cond(a, 2)} then 1 else 0 end)", lambda: kept(a), lambda: kept(a)])()
+def kept(a):
+    """Aggregates that keep rows. mode(), any_value() and ties are left out: DuckDB's answer varies."""
+    some = R.choice(["", "", f" filter (where {cond(a, 2)})"])
+    return R.choice([lambda: f"md5(string_agg({text(a)}, '{R.choice([',', '', ' | '])}' order by {R.choice(['', a + '.b desc, ', a + '.f nulls first, '])}{a}.id){some})", lambda: f"md5(string_agg(distinct {a}.s, ',' order by {a}.s))", lambda: f"median({num(a, 2)}){some}", lambda: f"median({a}.{R.choice(['d', 's'])}){some}",
+        lambda: f"quantile_cont({num(a, 2)}, {R.choice([0, 0.1, 0.25, 0.99, 1])}){some}", lambda: f"quantile_disc({R.choice([num, text])(a)}, {R.choice([0, 0.1, 0.5, 0.75, 1])}){some}", lambda: f"bool_{R.choice(['and', 'or'])}({cond(a, 2)})", lambda: f"count_if({cond(a, 2)})",
+        lambda: f"arg_{R.choice(['min', 'max'])}({R.choice([a + '.s', a + '.f', a + '.d', num(a, 2)])}, {R.choice(['', '-'])}{a}.id){some}", lambda: f"product(1 + {a}.r / 1000){some}"])()
 def window(a):
     """A window call whose answer does not depend on how ties are ordered."""
     part = R.choice(["", "", f"partition by {a}.{R.choice(['s', 'i', 'b', 'd', 'r'])} ", f"partition by {a}.b, {a}.j % 7 "])
@@ -71,7 +91,9 @@ def window(a):
     if (lo, hi) == (3, 2): hi = 3
     word = lambda k: ["unbounded preceding", f"{ends()} preceding", "current row", f"{ends()} following", "unbounded following"][k]
     frame = "" if unit == "none" else f" {unit} between {word(lo)} and {word(hi)}"
-    calls = ["count(*)", f"count({a}.i)", f"sum({a}.j)", f"sum({a}.m)", f"avg({a}.i)", f"avg({a}.f)", f"sum({a}.f)", f"min({a}.f)", f"max({a}.s)", f"min({a}.s)", f"max({a}.m)", f"min({a}.d)", f"stddev({a}.f)", f"var_pop({a}.j)", f"max({num(a, 2)})"]
+    calls = ["count(*)", f"count({a}.i)", f"sum({a}.j)", f"sum({a}.m)", f"avg({a}.i)", f"avg({a}.f)", f"sum({a}.f)", f"min({a}.f)", f"max({a}.s)", f"min({a}.s)", f"max({a}.m)", f"min({a}.d)", f"stddev({a}.f)", f"var_pop({a}.j)", f"max({num(a, 2)})",
+             f"median({a}.f)", f"median({a}.m)", f"quantile_cont({a}.j, 0.3)", f"quantile_disc({a}.s, 0.7)", f"arg_max({a}.s, {a}.id)", f"arg_min({a}.f, -{a}.id)", f"bool_and({a}.b)", f"bool_or({a}.i > 3)", f"product(1 + {a}.r / 1000)", f"count_if({a}.b)"]
+    if unit == "rows" and lo > 0 and hi < 4: calls += [f"string_agg({a}.s, ',')"] * 4
     if unit in ("rows", "none"): calls += [f"first_value({a}.s)", f"last_value({a}.f)", f"nth_value({a}.i, {R.randint(1, 4)})", f"any_value({a}.i)"]
     if unit == "none": calls = ["row_number()", "rank()", "dense_rank()", "percent_rank()", "cume_dist()", f"ntile({R.randint(1, 50)})", f"lag({a}.f, {R.randint(-1, 40)})", f"lead({a}.s, {R.randint(0, 3)}, 'none')", f"lag({a}.i, 1, {a}.j)"] + calls
     return f"{R.choice(calls)} over ({part}{order}{frame})"
@@ -81,8 +103,21 @@ def sort():
             "case when a.b then 'a long shared start, ' else '' end || a.j % 50 || ', and more: ' || a.i", "a.id * 4611686018427 - 400000000000000000", "a.d::timestamp", "case when a.id % 1000 = 0 then a.s end", "repeat('ab', (a.id % 9)::int)", "-a.f", "0.0 * a.f"]
     order = ", ".join(f"{k}{R.choice(['', ' desc'])}{R.choice(['', ' nulls first'])}" for k in R.sample(keys, R.randint(1, 4)))
     return f"select a.id from {R.choice(['mid', 'wide', 'wide'])} a order by {order}, a.id{R.choice(['', ' desc'])} -- ordered"
+def shared():
+    """Joins that merge the columns both sides share."""
+    t, u = R.choice([("small", "small"), ("small", "mid"), ("mid", "small"), ("wide", "small")])
+    kind = R.choice(["", "left ", "right ", "full ", "full "])
+    cols = R.choice([["i"], ["id"], ["id"], ["i", "b"], ["id", "s"], ["d", "b"], ["r"]])
+    right = f"(select {', '.join(cols)}, j jj, s ss, f ff from {u} where id % {R.randint(2, 5)} <> 0) c"
+    left = f"(select {', '.join(cols)}, j aj, m am from {t} where j % {R.randint(2, 5)} <> 0) a"
+    src = f"{left} {R.choice([f'natural {kind}join {right}', f'{kind}join {right} using (' + ', '.join(cols) + ')'])}"
+    where = R.choice(["", "", f" where {cols[0]} is not null", " where jj > 0 or aj < 0"])
+    if R.random() < .4: return f"select {cols[0]}, count(*), sum(aj), max(ss) from {src}{where} group by {cols[0]}"
+    if R.random() < .5: return f"select count(*), {', '.join(f'count({c}), min({c}), max({c}), count(a.{c}), count(c.{c})' for c in cols)}, sum(aj), sum(jj) from {src}{where}"
+    return f"select * from {src}{where} order by {', '.join(cols)}, aj, jj, am, ss, ff limit 200"
 def query():
     if PART == "sorts": return sort()
+    if not WINDOWS and R.random() < .08: return shared()
     t = R.choice(["small", "mid", "mid", "wide"])
     src, a = f"{t} a", "a"
     joined = R.random() < .45 and not WINDOWS

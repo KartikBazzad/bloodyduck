@@ -205,7 +205,7 @@ priv fn add_interval(move base: Expr, iv: Expr, move amount: Expr, sign: i64) ->
     let unit = iv.args[1].text
     let ts = coerce(move base, .Time)?
     let part = match_part(unit) ?? fail bad("unknown interval unit \"$unit\"")
-    let months: i64 = match part { .Year => 12, .Quarter => 3, .Month => 1, _ => 0 }
+    let months: i64 = match part { .Millennium => 12000, .Century => 1200, .Decade => 120, .Year => 12, .Quarter => 3, .Month => 1, _ => 0 }
     if months > 0 { return fold(Expr { op: .Func, func: .AddMonths, ty: .Time, args: [move ts, times(move count, months * sign)?] }) }
     let us: i64 = match part {
         .Week => DAY_US * 7
@@ -256,13 +256,27 @@ pub fn match_agg(w: str) -> Option<AggKind> {
         "var_pop" => .Some(.VarPop)
         "stddev" | "stddev_samp" => .Some(.StdSamp)
         "stddev_pop" => .Some(.StdPop)
-        "first" | "any_value" | "arbitrary" => .Some(.First)
+        "any_value" => .Some(.First)
+        "first" | "arbitrary" => .Some(.FirstRow)
+        "last" => .Some(.LastRow)
+        "arg_min" | "argmin" | "min_by" => .Some(.ArgMin)
+        "arg_max" | "argmax" | "max_by" => .Some(.ArgMax)
+        "bool_and" => .Some(.Min)
+        "bool_or" => .Some(.Max)
+        "product" => .Some(.Product)
+        "string_agg" | "group_concat" | "listagg" => .Some(.StrAgg)
+        "median" | "quantile_cont" => .Some(.QuantCont)
+        "quantile" | "quantile_disc" => .Some(.QuantDisc)
+        "mode" => .Some(.Mode)
         _ => .None
     }
 }
 
 priv fn agg_type(k: AggKind, arg: Type) -> Type fails { Error } {
     match k {
+        .StrAgg => .Str
+        .Product => if arg is .Int | .Float | .Null | .Dec { .. } { .Float } else { fail bad("product() needs a number, not ${arg.name()}") }
+        .QuantCont => match arg { .Date | .Time => .Time, .Dec { .. } => arg, .Int | .Float | .Null => .Float, _ => fail bad("quantile_cont() needs a number or a date, not ${arg.name()}") }
         .CountStar | .Count | .RowNumber | .Rank | .DenseRank => .Int
         .Sum => if arg == .Float { .Float } else if arg is .Dec { s, .. } { .Dec { w: 38, s } } else if arg is .Int | .Bool | .Null { .Int } else { fail bad("sum() needs a number, not ${arg.name()}") }
         .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop => if arg is .Int | .Float | .Bool | .Null | .Dec { .. } { .Float } else { fail bad("this aggregate needs a number, not ${arg.name()}") }
@@ -400,27 +414,44 @@ priv fn head_of(s: str, n: u64) -> str { s[0..s.floor_char_boundary(std.num.min(
 priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
     if match_agg(e.text) is .Some(kind) { return bind_agg(mut c, db, e, kind, s)? }
     if e.text == "interval" { fail bad("INTERVAL can only be added to or subtracted from a date") }
-    if e.text == "count_if" && e.args.len() == 1 {
-        let x = boolean(bind(mut c, db, e.args[0], s)?, "count_if")?
-        return Expr { op: .Agg, agg: .Count, ty: .Int, args: [Expr { op: .Case, ty: .Int, args: [move x, Expr.int_const(1)] }] }
-    }
+    if one_of(e.text, ["count_if", "countif"]) && e.args.len() > 0 { return bind_agg(mut c, db, counted_if(e), .Sum, s)? }
+    if e.args.any({ a => a.op == .Call && one_of(a.text, [ORDER_MARK, FILTER_MARK]) }) { fail bad("${e.text}() is not an aggregate, so it cannot have ORDER BY or FILTER") }
+    if e.flag { fail bad("${e.text}() is not an aggregate, so it cannot have DISTINCT") }
     if one_of(e.text, ["current_date", "today", "now", "current_timestamp", "random"]) { fail bad("${e.text}() is not supported") }
+    if rewritten(e) is .Some(x) { return bind(mut c, db, x, s)? }
+    if e.text == "pi" && e.args.len() == 0 { return Expr { op: .Const, ty: .Float, float: std.f64.PI } }
+    if e.text == "typeof" && e.args.len() == 1 {
+        let ty = bind(mut c, db, e.args[0], s)?.ty
+        return Expr.str_const(if ty == .Null { "\"NULL\"" } else { ty.name() })
+    }
+    if e.text == "time_bucket" && e.args.len() == 2 && is_interval(e.args[0]) { return bind_bucket(mut c, db, e, s)? }
     // year(d), month(d) and so on are date_part in disguise.
     if e.args.len() == 1 && match_part(e.text) is .Some(p) {
         let x = bind(mut c, db, e.args[0], s)?
         return date_call(.DatePart, p, move x, .Int)?
     }
+    let form = match e.text {
+        "add" | "subtract" | "multiply" | "divide" | "date_add" => "takes 2 arguments"
+        "if" => "takes a condition and 2 values"
+        "pi" => "takes no arguments"
+        "typeof" => "takes 1 argument"
+        "time_bucket" => "takes an INTERVAL and a DATE or TIMESTAMP; an origin or offset is not supported"
+        _ => ""
+    }
+    if form.len() > 0 { fail bad("${e.text}() $form") }
     let info = match_func(e.text) ?? fail Error.new("Catalog Error: function \"${e.text}\" does not exist")
     if e.args.len() < info.min || e.args.len() > info.max {
-        fail bad("${e.text}() takes ${if info.min == info.max { "${info.min}" } else { "${info.min} to ${info.max}" }} arguments, not ${e.args.len()}")
+        fail bad("${e.text}() takes ${if info.min == info.max { "${info.min}" } else { "${info.min} to ${info.max}" }} argument${if info.max == 1 { "" } else { "s" }}, not ${e.args.len()}")
     }
     let args = bind_all(mut c, db, e.args, s)?
-    if info.func is .DatePart | .DateTrunc | .DateDiff {
+    if special(e.text, info, args)? is .Some(x) { return x.clone() }
+    if info.func is .DatePart | .DateTrunc | .DateDiff | .DateSub {
         if args[0].op != .Const || args[0].ty != .Str { fail bad("the first argument of ${e.text}() must be a unit such as 'month'") }
         let p = match_part(args[0].text) ?? fail bad("unknown date unit \"${args[0].text}\"")
-        if info.func == .DateDiff {
+        if p == .Era && info.func != .DatePart { fail bad("${e.text}() cannot use the unit \"era\"") }
+        if info.func is .DateDiff | .DateSub {
             let x = coerce(args[1].clone(), .Time)?
-            return fold(Expr { op: .Func, func: .DateDiff, ty: .Int, int: part_code(p), args: [args[0].clone(), move x, coerce(args[2].clone(), .Time)?] })
+            return fold(Expr { op: .Func, func: info.func, ty: .Int, int: part_code(p), args: [args[0].clone(), move x, coerce(args[2].clone(), .Time)?] })
         }
         if info.func == .DateTrunc { return date_call(info.func, p, coerce(args[1].clone(), .Time)?, .Time)? }
         return date_call(info.func, p, args[1].clone(), .Int)?
@@ -433,19 +464,20 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     let want: Vec<Type> = []
     let ty: Type = .Int
     match info.func {
-        .Abs | .Floor | .Ceil | .Sign | .Round if args[0].ty.is_dec() => {
+        .Abs | .Floor | .Ceil | .Sign | .Round | .Trunc if args[0].ty.is_dec() => {
             let w = dec_shape(args[0]).0.to_u8()
             let digits = args[0].ty.scale()
             want = [args[0].ty, .Int]
             ty = match info.func { .Sign => .Int, .Abs => args[0].ty, _ => .Dec { w, s: 0 } }
             if args.len() == 2 {
-                if args[1].op != .Const { fail bad("round() of a DECIMAL needs a constant number of digits; cast the value to DOUBLE to use a column") }
+                if args[1].op != .Const { fail bad("${e.text}() of a DECIMAL needs a constant number of digits; cast the value to DOUBLE to use a column") }
                 let n = coerce(args[1].clone(), .Int)?.int
                 if n >= digits.to_i64() { ty = args[0].ty } else if n > 0 { ty = .Dec { w, s: n.to_u8() } }
             }
         }
         .Abs | .Floor | .Ceil | .Sign => { ty = if args[0].ty == .Float { .Float } else { .Int }; want.push(ty); if info.func == .Sign { ty = .Int } }
         .Round => { ty = if args[0].ty is .Int | .Bool && args.len() == 1 { .Int } else { .Float }; want = [ty, .Int] }
+        .Trunc => { ty = if args[0].ty == .Float { .Float } else { .Int }; want = [ty, .Int] }
         .Sqrt | .Ln | .Log10 | .Log2 | .Exp | .Pow => { ty = .Float; want = [.Float, .Float] }
         .Greatest | .Least | .Coalesce => {
             let seed = args[0].clone()
@@ -476,32 +508,182 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     fold(Expr { op: .Func, func: info.func, ty, args: out, text: e.text.clone() })
 }
 
+/// Functions that are other ways to write something else.
+priv fn rewritten(e: Expr) -> Option<Expr> {
+    let op: Op = match e.text {
+        "add" => .Add
+        "subtract" => .Sub
+        "multiply" => .Mul
+        "divide" => .IntDiv
+        "date_add" => .Add
+        "if" if e.args.len() == 3 => { return .Some(Expr { op: .Case, args: e.args.clone(), flag: true }) }
+        _ => return .None
+    }
+    if e.args.len() == 2 { .Some(Expr { op, args: e.args.clone() }) } else { .None }
+}
+
+/// time_bucket(INTERVAL, moment). `int` is the width in microseconds, or in months below zero.
+priv fn bind_bucket(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+    let x = bind(mut c, db, e.args[1], s)?
+    if x.ty is .Str | .Null { x = coerce(move x, .Time)? }
+    if !(x.ty is .Date | .Time) { fail bad("time_bucket() needs a DATE or TIMESTAMP, not ${x.ty.name()}") }
+    let count = coerce(bind(mut c, db, e.args[0].args[0], s)?, .Int)?
+    let unit = e.args[0].args[1].text
+    let part = match_part(unit) ?? fail bad("unknown interval unit \"$unit\"")
+    let months: i64 = match part { .Millennium => 12000, .Century => 1200, .Decade => 120, .Year => 12, .Quarter => 3, .Month => 1, _ => 0 }
+    let us: i64 = match part { .Week => DAY_US * 7, .Day => DAY_US, .Hour => 3600000000, .Minute => 60000000, .Second => 1000000, .Milli => 1000, .Micro => 1, _ => 0 }
+    if months + us == 0 { fail bad("unknown interval unit \"$unit\"") }
+    if count.op != .Const || is_null_const(count) { fail bad("the interval of time_bucket() must be a constant") }
+    if count.int <= 0 || count.int > std.i64.MAX / 4 / std.num.max(us, 1) || count.int > 1000000000 && months > 0 { fail bad("the interval of time_bucket() must be greater than zero and not too long") }
+    fold(Expr { op: .Func, func: .TimeBucket, ty: x.ty, int: if months > 0 { -months * count.int } else { us * count.int }, args: [coerce(x.clone(), .Time)?], text: e.text.clone() })
+}
+
+/// Functions whose types come from a table, and those that pick a kernel by their arguments.
+priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fails { Error } {
+    let f = info.func
+    let letters = info.args
+    let out = info.out
+    let int: i64 = 0
+    let own = args.clone()
+    match f {
+        .Log10 if args.len() == 2 => { f = .LogBase; letters = "ff"; out = .Float }
+        .Trim | .LTrim | .RTrim if args.len() == 2 => { f = if f == .Trim { .TrimSet } else if f == .LTrim { .LTrimSet } else { .RTrimSet }; letters = "ss"; out = .Str }
+        .Hex | .Bin => { letters = if args[0].ty is .Str | .Null { "s" } else { "i" }; out = .Str }
+        .Strptime => { int = if name == "try_strptime" { 1 } else { 0 } }
+        // The format may also come first.
+        .Strftime => if args[1].ty is .Date | .Time { own = [args[1].clone(), args[0].clone()] }
+        .EpochMs if args[0].ty == .Int => { f = .FromEpoch; int = 1000; letters = "i"; out = .Time }
+        .FromEpoch => { int = 1000 }
+        // One number counts days or microseconds from 1970.
+        .MakeDate if args.len() == 1 => { f = .FromEpoch; int = 1; letters = "i"; out = .Date }
+        .MakeTime if args.len() == 1 => { f = .FromEpoch; int = 1; letters = "i" }
+        .MakeTime if args.len() < 6 => { fail bad("$name() takes 1 or 6 arguments") }
+        .MakeDate if args.len() == 2 => { fail bad("$name() takes 1 or 3 arguments") }
+        .IsFinite | .IsInf if args[0].ty is .Date | .Time => { letters = "t" }
+        _ => {}
+    }
+    if letters.len() == 0 { return .None }
+    let made: Vec<Expr> = []
+    for i in 0..own.len() {
+        let x = own[i].clone()
+        let l = letters.byte(std.num.min(i, letters.len() - 1))
+        let free = x.ty == .Null || (x.ty == .Str && x.op == .Const)
+        let place = "$name() needs"
+        match l {
+            'i' => { if !free && x.ty != .Int { fail bad("$place a whole number for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Int)?) }
+            'f' => { if !free && !(x.ty is .Int | .Float | .Dec { .. }) { fail bad("$place a number for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Float)?) }
+            's' => { if !(x.ty is .Str | .Null) { fail bad("$place text for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Str)?) }
+            't' => { if !free && !(x.ty is .Date | .Time) { fail bad("$place a DATE or TIMESTAMP for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Time)?) }
+            _ => made.push(coerce(move x, .Str)?)
+        }
+    }
+    if f is .Strftime | .Strptime {
+        if made[1].op != .Const { fail bad("the format of $name() must be a constant") }
+        if is_null_const(made[1]) { return .Some(null_const(out)) }
+        check_format(made[1].text, f == .Strptime)?
+    }
+    .Some(fold(Expr { op: .Func, func: f, ty: out, int, args: made, text: name.clone() }))
+}
+
 priv fn date_call(f: Func, p: Part, move x: Expr, ty: Type) -> Expr fails { Error } {
     let v = move x
     if v.ty is .Str | .Null { v = coerce(move v, .Time)? }
     if !(v.ty is .Date | .Time) { fail bad("expected a DATE or TIMESTAMP, not ${v.ty.name()}") }
-    let out: Type = if ty is .Int { .Int } else { v.ty }
+    // Like DuckDB, date_trunc() turns a DATE into a TIMESTAMP, and seconds and days have fractions.
+    let out: Type = if ty is .Int { if p is .Epoch | .Julian { .Float } else { .Int } } else { .Time }
     fold(Expr { op: .Func, func: f, ty: out, int: part_code(p), args: [Expr.str_const("part"), move v] })
 }
 
+/// count_if(c) adds up CASE WHEN c THEN 1 WHEN NOT c THEN 0 END. Like DuckDB's, it is null
+/// when no row has a value.
+priv fn counted_if(e: Expr) -> Expr {
+    let out = e.clone()
+    out.text = "sum"
+    out.args[0] = Expr { op: .Case, args: [e.args[0].clone(), Expr.int_const(1), Expr.un(.Not, e.args[0].clone()), Expr.int_const(0)] }
+    out
+}
+
+/// Whether `e` can be worked out from the value of `x` alone.
+priv fn built_from(e: Expr, x: Expr) -> bool { expr_eq(e, x) || (e.op != .Col && e.args.all({ a => built_from(a, x) })) }
+
+/// `args` holds the value first, then the separator or the quantile. `order` holds the keys that
+/// pick or order rows; for arg_min and arg_max the first is what they minimize. `part` holds a
+/// FILTER that has to drop rows; for most aggregates a null in place of the value does the same.
 priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
-    if kind == .Count && (e.args.len() == 0 || e.args[0].op == .Star) { return Expr { op: .Agg, agg: .CountStar, ty: .Int } }
-    if e.args.len() != 1 { fail bad("${e.text}() takes one argument") }
-    let x = bind(mut c, db, e.args[0], s)?
+    let CallParts { args, order: by, filter } = call_parts(e.args)
+    let cond: Vec<Expr> = []
+    for f in filter { cond.push(boolean(bind(mut c, db, f, s)?, "FILTER")?) }
+    let star = args.len() == 0 || args[0].op == .Star
+    if kind == .Count && star && cond.len() == 0 { return Expr { op: .Agg, agg: .CountStar, ty: .Int } }
+    let most: u64 = match kind { .StrAgg | .ArgMin | .ArgMax | .QuantCont | .QuantDisc if e.text != "median" => 2, _ => 1 }
+    let least: u64 = if kind == .StrAgg { 1 } else { most }
+    if args.len() == 3 && kind is .ArgMin | .ArgMax { fail Error.new("Not implemented: ${e.text}() with a number of rows returns a list") }
+    if !(kind == .Count && star) && (star || args.len() < least || args.len() > most) { fail bad("${e.text}() takes ${if most == 1 { "one argument" } else if least == most { "two arguments" } else { "one or two arguments" }}") }
+    let own: Vec<Expr> = if kind == .Count && star { [Expr.int_const(1)] } else { bind_all(mut c, db, args, s)? }
+    let order: Vec<OrderBy> = []
+    for o in by { order.push(OrderBy { expr: bind(mut c, db, o.expr, s)?, desc: o.desc, nulls_first: o.nulls_first }) }
+    let all = Expr { op: .Case, args: own.clone(), part: cond.clone(), order: order.clone() }
     // `int` marks a window function's argument, where sum(sum(x)) is fine.
-    if e.int == 0 && contains_op(x, .Agg) { fail bad("aggregate calls cannot be nested") }
-    if contains_op(x, .Window) { fail bad("a window function cannot be inside an aggregate") }
+    if e.int == 0 && contains_op(all, .Agg) { fail bad("aggregate calls cannot be nested") }
+    if contains_op(all, .Window) { fail bad("a window function cannot be inside an aggregate") }
+    let x = own[0].clone()
+    if one_of(e.text, ["bool_and", "bool_or"]) && !(x.ty is .Bool | .Null) { fail bad("${e.text}() needs a BOOLEAN, not ${x.ty.name()}") }
+    if one_of(e.text, ["bool_and", "bool_or"]) { x = coerce(move x, .Bool)? }
+    // The middle one of texts or booleans is one of them.
+    let kind: AggKind = if e.text == "median" && x.ty is .Str | .Bool { .QuantDisc } else { kind }
     let ty = agg_type(kind, x.ty)?
-    let floaty = kind is .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop && !(x.ty == .Int || (kind == .Avg && x.ty.is_dec()))
-    let arg = if x.ty is .Bool | .Null && kind is .Sum | .Avg { coerce(move x, .Int)? } else if floaty { coerce(move x, .Float)? } else { move x }
-    // DISTINCT changes nothing for MIN and MAX.
-    Expr { op: .Agg, agg: kind, ty, args: [move arg], flag: e.flag && !(kind is .Min | .Max | .First) }
+    let out = Expr { op: .Agg, agg: kind, ty, flag: e.flag }
+    match kind {
+        .StrAgg => {
+            if e.flag && !order.all({ o => built_from(o.expr, x) }) { fail bad("with DISTINCT, ${e.text}() can only be ordered by its own argument") }
+            let sep = if own.len() == 2 { coerce(own[1].clone(), .Str)? } else { Expr.str_const(",") }
+            if sep.op != .Const { fail bad("the separator of ${e.text}() must be a constant") }
+            x = if is_null_const(sep) { null_const(.Str) } else { coerce(move x, .Str)? }
+            out.args.push(if is_null_const(sep) { Expr.str_const("") } else { move sep })
+            out.order = move order
+        }
+        .QuantCont | .QuantDisc => {
+            let q = if own.len() == 2 { coerce(own[1].clone(), .Float)? } else { Expr { op: .Const, ty: .Float, float: 0.5 } }
+            if q.op != .Const || is_null_const(q) { fail bad("${e.text}() needs a constant quantile") }
+            if !(q.float >= -1.0 && q.float <= 1.0) { fail bad("a quantile must lie between -1 and 1") }
+            if order.len() > 1 || order.any({ o => !expr_eq(o.expr, x) }) { fail bad("${e.text}() can only be ordered by its own argument") }
+            if order.len() == 1 && order[0].desc { q.float = -q.float }
+            out.args.push(move q)
+        }
+        .Mode => {
+            if order.len() > 1 || order.any({ o => !expr_eq(o.expr, x) }) { fail Error.new("Not implemented: mode() can only be ordered by its own argument") }
+            out.order = move order
+        }
+        .ArgMin | .ArgMax => {
+            out.order = [OrderBy { expr: own[1].clone(), desc: kind == .ArgMax }]
+            out.order.append_move(move order)
+            out.flag = false
+        }
+        // Constant keys order nothing.
+        .First | .FirstRow | .LastRow => { for o in move order { if o.expr.op != .Const { out.order.push(move o) } }; out.flag = false }
+        // DISTINCT changes nothing for these either.
+        .Min | .Max => { out.flag = false }
+        .Sum | .Avg if x.ty is .Bool | .Null => { x = coerce(move x, .Int)? }
+        .Avg if x.ty is .Dec { .. } => {}
+        .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop | .Product => { if kind == .Product || x.ty != .Int { x = coerce(move x, .Float)? } }
+        _ => {}
+    }
+    for w in move cond {
+        if kind is .FirstRow | .LastRow { out.part.push(move w); continue }
+        if x.ty == .Null { x = coerce(move x, .Int)? }
+        x = Expr { op: .Case, ty: x.ty, args: [move w, move x] }
+    }
+    let rest = std.mem.replace(mut out.args, [move x])
+    out.args.append_move(move rest)
+    out
 }
 
 priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
     let out = Expr { op: .Window }
     if e.qual.len() > 0 { fail bad("window \"${e.qual}\" does not exist") }
-    let own = std.num.min(e.frame.own, e.args.len())
+    let all = e.args[0..std.num.min(e.frame.own, e.args.len())]
+    let parts = call_parts(all)
+    let own = parts.args.len()
     let named: Option<AggKind> = match e.text {
         "row_number" => .Some(.RowNumber)
         "rank" => .Some(.Rank)
@@ -518,8 +700,9 @@ priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.t
     }
     if e.flag { fail bad("DISTINCT is not supported in window functions") }
     if named is .Some(k) {
+        if own < all.len() { fail Error.new("Not implemented: ORDER BY or FILTER inside ${e.text}() as a window function") }
         out.agg = k
-        out.args = bind_all(mut c, db, e.args[0..own].to_vec(), s)?
+        out.args = bind_all(mut c, db, parts.args, s)?
         let n = out.args.len()
         match k {
             .Ntile => { if n != 1 { fail bad("ntile() takes the number of buckets") }; out.args = [coerce(out.args[0].clone(), .Int)?] }
@@ -534,11 +717,15 @@ priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.t
             _ => if n > 0 { fail bad("${e.text}() takes no arguments") }
         }
         out.ty = match k { .RowNumber | .Rank | .DenseRank | .Ntile => .Int, .PercentRank | .CumeDist => .Float, _ => out.args[0].ty }
-    } else if match_agg(e.text) is .Some(k) {
-        let a = bind_agg(mut c, db, Expr { op: .Call, text: e.text.clone(), args: e.args[0..own].to_vec(), int: 1 }, k, s)?
+    } else if match_agg(if one_of(e.text, ["count_if", "countif"]) && own > 0 { "sum" } else { e.text }) is .Some(k) {
+        let call = Expr { op: .Call, text: e.text.clone(), args: all.to_vec(), int: 1 }
+        if one_of(e.text, ["count_if", "countif"]) { call = counted_if(call) }
+        let a = bind_agg(mut c, db, call, k, s)?
+        if parts.order.len() > 0 && a.order.len() > (if k is .ArgMin | .ArgMax { 1 } else { 0 }) { fail Error.new("Not implemented: ORDER BY inside ${e.text}() as a window function") }
         out.agg = a.agg
         out.ty = a.ty
         out.args = move a.args
+        for o in a.order { out.args.push(o.expr.clone()) }
     } else { fail Error.new("Catalog Error: window function \"${e.text}\" does not exist") }
     out.part = bind_all(mut c, db, e.part, s)?
     for o in e.order { out.order.push(OrderBy { expr: bind(mut c, db, o.expr, s)?, desc: o.desc, nulls_first: o.nulls_first }) }
@@ -865,13 +1052,25 @@ priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds
     collect_from(mut c, db, f.kids[1], mut rr, mut below)?
     if !inner && (rr.len() > 1 || below.len() > 0) { rr = [join_all(move rr, std.mem.take(mut below))] }
     let on: Vec<Expr> = []
-    for name in f.using_cols {
-        if f.join == .Full { fail Error.new("Not implemented: FULL JOIN with USING; write ON instead") }
+    let names = f.using_cols.clone()
+    if f.natural {
+        let there = all_fields(rr)
+        for x in all_fields(lr) { if !x.hidden && !names.any({ n => same(n, x.name) }) && there.any({ y => !y.hidden && same(y.name, x.name) }) { names.push(x.name.clone()) } }
+        if names.len() == 0 { fail bad("the two sides of the NATURAL JOIN have no column in common; use CROSS JOIN to combine all rows") }
+    }
+    // For RIGHT and FULL the shared column is a new one, in the place of the left copy.
+    let shared: Vec<(u64, Field, Expr)> = []
+    for name in names {
         let l = find_field(all_fields(lr), "", name)? ?? fail bad("column \"$name\" is not in the left side of the join")
         let r = find_field(all_fields(rr), "", name)? ?? fail bad("column \"$name\" is not in the right side of the join")
-        // One copy stays visible: the side that always has a value.
-        if f.join == .Right { hide(mut lr, l.id) } else { hide(mut rr, r.id) }
         on.push(bind_compare(.Eq, l.col(), r.col())?)
+        hide(mut rr, r.id)
+        if f.join is .Right | .Full {
+            hide(mut lr, l.id)
+            let ty = if f.join == .Right { r.ty } else { common(l.col(), r.col())? }
+            let e = if f.join == .Right { r.col() } else { Expr { op: .Func, func: .Coalesce, ty, args: [coerce(l.col(), ty)?, coerce(r.col(), ty)?] } }
+            shared.push((l.id, Field { id: c.id(), name: l.name.clone(), ty, ndv: if f.join == .Right { r.ndv } else { l.ndv + r.ndv } }, move e))
+        }
     }
     let fields = all_fields(lr)
     fields.append_move(all_fields(rr))
@@ -889,6 +1088,8 @@ priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds
     let l = lr.try_pop() ?? Plan { kind: .Rows }
     let r = rr.try_pop() ?? Plan { kind: .Rows }
     let kind = f.join
+    let order: Vec<Field> = l.fields.clone()
+    if !(kind is .Semi | .Anti) { order.append_cloned(r.fields) }
     if kind == .Right {
         let t = move l
         l = move r
@@ -900,7 +1101,20 @@ priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds
     for e in move on {
         if kind is .Left | .Semi | .Anti && covered(e, r.fields) && reads_any(e, r.fields) { r = push_filter(move r, move e) } else { keep.push(move e) }
     }
-    rels.push(make_join(kind, move l, move r, move keep))
+    let j = make_join(kind, move l, move r, move keep)
+    // RIGHT swaps its sides, but `*` still lists the left one first.
+    if f.join == .Right { j.fields = order.clone() }
+    if shared.len() > 0 {
+        let top = Plan { kind: .Project, est: j.est }
+        for x in order {
+            for s in shared { if s.0 == x.id { top.fields.push(s.1.clone()); top.exprs.push(s.2.clone()) } }
+            top.exprs.push(x.col())
+            top.fields.push(x.clone())
+        }
+        top.kids.push(move j)
+        j = move top
+    }
+    rels.push(move j)
 }
 
 priv fn all_fields(ps: Vec<Plan>) -> Vec<Field> {
@@ -983,6 +1197,7 @@ pub fn show_expr(e: Expr) -> str {
         .Call | .Window => {
             let d = if e.flag { "DISTINCT " } else { "" }
             let e = if e.frame.own == NONE { e.clone() } else { let x = e.clone(); x.args.truncate(e.frame.own); x }
+            e.args = call_parts(e.args).args
             let a = if e.text == "count" && e.args.len() == 1 && e.args[0].op == .Star { "" } else { show_list(e.args) }
             let n = if e.text == "count" && a.len() == 0 { "count_star" } else { e.text.clone() }
             "$n($d$a)${if e.op == .Window { " OVER (...)" } else { "" }}"
@@ -1004,7 +1219,9 @@ pub fn show_expr(e: Expr) -> str {
 pub fn agg_name(k: AggKind) -> str {
     match k {
         .CountStar | .Count => "count", .Sum => "sum", .Avg => "avg", .Min => "min", .Max => "max"
-        .VarSamp => "var_samp", .VarPop => "var_pop", .StdSamp => "stddev", .StdPop => "stddev_pop", .First => "first"
+        .VarSamp => "var_samp", .VarPop => "var_pop", .StdSamp => "stddev", .StdPop => "stddev_pop", .First => "any_value"
+        .Product => "product", .FirstRow => "first", .LastRow => "last", .ArgMin => "arg_min", .ArgMax => "arg_max"
+        .StrAgg => "string_agg", .QuantCont => "quantile_cont", .QuantDisc => "quantile_disc", .Mode => "mode"
         .RowNumber => "row_number", .Rank => "rank", .DenseRank => "dense_rank", .Lag => "lag", .Lead => "lead"
         .FirstValue => "first_value", .LastValue => "last_value", .NthValue => "nth_value"
         .PercentRank => "percent_rank", .CumeDist => "cume_dist", .Ntile => "ntile"
@@ -1283,12 +1500,11 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
         for i in 0..having.len() { extract(mut c, mut having[i], .Agg, mut calls, mut made) }
         for i in 0..picks.len() { extract(mut c, mut picks[i], .Agg, mut calls, mut made) }
         for x in calls {
-            let arg = NONE
-            if x.args.len() > 0 {
-                for i in a.nkeys..a.exprs.len() { if expr_eq(a.exprs[i], x.args[0]) { arg = i } }
-                if arg == NONE { arg = a.exprs.len(); a.exprs.push(x.args[0].clone()) }
-            }
-            a.aggs.push(AggCall { kind: x.agg, arg, distinct: x.flag, ty: x.ty })
+            let call = AggCall { kind: x.agg, arg: if x.args.len() > 0 { arg_place(mut a, x.args[0]) } else { NONE }, distinct: x.flag, ty: x.ty }
+            for o in x.order { call.order.push(SortBy { at: arg_place(mut a, o.expr), ty: o.expr.ty, desc: o.desc, nulls_first: o.nulls_first }) }
+            if x.part.len() > 0 { call.cond = arg_place(mut a, x.part[0]) }
+            if x.args.len() > 1 { call.sep = x.args[1].text.clone(); call.q = x.args[1].float }
+            a.aggs.push(move call)
         }
         a.fields.append_move(move made)
         for e in outs { check_grouped(e, a.fields)? }
@@ -1343,6 +1559,13 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
         p = Plan { kind: .Sort, fields, sort, est: p.est, kids: [move p] }
     }
     p
+}
+
+/// Where an Agg node computes `e`, for its aggregates to read.
+priv fn arg_place(mut a: Plan, e: Expr) -> u64 {
+    for i in a.nkeys..a.exprs.len() { if expr_eq(a.exprs[i], e) { return i } }
+    a.exprs.push(e.clone())
+    a.exprs.len() - 1
 }
 
 priv fn group_est(keys: [Expr], fields: [Field], rows: f64) -> f64 {

@@ -18,8 +18,24 @@ pub enum PlanKind { Scan, Rows, Filter, Project, Join, Agg, Sort, Limit, UnionAl
 pub const NONE: u64 = 0xffffffffffffffff
 
 /// `arg` is a position in the Agg node's expressions, or `NONE` for COUNT(*).
+pub struct AggCall {
+    pub kind: AggKind
+    pub arg: u64
+    pub distinct: bool = false
+    pub ty: Type
+    /// The keys that pick or order rows, for aggregates that care.
+    pub order: Vec<SortBy> = []
+    /// Position of a FILTER that must drop rows rather than turn them into nulls, or `NONE`.
+    pub cond: u64 = NONE
+    /// string_agg: what goes between two values.
+    pub sep: str = ""
+    /// Which quantile; one with a sign counts from the largest value.
+    pub q: f64 = 0.0
+}
+
+/// An ORDER BY key at position `at` of a list of expressions.
 @derive(Copy)
-pub struct AggCall { pub kind: AggKind, pub arg: u64, pub distinct: bool = false, pub ty: Type }
+pub struct SortBy { pub at: u64 = 0, pub ty: Type, pub desc: bool = false, pub nulls_first: bool = false }
 
 pub struct Plan {
     pub kind: PlanKind

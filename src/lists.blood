@@ -1,0 +1,575 @@
+namespace bloodyduck
+
+// Aggregates that need rows, not only running totals. `Kept` holds one row per group: the first,
+// the last, or the one with the smallest key. `Listed` holds every value, for medians and joined
+// text. `Tally` holds each different value once, for the mode and for DISTINCT. Values lie in
+// columns shared by all groups, so a small group costs no allocation of its own.
+//
+// Workers read chunks in no fixed order, so every row carries its place in the input. That makes
+// the results the same from run to run.
+
+/// The best row so far of each group.
+pub struct Kept {
+    vals: Column
+    by: Vec<Column>
+    pos: Vec<u64> = []
+    /// Where each group's row is, or `NO_ROW`.
+    at: Vec<u32> = []
+}
+
+/// Every row, in the order it was read. `gid` stays empty when there is only one group.
+pub struct Listed {
+    gid: Vec<u32> = []
+    vals: Column
+    by: Vec<Column>
+    /// Left out when the order cannot matter.
+    pos: Vec<u64> = []
+}
+
+/// Different values, grouped by the group they belong to. `pairs` has no group column when there
+/// is only one group.
+pub struct Tally {
+    pairs: Groups
+    count: Vec<i64> = []
+    first: Vec<u64> = []
+    by: Vec<Column>
+}
+
+/// Marks a place in the batch being added, not in the kept rows.
+const HERE: u32 = 0x80000000
+
+/// More text than the offsets of a column can address.
+const FULL: u64 = 4000000000
+
+pub fn keeps_row(k: AggKind) -> bool { k is .First | .FirstRow | .LastRow | .ArgMin | .ArgMax }
+
+pub fn keeps_list(k: AggKind) -> bool { k is .StrAgg | .QuantCont | .QuantDisc | .Mode }
+
+/// Lists whose rows can be dropped down to different values.
+priv fn AggCol.tallies(a: AggCol) -> bool { a.kind == .Mode || (a.distinct && keeps_list(a.kind)) }
+
+/// Makes room for `n` groups.
+pub fn AggCol.widen_rows(mut a: AggCol, n: u64) {
+    if a.kept.len() == 0 { a.kept.push(Kept { vals: Column.new(a.input), by: [Column.new(o.ty) for o in a.order] }) }
+    for _ in a.kept[0].at.len()..n { a.kept[0].at.push(NO_ROW) }
+}
+
+priv fn grow_over(a: AggCol, have: Column, x: Arg) -> bool { a.input == .Str && have.bytes.len() + (if x.codes.len() > 0 { x.bytes.len() * x.len } else { x.bytes.len() }) > FULL && text_size(x) + have.bytes.len() > FULL }
+
+priv fn text_size(x: Arg) -> u64 {
+    let n: u64 = 0
+    for i in 0..x.len { n += x.text(i).len() }
+    n
+}
+
+/// Adds rows. `vals` are the expressions of the Agg node, and `pos` is the place of the first row.
+pub fn AggCol.collect(mut a: AggCol, vals: [Arg], gid: [u32], n: u64, pos: u64) {
+    if a.full { return }
+    let x = vals[a.arg]
+    let keys: Vec<Arg> = []
+    for o in a.order { keys.push(vals[o.at].clone()) }
+    // Rows that count: the FILTER holds, and the value is there unless its absence matters too.
+    let ok: Vec<u8> = []
+    if a.cond != NONE {
+        let c = vals[a.cond]
+        ok = c.bools.to_vec()
+        if c.valid.len() > 0 { let both = Vec.filled<u8>(n, 0); and_bytes(c.bools, c.valid, mut both); ok = move both }
+    }
+    if !(a.kind is .FirstRow | .LastRow) { mask_nulls(mut ok, x) }
+    if a.kind is .ArgMin | .ArgMax { mask_nulls(mut ok, keys[0]) }
+    if keeps_row(a.kind) { a.kept[0].add(x, keys, a.order, a.kind == .LastRow, ok, gid, n, pos); return }
+    let sel: Vec<u32> = []
+    if ok.len() > 0 {
+        sel = Vec.filled<u32>(n, 0)
+        sel.truncate(select_set(ok, mut sel))
+        if sel.len() == 0 { return }
+    }
+    if ok.len() == 0 || sel.len() == n { a.collect_all(x, keys, gid, n, pos, []); return }
+    let own = gather(x, sel)
+    let by: Vec<Column> = [gather(k, sel) for k in keys]
+    let g: Vec<u32> = if gid.len() == 0 { [] } else { [gid[i] for i in sel] }
+    own.valid = []
+    a.collect_all(own.arg(), args_of(by), g, sel.len(), pos, sel)
+}
+
+priv fn mask_nulls(mut ok: Vec<u8>, x: Arg) {
+    if x.valid.len() == 0 { return }
+    if ok.len() == 0 { ok = x.valid.to_vec(); return }
+    for i in 0..ok.len() { ok[i] = ok[i] & x.valid[i] }
+}
+
+/// Adds rows that all count. `sel` says where they were in the batch, if not all rows are left.
+priv fn AggCol.collect_all(mut a: AggCol, x: Arg, keys: Vec<Arg>, gid: [u32], n: u64, pos: u64, sel: Vec<u32>) {
+    if a.tallies() {
+        if a.tally.len() == 0 {
+            let types: Vec<Type> = if gid.len() > 0 { [.Int, a.input] } else { [a.input] }
+            a.tally.push(Tally { pairs: Groups.new(types, []), by: [Column.new(o.ty) for o in a.order] })
+        }
+        if grow_over(a, a.tally[0].pairs.keys[a.tally[0].pairs.keys.len() - 1], x) { a.full = true; return }
+        let owner = Column { ty: .Int, len: n }
+        if gid.len() > 0 { owner.ints = [g.to_i64() for g in gid[0..n]] }
+        a.tally[0].add(owner.arg(), x, keys, n, pos, sel)
+        return
+    }
+    if a.listed.len() == 0 { a.listed.push(Listed { vals: Column.new(a.input), by: [Column.new(o.ty) for o in a.order] }) }
+    if grow_over(a, a.listed[0].vals, x) { a.full = true; return }
+    let ordered = a.kind == .StrAgg
+    let l = std.mem.take(mut a.listed)
+    l[0].vals.append(x)
+    for k in 0..keys.len() { l[0].by[k].append(keys[k]) }
+    if gid.len() > 0 { for g in gid[0..n] { l[0].gid.push(g) } }
+    if ordered { if sel.len() == 0 { for i in 0..n { l[0].pos.push(pos + i) } } else { for i in sel { l[0].pos.push(pos + i.to_u64()) } } }
+    a.listed = move l
+}
+
+// ---------------------------------------------------------------- one row per group
+
+/// How one ORDER BY key places row `i` of `a` against row `j` of `b`.
+@inline
+priv fn key_order(a: Arg, i: u64, b: Arg, j: u64, o: SortBy) -> Ordering {
+    let x = a.is_valid(i)
+    let y = b.is_valid(j)
+    if x != y { return if x == o.nulls_first { .Greater } else { .Less } }
+    if !x { return .Equal }
+    let r = row_cmp(a, i, b, j)
+    if o.desc { r.reverse() } else { r }
+}
+
+/// Whether row `i` of `keys` comes before row `j` of `old`. Equal rows keep their input order.
+priv fn comes_first(keys: Vec<Arg>, i: u64, p: u64, old: Vec<Column>, j: u64, q: u64, order: Vec<SortBy>) -> bool {
+    for k in 0..order.len() {
+        let r = key_order(keys[k], i, old[k].arg(), j, order[k])
+        if r != .Equal { return r == .Less }
+    }
+    p < q
+}
+
+priv fn Kept.add(mut k: Kept, x: Arg, keys: Vec<Arg>, order: Vec<SortBy>, last: bool, ok: Vec<u8>, gid: [u32], n: u64, pos: u64) {
+    let new: Vec<u32> = []
+    for i in 0..n {
+        if ok.len() > 0 && ok[i] == 0 { continue }
+        let g = if gid.len() == 0 { 0 } else { gid[i].to_u64() }
+        let old = k.at[g]
+        if old != NO_ROW {
+            if order.len() == 0 { if !last { continue } }
+            else {
+                let first = false
+                if old >= HERE {
+                    let j = (old - HERE).to_u64()
+                    for c in 0..order.len() { let r = key_order(keys[c], i, keys[c], j, order[c]); if r != .Equal { first = r == .Less; break } }
+                } else { first = comes_first(keys, i, pos + i, k.by, old.to_u64(), k.pos[old], order) }
+                if first == last { continue }
+            }
+        }
+        if old == NO_ROW || old < HERE { new.push(g.to_u32()) }
+        k.at[g] = HERE + i.to_u32()
+    }
+    // Only a group's best row of the whole batch is copied.
+    for g in new {
+        let i = (k.at[g] - HERE).to_u64()
+        k.store(g.to_u64(), x, keys, i, pos + i)
+    }
+    if k.vals.len > k.at.len() * 2 + 4096 { k.compact() }
+}
+
+priv fn Kept.store(mut k: Kept, g: u64, x: Arg, keys: Vec<Arg>, i: u64, p: u64) {
+    k.at[g] = k.vals.len.to_u32()
+    k.vals.push_from(x, i)
+    for c in 0..keys.len() { k.by[c].push_from(keys[c], i) }
+    k.pos.push(p)
+}
+
+/// Drops rows that were replaced by better ones.
+priv fn Kept.compact(mut k: Kept) {
+    let sel: Vec<u32> = []
+    for g in 0..k.at.len() { if k.at[g] != NO_ROW { sel.push(k.at[g]); k.at[g] = sel.len().to_u32() - 1 } }
+    k.vals = gather(k.vals.arg(), sel)
+    for c in 0..k.by.len() { k.by[c] = gather(k.by[c].arg(), sel) }
+    k.pos = [k.pos[i] for i in sel]
+}
+
+priv fn Kept.merge(mut k: Kept, o: Kept, order: Vec<SortBy>, last: bool, ids: [u32], to: [u32]) {
+    let keys = args_of(o.by)
+    for n in 0..ids.len() {
+        let r = o.at[ids[n]]
+        if r == NO_ROW { continue }
+        let i = r.to_u64()
+        let g = to[n].to_u64()
+        let old = k.at[g]
+        if old != NO_ROW && comes_first(keys, i, o.pos[i], k.by, old.to_u64(), k.pos[old], order) == last { continue }
+        k.store(g, o.vals.arg(), keys, i, o.pos[i])
+    }
+    if k.vals.len > k.at.len() * 2 + 4096 { k.compact() }
+}
+
+// ---------------------------------------------------------------- different values
+
+priv fn Tally.add(mut t: Tally, owner: Arg, x: Arg, keys: Vec<Arg>, n: u64, pos: u64, sel: Vec<u32>) {
+    let ids = t.find(owner, x, n)
+    for i in 0..n {
+        let p = ids[i].to_u64()
+        // New pairs are numbered in the order they appear.
+        if p == t.count.len() {
+            t.count.push(0)
+            t.first.push(pos + (if sel.len() == 0 { i } else { sel[i].to_u64() }))
+            for k in 0..keys.len() { t.by[k].push_from(keys[k], i) }
+        }
+        t.count[p] += 1
+    }
+}
+
+priv fn Tally.find(mut t: Tally, owner: Arg, x: Arg, n: u64) -> Vec<u32> {
+    let ids = Vec.filled<u32>(n, 0)
+    let keys: Vec<Arg> = if t.pairs.keys.len() > 1 { [owner, x] } else { [x] }
+    let h = group_hashes(keys, n)
+    t.pairs.find(keys, h, mut ids)
+    ids
+}
+
+/// The value column: the last key.
+priv fn Tally.vals(t: Tally) -> Arg from { t } { t.pairs.keys[t.pairs.keys.len() - 1].arg() }
+
+// ---------------------------------------------------------------- merging
+
+/// The groups of each partition, each group's place within its partition, and, for every
+/// partition and aggregate, the rows to add. The last two are empty when no aggregate has a list.
+pub struct Split { pub ids: Vec<Vec<u32>>, pub rank: Vec<u32> = [], pub rows: Vec<Vec<Vec<u32>>> = [] }
+
+pub fn Groups.split_rows(g: Groups, move ids: Vec<Vec<u32>>) -> Split {
+    let s = Split { ids }
+    if !g.aggs.any({ a => a.same == NONE && keeps_list(a.kind) }) { return s }
+    s.rank = Vec.filled<u32>(g.n, 0)
+    let home = Vec.filled<u32>(g.n, 0)
+    for p in 0..s.ids.len() { for k in 0..s.ids[p].len() { let i = s.ids[p][k]; s.rank[i] = k.to_u32(); home[i] = p.to_u32() } }
+    s.rows = Vec.from_fn(s.ids.len(), { _ => [] })
+    for a in g.aggs {
+        let rows: Vec<Vec<u32>> = Vec.from_fn(s.ids.len(), { _ => [] })
+        if a.listed.len() > 0 { for i in 0..a.listed[0].gid.len() { rows[home[a.listed[0].gid[i]]].push(i.to_u32()) } }
+        if a.tally.len() > 0 { let v: [i64] = a.tally[0].pairs.keys[0].ints; for i in 0..v.len() { rows[home[v[i].to_u64()]].push(i.to_u32()) } }
+        for p in 0..rows.len() { s.rows[p].push(std.mem.take(mut rows[p])) }
+    }
+    s
+}
+
+/// Adds the rows of groups `ids` of `o`, which are the groups `to` here. `rows` lists them, and
+/// `rank` gives each group's place in `ids`; both are left out when all groups are added.
+pub fn AggCol.merge_rows(mut a: AggCol, o: AggCol, ids: [u32], to: [u32], rank: [u32], rows: [u32], all: bool) {
+    if o.full { a.full = true }
+    if a.full { return }
+    if o.kept.len() > 0 { a.kept[0].merge(o.kept[0], a.order, a.kind == .LastRow, ids, to); return }
+    if o.listed.len() > 0 {
+        let l = o.listed[0]
+        if a.listed.len() == 0 { a.listed.push(Listed { vals: Column.new(a.input), by: [Column.new(x.ty) for x in a.order] }) }
+        let m = std.mem.take(mut a.listed)
+        if all {
+            if !grow_over(a, m[0].vals, l.vals.arg()) {
+                m[0].vals.append(l.vals.arg())
+                for k in 0..l.by.len() { m[0].by[k].append(l.by[k].arg()) }
+                m[0].pos.append_copy(l.pos)
+                for g in l.gid { m[0].gid.push(to[g]) }
+            } else { a.full = true }
+        } else {
+            let v = gather(l.vals.arg(), rows)
+            if !grow_over(a, m[0].vals, v.arg()) {
+                m[0].vals.append(v.arg())
+                for k in 0..l.by.len() { let b = gather(l.by[k].arg(), rows); m[0].by[k].append(b.arg()) }
+                if l.pos.len() > 0 { for i in rows { m[0].pos.push(l.pos[i]) } }
+                for i in rows { m[0].gid.push(to[rank[l.gid[i]]]) }
+            } else { a.full = true }
+        }
+        a.listed = move m
+        return
+    }
+    if o.tally.len() == 0 { return }
+    let t = o.tally[0]
+    let wide = t.pairs.keys.len() > 1
+    if a.tally.len() == 0 { a.tally.push(Tally { pairs: Groups.new([k.ty for k in t.pairs.keys], []), by: [Column.new(x.ty) for x in a.order] }) }
+    let m = std.mem.take(mut a.tally)
+    let total = if all { t.pairs.n } else { rows.len() }
+    let at: u64 = 0
+    while at < total {
+        let end = std.num.min(at + VEC, total)
+        let part: Vec<u32> = if all { Vec.from_fn(end - at, { i => (at + i).to_u32() }) } else { rows[at..end].to_vec() }
+        let v = gather(t.vals(), part)
+        if grow_over(a, m[0].pairs.keys[m[0].pairs.keys.len() - 1], v.arg()) { a.full = true; break }
+        let owner = Column { ty: .Int, len: part.len() }
+        if wide { for i in part { let g = t.pairs.keys[0].ints[i].to_u64(); owner.ints.push(to[if all { g } else { rank[g].to_u64() }].to_i64()) } }
+        let own = m[0].find(owner.arg(), v.arg(), part.len())
+        for i in 0..part.len() {
+            let p = own[i].to_u64()
+            let r = part[i].to_u64()
+            if p == m[0].count.len() {
+                m[0].count.push(0)
+                m[0].first.push(t.first[r])
+                for k in 0..t.by.len() { m[0].by[k].push_from(t.by[k].arg(), r) }
+            }
+            m[0].count[p] += t.count[r]
+            if t.first[r] < m[0].first[p] { m[0].first[p] = t.first[r] }
+        }
+        at = end
+    }
+    a.tally = move m
+}
+
+// ---------------------------------------------------------------- results
+
+/// The value of every group. `want` says which: several quantiles can share one list.
+pub fn AggCol.row_values(mut a: AggCol, want: AggCol, n: u64) -> Column needs { std.tasks.Tasks } fails { Error } {
+    if a.full { fail Error.new("Out of Range Error: ${agg_name(want.kind)}() needs more than 4 GB of text at once") }
+    if a.kept.len() > 0 { return gather_or_null(a.kept[0].vals.arg(), a.kept[0].at) }
+    if a.kind == .Mode { return a.mode_values(n) }
+    if a.tally.len() > 0 {
+        let t = a.tally[0]
+        a.listed = [Listed { vals: t.vals().to_column(), by: t.by.clone(), pos: t.first.clone() }]
+        if t.pairs.keys.len() > 1 { a.listed[0].gid = [g.to_u32() for g in t.pairs.keys[0].ints] }
+        a.tally = []
+    }
+    if a.listed.len() == 0 { return Column.nulls(want.ty, n) }
+    let l = a.listed[0]
+    if want.kind == .StrAgg { return joined_text(l, a.order, want.sep, n)? }
+    if a.input == .Str { return text_quantiles(l, want.q, n) }
+    quantiles(l, a.input, want, n)
+}
+
+/// The most frequent value. Of several, the first one read, or the first in the order asked for.
+priv fn AggCol.mode_values(a: AggCol, n: u64) -> Column {
+    if a.tally.len() == 0 { return Column.nulls(a.ty, n) }
+    let t = a.tally[0]
+    let best = Vec.filled<u32>(n, NO_ROW)
+    let vals = t.vals()
+    for i in 0..t.pairs.n {
+        let g = if t.pairs.keys.len() > 1 { t.pairs.keys[0].ints[i].to_u64() } else { 0 }
+        let b = best[g]
+        if b != NO_ROW {
+            if t.count[i] < t.count[b] { continue }
+            if t.count[i] == t.count[b] {
+                if a.order.len() > 0 { if key_order(vals, i, vals, b.to_u64(), a.order[0]) != .Less { continue } }
+                else if t.first[i] > t.first[b] { continue }
+            }
+        }
+        best[g] = i.to_u32()
+    }
+    gather_or_null(vals, best)
+}
+
+/// Where the rows of each group start once rows are sorted by group.
+priv fn Listed.starts(l: Listed, n: u64) -> Vec<u64> {
+    let s = Vec.filled<u64>(n + 1, 0)
+    if l.gid.len() == 0 { for g in 1..n + 1 { s[g] = l.vals.len }; return s }
+    for g in l.gid { s[g.to_u64() + 1] += 1 }
+    for g in 0..n { s[g + 1] += s[g] }
+    s
+}
+
+/// Rows sorted by group, then by `keys`, then by their place in the input.
+priv fn Listed.sorted(l: Listed, keys: Vec<Arg>, order: Vec<SortBy>, starts: Vec<u64>) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = l.vals.len
+    let ready = for i in 1..l.pos.len() { if l.pos[i] < l.pos[i - 1] { break false } } else { true }
+    if ready && keys.len() == 0 {
+        if l.gid.len() == 0 { return Vec.from_fn(n, { i => i.to_u32() }) }
+        let next = starts.clone()
+        let out = Vec.filled<u32>(n, 0)
+        for i in 0..n { let g = l.gid[i].to_u64(); out[next[g]] = i.to_u32(); next[g] += 1 }
+        return out
+    }
+    let owner = Column { ty: .Int, len: n }
+    let place = Column { ty: .Int, len: n }
+    let all: Vec<Arg> = []
+    let spec: Vec<OrderBy> = []
+    let plain = OrderBy { expr: Expr.int_const(0) }
+    if l.gid.len() > 0 { owner.ints = [g.to_i64() for g in l.gid]; all.push(owner.arg()); spec.push(plain.clone()) }
+    for k in 0..keys.len() { all.push(keys[k].clone()); spec.push(OrderBy { expr: Expr.int_const(0), desc: order[k].desc, nulls_first: order[k].nulls_first }) }
+    if !ready { place.ints = [p.to_i64() for p in l.pos]; all.push(place.arg()); spec.push(plain.clone()) }
+    sort_keys(all, spec, n).rows
+}
+
+priv fn joined_text(l: Listed, order: Vec<SortBy>, sep: str, n: u64) -> Column needs { std.tasks.Tasks } fails { Error } {
+    let starts = l.starts(n)
+    let rows = l.sorted(args_of(l.by), order, starts)
+    let vals = l.vals.arg()
+    if l.vals.bytes.len() + sep.len() * l.vals.len > FULL { fail Error.new("Out of Range Error: string_agg() makes more than 4 GB of text at once") }
+    let out = Column { ty: .Str, len: n, offs: [0] }
+    out.bytes.reserve(l.vals.bytes.len() + sep.len() * l.vals.len)
+    for g in 0..n {
+        for i in starts[g]..starts[g + 1] {
+            if i > starts[g] { out.bytes.push_str(sep) }
+            out.bytes.push_bytes(vals.text(rows[i].to_u64()))
+        }
+        if starts[g] == starts[g + 1] { clear_valid(mut out, g) }
+        out.offs.push(out.bytes.len().to_u32())
+    }
+    out
+}
+
+/// Which of `n` sorted values `quantile_disc` returns. A negative `q` counts from the end.
+pub fn disc_place(q: f64, n: u64) -> u64 {
+    let below = (n.to_f64() - n.to_f64() * q.abs()).floor().to_u64()
+    let k = std.num.max(n - below, 1) - 1
+    if is_down(q) { n - 1 - k } else { k }
+}
+
+/// `quantile_cont` lies between these two of `n` sorted values, this far along.
+pub fn cont_place(q: f64, n: u64) -> (u64, u64, f64) {
+    let x = (n - 1).to_f64() * q.abs()
+    let a = x.floor().to_u64()
+    let b = x.ceil().to_u64()
+    if is_down(q) { (n - 1 - a, n - 1 - b, x - x.floor()) } else { (a, b, x - x.floor()) }
+}
+
+/// -0.0 stands for the first value of a descending order.
+priv fn is_down(q: f64) -> bool { q.to_bits() >> 63 == 1 }
+
+priv fn text_quantiles(l: Listed, q: f64, n: u64) -> Column needs { std.tasks.Tasks } {
+    let starts = l.starts(n)
+    let rows = l.sorted([l.vals.arg()], [SortBy { ty: .Str }], starts)
+    let sel: Vec<u32> = Vec.from_fn(n, { g => if starts[g] == starts[g + 1] { NO_ROW } else { rows[starts[g] + disc_place(q, starts[g + 1] - starts[g])] } })
+    gather_or_null(l.vals.arg(), sel)
+}
+
+priv fn quantiles(l: Listed, ty: Type, want: AggCol, n: u64) -> Column {
+    let starts = l.starts(n)
+    let vals = l.vals.arg()
+    let keys = Vec.filled<u64>(vals.len, 0)
+    if l.gid.len() == 0 { for i in 0..vals.len { keys[i] = order_bits(vals, i) } }
+    else {
+        let next = starts.clone()
+        for i in 0..vals.len { let g = l.gid[i].to_u64(); keys[next[g]] = order_bits(vals, i); next[g] += 1 }
+    }
+    let out = Column.new(want.ty)
+    for g in 0..n {
+        let m = starts[g + 1] - starts[g]
+        if m == 0 { out.push_from(Column.nulls(want.ty, 1).arg(), 0); continue }
+        let part: [u64] = keys[starts[g]..starts[g + 1]]
+        if want.kind == .QuantDisc { push_bits(mut out, nth_value(part, disc_place(want.q, m))); continue }
+        let (a, b, along) = cont_place(want.q, m)
+        let lo = nth_value(part, a)
+        push_between(mut out, ty, lo, if a == b { lo } else { nth_value(part, b) }, along)
+    }
+    out
+}
+
+/// Undoes `order_bits`.
+priv fn from_bits(ty: Type, b: u64) -> (i64, f64) {
+    match ty {
+        .Float => (0, if b == std.u64.MAX { std.f64.NAN } else if b >> 63 == 1 { std.f64.from_bits(b & 0x7fffffffffffffff) } else { std.f64.from_bits(~b) })
+        .Bool => (b.to_i64(), 0.0)
+        _ => ((b ^ 0x8000000000000000).to_i64(), 0.0)
+    }
+}
+
+priv fn push_bits(mut out: Column, b: u64) {
+    let v = from_bits(out.ty, b)
+    if out.valid.len() > 0 { out.valid.push(1) }
+    out.len += 1
+    match out.ty { .Float => out.floats.push(v.1), .Bool => out.bools.push(v.0.to_u8()), _ => out.ints.push(v.0) }
+}
+
+/// Appends the value `d` of the way from `lo` to `hi`, rounded exactly as DuckDB does on ARM, where
+/// its multiply and add are one step.
+pub fn push_between(mut out: Column, ty: Type, lo: u64, hi: u64, d: f64) {
+    let a = from_bits(ty, lo)
+    let b = from_bits(ty, hi)
+    if out.valid.len() > 0 { out.valid.push(1) }
+    out.len += 1
+    match ty {
+        .Float | .Int => {
+            let x = if ty == .Int { a.0.to_f64() } else { a.1 }
+            let y = if ty == .Int { b.0.to_f64() } else { b.1 }
+            out.floats.push(if lo == hi { x } else { std.f64.fma(x, 1.0 - d, y * d) })
+        }
+        // DuckDB adds in doubles up to 18 digits, and in its 128-bit type above that.
+        .Dec { w, .. } => {
+            let far = b.0.to_f64() - a.0.to_f64()
+            let gap: Option<i64> = try b.0.checked_sub(a.0)
+            // Its way to turn a negative number into a double rounds once more.
+            let wide = (if gap is .Some(v) { if v < 0 { -(-(v + 1)).to_f64() - 1.0 } else { v.to_f64() } } else { far }) * d
+            out.ints.push(if lo == hi { a.0 } else if w > 18 { a.0.wrapping_add(wide.to_i64()) } else { std.f64.fma(far, d, a.0.to_f64()).to_i64() })
+        }
+        _ => {
+            let by = if ty == .Date { DAY_US } else { 1 }
+            let x = a.0.wrapping_mul(by)
+            out.ints.push(if lo == hi { x } else { std.f64.fma(x.to_f64(), 1.0 - d, b.0.wrapping_mul(by).to_f64() * d).round().to_i64() })
+        }
+    }
+}
+
+/// The value at place `k` if `xs` were sorted. A sorted sample gives two bounds that most likely
+/// enclose it, so one pass leaves only a few values to look at.
+@overflow(wrap)
+pub fn nth_value(xs: [u64], k0: u64) -> u64 {
+    let k = k0
+    let own: Vec<u64> = []
+    let cur: [u64] = xs
+    if cur.len() > 600 {
+        own = narrowed(cur, mut k)
+        while own.len() > 600 {
+            let next = narrowed(own, mut k)
+            if next.len() == own.len() { break }
+            own = move next
+        }
+    } else { own = cur.to_vec() }
+    own.sort_unstable()
+    own[k]
+}
+
+/// The values of `xs` that can be the one at place `k`, which becomes its place among them.
+@overflow(wrap)
+priv fn narrowed(xs: [u64], mut k: u64) -> Vec<u64> {
+    let n = xs.len()
+    let size: u64 = if n > 100000 { 2048 } else { 256 }
+    let gap: u64 = if n > 100000 { 72 } else { 26 }
+    // A stride with a varying offset, so that periodic input does not mislead.
+    let s: Vec<u64> = Vec.from_fn(size, { i => xs[i * (n / size) + mix(i) % (n / size)] })
+    s.sort_unstable()
+    let at = (k.to_f64() / n.to_f64() * size.to_f64()).to_u64()
+    let lo = if at < gap { 0 } else { s[at - gap] }
+    let hi = if at + gap >= size { std.u64.MAX } else { s[at + gap] }
+    let below: u64 = 0
+    let inside: u64 = 0
+    for x in xs { below += if x < lo { 1 } else { 0 }; inside += if x >= lo && x <= hi { 1 } else { 0 } }
+    let from = lo
+    let to = hi
+    let len = inside
+    let skip = below
+    if k < below { from = 0; to = lo - 1; len = below; skip = 0 }
+    else if k >= below + inside { from = hi + 1; to = std.u64.MAX; len = n - below - inside; skip = below + inside }
+    k -= skip
+    // All alike: one is enough.
+    if from == to { k = 0; return [from] }
+    let out = Vec.filled<u64>(len + 1, 0)
+    let m: u64 = 0
+    for x in xs { out[m] = x; m += if x >= from && x <= to { 1 } else { 0 } }
+    out.truncate(len)
+    out
+}
+
+test "the nth value matches a full sort" {
+    let shapes: [u64; 4] = [1000000, 7, 1, 3000]
+    for n in [1u64, 5, 600, 601, 5000, 130000] {
+        for m in shapes {
+            let xs: Vec<u64> = Vec.from_fn(n, { i => mix(i) % m })
+            let sorted = xs.clone()
+            sorted.sort_unstable()
+            for k in [0u64, 1, n / 4, n / 2, n - 1] {
+                if k < n && nth_value(xs, k) != sorted[k] { assert false }
+            }
+        }
+    }
+    let up: Vec<u64> = Vec.from_fn(100001, { i => i })
+    assert nth_value(up, 50000) == 50000 && nth_value(up, 100000) == 100000
+}
+
+test "a merge keeps the row that came first in the input" {
+    let k = Column { ty: .Int, len: 3, ints: [7, 8, 7] }
+    let late = Column { ty: .Int, len: 3, ints: [1, 2, 3] }
+    let early = Column { ty: .Int, len: 3, ints: [4, 5, 6] }
+    let a = Groups.new([.Int], [AggCol { kind: .First, input: .Int, ty: .Int, arg: 1 }, AggCol { kind: .LastRow, input: .Int, ty: .Int, arg: 1 }, AggCol { kind: .Mode, input: .Int, ty: .Int, arg: 1 }])
+    let b = a.clone()
+    a.add_rows([k.arg()], [k.arg(), k.arg(), k.arg()], [k.arg(), late.arg()], 3, 1000)
+    b.add_rows([k.arg()], [k.arg(), k.arg(), k.arg()], [k.arg(), early.arg()], 3, 10)
+    a.merge(b, [0, 1], [], [])
+    let c = a.into_chunk()?
+    assert c.cols[1].ints[0] == 4 && c.cols[1].ints[1] == 5
+    assert c.cols[2].ints[0] == 3 && c.cols[2].ints[1] == 2
+    assert c.cols[3].ints[0] == 4 && c.cols[3].ints[1] == 5
+}

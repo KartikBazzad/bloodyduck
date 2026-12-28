@@ -13,7 +13,7 @@ pub enum Op {
 }
 
 @derive(Copy, Eq)
-pub enum AggKind { CountStar, Count, Sum, Avg, Min, Max, VarSamp, VarPop, StdSamp, StdPop, First, RowNumber, Rank, DenseRank, Lag, Lead, FirstValue, LastValue, NthValue, PercentRank, CumeDist, Ntile }
+pub enum AggKind { CountStar, Count, Sum, Avg, Min, Max, VarSamp, VarPop, StdSamp, StdPop, Product, First, FirstRow, LastRow, ArgMin, ArgMax, StrAgg, QuantCont, QuantDisc, Mode, RowNumber, Rank, DenseRank, Lag, Lead, FirstValue, LastValue, NthValue, PercentRank, CumeDist, Ntile }
 
 @derive(Copy, Eq)
 pub enum FrameUnit { Rows, Range, Groups }
@@ -88,6 +88,8 @@ pub struct From {
     pub join: JoinKind = .Inner
     pub on: Vec<Expr> = []
     pub using_cols: Vec<str> = []
+    /// NATURAL: USING with every name both sides have.
+    pub natural: bool = false
 }
 
 @derive(Copy, Eq)

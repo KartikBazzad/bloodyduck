@@ -8,10 +8,25 @@ pub enum Func {
     Lower, Upper, Length, Trim, LTrim, RTrim, Substr, Replace, StartsWith, EndsWith, Contains, StrPos, Left, Right, Reverse, SplitPart, LPad, RPad, Repeat
     Coalesce, NullIf
     DatePart, DateTrunc, AddMonths, MakeDate, DateDiff
+    // math_funcs.blood
+    Sin, Cos, Tan, Cot, Asin, Acos, Atan, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Degrees, Radians, Cbrt, Gamma, LnGamma, Even, Trunc
+    Atan2, FMod, FDiv, LogBase, NextAfter, IsNan, IsInf, IsFinite, SignBit
+    BitAnd, BitOr, BitXor, BitNot, BitCount, ShiftLeft, ShiftRight, Gcd, Lcm, Factorial
+    // text_funcs.blood
+    Chr, Ascii, Unicode, ByteLen, BitLen, Levenshtein, Hamming, Jaccard, ConcatWs, Translate, TrimSet, LTrimSet, RTrimSet, Hex, Bin, ToBase, Md5, Sha1, Sha256
+    // date_funcs.blood
+    DayName, MonthName, LastDay, Strftime, Strptime, MakeTime, EpochUs, EpochMs, EpochNs, FromEpoch, DateSub, TimeBucket
 }
 
-@derive(Copy)
-pub struct FuncInfo { pub func: Func, pub min: u64, pub max: u64 }
+pub struct FuncInfo {
+    pub func: Func
+    pub min: u64
+    pub max: u64
+    /// For functions with fixed types, one letter per argument; the last also stands for any
+    /// after it. `f` is a number, `i` a whole number, `s` text, `a` anything as text, `t` a moment.
+    pub args: str = ""
+    pub out: Type = .Int
+}
 
 pub fn match_func(w: str) -> Option<FuncInfo> {
     let f = match w {
@@ -21,7 +36,8 @@ pub fn match_func(w: str) -> Option<FuncInfo> {
         "ceil" | "ceiling" => FuncInfo { func: .Ceil, min: 1, max: 1 }
         "sqrt" => FuncInfo { func: .Sqrt, min: 1, max: 1 }
         "ln" => FuncInfo { func: .Ln, min: 1, max: 1 }
-        "log" | "log10" => FuncInfo { func: .Log10, min: 1, max: 1 }
+        "log" => FuncInfo { func: .Log10, min: 1, max: 2 }
+        "log10" => FuncInfo { func: .Log10, min: 1, max: 1 }
         "log2" => FuncInfo { func: .Log2, min: 1, max: 1 }
         "exp" => FuncInfo { func: .Exp, min: 1, max: 1 }
         "pow" | "power" => FuncInfo { func: .Pow, min: 2, max: 2 }
@@ -30,13 +46,13 @@ pub fn match_func(w: str) -> Option<FuncInfo> {
         "least" => FuncInfo { func: .Least, min: 1, max: 64 }
         "lower" | "lcase" => FuncInfo { func: .Lower, min: 1, max: 1 }
         "upper" | "ucase" => FuncInfo { func: .Upper, min: 1, max: 1 }
-        "length" | "len" | "char_length" => FuncInfo { func: .Length, min: 1, max: 1 }
-        "trim" => FuncInfo { func: .Trim, min: 1, max: 1 }
-        "ltrim" => FuncInfo { func: .LTrim, min: 1, max: 1 }
-        "rtrim" => FuncInfo { func: .RTrim, min: 1, max: 1 }
+        "length" | "len" | "char_length" | "character_length" => FuncInfo { func: .Length, min: 1, max: 1 }
+        "trim" => FuncInfo { func: .Trim, min: 1, max: 2 }
+        "ltrim" => FuncInfo { func: .LTrim, min: 1, max: 2 }
+        "rtrim" => FuncInfo { func: .RTrim, min: 1, max: 2 }
         "substr" | "substring" => FuncInfo { func: .Substr, min: 2, max: 3 }
         "replace" => FuncInfo { func: .Replace, min: 3, max: 3 }
-        "starts_with" | "prefix" => FuncInfo { func: .StartsWith, min: 2, max: 2 }
+        "starts_with" | "prefix" | "^@" => FuncInfo { func: .StartsWith, min: 2, max: 2 }
         "ends_with" | "suffix" => FuncInfo { func: .EndsWith, min: 2, max: 2 }
         "contains" => FuncInfo { func: .Contains, min: 2, max: 2 }
         "strpos" | "instr" => FuncInfo { func: .StrPos, min: 2, max: 2 }
@@ -51,14 +67,79 @@ pub fn match_func(w: str) -> Option<FuncInfo> {
         "nullif" => FuncInfo { func: .NullIf, min: 2, max: 2 }
         "date_part" | "datepart" => FuncInfo { func: .DatePart, min: 2, max: 2 }
         "date_trunc" | "datetrunc" => FuncInfo { func: .DateTrunc, min: 2, max: 2 }
-        "make_date" => FuncInfo { func: .MakeDate, min: 3, max: 3 }
+        "make_date" => FuncInfo { func: .MakeDate, min: 1, max: 3 }
+        "make_timestamp_ms" => FuncInfo { func: .FromEpoch, min: 1, max: 1, args: "i", out: .Time }
         "date_diff" | "datediff" => FuncInfo { func: .DateDiff, min: 3, max: 3 }
+        "sin" => FuncInfo { func: .Sin, min: 1, max: 1, args: "f", out: .Float }
+        "cos" => FuncInfo { func: .Cos, min: 1, max: 1, args: "f", out: .Float }
+        "tan" => FuncInfo { func: .Tan, min: 1, max: 1, args: "f", out: .Float }
+        "cot" => FuncInfo { func: .Cot, min: 1, max: 1, args: "f", out: .Float }
+        "asin" => FuncInfo { func: .Asin, min: 1, max: 1, args: "f", out: .Float }
+        "acos" => FuncInfo { func: .Acos, min: 1, max: 1, args: "f", out: .Float }
+        "atan" => FuncInfo { func: .Atan, min: 1, max: 1, args: "f", out: .Float }
+        "sinh" => FuncInfo { func: .Sinh, min: 1, max: 1, args: "f", out: .Float }
+        "cosh" => FuncInfo { func: .Cosh, min: 1, max: 1, args: "f", out: .Float }
+        "tanh" => FuncInfo { func: .Tanh, min: 1, max: 1, args: "f", out: .Float }
+        "asinh" => FuncInfo { func: .Asinh, min: 1, max: 1, args: "f", out: .Float }
+        "acosh" => FuncInfo { func: .Acosh, min: 1, max: 1, args: "f", out: .Float }
+        "atanh" => FuncInfo { func: .Atanh, min: 1, max: 1, args: "f", out: .Float }
+        "degrees" => FuncInfo { func: .Degrees, min: 1, max: 1, args: "f", out: .Float }
+        "radians" => FuncInfo { func: .Radians, min: 1, max: 1, args: "f", out: .Float }
+        "cbrt" => FuncInfo { func: .Cbrt, min: 1, max: 1, args: "f", out: .Float }
+        "gamma" => FuncInfo { func: .Gamma, min: 1, max: 1, args: "f", out: .Float }
+        "even" => FuncInfo { func: .Even, min: 1, max: 1, args: "f", out: .Float }
+        "lgamma" => FuncInfo { func: .LnGamma, min: 1, max: 1, args: "f", out: .Float }
+        "atan2" => FuncInfo { func: .Atan2, min: 2, max: 2, args: "ff", out: .Float }
+        "fmod" => FuncInfo { func: .FMod, min: 2, max: 2, args: "ff", out: .Float }
+        "fdiv" => FuncInfo { func: .FDiv, min: 2, max: 2, args: "ff", out: .Float }
+        "nextafter" => FuncInfo { func: .NextAfter, min: 2, max: 2, args: "ff", out: .Float }
+        "isnan" => FuncInfo { func: .IsNan, min: 1, max: 1, args: "f", out: .Bool }
+        "isinf" => FuncInfo { func: .IsInf, min: 1, max: 1, args: "f", out: .Bool }
+        "isfinite" => FuncInfo { func: .IsFinite, min: 1, max: 1, args: "f", out: .Bool }
+        "signbit" => FuncInfo { func: .SignBit, min: 1, max: 1, args: "f", out: .Bool }
+        "&" => FuncInfo { func: .BitAnd, min: 2, max: 2, args: "ii", out: .Int }
+        "|" => FuncInfo { func: .BitOr, min: 2, max: 2, args: "ii", out: .Int }
+        "xor" => FuncInfo { func: .BitXor, min: 2, max: 2, args: "ii", out: .Int }
+        "~" => FuncInfo { func: .BitNot, min: 1, max: 1, args: "i", out: .Int }
+        "<<" => FuncInfo { func: .ShiftLeft, min: 2, max: 2, args: "ii", out: .Int }
+        ">>" => FuncInfo { func: .ShiftRight, min: 2, max: 2, args: "ii", out: .Int }
+        "bit_count" => FuncInfo { func: .BitCount, min: 1, max: 1, args: "i", out: .Int }
+        "gcd" | "greatest_common_divisor" => FuncInfo { func: .Gcd, min: 2, max: 2, args: "ii", out: .Int }
+        "lcm" | "least_common_multiple" => FuncInfo { func: .Lcm, min: 2, max: 2, args: "ii", out: .Int }
+        "factorial" => FuncInfo { func: .Factorial, min: 1, max: 1, args: "i", out: .Int }
+        "chr" => FuncInfo { func: .Chr, min: 1, max: 1, args: "i", out: .Str }
+        "ascii" => FuncInfo { func: .Ascii, min: 1, max: 1, args: "s", out: .Int }
+        "unicode" | "ord" => FuncInfo { func: .Unicode, min: 1, max: 1, args: "s", out: .Int }
+        "strlen" => FuncInfo { func: .ByteLen, min: 1, max: 1, args: "s", out: .Int }
+        "bit_length" => FuncInfo { func: .BitLen, min: 1, max: 1, args: "s", out: .Int }
+        "levenshtein" | "editdist3" => FuncInfo { func: .Levenshtein, min: 2, max: 2, args: "ss", out: .Int }
+        "hamming" | "mismatches" => FuncInfo { func: .Hamming, min: 2, max: 2, args: "ss", out: .Int }
+        "jaccard" => FuncInfo { func: .Jaccard, min: 2, max: 2, args: "ss", out: .Float }
+        "concat_ws" => FuncInfo { func: .ConcatWs, min: 2, max: 64, args: "a", out: .Str }
+        "translate" => FuncInfo { func: .Translate, min: 3, max: 3, args: "sss", out: .Str }
+        "to_base" => FuncInfo { func: .ToBase, min: 2, max: 3, args: "iii", out: .Str }
+        "md5" => FuncInfo { func: .Md5, min: 1, max: 1, args: "s", out: .Str }
+        "sha1" => FuncInfo { func: .Sha1, min: 1, max: 1, args: "s", out: .Str }
+        "sha256" => FuncInfo { func: .Sha256, min: 1, max: 1, args: "s", out: .Str }
+        "dayname" => FuncInfo { func: .DayName, min: 1, max: 1, args: "t", out: .Str }
+        "monthname" => FuncInfo { func: .MonthName, min: 1, max: 1, args: "t", out: .Str }
+        "last_day" => FuncInfo { func: .LastDay, min: 1, max: 1, args: "t", out: .Date }
+        "strftime" => FuncInfo { func: .Strftime, min: 2, max: 2, args: "ts", out: .Str }
+        "strptime" | "try_strptime" => FuncInfo { func: .Strptime, min: 2, max: 2, args: "ss", out: .Time }
+        "make_timestamp" => FuncInfo { func: .MakeTime, min: 1, max: 6, args: "iiiiif", out: .Time }
+        "epoch_us" => FuncInfo { func: .EpochUs, min: 1, max: 1, args: "t", out: .Int }
+        "epoch_ns" => FuncInfo { func: .EpochNs, min: 1, max: 1, args: "t", out: .Int }
+        "epoch_ms" => FuncInfo { func: .EpochMs, min: 1, max: 1, args: "t", out: .Int }
+        "hex" | "to_hex" => FuncInfo { func: .Hex, min: 1, max: 1 }
+        "bin" | "to_binary" => FuncInfo { func: .Bin, min: 1, max: 1 }
+        "trunc" => FuncInfo { func: .Trunc, min: 1, max: 2 }
+        "date_sub" | "datesub" => FuncInfo { func: .DateSub, min: 3, max: 3 }
         _ => return .None
     }
     .Some(f)
 }
 
-pub const PARTS: [Part; 14] = [.Year, .Quarter, .Month, .Week, .Day, .Hour, .Minute, .Second, .DayOfWeek, .DayOfYear, .Epoch, .IsoDow, .Milli, .Micro]
+pub const PARTS: [Part; 22] = [.Year, .Quarter, .Month, .Week, .Day, .Hour, .Minute, .Second, .DayOfWeek, .DayOfYear, .Epoch, .IsoDow, .Milli, .Micro, .Nano, .Decade, .Century, .Millennium, .YearWeek, .IsoYear, .Era, .Julian]
 
 /// Code carried in `Expr.int` for a date part.
 pub fn part_code(p: Part) -> i64 {
@@ -81,14 +162,14 @@ priv fn char_at(s: [u8], k: i64) -> u64 {
     i
 }
 
-/// SQL `substr`: 1-based, and a negative start counts from the end.
+/// SQL `substr`: 1-based, a negative start counts from the end, and a negative
+/// count takes the characters before the start.
 priv fn substr(s: [u8], start: i64, count: i64) -> [u8] {
     let n = char_count(s)
-    let from = if start > 0 { start - 1 } else if start < 0 { n + start } else { -1 }
-    let to = if count < 0 { from } else if count > n { n } else { from.saturating_add(count) }
-    let a = std.num.max(from, 0)
-    let z = std.num.min(std.num.max(to, a), n)
-    if a >= n { return s[0..0] }
+    let from = if start > 0 { start - 1 } else if start < 0 { start.saturating_add(n) } else { -1 }
+    let to = from.saturating_add(count)
+    let a = std.num.clamp(std.num.min(from, to), 0, n)
+    let z = std.num.clamp(std.num.max(from, to), 0, n)
     s[char_at(s, a)..char_at(s, z)]
 }
 
@@ -230,12 +311,17 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
             let t = v[1]
             let p = PARTS[e.int.to_u64()]
             let scale = if t.ty == .Date { DAY_US } else { 1 }
+            if e.ty == .Float {
+                let c = Column { ty: .Float, len: n, valid: t.valid.to_vec(), floats: Vec.filled<f64>(n, 0.0) }
+                for i in 0..n { c.floats[i] = date_part_f(p, t.ints[i].wrapping_mul(scale)) }
+                return c
+            }
             map_int(t, .Int, { x => date_part(p, x.wrapping_mul(scale)) })
         }
         .DateTrunc => {
             let t = v[1]
             let p = PARTS[e.int.to_u64()]
-            if t.ty == .Date { map_int(t, .Date, { x => date_trunc(p, x.wrapping_mul(DAY_US)).div_floor(DAY_US) }) }
+            if t.ty == .Date { map_int(t, .Time, { x => date_trunc(p, x.wrapping_mul(DAY_US)) }) }
             else { map_int(t, .Time, { x => date_trunc(p, x) }) }
         }
         .AddMonths => {
@@ -270,22 +356,28 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
             let c = Column { ty: .Int, len: n, valid: both_valid(x, y), ints: Vec.filled<i64>(n, 0) }
             for i in 0..n {
                 if c.valid.len() > 0 && c.valid[i] == 0 { continue }
-                c.ints[i] = boundaries(p, y.ints[i]) - boundaries(p, x.ints[i])
+                c.ints[i] = if p is .Week | .YearWeek { (y.ints[i].div_floor(DAY_US) - x.ints[i].div_floor(DAY_US)) / 7 } else { boundaries(p, y.ints[i]) - boundaries(p, x.ints[i]) }
             }
             c
         }
-        _ => fail Error.new("Internal Error: unknown function")
+        .DayName | .MonthName | .LastDay | .Strftime | .Strptime | .MakeTime | .EpochUs | .EpochMs | .EpochNs | .FromEpoch | .DateSub | .TimeBucket => date_func(e, v, n)?
+        .Chr | .Ascii | .Unicode | .ByteLen | .BitLen | .Levenshtein | .Hamming | .Jaccard | .ConcatWs | .Translate | .TrimSet | .LTrimSet | .RTrimSet | .Hex | .Bin | .ToBase | .Md5 | .Sha1 | .Sha256 => text_func(e, v, n)?
+        _ => math_func(e, v, n)?
     }
 }
 
-/// How many boundaries of this unit lie before a timestamp.
+/// How many boundaries of this unit lie before a timestamp. Weeks are not
+/// counted this way: DuckDB takes whole sevens of days between two dates.
 priv fn boundaries(p: Part, us: i64) -> i64 {
     let day = us.div_floor(DAY_US)
     match p {
         .Year => civil_from_days(day).y
         .Quarter => { let c = civil_from_days(day); c.y * 4 + (c.m - 1) / 3 }
         .Month => { let c = civil_from_days(day); c.y * 12 + c.m - 1 }
-        .Week => (day + 3).div_floor(7)
+        .Decade => civil_from_days(day).y / 10
+        .Century => civil_from_days(day).y / 100
+        .Millennium => civil_from_days(day).y / 1000
+        .IsoYear => date_part(.IsoYear, us)
         .Hour => us.div_floor(3600000000)
         .Minute => us.div_floor(60000000)
         .Second | .Epoch => us.div_floor(1000000)
@@ -342,10 +434,31 @@ priv fn text_rows(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
             .SplitPart => {
                 let sep = v[1].text(i)
                 let want = v[2].ints[i]
+                if sep.len() == 0 {
+                    // Nothing in between: every character is a part.
+                    let len = char_count(s)
+                    let k = if want < 0 { len + want } else { want - 1 }
+                    if k >= 0 && k < len { let from = char_at(s, k); c.bytes.push_bytes(s[from..next_char(s, from)]) }
+                    c.offs.push(c.bytes.len().to_u32())
+                    if c.valid.len() > 0 { c.valid[i] = 1 }
+                    continue
+                }
+                if want < 0 {
+                    // Counted from the end.
+                    let parts: i64 = 1
+                    let from: u64 = 0
+                    while s.len() - from >= sep.len() {
+                        let hit = std.bytes.find(s, from, s.len(), sep)
+                        if hit >= s.len() { break }
+                        parts += 1
+                        from = hit + sep.len()
+                    }
+                    want = parts + want + 1
+                }
                 let at: u64 = 0
                 let k: i64 = 1
                 loop {
-                    let hit = if sep.len() == 0 || s.len() - at < sep.len() { s.len() } else { std.bytes.find(s, at, s.len(), sep) }
+                    let hit = if s.len() - at < sep.len() { s.len() } else { std.bytes.find(s, at, s.len(), sep) }
                     if k == want { c.bytes.push_bytes(s[at..hit]); break }
                     if hit >= s.len() { break }
                     at = hit + sep.len()
