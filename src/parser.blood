@@ -368,7 +368,7 @@ priv fn Parser.joined(mut p: Parser) -> From fails { Error } {
     let left = p.table()?
     loop {
         let kind: JoinKind = .Inner
-        if p.eat("natural") { fail Error.new("Not implemented: NATURAL JOIN is not supported; use USING") }
+        let natural = p.eat("natural")
         if p.eat("cross") { kind = .Cross }
         else if p.eat("inner") {}
         else if p.eat("left") { let _ = p.eat("outer"); kind = .Left }
@@ -379,8 +379,9 @@ priv fn Parser.joined(mut p: Parser) -> From fails { Error } {
         else if !p.is("join") { break }
         p.need("join")?
         let right = p.table()?
-        let j = From { kind: .Join, join: kind, kids: [move left, move right] }
-        if kind != .Cross {
+        let j = From { kind: .Join, join: kind, kids: [move left, move right], natural }
+        if natural && kind == .Cross { fail Error.new("Parser Error: a NATURAL JOIN cannot be a CROSS JOIN") }
+        if kind != .Cross && !natural {
             if p.eat("using") { j.using_cols = p.names()? }
             else { p.need("on")?; j.on.push(p.expr()?) }
         }

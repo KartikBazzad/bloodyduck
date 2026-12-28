@@ -955,13 +955,25 @@ priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds
     collect_from(mut c, db, f.kids[1], mut rr, mut below)?
     if !inner && (rr.len() > 1 || below.len() > 0) { rr = [join_all(move rr, std.mem.take(mut below))] }
     let on: Vec<Expr> = []
-    for name in f.using_cols {
-        if f.join == .Full { fail Error.new("Not implemented: FULL JOIN with USING; write ON instead") }
+    let names = f.using_cols.clone()
+    if f.natural {
+        let there = all_fields(rr)
+        for x in all_fields(lr) { if !x.hidden && !names.any({ n => same(n, x.name) }) && there.any({ y => !y.hidden && same(y.name, x.name) }) { names.push(x.name.clone()) } }
+        if names.len() == 0 { fail bad("the two sides of the NATURAL JOIN have no column in common; use CROSS JOIN to combine all rows") }
+    }
+    // For RIGHT and FULL the shared column is a new one, in the place of the left copy.
+    let shared: Vec<(u64, Field, Expr)> = []
+    for name in names {
         let l = find_field(all_fields(lr), "", name)? ?? fail bad("column \"$name\" is not in the left side of the join")
         let r = find_field(all_fields(rr), "", name)? ?? fail bad("column \"$name\" is not in the right side of the join")
-        // One copy stays visible: the side that always has a value.
-        if f.join == .Right { hide(mut lr, l.id) } else { hide(mut rr, r.id) }
         on.push(bind_compare(.Eq, l.col(), r.col())?)
+        hide(mut rr, r.id)
+        if f.join is .Right | .Full {
+            hide(mut lr, l.id)
+            let ty = if f.join == .Right { r.ty } else { common(l.col(), r.col())? }
+            let e = if f.join == .Right { r.col() } else { Expr { op: .Func, func: .Coalesce, ty, args: [coerce(l.col(), ty)?, coerce(r.col(), ty)?] } }
+            shared.push((l.id, Field { id: c.id(), name: l.name.clone(), ty, ndv: if f.join == .Right { r.ndv } else { l.ndv + r.ndv } }, move e))
+        }
     }
     let fields = all_fields(lr)
     fields.append_move(all_fields(rr))
@@ -979,6 +991,8 @@ priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds
     let l = lr.try_pop() ?? Plan { kind: .Rows }
     let r = rr.try_pop() ?? Plan { kind: .Rows }
     let kind = f.join
+    let order: Vec<Field> = l.fields.clone()
+    if !(kind is .Semi | .Anti) { order.append_cloned(r.fields) }
     if kind == .Right {
         let t = move l
         l = move r
@@ -990,7 +1004,20 @@ priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds
     for e in move on {
         if kind is .Left | .Semi | .Anti && covered(e, r.fields) && reads_any(e, r.fields) { r = push_filter(move r, move e) } else { keep.push(move e) }
     }
-    rels.push(make_join(kind, move l, move r, move keep))
+    let j = make_join(kind, move l, move r, move keep)
+    // RIGHT swaps its sides, but `*` still lists the left one first.
+    if f.join == .Right { j.fields = order.clone() }
+    if shared.len() > 0 {
+        let top = Plan { kind: .Project, est: j.est }
+        for x in order {
+            for s in shared { if s.0 == x.id { top.fields.push(s.1.clone()); top.exprs.push(s.2.clone()) } }
+            top.exprs.push(x.col())
+            top.fields.push(x.clone())
+        }
+        top.kids.push(move j)
+        j = move top
+    }
+    rels.push(move j)
 }
 
 priv fn all_fields(ps: Vec<Plan>) -> Vec<Field> {

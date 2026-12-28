@@ -88,6 +88,8 @@ pub struct From {
     pub join: JoinKind = .Inner
     pub on: Vec<Expr> = []
     pub using_cols: Vec<str> = []
+    /// NATURAL: USING with every name both sides have.
+    pub natural: bool = false
 }
 
 @derive(Copy, Eq)
