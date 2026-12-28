@@ -6,6 +6,7 @@ create table t(n varchar, y int); insert into t values ('b',1),('c',2),(null,3),
 create table e as select * from b where y > 1000;
 create table big as select range k, range % 7 v from range(5000);
 create table wide as select range * 3 k, range % 5 w from range(5000);
+create table gaps as select case when range % 7 = 0 then null else range % 250 end i from range(5000);
 -- end setup
 -- check
 select * from a full join b using (k);
@@ -237,3 +238,11 @@ select * from a natural semi join c;
 select * from a natural anti join c;
 -- check
 select k as key, * from a full join b using (k);
+-- check
+select count(*) from gaps where i not in (select i from gaps where i is null) and i in (select y from b);
+-- check
+select count(*) from gaps where i not in (select i from gaps where i is null or i > 100) and i in (select y from b);
+-- check
+select count(*) from gaps where i not in (select i from gaps where i > 100) and i in (select y from b);
+-- check
+select count(*) from gaps where i not in (select i from gaps) and i in (select y from b);
