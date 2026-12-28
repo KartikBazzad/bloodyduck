@@ -258,8 +258,8 @@ priv fn below(p: Plan, hints: Vec<Hint>, side: u64) -> Vec<Hint> {
                 let safe = match p.join { .Inner | .Cross => true, .Left | .Semi | .Anti | .AntiNull => !at_right, .Right | .RightSemi | .RightAnti => at_right, _ => false }
                 if safe {
                     if at_right == (side == 1) { to = c }
-                    else if !p.null_eq {
-                        // An equal key on the other side can be limited too.
+                    else if !p.null_eq && p.join != .AntiNull {
+                        // An equal key on the other side can be limited too, unless its nulls count, as for NOT IN.
                         for i in 0..p.lkeys.len() {
                             let mine = if side == 1 { p.rkeys[i] } else { p.lkeys[i] }
                             let other = if side == 1 { p.lkeys[i] } else { p.rkeys[i] }
