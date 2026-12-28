@@ -1,4 +1,6 @@
 import { DUCK } from "./duck.js";
+import { COLUMNS, HEIGHT, WATERLINE, PITCH, frameSql, startMotion } from "./motion.js";
+import { startFigures } from "./figures.js";
 
 const $ = (id) => document.getElementById(id);
 const SVG = "http://www.w3.org/2000/svg";
@@ -43,27 +45,86 @@ function stop() {
 
 // ---------------------------------------------------------------- the duck
 
-const COLUMNS = 77, HEIGHT = 78, WATERLINE = 9, PITCH = 118 / COLUMNS;
 const PARTS = new Set(["tail", "body", "wing", "cap", "cheek", "bill", "eye"]);
-const bars = [];
-/** Draws rows that have x, lo and hi. Bars are reused so that changes animate. */
+const bars = [], swells = [...document.querySelectorAll(".swell")];
+let scale = 1, shown = [];
+/** Draws one frame: bars into the SVG, and the water's columns into the strips before and behind it. */
+function paint(rows) {
+  let n = 0;
+  const water = [];
+  for (const r of rows) {
+    if (r.part === "water") { water.push(r); continue; }
+    if (!bars[n]) { bars[n] = el("rect", { rx: .35, width: (PITCH * .78).toFixed(2) }); $("duck").append(bars[n]); }
+    const b = bars[n++], low = Math.min(r.lo, r.hi);
+    if (b.part !== r.part) { b.part = r.part; b.setAttribute("class", PARTS.has(r.part) ? r.part : r.part ? "other" : "body"); }
+    b.setAttribute("x", (r.x * PITCH + PITCH * .11).toFixed(2));
+    b.setAttribute("y", (HEIGHT - Math.max(r.lo, r.hi)).toFixed(2));
+    b.setAttribute("height", (Math.abs(r.hi - r.lo)).toFixed(2));
+  }
+  for (; n < bars.length; n++) bars[n].setAttribute("height", 0);
+  for (const c of swells) {
+    const g = c.getContext("2d"), dpr = c.width / c.clientWidth, h = c.clientHeight, pitch = PITCH * scale;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, c.clientWidth, h);
+    g.fillStyle = "#12384d";
+    for (const w of water) {
+      const top = Math.max(0, h - Math.max(.4, 1.9 + w.hi) * scale);
+      g.fillRect(origin + w.x * pitch, top, pitch * .86, h - top);
+    }
+  }
+}
+let origin = 0;
+const motion = startMotion({
+  draw: paint,
+  tell: (frames, ms) => { $("frames").textContent = `${frames.toLocaleString("en")} queries so far, ${ms.toFixed(1)} ms each`; },
+});
+/** Lines the water's columns up with the duck's. */
+function measure() {
+  const m = $("duck").getScreenCTM(), box = swells[0].parentElement.getBoundingClientRect();
+  if (!m) return;
+  scale = m.a;
+  origin = m.e - box.left;
+  for (const c of swells) { const dpr = Math.min(devicePixelRatio, 2); c.width = Math.round(c.clientWidth * dpr); c.height = Math.round(c.clientHeight * dpr); }
+  const pitch = PITCH * scale, left = Math.ceil(origin / pitch);
+  motion.water(left, left + Math.ceil((box.width - origin) / pitch));
+}
+new ResizeObserver(measure).observe($("duck"));
+addEventListener("resize", measure);
+document.fonts?.ready.then(measure);
+new IntersectionObserver(([e]) => motion.see(e.isIntersecting)).observe(document.querySelector(".sky"));
+$("poke").onclick = () => { wake(); motion.poke(44); };
+document.querySelector(".sky").addEventListener("pointerdown", (e) => {
+  if (e.target.closest("button, details, a, p, h1")) return;
+  measure();
+  motion.poke(((e.clientX - $("duck").getScreenCTM().e) / scale) / PITCH);
+});
+$("frame-sql").textContent = frameSql({ mix: 2, step: 40, bob: .31, roll: .012, poke: 2.5, at: 44, ring: 12, left: 20, water: 120 });
+
+/** Hands rows that have x, lo and hi to the animation. */
 function drawDuck(result) {
   const at = (name) => result.cols.findIndex((c) => c[0].toLowerCase() === name);
   const [x, part, lo, hi] = ["x", "part", "lo", "hi"].map(at);
-  if (x < 0 || lo < 0 || hi < 0) return false;
-  const svg = $("duck"), rows = result.rows.filter((r) => r[x] !== null && r[lo] !== null && r[hi] !== null);
-  rows.forEach((r, i) => {
-    if (!bars[i]) { bars[i] = el("rect", { rx: .35, y: HEIGHT - WATERLINE, height: 0 }); svg.append(bars[i]); bars[i].getBoundingClientRect(); }
-    const low = +r[lo], high = +r[hi];
-    bars[i].setAttribute("class", part >= 0 && PARTS.has(r[part]) ? r[part] : part >= 0 ? "other" : "body");
-    bars[i].setAttribute("x", (+r[x] * PITCH + PITCH * .11).toFixed(2));
-    bars[i].setAttribute("width", (PITCH * .78).toFixed(2));
-    bars[i].style.y = `${(HEIGHT - Math.max(low, high)).toFixed(2)}px`;
-    bars[i].style.height = `${Math.abs(high - low).toFixed(2)}px`;
-  });
-  for (let i = rows.length; i < bars.length; i++) bars[i].style.height = "0px";
-  return true;
+  if (x < 0 || lo < 0 || hi < 0) return;
+  shown = result.rows.filter((r) => [x, lo, hi].every((i) => r[i] !== null && Number.isFinite(+r[i]) && Math.abs(+r[i]) < 1e6))
+    .map((r) => ({ x: +r[x], part: part < 0 ? "body" : PARTS.has(r[part]) ? r[part] : "other", lo: +r[lo], hi: +r[hi] }));
+  motion.pose(shown);
 }
+
+// ---------------------------------------------------------------- one switch for everything that moves
+
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+let moving = !calm.matches;
+const figures = startFigures();
+function setMoving(on) {
+  moving = on;
+  $("motion").textContent = on ? "Pause animations" : "Play animations";
+  motion.play(on);
+  figures.play(on);
+}
+const wake = () => { if (!moving) setMoving(true); };
+$("motion").onclick = () => setMoving(!moving);
+calm.addEventListener("change", () => setMoving(!calm.matches));
+setMoving(moving);
 
 // ---------------------------------------------------------------- console
 
@@ -185,7 +246,7 @@ function chart(data) {
   }
   const tip = document.createElement("div");
   tip.className = "tip"; tip.hidden = true;
-  const bar = (cls, v, y) => { const w = Math.max(x(v) - left, 1.5), r = Math.min(4, w / 2); return el("path", { class: cls, d: `M${left},${y}h${w - r}a${r},${r} 0 0 1 ${r},${r}v${9 - 2 * r}a${r},${r} 0 0 1 ${-r},${r}h${r - w}z` }); };
+  const bar = (cls, v, y) => { const w = Math.max(x(v) - left, 1.5), r = Math.min(4, w / 2); return el("path", { class: cls, "data-ms": v, d: `M${left},${y}h${w - r}a${r},${r} 0 0 1 ${r},${r}v${9 - 2 * r}a${r},${r} 0 0 1 ${-r},${r}h${r - w}z` }); };
   data.forEach((d, i) => {
     const y = top + i * band, name = `Q${+d.query.slice(1)}`;
     svg.append(el("text", { x: left - 8, y: y + 16, "text-anchor": "end" }, name), bar("ours-bar", d.bloodyduck_ms, y + 3), bar("theirs-bar", d.duckdb_ms, y + 14));
@@ -205,6 +266,14 @@ function chart(data) {
   });
   $("chart").replaceChildren(svg, tip);
 }
+/** Each bar takes 60 times as long to grow as its query took to run, so the shorter one visibly wins. */
+function race() {
+  for (const b of document.querySelectorAll("#chart [data-ms]")) {
+    b.getAnimations().forEach((a) => a.cancel());
+    b.animate([{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0 0 0)" }], { duration: b.dataset.ms * 60, delay: 200, fill: "backwards" });
+  }
+}
+$("race").onclick = race;
 
 const data = await (await fetch(new URL("./bench.json", import.meta.url))).json();
 const ratio = Math.exp(data.reduce((s, d) => s + Math.log(d.bloodyduck_ms / d.duckdb_ms), 0) / data.length);
@@ -221,5 +290,6 @@ for (const d of data) {
   r.append(h, cell("td", ms(d.bloodyduck_ms)), cell("td", ms(d.duckdb_ms)), cell("td", (d.bloodyduck_ms / d.duckdb_ms).toFixed(2)));
 }
 chart(data);
+new IntersectionObserver(([e], self) => { if (e.isIntersecting) { self.disconnect(); if (moving) race(); } }, { threshold: .25 }).observe($("chart"));
 let wide = innerWidth;
 addEventListener("resize", () => { if ((wide < 720) !== (innerWidth < 720)) chart(data); wide = innerWidth; });

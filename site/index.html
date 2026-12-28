@@ -18,6 +18,7 @@
     <a href="#inside">How it works</a>
     <a href="#sql-support">SQL support</a>
     <a href="#build">Build it</a>
+    <button type="button" id="motion">Pause animations</button>
   </nav>
 </header>
 
@@ -25,12 +26,16 @@
   <section class="sky">
     <div class="pitch">
       <h1>The duck is a query result</h1>
-      <p>BloodyDuck is an analytical SQL database written in Blood. The whole engine is running in this tab, and it drew this duck from a table. Change the query and the duck changes.</p>
+      <p>BloodyDuck is an analytical SQL database written in Blood. The whole engine is running in this tab, and it draws this duck from a table, one query per frame. Change the SQL and the duck changes.</p>
+      <div class="poke"><button type="button" id="poke">Poke the duck</button><p id="frames"></p></div>
+      <details><summary>Show the query behind a frame</summary><pre id="frame-sql" tabindex="0"></pre></details>
     </div>
     <svg id="duck" viewBox="0 0 118 78" role="img" aria-label="A ruddy duck drawn from vertical bars, one group per column of the duck table"></svg>
   </section>
 
   <section class="water" aria-label="Try it">
+    <canvas class="swell back" aria-hidden="true"></canvas>
+    <canvas class="swell front" aria-hidden="true"></canvas>
     <div class="presets" id="duck-presets" role="group" aria-label="Queries on the duck"></div>
     <div class="bench">
       <form id="console">
@@ -58,13 +63,13 @@
         <strong>TPC-H at scale 1, milliseconds per query</strong>
         <span>Shorter is faster. Best of 10 warm runs in one process, on an Apple M4.</span>
       </figcaption>
-      <div class="legend"><span class="key ours">BloodyDuck 0.1</span><span class="key theirs">DuckDB 2.0</span></div>
+      <div class="legend"><span class="key ours">BloodyDuck 0.1</span><span class="key theirs">DuckDB 2.0</span><button type="button" class="plain" id="race">Race again, 60 times slower</button></div>
       <div id="chart"></div>
       <details><summary>Show the numbers as a table</summary><div class="scroll"><table id="numbers"></table></div></details>
     </figure>
     <div class="notes">
       <p>Money columns are DECIMAL(15,2) in both databases. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
-      <p>All 22 answers match DuckDB’s to the last digit. So do 300 edge-case queries, and more than 10,000 random ones, apart from two things BloodyDuck refuses to do: one correlated subquery form, and DECIMAL results too long for 64 bits.</p>
+      <p>All 22 answers match DuckDB’s to the last digit. So do 444 edge-case queries, and more than 10,000 random ones, apart from two things BloodyDuck refuses to do: one correlated subquery form, and DECIMAL results too long for 64 bits.</p>
       <p>Importing the 174 MB orders CSV into a new file takes 0.33 s, against 0.57 s for DuckDB. The file it writes is larger: 612 MB for all of TPC-H, against 292 MB.</p>
       <p>The same 22 queries run straight from Parquet files take 1.21 times as long as in DuckDB. Importing the 205 MB lineitem file from Parquet takes 0.41 s, against 0.62 s.</p>
     </div>
@@ -72,12 +77,32 @@
 
   <section class="page" id="inside">
     <h2>How it works</h2>
-    <dl class="parts">
-      <div><dt>Columns, 2,048 values at a time</dt><dd>Each operator handles a short vector that fits in cache. A column reference borrows the stored data instead of copying it, and text stays as dictionary codes for as long as it can.</dd></div>
-      <div><dt>Whole blocks are skipped</dt><dd>Tables are cut into groups of 122,880 rows, each with a minimum and maximum per column. A filter or a finished join can rule a group out before it is decoded.</dd></div>
-      <div><dt>Every core pulls its own work</dt><dd>Workers take row groups from a shared counter and push them through filters, projections and join probes. Large GROUP BYs merge in 64 independent partitions.</dd></div>
-      <div><dt>One file, safe to interrupt</dt><dd>Saves append new data, then a new catalog, and only then switch a checksummed header. Kill the process mid-save and the previous version opens. The tests kill it mid-save, and simulate a power cut before and after every write.</dd></div>
-    </dl>
+    <div class="parts">
+      <article>
+        <h3>Columns, 2,048 values at a time</h3>
+        <canvas id="fig-vector" role="img" aria-label="A vector of values drops out of a stored column, a filter removes some, and the rest are added to a sum"></canvas>
+        <div class="control"><div class="choice" id="vector-mode" role="group" aria-label="How many values move at once"><button type="button" value="12" aria-pressed="true">A vector</button><button type="button" value="1" aria-pressed="false">One value</button></div><span class="note"></span></div>
+        <p>Each operator handles a short vector that fits in cache. A column reference borrows the stored data instead of copying it, and text stays as dictionary codes for as long as it can.</p>
+      </article>
+      <article>
+        <h3>Whole blocks are skipped</h3>
+        <canvas id="fig-skip" role="img" aria-label="Sixteen row groups, each spanning its lowest to highest day. Groups entirely below the filter are not read"></canvas>
+        <div class="control"><label>day &gt;= <input type="range" id="skip-from" min="0" max="100" value="55"></label><span class="note"></span></div>
+        <p>Tables are cut into groups of 122,880 rows, each with a minimum and maximum per column. A filter or a finished join can rule a group out before it is decoded.</p>
+      </article>
+      <article>
+        <h3>Every core pulls its own work</h3>
+        <canvas id="fig-cores" role="img" aria-label="Ducklings carry row groups from a shared pile. Each takes the next one as soon as it is free"></canvas>
+        <div class="control"><div class="choice" id="cores" role="group" aria-label="Cores"><button type="button" value="1" aria-pressed="false">1 core</button><button type="button" value="2" aria-pressed="false">2</button><button type="button" value="4" aria-pressed="true">4</button><button type="button" value="8" aria-pressed="false">8</button></div><span class="note"></span></div>
+        <p>Workers take row groups from a shared counter and push them through filters, projections and join probes. Large GROUP BYs merge in 64 independent partitions.</p>
+      </article>
+      <article>
+        <h3>One file, safe to interrupt</h3>
+        <canvas id="fig-save" role="img" aria-label="A save adds new blocks and a catalog to the end of the file, then switches the header to them"></canvas>
+        <div class="control"><button type="button" class="plain" id="kill">Kill it mid-save</button><span class="note"></span></div>
+        <p>Saves append new data, then a new catalog, and only then switch a checksummed header. Kill the process mid-save and the previous version opens. The tests kill it mid-save, and simulate a power cut before and after every write.</p>
+      </article>
+    </div>
   </section>
 
   <section class="page" id="sql-support">
@@ -88,7 +113,7 @@
         <ul>
           <li>Inner, left, right, full, semi and anti joins</li>
           <li>GROUP BY, HAVING, DISTINCT and FILTER</li>
-          <li>Window functions with PARTITION BY and ORDER BY</li>
+          <li>Window functions with ROWS, RANGE and GROUPS frames, named windows and QUALIFY</li>
           <li>Common table expressions, UNION, EXCEPT and INTERSECT</li>
           <li>IN, EXISTS and scalar subqueries, including correlated ones linked by equality</li>
           <li>CREATE, INSERT, UPDATE, DELETE, and COPY to and from CSV and Parquet</li>
@@ -101,7 +126,6 @@
         <ul>
           <li>DECIMAL values of more than about 18 digits. They are refused, never rounded behind your back</li>
           <li>Transactions that span several statements</li>
-          <li>Window frames such as ROWS BETWEEN</li>
           <li>Correlated subqueries inside an OR</li>
           <li>Lists, structs, indexes and extensions</li>
           <li>Joins and sorts larger than memory</li>
@@ -113,7 +137,7 @@
 
   <section class="page" id="build">
     <h2>Build it</h2>
-    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 1.6 MB program with nothing to install beside it.</p>
+    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 1.8 MB program with nothing to install beside it.</p>
     <pre><code>blood build bloodyduck.main -o bin/bloodyduck
 
 bin/bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
