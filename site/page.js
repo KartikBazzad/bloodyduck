@@ -178,7 +178,7 @@ const ms = (v) => v < 10 ? v.toFixed(1) : String(Math.round(v));
 function chart(data) {
   const narrow = innerWidth < 720;
   const W = narrow ? 420 : 1100, left = 40, right = 40, band = 27, top = 24, H = top + data.length * band + 8;
-  const max = 60, x = (v) => left + (v / max) * (W - left - right);
+  const max = 40, x = (v) => left + (v / max) * (W - left - right);
   const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Grouped bars of query time for the 22 TPC-H queries. The same numbers are in the table below." });
   for (let v = 0; v <= max; v += 10) {
     svg.append(el("line", { class: "grid", x1: x(v), x2: x(v), y1: top - 4, y2: H - 6 }), el("text", { x: x(v), y: 13, "text-anchor": "middle" }, v === 0 ? "0 ms" : v));
@@ -189,8 +189,8 @@ function chart(data) {
   data.forEach((d, i) => {
     const y = top + i * band, name = `Q${+d.query.slice(1)}`;
     svg.append(el("text", { x: left - 8, y: y + 16, "text-anchor": "end" }, name), bar("ours-bar", d.bloodyduck_ms, y + 3), bar("theirs-bar", d.duckdb_ms, y + 14));
-    // Label only the queries the text talks about.
-    if (d.bloodyduck_ms / d.duckdb_ms > 2) svg.append(el("text", { x: x(d.bloodyduck_ms) + 6, y: y + 12 }, ms(d.bloodyduck_ms)));
+    // Label only the query the text talks about.
+    if (d === worst) svg.append(el("text", { x: x(d.bloodyduck_ms) + 6, y: y + 12 }, ms(d.bloodyduck_ms)));
     const hit = el("rect", { class: "hit", x: 0, y, width: W, height: band, tabindex: 0, "aria-label": `${name}: BloodyDuck ${ms(d.bloodyduck_ms)} ms, DuckDB ${ms(d.duckdb_ms)} ms` });
     const open = () => {
       tip.replaceChildren(cell("strong", name), document.createTextNode(`BloodyDuck ${ms(d.bloodyduck_ms)} ms, DuckDB ${ms(d.duckdb_ms)} ms`));
@@ -210,8 +210,8 @@ const data = await (await fetch(new URL("./bench.json", import.meta.url))).json(
 const ratio = Math.exp(data.reduce((s, d) => s + Math.log(d.bloodyduck_ms / d.duckdb_ms), 0) / data.length);
 // DuckDB reports whole milliseconds, so a smaller lead than half of one is a tie.
 const wins = data.filter((d) => d.duckdb_ms - d.bloodyduck_ms > .5).length;
-const worst = data.filter((d) => d.bloodyduck_ms / d.duckdb_ms > 2).map((d) => `Q${+d.query.slice(1)}`);
-$("speed-lead").textContent = `On the 22 TPC-H queries, BloodyDuck takes ${ratio.toFixed(2)} times as long as DuckDB on average (geometric mean). It is clearly faster on ${wins} of them and more than twice as slow on ${worst.join(" and ")}, which are heavy aggregations.`;
+const worst = data.reduce((a, d) => d.bloodyduck_ms / d.duckdb_ms > a.bloodyduck_ms / a.duckdb_ms ? d : a);
+$("speed-lead").textContent = `On the 22 TPC-H queries, BloodyDuck takes ${ratio.toFixed(2)} times as long as DuckDB on average (geometric mean). It is clearly faster on ${wins} of them, and furthest behind on Q${+worst.query.slice(1)}, where it takes ${(worst.bloodyduck_ms / worst.duckdb_ms).toFixed(1)} times as long.`;
 const table = $("numbers"), head = table.createTHead().insertRow();
 for (const h of ["Query", "BloodyDuck, ms", "DuckDB, ms", "Ratio"]) { const c = cell("th", h); c.scope = "col"; head.append(c); }
 const body = table.createTBody();

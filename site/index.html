@@ -64,7 +64,7 @@
     </figure>
     <div class="notes">
       <p>Money columns are DOUBLE in both databases, because BloodyDuck has no DECIMAL yet. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
-      <p>All 22 answers match DuckDB’s. So do 190 edge-case queries, and more than 7,000 random ones, apart from one correlated subquery form that BloodyDuck refuses to run.</p>
+      <p>All 22 answers match DuckDB’s. So do 207 edge-case queries, and more than 10,000 random ones, apart from one correlated subquery form that BloodyDuck refuses to run.</p>
       <p>Importing the 174 MB orders CSV into a new file takes 0.33 s, against 0.57 s for DuckDB. The file it writes is larger: 606 MB for all of TPC-H, against 286 MB.</p>
     </div>
   </section>

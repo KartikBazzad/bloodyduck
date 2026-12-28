@@ -37,6 +37,11 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
   projections and join probes into a sink. Aggregation, join build and sort end a pipeline.
 - **Aggregation:** each worker has its own table. Large results are split by hash into 64
   partitions, and the partitions are merged in parallel.
+  - `sum(x)` and `avg(x)` share one state.
+  - With 16 groups or fewer, each group has four running totals that take turns, because adding
+    to a single total has to wait for the addition before it.
+  - A single integer key is hashed so that 8 neighbouring keys share a cache line. Stored keys
+    often come in order, and then most lookups hit memory that was just used.
 - **Joins:** hash joins built in parallel on the smaller input, for inner, left, right, full,
   semi and anti. A finished build sends its key range, and a bitmap when the range is small,
   down to the scan on the other side, which skips row groups and rows that cannot match.
@@ -86,5 +91,5 @@ The browser build uses the same format in memory, so a database made there opens
 - Correlated subqueries must be linked by equality, and cannot sit inside an OR or CASE.
 - No DECIMAL, nested types, Parquet, window frames, `string_agg` or `FULL JOIN USING`.
 - Files are about twice the size of DuckDB's on TPC-H.
-- Q1 and Q18 of TPC-H take 2.2 and 2.7 times as long as in DuckDB. Both are heavy aggregations.
+- Q18 and Q1 of TPC-H take 1.7 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
 - The shell has no line editing or history.
