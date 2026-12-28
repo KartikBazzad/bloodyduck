@@ -6,7 +6,7 @@ see, and where the cursor is, with what plain text would look like.
 
 usage: tests/shell.py [SEED [CHECK ...]]
 """
-import concurrent.futures, fcntl, os, pty, random, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile
+import concurrent.futures, ctypes, fcntl, os, pty, random, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile
 import termios, time, unicodedata
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,6 +20,12 @@ def cells(ch):
     if unicodedata.combining(ch): return 0
     return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
 
+
+def tty_name(fd):
+    """os.ptsname(), which Python has only since 3.13."""
+    find = ctypes.CDLL(None).ptsname
+    find.restype = ctypes.c_char_p
+    return find(fd).decode()
 
 class Screen:
     """The few terminal functions the shell uses. Anything else is an error."""
@@ -101,7 +107,7 @@ class Shell:
             finally: os._exit(0)
         os.close(tell); os.close(orders)
         self.news = news
-        self.tty = os.open(os.ptsname(self.fd), os.O_RDWR | os.O_NOCTTY)
+        self.tty = os.open(tty_name(self.fd), os.O_RDWR | os.O_NOCTTY)
         self.size(rows, cols)
         # Settings nobody has by default, so that putting back "normal" ones does not count.
         mode = termios.tcgetattr(self.tty)

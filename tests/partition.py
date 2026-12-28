@@ -69,8 +69,8 @@ def same_but_for_case():
         root = pathlib.Path(tmp)
         code, out, err = ours("copy (select * from (values ('A', 1), ('a', 2)) v(k, v)) to 'o' (partition_by k); select k, v from 'o/*/*.csv' order by v", tmp)
         if (root / "o").exists() and out != "k,v\nA,1\na,2\n" or code and ("capital" not in err or (root / "o").exists()): return f"a and A: {out}{err}"
-        ours("copy (select 'A' k, 1 v) to 'o' (partition_by k)", tmp)
-        code, out, err = ours("copy (select 'a' k, 2 v) to 'o' (partition_by k, append); select k, v from 'o/*/*.csv' order by v", tmp)
+        ours("copy (select 'A' k, 1 v) to 'p' (partition_by k)", tmp)
+        code, out, err = ours("copy (select 'a' k, 2 v) to 'p' (partition_by k, append); select k, v from 'p/*/*.csv' order by v", tmp)
         if code == 0 and out != "k,v\nA,1\na,2\n" or code and "capital" not in err: return f"a next to A: {out}{err}"
 
 def denied():
