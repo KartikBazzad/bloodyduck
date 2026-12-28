@@ -109,7 +109,7 @@ pub fn find_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
     kept
 }
 
-priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+pub fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
     let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
     .Some(s.kind)
 }
@@ -157,6 +157,7 @@ priv fn folder_values(path: str) -> Vec<(str, str)> {
     let parts: Vec<str> = [p.clone() for p in path.split("/")]
     for i in 0..parts.len() - 1 {
         let kv: Vec<str> = [p.clone() for p in parts[i].split("=")]
+        if kv.len() == 2 { let key = ""; std.enc.push_percent_decode_lossy(mut key, kv[0]); kv[0] = move key }
         if kv.len() == 2 && kv[0].len() > 0 && !out.any({ x => same(x.0, kv[0]) }) { out.push((kv[0].clone(), kv[1].clone())) }
     }
     out.sort_by({ a, b => a.0.cmp(b.0) })

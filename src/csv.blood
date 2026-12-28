@@ -83,20 +83,20 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
 
 /// Parses CSV into a table. With `want`, columns get those names and types; otherwise they are guessed.
 pub fn read_csv(move data: Vec<u8>, opts: CsvOptions, want: Vec<ColDef>) -> Table needs { std.tasks.Tasks } fails { Error } {
-    let (cols, groups) = read_csvs([("", move data)], FileArgs { header: opts.header, delim: opts.delim, hive: .Some(false) }, want, false)?
+    let (cols, groups) = read_csvs([("", move data)], [true], FileArgs { header: opts.header, delim: opts.delim, hive: .Some(false) }, want, false)?
     Table { name: "", cols: [ColDef { name: c.name.clone(), ty: c.ty } for c in cols], groups }
 }
 
-/// What the start of a file tells about it.
-priv struct Look { cols: Vec<ColDef>, header: bool, delim: u8, from: u64, first: Vec<str> }
+/// What the start of a file tells about it. `end` is where it stopped reading.
+pub struct Look { cols: Vec<ColDef>, header: bool, delim: u8, from: u64, first: Vec<str>, end: u64 = 0 }
 
-priv fn look(d: [u8], header: Option<bool>, delim: Option<u8>, want: Vec<ColDef>) -> Look fails { Error } {
+pub fn look(d: [u8], header: Option<bool>, delim: Option<u8>, want: Vec<ColDef>) -> Look fails { Error } {
     if d.len() >= 4 && std.bytes.eq(d[0..4], b"PAR1") { fail Error.new("Invalid Input Error: this is a Parquet file; read it with read_parquet()") }
     let start: u64 = if d.len() >= 3 && d[0] == 239 && d[1] == 187 && d[2] == 191 { 3 } else { 0 }
     let delim = delim ?? guess_delim(d[start..])
     let cells: Vec<Cell> = []
     let at = start
-    if at >= d.len() { return Look { cols: want.clone(), header: false, delim, from: at, first: [] } }
+    if at >= d.len() { return Look { cols: want.clone(), header: false, delim, from: at, first: [], end: at } }
     record(d, mut at, delim, mut cells)?
     let first = cells.clone()
     let body = at
@@ -122,11 +122,21 @@ priv fn look(d: [u8], header: Option<bool>, delim: Option<u8>, want: Vec<ColDef>
             cols.push(ColDef { name: if header && names[i].len() > 0 { names[i].clone() } else { "column$i" }, ty: types[i] })
         }
     }
-    Look { cols, header, delim, from: if header { body } else { start }, first: names }
+    Look { cols, header, delim, from: if header { body } else { start }, first: names, end: at }
 }
 
-/// Reads CSV files, given as paths and contents, as one table. `virt` is for `unite`.
-pub fn read_csvs(files: Vec<(str, Vec<u8>)>, key: FileArgs, want: Vec<ColDef>, virt: bool) -> (Vec<SetCol>, Vec<Chunk>) needs { std.tasks.Tasks } fails { Error } {
+/// The start of a file: as much as `look` looks at.
+pub fn csv_start(path: str, key: FileArgs) -> Vec<u8> needs { Files } fails { Error } {
+    let map = Files.map(path)?
+    let d: [u8] = map.view_of()
+    let got: Result<Vec<u8>, Error> = try { d[0..look(d, key.header, key.delim, [])?.end].to_vec() }
+    map.close() catch { std.os.Errno { .. } => {} }
+    match move got { .Ok(v) => v, .Err(e) => { let Error { msg } = move e; fail Error.new("$msg (\"$path\")") } }
+}
+
+/// Reads CSV files, given as paths and contents, as one table. Those that are not in `keep` only have
+/// a say in its columns. `virt` is for `unite`.
+pub fn read_csvs(files: Vec<(str, Vec<u8>)>, keep: Vec<bool>, key: FileArgs, want: Vec<ColDef>, virt: bool) -> (Vec<SetCol>, Vec<Chunk>) needs { std.tasks.Tasks } fails { Error } {
     let looks: Vec<Look> = []
     let found = std.tasks.par_map_dynamic(files, 1, { f => let r: Result<Look, Error> = try look(f.1, key.header, key.delim, want); r })
     for r in move found { match move r { .Ok(l) => looks.push(move l), .Err(e) => fail in_file(e.msg, files, looks.len()) } }
@@ -147,6 +157,7 @@ pub fn read_csvs(files: Vec<(str, Vec<u8>)>, key: FileArgs, want: Vec<ColDef>, v
     let pieces: Vec<(u64, u64, u64)> = []
     for i in 0..from.len() {
         let k = from[i]
+        if !keep[k] { continue }
         let d: [u8] = files[k].1
         // Each column is read as the type it has in the set. The ones that are left out fit in text.
         for j in 0..looks[k].cols.len() {

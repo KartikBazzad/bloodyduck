@@ -74,7 +74,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `spill` `large` | The temporary file, and what to do when an operator does not fit |
 | `text_funcs` `date_funcs` `math_funcs` `dates` `decimal` | Functions and number formats |
 | `catalog` `store` `pack` `codec` `words` `txn` | Tables, the database file, its encodings, transactions |
-| `parquet` `parquet_write` `csv` `files` | Other files, one or many |
+| `parquet` `parquet_write` `csv` `files` `partition` | Other files, one or many, and writing them into folders |
 | `session` `main` `shell` `editor` `render` `web` | Statements, the program, the shell, results, the browser |
 
 ## Storage
@@ -201,11 +201,23 @@ the rules are; this is how they are kept.
   `union_by_name` all are, because each could add a column.
 - **Conditions from further out**, such as a `WHERE` around a subquery, arrive after the files are open. They
   still skip a file before any of its data is read.
-- **CSV files** are all read. Their types depend on all of them, and a condition should not change a type.
+- **CSV files** that are ruled out are still opened, but only their first 2,000 rows are looked at. The types
+  depend on all files, and a condition should not change a type.
 - **`filename`** is only built when a query mentions it, and stored once per file.
 
 On 2,406 files, a query for one month takes 29 ms, 26 of which go into listing the folders. Reading all of the
 files takes 79 ms. An error in one file of many names the file.
+
+**Writing folders** (`partition.blood`) sorts the rows by the columns of `PARTITION_BY`, so it works for
+as many rows as a sort does, and equal rows keep their order. Each run of rows with the same folder name is a
+piece of a file. The files are then built in parallel, a batch at a time: with a memory limit, a batch may take a
+sixth of it, and a folder of more than 16 MB or a batch, whichever is larger, is split over several files. All
+folders are made before the first file is written. That is when two names turn out to be the same folder on a disk
+that ignores capital letters. Every file is written under another name and renamed, and an error removes what the
+statement has made.
+
+Five million rows into 12 folders take 0.18 s as Parquet and 0.21 s as CSV, against 0.52 and 0.92 s in DuckDB. Two
+million rows into 1,000 folders take 0.15 s, against 0.27 s.
 
 ## Shell
 
@@ -235,6 +247,7 @@ it does no input or output. `src/shell.blood` does the rest.
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
+| `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
 | `tests/docs.py` | Runs every example in the guide and the reference, compares the output that is shown, and checks that the reference names every function. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 

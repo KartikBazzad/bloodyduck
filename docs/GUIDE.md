@@ -175,16 +175,25 @@ If a type is wrong, create the table with the types you want, and `COPY` into it
 
 ## Many files as one table
 
-Use a pattern, or a list. First, some files to try it on:
-
-```bash
-mkdir -p years/year=2023 years/year=2024
-```
+`PARTITION_BY` writes a folder for each value of a column, or of several:
 
 ```sql
-copy (select id, day, species, birds from sightings where year(day) = 2023) to 'years/year=2023/birds.parquet';
-copy (select id, day, species, birds from sightings where year(day) = 2024) to 'years/year=2024/birds.parquet';
+copy (select *, year(day) as year from sightings) to 'years' (format parquet, partition_by year);
+from glob('years/**');
 ```
+
+```text
+┌────────────────────────────────┐
+│ file                           │
+│ varchar                        │
+├────────────────────────────────┤
+│ years/year=2023/data_0.parquet │
+│ years/year=2024/data_0.parquet │
+└────────────────────────────────┘
+2 rows
+```
+
+A pattern, or a list of names, reads them all as one table:
 
 ```sql
 select year, count(*), sum(birds) from 'years/*/*.parquet' group by year order by year;
@@ -210,15 +219,14 @@ select count(*) from 'years/*/*.parquet' where year = 2024;
 
 | Pattern | Matches |
 |---|---|
-| `*` | Any part of a name: `years/*/birds.parquet` |
+| `*` | Any part of a name: `years/*/data_0.parquet` |
 | `**` | Any number of folders: `years/**/*.parquet` |
 | `?` | One character |
 | `[0-9]`, `[!0-9]` | One of these characters, or none of them |
 
-`glob()` shows what a pattern finds, and `filename` where a row came from:
+`filename` says where a row came from:
 
 ```sql
-from glob('years/**');
 select filename, max(birds) from 'years/*/*.parquet' group by filename order by filename;
 ```
 
@@ -242,7 +250,16 @@ select id, species, birds, spot from read_parquet(['coot.parquet', 'sightings.pa
 3 rows
 ```
 
-CSV files work the same way. The [reference](SQL.md#reading-files) lists all options.
+When new data arrives, `append` puts it next to what is there. Without it, writing to a folder that is not
+empty is an error:
+
+```sql
+copy (select 100000 as id, date '2025-01-01' as day, 'coot' as species, 3 as birds, 2025 as year) to 'years' (format parquet, partition_by year, append);
+select max(year) from 'years/*/*.parquet';
+```
+
+CSV files work the same way. The reference lists all options for [reading](SQL.md#reading-files) and
+[writing](SQL.md#writing-files).
 
 ## Changing data safely
 
@@ -297,13 +314,13 @@ explain select species, sum(birds) from 'years/*/*.parquet' where year = 2024 gr
 │ PROJECT species, sum(birds)  (~4 rows)                                            │
 │   AGGREGATE 1 functions BY species  (~4 rows)                                     │
 │     FILTER (year = 2024)  (~49995 rows)                                           │
-│       SCAN years/*/*.parquet (1 of 2 files) [species, birds, year]  (~49995 rows) │
+│       SCAN years/*/*.parquet (1 of 3 files) [species, birds, year]  (~49995 rows) │
 └───────────────────────────────────────────────────────────────────────────────────┘
 4 rows
 ```
 
 - **SCAN** lists the columns that are read. Fewer is faster, so avoid `select *` on wide tables.
-- **"1 of 2 files"** means the others were ruled out by their folders.
+- **"1 of 3 files"** means the others were ruled out by their folders.
 - **FILTER** right above a scan can skip whole groups of 122,880 rows by their smallest and largest value.
   That works best on columns the data is more or less sorted by, such as a date.
 - **A table beats a file** that is read many times. From Parquet, TPC-H takes about twice as long as from

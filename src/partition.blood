@@ -1,0 +1,290 @@
+namespace bloodyduck
+
+// COPY ... TO a folder with PARTITION_BY. The rows are sorted by the columns that name the folders,
+// cut where the name of the folder changes, and written a few files at a time.
+
+/// What to do with a folder that has something in it.
+@derive(Copy, Eq)
+pub enum Onto { Empty, Replace, Append }
+
+/// How PARTITION_BY was asked for.
+pub struct SplitTo { pub by: Vec<str> = [], pub keep: bool = false, pub onto: Onto = .Empty }
+
+/// The bytes that are turned into files at the same time when there is no memory limit.
+const AT_ONCE: u64 = 536870912
+
+/// The rows of one folder are not spread over several files below this size, whatever the limit.
+const LEAST_FILE: u64 = 16000000
+
+/// Rows `from..to` of a chunk.
+@derive(Copy)
+priv struct Stretch { chunk: u64, from: u64, to: u64 }
+
+/// Rows that go into one file.
+priv struct FileJob { folder: str, rows: Vec<Stretch> = [], cost: u64 = 0, path: str = "" }
+
+/// `text` as part of a file name. Everything but plain letters, digits and `-_.~` is written as `%`
+/// and two digits, as in DuckDB.
+priv fn push_name(mut out: str, text: [u8]) {
+    for b in text {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' { out.push(std.text.from_utf8_lossy([b])) }
+        else {
+            out.push("%")
+            out.push(std.text.from_utf8_lossy([std.enc.hex_digit_upper((b >> 4).to_u64()), std.enc.hex_digit_upper((b & 15).to_u64())]))
+        }
+    }
+}
+
+/// The folder of row `i`, such as `year=2024/month=1`.
+priv fn folder_of(names: Vec<str>, keys: Vec<Column>, i: u64) -> str {
+    let out = ""
+    for k in 0..keys.len() {
+        if k > 0 { out.push("/") }
+        out.push(names[k])
+        out.push("=")
+        let a = keys[k].arg()
+        if a.is_valid(i) && a.ty != .Null {
+            let v: Vec<u8> = []
+            write_value(mut v, a, i)
+            push_name(mut out, v)
+        } else { out.push("__HIVE_DEFAULT_PARTITION__") }
+    }
+    out
+}
+
+priv fn same_value(a: Arg, i: u64, k: u64) -> bool {
+    if a.is_valid(i) != a.is_valid(k) { return false }
+    if !a.is_valid(i) { return true }
+    match a.ty {
+        .Null => true
+        .Str => (a.codes.len() > 0 && a.codes[i] == a.codes[k]) || std.bytes.eq(a.text(i), a.text(k))
+        .Float => a.floats[i].to_bits() == a.floats[k].to_bits()
+        .Bool => a.bools[i] == a.bools[k]
+        _ => a.ints[i] == a.ints[k]
+    }
+}
+
+/// Which rows of a chunk go to which folder.
+priv fn cut(c: Chunk, at: u64, by: Vec<u64>, names: Vec<str>, fields: Vec<Field>) -> Vec<(str, Stretch)> needs { Spill } fails { Error } {
+    let keys: Vec<Column> = []
+    for b in by {
+        let x = Column.new(fields[b].ty)
+        if c.in_temp() { c.temp_into(mut x, b, fields[b].ty)? } else { x = c.cols[b].arg().to_column() }
+        keys.push(move x)
+    }
+    let args = args_of(keys)
+    let out: Vec<(str, Stretch)> = []
+    let from: u64 = 0
+    for i in 1..c.len + 1 {
+        if i < c.len && args.all({ a => same_value(a, i, i - 1) }) { continue }
+        out.push((folder_of(names, keys, from), Stretch { chunk: at, from, to: i }))
+        from = i
+    }
+    out
+}
+
+/// Runs the query and writes its rows into folders. Returns how many there were.
+pub fn copy_split(db: Db, q: Select, s: Stmt, parquet: bool) -> u64 needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let root = s.path.clone()
+    while root.len() > 1 && root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+    if root.len() == 0 { fail Error.new("IO Error: PARTITION_BY needs the name of a folder to write to") }
+    let c = Ctx {}
+    let p = plan_select(mut c, db, q)?
+    if c.corr.len() > 0 { fail bad("column not found") }
+    let fields = p.fields.clone()
+    let by: Vec<u64> = []
+    for n in s.split.by {
+        let hits: Vec<u64> = [i for i in 0..fields.len() if same(fields[i].name, n)]
+        if hits.len() == 0 { fail bad("PARTITION_BY names \"$n\", which is not a column of what is copied") }
+        if hits.len() > 1 { fail bad("PARTITION_BY names \"$n\", but there are ${hits.len()} columns called that") }
+        if by.contains(hits[0]) { fail bad("PARTITION_BY names \"$n\" twice") }
+        by.push(hits[0])
+    }
+    let kept: Vec<u64> = [i for i in 0..fields.len() if s.split.keep || !by.contains(i)]
+    if kept.len() == 0 { fail bad("every column is in PARTITION_BY, so there is nothing to put into the files; WRITE_PARTITION_COLUMNS true puts them in as well") }
+    check_root(root, s.split.onto)?
+
+    let sorting = Plan { kind: .Sort, fields: fields.clone(), sort: [OrderBy { expr: fields[b].col() } for b in by], est: p.est, kids: [move p] }
+    let r = execute_shared(move sorting, db)?
+    let names: Vec<str> = []
+    for b in by { let t = ""; push_name(mut t, std.bytes.of_str(fields[b].name)); names.push(move t) }
+    let ids: Vec<u64> = Vec.from_fn(r.chunks.len(), { i => i })
+    let got: Vec<Result<Vec<(str, Stretch)>, Error>> = std.tasks.par_map_dynamic(ids, 1, { i => try cut(r.chunks[i], i, by, names, fields) })
+    let room = Spill.room()
+    let most = if room == NONE { AT_ONCE } else { room / 6 }
+    let jobs: Vec<FileJob> = []
+    let where_is: Map<str, u64> = Map.new()
+    for g in move got {
+        let cuts = match move g { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
+        for (folder, st) in move cuts {
+            let x = r.chunks[st.chunk]
+            let cost = (if x.in_temp() { x.size } else { x.cost() }) / x.len * (st.to - st.from)
+            let at = where_is.get_cloned(folder) ?? NONE
+            // With a memory limit, a large folder gets several files.
+            if at == NONE || (room != NONE && jobs[at].cost > std.num.max(most, LEAST_FILE)) {
+                at = jobs.len()
+                let _ = where_is.insert(folder.clone(), at)
+                jobs.push(FileJob { folder: move folder })
+            }
+            jobs[at].rows.push(st)
+            jobs[at].cost += cost
+        }
+    }
+
+    // What this statement made, to take it away again if it fails.
+    let made: Vec<str> = []
+    try {
+        make_folders(root, mut jobs, s.split.onto, if parquet { "parquet" } else { "csv" }, mut made)?
+        write_jobs(r, jobs, kept, s, parquet, most, mut made)?
+    } catch { Error { msg } => {
+        for i in 0..made.len() { Files.remove(made[made.len() - 1 - i]) }
+        fail Error { msg }
+    } }
+    r.rows()
+}
+
+priv fn check_root(root: str, onto: Onto) needs { Files } fails { Error } {
+    let kind = Files.kind(root)?
+    if kind == .Some(.File) { fail Error.new("IO Error: \"$root\" is a file, and PARTITION_BY needs a folder") }
+    if kind.is_some() && onto == .Empty && Files.names(root)?.len() > 0 {
+        fail Error.new("IO Error: the folder \"$root\" is not empty; add APPEND to write more files into it, or OVERWRITE_OR_IGNORE to replace files of the same name")
+    }
+}
+
+/// Makes the folders and picks the names of the files. `made` gets what is new, the outer folders first.
+priv fn make_folders(root: str, mut jobs: Vec<FileJob>, onto: Onto, ending: str, mut made: Vec<str>) needs { Files } fails { Error } {
+    if Files.make_dir(root)? { made.push(root.clone()) }
+    // For each folder the names that were in it before, and for each of ours the next number.
+    let before: Map<str, Vec<str>> = Map.new()
+    let next: Map<str, u64> = Map.new()
+    for j in mut jobs {
+        let path = root.clone()
+        if !next.contains(j.folder) {
+            for part in j.folder.split("/") {
+                let up = path.clone()
+                path.push("/")
+                path.push(part)
+                if next.contains(path) { continue }
+                if !before.contains(up) { let _ = before.insert(up.clone(), Files.names(up)?) }
+                let there = (before.get_cloned(up) ?? []).any({ n => n == part })
+                if Files.make_dir(path)? { made.push(path.clone()) }
+                // Many disks take `a` and `A` for the same name. The rows would end up with the wrong value.
+                else if !there { fail Error.new("IO Error: \"$path\" cannot be told from another folder there, whose name differs only in capital letters") }
+                let _ = next.insert(path.clone(), 0)
+            }
+            let _ = next.insert(j.folder.clone(), 0)
+        } else { path.push("/"); path.push(j.folder) }
+        let k = next.get_cloned(j.folder) ?? 0
+        if onto == .Append {
+            if !before.contains(path) { let _ = before.insert(path.clone(), Files.names(path)?) }
+            let old = before.get_cloned(path) ?? []
+            while old.any({ n => same(n, "data_$k.$ending") }) { k += 1 }
+        }
+        let _ = next.insert(j.folder.clone(), k + 1)
+        j.path = "$path/data_$k.$ending"
+    }
+}
+
+/// Writes the files, as many at a time as `most` bytes of rows allow.
+priv fn write_jobs(r: Rel, jobs: Vec<FileJob>, kept: Vec<u64>, s: Stmt, parquet: bool, most: u64, mut made: Vec<str>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let loaded: Map<u64, u64> = Map.new()
+    let held: Vec<Chunk> = []
+    let from: u64 = 0
+    while from < jobs.len() {
+        let to = from
+        let sum: u64 = 0
+        while to < jobs.len() && (to == from || sum + jobs[to].cost <= most) { sum += jobs[to].cost; to += 1 }
+        // The chunks that these files need, some of which the ones before needed too.
+        let want: Vec<u64> = []
+        for j in jobs[from..to] { for x in j.rows { if r.chunks[x.chunk].in_temp() && (want.len() == 0 || want[want.len() - 1] != x.chunk) { want.push(x.chunk) } } }
+        want.sort()
+        let ids: Vec<u64> = []
+        for w in want { if ids.len() == 0 || ids[ids.len() - 1] != w { ids.push(w) } }
+        let old = std.mem.take(mut held)
+        let was = std.mem.replace(mut loaded, Map.new())
+        let missing: Vec<u64> = []
+        for i in ids {
+            if was.get_cloned(i) is .Some(k) {
+                let _ = loaded.insert(i, held.len())
+                held.push(std.mem.replace(mut old[k], Chunk { len: 0, cols: [] }))
+            } else { missing.push(i) }
+        }
+        let got: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(missing, 1, { i => try load_columns(r.chunks[i], kept, r.fields) })
+        let k: u64 = 0
+        for g in move got {
+            match move g {
+                .Ok(c) => { let _ = loaded.insert(missing[k], held.len()); held.push(move c) }
+                .Err(e) => { let Error { msg } = move e; fail Error { msg } }
+            }
+            k += 1
+        }
+        let ids: Vec<u64> = Vec.from_fn(to - from, { i => from + i })
+        let done: Vec<Result<bool, Error>> = std.tasks.par_map_dynamic(ids, 1, { i =>
+            let t = Table { name: "", cols: [ColDef { name: r.fields[k].name.clone(), ty: if r.fields[k].ty == .Null { .Int } else { r.fields[k].ty } } for k in kept] }
+            for x in jobs[i].rows {
+                let c = if r.chunks[x.chunk].in_temp() { held[loaded.get_cloned(x.chunk) ?? 0] } else { r.chunks[x.chunk] }
+                t.append_rows(c, kept, x.from, x.to)
+            }
+            t.finish()
+            let bytes = if parquet { write_parquet(t) } else {
+                let Table { cols, groups, .. } = move t
+                write_csv(Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty } for d in cols], chunks: groups }, s.header ?? true, s.delim ?? ',')
+            }
+            try Files.write(jobs[i].path, bytes)
+        })
+        // Everything that was written has to be known before the first error is reported.
+        let problem: Option<str> = .None
+        let k = from
+        for d in move done {
+            match move d {
+                .Ok(new) => if new { made.push(jobs[k].path.clone()) }
+                .Err(e) => { let Error { msg } = move e; if problem.is_none() { problem = .Some(msg) } }
+            }
+            k += 1
+        }
+        if problem is .Some(msg) { fail Error { msg: msg.clone() } }
+        from = to
+    }
+}
+
+/// A chunk of the temporary file, with only the columns that are needed.
+priv fn load_columns(c: Chunk, kept: Vec<u64>, fields: Vec<Field>) -> Chunk needs { Spill } fails { Error } {
+    let out = Chunk { len: c.len, cols: [] }
+    for i in 0..fields.len() {
+        let x = Column.new(fields[i].ty)
+        if kept.contains(i) { c.temp_into(mut x, i, fields[i].ty)? }
+        out.cols.push(move x)
+    }
+    out
+}
+
+/// `append` for some rows and columns of a chunk. The statistics wait for `finish`.
+priv fn Table.append_rows(mut t: Table, src: Chunk, cols: Vec<u64>, from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let last = t.groups.len()
+        if last == 0 || t.groups[last - 1].len >= GROUP_ROWS {
+            t.groups.push(Chunk { len: 0, cols: [Column.new(d.ty) for d in t.cols] })
+            last += 1
+        }
+        let take = std.num.min(GROUP_ROWS - t.groups[last - 1].len, to - at)
+        for k in 0..cols.len() { t.groups[last - 1].cols[k].append(src.cols[cols[k]].window(at, at + take)) }
+        t.groups[last - 1].len += take
+        at += take
+    }
+}
+
+priv fn Table.finish(mut t: Table) {
+    let old = std.mem.take(mut t.groups)
+    for g in move old { t.groups.push(g.with_stats()) }
+}
+
+test "folder names" {
+    let t = ""
+    push_name(mut t, std.bytes.of_str("Az09-_.~ /=%é"))
+    assert t == "Az09-_.~%20%2F%3D%25%C3%A9"
+    let year = Column { ty: .Int, len: 2, ints: [2024, 0], valid: [1, 0] }
+    let ok = Column { ty: .Bool, len: 2, bools: [1, 0] }
+    assert folder_of(["y", "ok"], [year.clone(), ok.clone()], 0) == "y=2024/ok=true"
+    assert folder_of(["y", "ok"], [year, ok], 1) == "y=__HIVE_DEFAULT_PARTITION__/ok=false"
+}

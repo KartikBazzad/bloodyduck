@@ -1,7 +1,7 @@
 # BloodyDuck
 
 An analytical SQL database in the style of DuckDB, written in
-[Blood](https://github.com/anomalyco/blood). It is one 2.4 MB program with nothing to install beside
+[Blood](https://github.com/anomalyco/blood). It is one 2.5 MB program with nothing to install beside
 it, and a database is one file.
 
 [Try it in your browser](https://kartikbazzad.github.io/bloodyduck/) ·
@@ -20,7 +20,7 @@ order by sightings desc;
 ## What it does
 
 - **Reads files where they are.** Parquet and CSV, one file or thousands, with `year=2024` folders as
-  columns.
+  columns. It writes such folders too.
 - **Speaks a lot of SQL.** Every kind of join, window functions with all frames, CTEs, subqueries,
   exact DECIMAL, and over 130 functions. See the [SQL reference](docs/SQL.md).
 - **Works past the end of memory.** Sorts, joins, groups and windows move to a temporary file when
@@ -28,7 +28,7 @@ order by sightings desc;
 - **Keeps data safe.** Transactions, checksums on every block, and saves that survive a crash or a
   power cut.
 - **Has a real shell**, with line editing, history and Tab completion.
-- **Runs in a web page**, as 1.9 MB of WebAssembly.
+- **Runs in a web page**, as 2 MB of WebAssembly.
 
 ## Start
 
@@ -75,7 +75,7 @@ On average, by geometric mean, a query takes 1.02 times as long as in DuckDB. It
 ## Not there yet
 
 Lists and structs, regular expressions, views, `ALTER TABLE`, recursive CTEs, time zones, and DECIMAL
-values of more than about 18 digits. [The whole list](docs/SQL.md#not-supported) has the details.
+values of more than about 18 digits. [The whole list](docs/SQL.md#not-supported) has the details, and the [roadmap](docs/ROADMAP.md) what comes next.
 BloodyDuck refuses what it cannot do, and never rounds behind your back.
 
 ## Work on it
@@ -87,6 +87,7 @@ BloodyDuck refuses what it cannot do, and never rounds behind your back.
 | `python3 tests/compare.py tpch` | The 22 TPC-H answers |
 | `python3 tests/fuzz.py 1500 1` | Random queries; add `windows` or `sorts` for more of those |
 | `python3 tests/files.py` | Many files as one table |
+| `python3 tests/partition.py` | Writing folders with `PARTITION_BY` |
 | `python3 tests/parquet.py` | Parquet in every encoding, and damaged files |
 | `python3 tests/transactions.py 100 1` | Random statements in and out of transactions |
 | `python3 tests/limits.py` | Queries with very little memory |

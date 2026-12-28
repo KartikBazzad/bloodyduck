@@ -144,6 +144,8 @@ pub struct Stmt {
     pub path: str = ""
     /// COPY: what FORMAT says, if anything.
     pub format: str = ""
+    /// COPY ... TO: into which folders.
+    pub split: SplitTo = SplitTo {}
     pub cols: Vec<ColDef> = []
     pub names: Vec<str> = []
     pub query: Vec<Select> = []

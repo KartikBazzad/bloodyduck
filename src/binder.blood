@@ -951,6 +951,8 @@ priv fn const_args(db: Db, f: From) -> Vec<Expr> needs { std.tasks.Tasks, Files,
 
 pub fn reads_parquet(name: str) -> bool { same(name, "read_parquet") || same(name, "parquet_scan") }
 
+pub fn reads_csv(name: str) -> bool { same(name, "read_csv") || same(name, "read_csv_auto") }
+
 /// What a function that reads files was asked to read.
 pub fn file_args(db: Db, f: From) -> FileArgs needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let out = FileArgs {}
@@ -986,10 +988,12 @@ priv fn plain_names(e: Expr, mut out: Vec<(str, str)>) -> bool {
     e.part.len() == 0 && e.order.len() == 0
 }
 
-/// Which files can have rows that pass `conds`, going by their folders and names alone. `alone` says
-/// that no other table is in the same FROM, `cols` are the columns of the first file.
-pub fn wanted_files(db: Db, f: From, conds: Vec<Expr>, alone: bool, key: FileArgs, paths: Vec<str>, folders: Folders, cols: Vec<PqCol>) -> Vec<bool> needs { std.tasks.Tasks, Files, Spill } {
+/// Which files can have rows that pass the conditions of `u`, going by their folders and names alone.
+/// `cols` are the columns of the first file.
+pub fn wanted_files(db: Db, u: FileUse, key: FileArgs, paths: Vec<str>, folders: Folders, cols: Vec<str>) -> Vec<bool> needs { std.tasks.Tasks, Files, Spill } {
     let keep = Vec.filled<bool>(paths.len(), true)
+    let f = u.from
+    let alone = u.alone
     // With union_by_name every file can add columns.
     if key.union || f.cols.len() > 0 || paths.len() == 1 { return keep }
     let alias = if f.alias.len() > 0 { f.alias.clone() } else { f.name.clone() }
@@ -1003,13 +1007,13 @@ pub fn wanted_files(db: Db, f: From, conds: Vec<Expr>, alone: bool, key: FileArg
     }
     let own = fields.len()
     let name = if key.filename.len() > 0 { key.filename.clone() } else { "filename" }
-    if !fields.any({ x => same(x.name, name) }) && !cols.any({ c => same(c.name, name) }) {
+    if !fields.any({ x => same(x.name, name) }) && !cols.any({ c => same(c, name) }) {
         fields.push(Field { id: own, name: name.clone(), qual: alias.clone(), ty: .Str })
         let c = Column { ty: .Str }
         for p in paths { c.push_text(std.bytes.of_str(p)); c.len += 1 }
         row.push(move c)
     }
-    for e in conds {
+    for e in u.conds {
         let names: Vec<(str, str)> = []
         if !plain_names(e, mut names) || names.len() == 0 { continue }
         // A real column called filename in another table goes before ours.
@@ -1025,11 +1029,22 @@ pub fn wanted_files(db: Db, f: From, conds: Vec<Expr>, alone: bool, key: FileArg
     keep
 }
 
-/// Contents of the files that `key` names.
-pub fn read_all(key: FileArgs) -> Vec<(str, Vec<u8>)> needs { Files } fails { Error } {
+/// Contents of the files that `key` names, and which of them have rows that `reader` can want. Of the
+/// others only the start is read, as every file has a say in the names and types of the columns.
+pub fn read_all(db: Db, key: FileArgs, reader: Option<view FileUse>) -> (Vec<(str, Vec<u8>)>, Vec<bool>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let paths = all_files(key.paths)?
+    let keep = Vec.filled<bool>(paths.len(), true)
+    if reader is .Some(u) && u.conds.len() > 0 && paths.len() > 1 {
+        let start = csv_start(paths[0], key)?
+        keep = wanted_files(db, u, key, paths, folders_of(key, paths)?, look(start, key.header, key.delim, [])?.first)
+    }
+    let ids: Vec<u64> = Vec.from_fn(paths.len(), { i => i })
+    let got: Vec<Result<Vec<u8>, Error>> = std.tasks.par_map_dynamic(ids, 1, { i => try { if keep[i] { Files.read(paths[i])? } else { csv_start(paths[i], key)? } } })
     let out: Vec<(str, Vec<u8>)> = []
-    for p in all_files(key.paths)? { let d = Files.read(p)?; out.push((p.clone(), move d)) }
-    out
+    for g in move got {
+        match move g { .Ok(d) => out.push((paths[out.len()].clone(), move d)), .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
+    }
+    (out, keep)
 }
 
 /// Distinct values of a column of a set, as far as the footers of the files tell.
@@ -1072,9 +1087,11 @@ priv fn set_ndv(db: Db, s: FileSet, col: u64, rows: f64) -> f64 {
 
 priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let name = f.name
-    if same(name, "read_csv") || same(name, "read_csv_auto") {
+    if reads_csv(name) {
         let key = file_args(db, f)?
-        let (cols, rows) = read_csvs(read_all(key)?, key, [], db.named)?
+        let u = db.csvs.find_index({ x => x.from.at == f.at })
+        let (files, keep) = read_all(db, key, if u is .Some(i) { .Some(db.csvs[i]) } else { .None })?
+        let (cols, rows) = read_csvs(files, keep, key, [], db.named)?
         let p = Plan { kind: .Rows, est: 0.0 }
         for g in rows { p.est += g.len.to_f64() }
         p.est = std.num.max(p.est, 1.0)

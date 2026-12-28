@@ -182,6 +182,13 @@ from read_csv('c1/*.csv', filename=true)""".split("\n")
 # Answered here and refused by DuckDB: a header without any text below it, and a real column called filename.
 OURS = [("from read_csv(['csv/x1.csv','csv/x2.csv'])", "id,2024\n1,x\n2,y\n"), ("select filename from 'fn.parquet', 'x/x.parquet'", "filename\nx\n"),
   ("select filename from 'fn.parquet', read_parquet(['x/x.parquet','x-y/x.parquet']) where filename = 'x'", "filename\nx\nx\n")]
+# CSV files that a folder rules out are only read at the start: the end of this one is broken. Their types still count.
+TREE |= {"cs/y=1/a.csv": "a,b\n1,2\n", "cs/y=2/a.csv": "a,b\n" + "x,3\n" * 100000 + "1\n1,2,3\n", "cs/y=3/a.csv": "a,b\n5,2.5\n"}
+CASES += ["select typeof(a) t, * from 'cs/*/*.csv' where y = 1", "select typeof(b) t, * from 'cs/*/*.csv' where y <> 2 and b > 1", "select a from 'cs/*/*.csv' where y = 2",
+  "select x.a, z.b from 'cs/*/*.csv' x join 'cs/*/*.csv' z on x.y = z.y - 2 and x.y < 2 where z.y = 3", "select count(*) c from 'cs/*/*.csv' where y = 7"]
+TREE |= {"cf/y=1/a.csv": "filename,v\nx,1\n", "cf/y=2/a.csv": "filename,v\ny,2\n"}
+CASES += ["select v from 'cf/*/*.csv' where filename = 'y'"]
+OURS += [("select * from 'cs/*/*.csv' where filename like '%=3/%'", "a,b,y\n5,2.5,3\n"), ("select * from read_csv('cs/*/*.csv', hive_partitioning=false) where filename like '%=1/%'", "a,b\n1,2.0\n")]
 TREE |= {"two/a=1/b=2/x.parquet": "select 1 v", "two/a=2/b=1/x.parquet": "select 2 v", "csv/x1.csv": "id,2024\n1,x\n2,y\n", "csv/x2.csv": "id,2024\n"}
 KINDS = "bool int str dec dbl big".split()
 CASES += [f"from read_parquet(['t/{a}.parquet','t/{b}.parquet']{u})" for a in KINDS + ["date", "ts"] for b in KINDS + ["date", "ts"] for u in ("", ", union_by_name=true") if not u or (a in KINDS) == (b in KINDS) or "str" in (a, b)]

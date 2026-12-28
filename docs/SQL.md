@@ -27,7 +27,7 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | `INSERT INTO t [(a, b)] VALUES ...` or `SELECT ...` | |
 | `UPDATE t SET a = ... [WHERE ...]` | |
 | `DELETE FROM t [WHERE ...]` | |
-| `COPY t FROM 'file'`, `COPY t TO 'file'`, `COPY (SELECT ...) TO 'file'` | See [files](#reading-files) |
+| `COPY t FROM 'file'`, `COPY t TO 'file'`, `COPY (SELECT ...) TO 'file'` | See [reading](#reading-files) and [writing](#writing-files) files |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Also around `CREATE` and `DROP` |
 | `CHECKPOINT` or `VACUUM` | Rewrites the file without its gaps |
 | `DESCRIBE t`, `SHOW TABLES` | |
@@ -155,6 +155,26 @@ copy birds to 'export.txt' (format parquet);
 The format follows from the name, or from `FORMAT csv` or `FORMAT parquet`. Parquet files are compressed
 with Snappy.
 
+With `PARTITION_BY`, the rows go into folders such as `out/species=teal/month=3/data_0.parquet`:
+
+```sql
+copy (select *, month(day) as month from birds) to 'out' (format parquet, partition_by (species, month));
+copy (select *, month(day) as month from birds) to 'out' (format parquet, partition_by (species, month), append);
+select species, month, count(*) as n from 'out/*/*/*.parquet' where month = 3 group by all;
+```
+
+| Option | Does |
+|---|---|
+| `PARTITION_BY a`, `PARTITION_BY (a, b)` | A folder for each value. The format has to be named, or it is CSV |
+| `WRITE_PARTITION_COLUMNS true` | Keeps these columns in the files too. Otherwise only the folders have them |
+| `APPEND` | Adds files to a folder that is not empty, which is an error otherwise |
+| `OVERWRITE_OR_IGNORE` | Replaces files of the same name, and leaves all others |
+
+Each folder gets one file, or several if there is a memory limit and it is large. Within a folder the rows keep
+the order of the query. NULL becomes `__HIVE_DEFAULT_PARTITION__`, and characters other than plain letters,
+digits and `-_.~` become `%2F` and the like. If anything goes wrong, the new files and folders are removed.
+`OVERWRITE` is refused, because it would delete everything in the folder, whoever put it there.
+
 ## Functions
 
 | Group | Functions |
@@ -227,6 +247,10 @@ which may be columns. `QUALIFY` filters by the result.
 - **CSV files with their columns in different orders** get types by name. DuckDB goes by place, and may end up
   with text.
 - **`union_by_name` over a number and a date** gives text. DuckDB refuses.
+- **Folders that differ only in capital letters**, such as `k=a` and `k=A`, are one folder on most Macs.
+  `PARTITION_BY` refuses to write both. DuckDB lets the second replace the first, and its rows are gone.
+- **Folder names like `a%20b=1`** give a column called `a b`. DuckDB calls it `a%20b`.
+- **`""` in a CSV file** is empty text. DuckDB reads it as NULL.
 - **A real column called `filename`** goes before the one that is made up. DuckDB calls it ambiguous.
 - **Order:** as in DuckDB, rows without an `ORDER BY` can come in any order.
 
@@ -249,7 +273,7 @@ savepoints, or constraints other than `NOT NULL`.
 `now()`, `current_date` or `random()`. No `covar_*`, `corr`, `regr_*`, `skewness`, `bit_and` and its kin, or
 `approx_*`. `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
 
-**Files.** `COPY ... TO` writes one file, without `PARTITION_BY`. No JSON or Excel, and no files from the web.
+**Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No JSON or Excel, and no files from the web.
 
 **Size.** These have to fit in memory, whatever the limit says: an import, a result, a window without
 `PARTITION BY`, all values of one group for a median, `string_agg` or `mode`, and the hashed side of an outer,

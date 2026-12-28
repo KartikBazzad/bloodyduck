@@ -117,7 +117,7 @@ group by all</code></pre>
     <div class="notes">
       <p>Folders named like <code>year=2024</code> are columns. A condition on them picks the files before any is opened: one month out of 2,406 files takes 29 ms, against 46 ms for DuckDB.</p>
       <p>Columns go by name, so files may order them differently. With <code>union_by_name=true</code> they may also have different ones, and <code>filename</code> says where each row came from.</p>
-      <p>Parquet and CSV work alike, and <code>copy … to</code> writes both. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md#many-files-as-one-table">guide</a> has examples to follow.</p>
+      <p>Parquet and CSV work alike. <code>copy … to</code> writes both, and with <code>partition_by</code> a folder for each value: five million rows into 12 folders in 0.18 s, against 0.52 s. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md#many-files-as-one-table">guide</a> has examples to follow.</p>
     </div>
   </section>
 
@@ -156,7 +156,7 @@ group by all</code></pre>
 
   <section class="page" id="build">
     <h2>Build it</h2>
-    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 2.4 MB program with nothing to install beside it. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
+    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 2.5 MB program with nothing to install beside it. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
     <pre><code>blood build bloodyduck.main -o bin/bloodyduck
 
 bin/bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"

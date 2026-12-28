@@ -188,12 +188,10 @@ priv fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
     s.path = p.text()?
     let _ = p.eat("with")
     if p.eat("(") {
+        let extra = ""
         loop {
             if p.eat("header") {
-                if p.eat("false") || p.eat("off") { s.header = .Some(false) } else {
-                    if !p.eat("true") { let _ = p.eat("on") }
-                    s.header = .Some(true)
-                }
+                s.header = .Some(p.on_or_off())
             } else if p.eat("delimiter") || p.eat("delim") || p.eat("sep") {
                 let d = p.text()?
                 if d.len() != 1 { fail Error.new("Parser Error: a delimiter must be one byte") }
@@ -201,12 +199,39 @@ priv fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
             } else if p.eat("format") {
                 s.format = if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? }
                 if !same(s.format, "csv") && !same(s.format, "parquet") { fail Error.new("Not implemented: files can be CSV or Parquet, not ${s.format}") }
-            } else { fail p.unexpected("HEADER, DELIMITER or FORMAT") }
+            } else if s.kind == .CopyTo && p.eat("partition_by") {
+                if s.split.by.len() > 0 { fail Error.new("Parser Error: PARTITION_BY is given twice") }
+                let many = p.eat("(")
+                loop {
+                    s.split.by.push(if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? })
+                    if !many || !p.eat(",") { break }
+                }
+                if many { p.need(")")? }
+            } else if s.kind == .CopyTo && p.eat("write_partition_columns") { s.split.keep = p.on_or_off(); extra = "WRITE_PARTITION_COLUMNS" }
+            else if s.kind == .CopyTo && (p.is("append") || p.is("overwrite_or_ignore")) {
+                let onto: Onto = if p.eat("append") { .Append } else { let _ = p.eat("overwrite_or_ignore"); .Replace }
+                if p.on_or_off() {
+                    if s.split.onto != .Empty { fail Error.new("Parser Error: only one of APPEND and OVERWRITE_OR_IGNORE can be given") }
+                    s.split.onto = onto
+                }
+                extra = if onto == .Append { "APPEND" } else { "OVERWRITE_OR_IGNORE" }
+            } else if s.kind == .CopyTo && p.eat("overwrite") {
+                if p.on_or_off() { fail Error.new("Not implemented: OVERWRITE would delete everything in the folder. Delete it yourself, or replace files of the same name with OVERWRITE_OR_IGNORE") }
+            }
+            else { fail p.unexpected(if s.kind == .CopyTo { "HEADER, DELIMITER, FORMAT, PARTITION_BY, WRITE_PARTITION_COLUMNS, APPEND or OVERWRITE_OR_IGNORE" } else { "HEADER, DELIMITER or FORMAT" }) }
             if !p.eat(",") { break }
         }
         p.need(")")?
+        if extra.len() > 0 && s.split.by.len() == 0 { fail Error.new("Parser Error: $extra goes with PARTITION_BY") }
     }
     s
+}
+
+/// What follows the name of an option that is on or off. Nothing means on.
+priv fn Parser.on_or_off(mut p: Parser) -> bool {
+    if p.eat("false") || p.eat("off") { return false }
+    if !p.eat("true") { let _ = p.eat("on") }
+    true
 }
 
 priv fn Parser.type_name(mut p: Parser) -> Type fails { Error } {

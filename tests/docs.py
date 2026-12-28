@@ -32,7 +32,7 @@ for name in ("docs/GUIDE.md", "docs/SQL.md"):
 
 # README examples need files that are not there, so only its links are checked, like all others.
 def anchor(h): return re.sub(r"[^\w\- ]", "", h.lower()).strip().replace(" ", "-")
-for name in ("README.md", "docs/GUIDE.md", "docs/SQL.md", "docs/DESIGN.md"):
+for name in ("README.md", "docs/GUIDE.md", "docs/SQL.md", "docs/DESIGN.md", "docs/ROADMAP.md"):
     for to in re.findall(r"\]\(([^)]+)\)", (ROOT / name).read_text()):
         if to.startswith("http"): continue
         file, _, part = to.partition("#")

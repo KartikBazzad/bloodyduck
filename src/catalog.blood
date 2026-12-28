@@ -28,6 +28,8 @@ pub linear struct Db {
     pub links: Vec<Link>
     /// What each `read_parquet()` of the statement reads.
     pub sets: Vec<FileSet> = []
+    /// The `read_csv()` calls of the statement.
+    pub csvs: Vec<FileUse> = []
     /// The statement names a column `filename`.
     pub named: bool = false
     /// The open transaction. See `txn.blood`.
@@ -84,6 +86,7 @@ pub fn Db.file_set(db: Db, at: u64) -> Option<u64> { db.sets.find_index({ s => s
 
 pub fn Db.unlink(mut db: Db) {
     db.sets.clear()
+    db.csvs.clear()
     let old = std.mem.replace(mut db.links, Vec.new_linear())
     old.drain_with({ move k => k.close() })
 }
@@ -99,12 +102,22 @@ pub fn Db.set_file(mut db: Db, move file: std.ReadMap) {
 }
 
 /// Where files come from. Native programs use the disk; the browser build has none.
-pub service Files {
+pub shareable service Files {
     fn read(path: str) -> Vec<u8> fails { Error }
     /// The same, but only the parts that are looked at are loaded.
     fn map(path: str) -> std.ReadMap from {} fails { Error }
     /// The files whose names match a pattern, sorted.
     fn find(pattern: str) -> Vec<str> fails { Error }
+    /// What is at `path`, going through links.
+    fn kind(path: str) -> Option<std.sys.FileKind> fails { Error }
+    /// The names in a folder.
+    fn names(path: str) -> Vec<str> fails { Error }
+    /// Makes a folder. Says whether it is new.
+    fn make_dir(path: str) -> bool fails { Error }
+    /// Writes a file, which has either its old or its new contents at any time. Says whether it is new.
+    fn write(path: str, bytes: Vec<u8>) -> bool fails { Error }
+    /// Removes a file or an empty folder, if that can be done.
+    fn remove(path: str)
 }
 
 pub layer Files.Disk: Files needs { std.sys.Fs } {
@@ -115,12 +128,45 @@ pub layer Files.Disk: Files needs { std.sys.Fs } {
         std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot read file \"$path\"") }
     }
     fn find(pattern: str) -> Vec<str> fails { Error } { find_files(pattern) }
+    fn kind(path: str) -> Option<std.sys.FileKind> fails { Error } { kind_of(path) }
+    fn names(path: str) -> Vec<str> fails { Error } {
+        let found = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot read folder \"$path\"") }
+        [e.name.clone() for e in found]
+    }
+    fn make_dir(path: str) -> bool fails { Error } {
+        try { std.sys.Fs.create_dir(path)?; true } catch { std.sys.IoError { kind, .. } => {
+            if kind == .Exists && kind_of(path) == .Some(.Dir) { return false }
+            fail Error.new("IO Error: cannot make the folder \"$path\"${why(kind)}")
+        } }
+    }
+    fn write(path: str, bytes: Vec<u8>) -> bool fails { Error } {
+        let old = kind_of(path).is_some()
+        std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { kind, .. } => fail Error.new("IO Error: cannot write \"$path\"${why(kind)}") }
+        !old
+    }
+    fn remove(path: str) { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
 }
+
+priv fn why(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => ": the folder it should be in does not exist"
+        .Denied | .NotPermitted => ": permission denied"
+        .Other { code } => if code == std.os.ENOSPC { ": the disk is full" } else if code == std.os.ENAMETOOLONG { ": the name is too long" } else { "" }
+        _ => ""
+    }
+}
+
+const NO_FILES: str = "IO Error: COPY TO writes files, which a web page cannot do"
 
 pub layer Files.None: Files {
     fn read(path: str) -> Vec<u8> fails { Error } { fail Error.new("IO Error: \"$path\" cannot be opened: files are not available here") }
     fn map(path: str) -> std.ReadMap fails { Error } { fail Error.new("IO Error: \"$path\" cannot be opened: files are not available here") }
     fn find(pattern: str) -> Vec<str> fails { Error } { fail Error.new("IO Error: \"$pattern\" cannot be opened: files are not available here") }
+    fn kind(path: str) -> Option<std.sys.FileKind> fails { Error } { fail Error.new(NO_FILES.clone()) }
+    fn names(path: str) -> Vec<str> fails { Error } { fail Error.new(NO_FILES.clone()) }
+    fn make_dir(path: str) -> bool fails { Error } { fail Error.new(NO_FILES.clone()) }
+    fn write(path: str, bytes: Vec<u8>) -> bool fails { Error } { fail Error.new(NO_FILES.clone()) }
+    fn remove(path: str) {}
 }
 
 pub fn Table.rows(t: Table) -> u64 {
