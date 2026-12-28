@@ -135,6 +135,15 @@ priv fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
     }
     if p.eat("commit") || p.eat("end") { p.txn_word(); return Stmt { kind: .Commit } }
     if p.eat("rollback") || p.eat("abort") { p.txn_word(); return Stmt { kind: .Rollback } }
+    if p.eat("set") {
+        let s = Stmt { kind: .Set, name: p.ident()? }
+        if !p.eat("to") { p.need("=")? }
+        let t = p.toks[p.i]
+        if t.kind is .End || p.is(";") { fail p.unexpected("a value") }
+        s.value = if p.eat("-") { "-${p.toks[p.i].text}" } else { t.text.clone() }
+        p.i += 1
+        return s
+    }
     fail p.unexpected("a statement such as SELECT, CREATE, INSERT or COPY")
 }
 

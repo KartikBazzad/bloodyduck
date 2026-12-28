@@ -15,7 +15,7 @@ extern service Page {
 /// if anything changed. An empty image is an empty database.
 @export("bduck_run")
 pub fn bduck_run(image: [u8], sql: [u8]) -> i32 needs { Page } {
-    provide { std.tasks.Tasks.Deterministic, Files.None } {
+    provide { std.tasks.Tasks.Deterministic, Files.None, Spill.None } {
         let db = Db.new()
         let code: i32 = 0
         try {

@@ -48,6 +48,15 @@ pub fn keeps_list(k: AggKind) -> bool { k is .StrAgg | .QuantCont | .QuantDisc |
 /// Lists whose rows can be dropped down to different values.
 priv fn AggCol.tallies(a: AggCol) -> bool { a.kind == .Mode || (a.distinct && keeps_list(a.kind)) }
 
+/// About how many bytes the kept rows and lists take.
+pub fn AggCol.rows_size(a: AggCol) -> u64 {
+    let n: u64 = 0
+    for k in a.kept { n += k.vals.size() + k.pos.len() * 8 + k.at.len() * 4; for b in k.by { n += b.size() } }
+    for l in a.listed { n += l.vals.size() + l.pos.len() * 8 + l.gid.len() * 4; for b in l.by { n += b.size() } }
+    for t in a.tally { n += t.pairs.size() + (t.count.len() + t.first.len()) * 8; for b in t.by { n += b.size() } }
+    n
+}
+
 /// Makes room for `n` groups.
 pub fn AggCol.widen_rows(mut a: AggCol, n: u64) {
     if a.kept.len() == 0 { a.kept.push(Kept { vals: Column.new(a.input), by: [Column.new(o.ty) for o in a.order] }) }

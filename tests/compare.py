@@ -3,15 +3,19 @@
 
 compare.py tpch            the 22 TPC-H queries (needs bench/tpch_data.sh first)
 compare.py sql FILE...     files of statements; each `-- check` starts a new query
+
+With MEMORY=1KB in the environment, our side has that memory limit, so nearly everything goes
+through the temporary file.
 """
-import csv, io, math, pathlib, re, subprocess, sys
+import csv, io, math, os, pathlib, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DUCK = str(ROOT / "bin/bloodyduck")
+LIMIT = ["-memory", os.environ["MEMORY"]] if "MEMORY" in os.environ else []
 
 def ours(db, sql, write=False):
-    p = subprocess.run([DUCK, *(["-readonly", db] if db and not write else []), *([db] if db and write else []), "-csv", "-c", sql], capture_output=True, text=True, timeout=120)
+    p = subprocess.run([DUCK, *LIMIT, *(["-readonly", db] if db and not write else []), *([db] if db and write else []), "-csv", "-c", sql], capture_output=True, text=True, timeout=120)
     return p.stdout, p.stderr.strip(), p.returncode
 
 def theirs(db, sql):
@@ -62,7 +66,7 @@ show_errors = False
 def check(name, sql, ours_db=None, theirs_db=None, may_fail=False):
     ordered = "order by" in sql.lower().rsplit(")", 1)[-1]
     a, ea, ca = ours(ours_db, sql)
-    b, eb, cb = theirs(theirs_db, sql)
+    b, eb, cb = theirs_ro(theirs_db, sql) if theirs_db else theirs(None, sql)
     if ca and cb:
         if not may_fail: print(f'FAIL {name}: both fail: {ea} / {eb.splitlines()[0]}'); return False
         if show_errors: print(f'     {name}: {ea}')

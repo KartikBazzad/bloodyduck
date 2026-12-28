@@ -6,8 +6,15 @@ namespace bloodyduck
 pub struct Stat { pub known: bool = false, pub lo: i64 = 0, pub hi: i64 = 0, pub ndv: u32 = 0 }
 
 /// A horizontal slice of a table or an intermediate result.
-/// A table's chunk that is only on disk has `places` but no `cols`.
-pub struct Chunk { pub len: u64, pub cols: Vec<Column>, pub stats: Vec<Stat> = [], pub places: Vec<Place> = [] }
+/// A chunk that is not in memory has `places` but no `cols`.
+pub struct Chunk {
+    pub len: u64
+    pub cols: Vec<Column>
+    pub stats: Vec<Stat> = []
+    pub places: Vec<Place> = []
+    /// For a chunk in the temporary file, see `spill.blood`: its cost in memory.
+    pub size: u64 = 0
+}
 
 pub struct Table { pub name: str, pub cols: Vec<ColDef>, pub groups: Vec<Chunk> = [] }
 
@@ -32,7 +39,7 @@ pub fn Db.close(move db: Db) {
 }
 
 /// Opens the Parquet files that `s` names. They stay open until `unlink`.
-pub fn Db.link(mut db: Db, paths: Vec<str>) needs { Files } fails { Error } {
+pub fn Db.link(mut db: Db, paths: Vec<str>) needs { Files, Spill } fails { Error } {
     for path in paths {
         if db.linked(path).is_some() { continue }
         let map = Files.map(path)?

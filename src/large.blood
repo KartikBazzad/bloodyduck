@@ -1,0 +1,393 @@
+namespace bloodyduck
+
+// Sorts, joins, groups and windows whose rows do not fit in memory. The rows are scattered into
+// bins that do fit: by ranges of the sort key, or by a hash of the keys that must stay together.
+// Then the ordinary operator runs on each bin, as a small plan of its own. A bin that is still too
+// large is scattered again, by another hash.
+
+/// After this many rounds, splitting by hash does not help: too many rows have the same key.
+pub const DEEPEST: u64 = 3
+/// The `level` of a plan that has to do with memory whatever it takes.
+pub const WHOLE: u64 = 9
+/// Rows that are scattered at a time.
+const SPREAD: u64 = 16384
+const MOST_BINS: u64 = 64
+
+/// How to scatter rows.
+pub struct Scatter {
+    pub bins: u64
+    /// Computed from each row first, and scattered in its place, if there are any.
+    pub emit: Vec<Expr> = []
+    /// What decides on the bin.
+    pub keys: Vec<Expr>
+    /// Which hash to use.
+    pub level: u64 = 0
+    /// Bins are ranges, and these are the first rows of all but the first bin.
+    pub cuts: Option<Cuts> = .None
+    /// Adds a column with the place of each row in the input.
+    pub place: bool = false
+    /// Leaves out rows whose first key is null.
+    pub strict: bool = false
+}
+
+pub struct Cuts { cols: Vec<Column>, spec: Vec<SortBy> }
+
+/// The rows one worker has for a bin: some still in its hands, and finished chunks.
+pub struct Bin { cols: Vec<Column> = [], len: u64 = 0, out: Vec<Chunk> = [] }
+
+priv struct Scattered { bins: Vec<Vec<Chunk>>, nulls: bool }
+
+/// Collects a batch. The rows go to their bins when there are enough of them.
+pub fn Sink.take_for(mut s: Sink, p: Pipe, x: Scatter, b: Batch) needs { Spill } fails { Error } {
+    let own: Vec<Column> = []
+    for e in x.emit { own.push(eval_own(e, b)?) }
+    let vals: Vec<Arg> = []
+    for i in 0..own.len() { vals.push(pick(x.emit[i], b, own[i])) }
+    let from: [Arg] = if x.emit.len() > 0 { vals } else { b.cols }
+    if s.cur.len() == 0 {
+        for a in from { s.cur.push(Column.new(a.ty)) }
+        if x.place { s.cur.push(Column.new(.Int)) }
+    }
+    for i in 0..from.len() { s.cur[i].append(from[i]) }
+    if x.place {
+        let at = from.len()
+        for i in 0..b.len { s.cur[at].ints.push((s.place + i).to_i64()) }
+        s.cur[at].len += b.len
+        s.place += b.len
+    }
+    s.len += b.len
+    if s.len >= SPREAD || s.cur.any({ c => c.bytes.len() > MUCH_TEXT / 4 }) { s.spread(p, x)? }
+}
+
+/// Moves the collected rows to their bins.
+@overflow(wrap)
+pub fn Sink.spread(mut s: Sink, p: Pipe, x: Scatter) needs { Spill } fails { Error } {
+    let n = s.len
+    if n == 0 { return }
+    let c = Chunk { len: n, cols: std.mem.take(mut s.cur) }
+    s.len = 0
+    let b = Batch { cols: args_of(c.cols), len: n }
+    let own: Vec<Column> = []
+    for e in x.keys { own.push(eval_own(e, b)?) }
+    let keys: Vec<Arg> = []
+    for i in 0..own.len() { keys.push(pick(x.keys[i], b, own[i])) }
+    for k in keys { if !s.nulls && k.valid.len() > 0 { for v in k.valid { if v == 0 { s.nulls = true; break } } } }
+    let to: Vec<u64> = if x.cuts is .Some(cuts) { Vec.from_fn(n, { i => cuts.bin_of(keys, i) }) } else {
+        let h = hash_keys(keys, n)
+        let salt = (x.level + 1) * 0x9e3779b97f4a7c15
+        Vec.from_fn(n, { i => (mix(h[i] ^ salt) >> 32) % x.bins })
+    }
+    if x.strict && keys[0].valid.len() > 0 { for i in 0..n { if keys[0].valid[i] == 0 { to[i] = x.bins } } }
+    // The rows of each bin, one bin after the other.
+    let starts = Vec.filled<u64>(x.bins + 2, 0)
+    for t in to { starts[t + 1] += 1 }
+    for k in 0..x.bins + 1 { starts[k + 1] += starts[k] }
+    let next = starts.clone()
+    let rows = Vec.filled<u32>(n, 0)
+    for i in 0..n { let t = to[i]; rows[next[t]] = i.to_u32(); next[t] += 1 }
+    let piece = if p.goal.keep == NONE { 4000000 } else { std.num.min(std.num.max(p.goal.keep / (p.width * x.bins), 32768), 4000000) }
+    for k in 0..x.bins {
+        let sel = rows.view_of()[starts[k]..starts[k + 1]]
+        if sel.len() == 0 { continue }
+        if s.bins[k].cols.len() == 0 { for a in b.cols { s.bins[k].cols.push(Column.new(a.ty)) } }
+        let size: u64 = 0
+        for i in 0..b.cols.len() {
+            let part = gather(b.cols[i], sel)
+            s.bins[k].cols[i].append(part.arg())
+            size += s.bins[k].cols[i].size()
+        }
+        s.bins[k].len += sel.len()
+        if size >= piece || s.bins[k].len >= GROUP_ROWS { s.empty(p, k)? }
+    }
+}
+
+/// Finishes the chunk that worker has for bin `k`.
+pub fn Sink.empty(mut s: Sink, p: Pipe, k: u64) needs { Spill } fails { Error } {
+    if s.bins[k].len == 0 { return }
+    let c = Chunk { len: s.bins[k].len, cols: std.mem.take(mut s.bins[k].cols) }
+    s.bins[k].len = 0
+    s.bins[k].out.push(p.stow(move c)?)
+}
+
+/// How many cuts are at or before row `i`.
+priv fn Cuts.bin_of(c: Cuts, keys: Vec<Arg>, i: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.cols[0].len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r: Ordering = .Equal
+        for k in 0..c.spec.len() { r = key_order(keys[k], i, c.cols[k].arg(), mid, c.spec[k]); if r != .Equal { break } }
+        if r == .Less { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// What all workers have for each bin.
+pub fn gather_bins(move sinks: Vec<Sink>, bins: u64) -> Vec<Vec<Chunk>> {
+    let out: Vec<Vec<Chunk>> = Vec.from_fn(bins, { _ => [] })
+    for s in move sinks {
+        let Sink { bins: mine, .. } = move s
+        let k: u64 = 0
+        for b in move mine { let Bin { out: chunks, .. } = move b; out[k].append_move(move chunks); k += 1 }
+    }
+    out
+}
+
+priv fn scatter(p: Plan, db: Db, x: Scatter, hints: Vec<Hint>, room: u64) -> Scattered needs { std.tasks.Tasks, Spill } fails { Error } {
+    let sinks = drive(p, db, Goal { scatter: .Some(x), keep: share(room) }, hints, room)?
+    let nulls = sinks.0.any({ s => s.nulls })
+    Scattered { bins: gather_bins(move sinks.0, x.bins), nulls }
+}
+
+// ---------------------------------------------------------------- small plans
+
+/// `p` without its inputs.
+priv fn shell_of(p: Plan) -> Plan {
+    Plan { kind: p.kind, fields: p.fields.clone(), exprs: p.exprs.clone(), cols: p.cols.clone(), join: p.join, lkeys: p.lkeys.clone(), rkeys: p.rkeys.clone(), null_eq: p.null_eq, nkeys: p.nkeys, aggs: p.aggs.clone(), sort: p.sort.clone(), est: p.est, level: p.level + 1 }
+}
+
+priv fn rows_plan(move fields: Vec<Field>, move rows: Vec<Chunk>) -> Plan {
+    let n: u64 = 0
+    for c in rows { n += c.len }
+    Plan { kind: .Rows, cols: Vec.from_fn(fields.len(), { i => i }), fields, rows, est: n.to_f64(), once: true }
+}
+
+priv fn nth(i: u64, ty: Type) -> Expr { Expr { op: .Col, ty, index: i } }
+
+/// The fields with one more, for the place of each row.
+priv fn placed(fields: Vec<Field>) -> Vec<Field> {
+    let out = fields.clone()
+    out.push(Field { id: NONE - 1, name: "", ty: .Int })
+    out
+}
+
+/// Rows with a place, in that order and without it, as the input of a plan of this `level`.
+priv fn in_order(fields: Vec<Field>, move rows: Vec<Chunk>, level: u64) -> Plan {
+    let n = fields.len()
+    Plan { kind: .Sort, fields: fields.clone(), cols: Vec.from_fn(n, { i => i }), sort: [OrderBy { expr: nth(n, .Int) }], kids: [rows_plan(placed(fields), move rows)], level }
+}
+
+/// The part of `keep` that `out` leaves.
+priv fn still(keep: u64, out: Vec<Chunk>) -> u64 {
+    if keep == NONE { return keep }
+    let n = keep
+    for c in out { if !c.in_temp() { n = n.saturating_sub(c.cost()) } }
+    n
+}
+
+/// How many bins make these rows fit. Bins of a few rows would only cost time.
+priv fn bins_for(rows: Vec<Chunk>, room: u64) -> u64 {
+    let n: u64 = 0
+    for c in rows { n += c.len }
+    std.num.min(std.num.min(cost_of(rows) / (share(room) / 2), n / 256) + 2, MOST_BINS)
+}
+
+/// The room for work on one bin while the others wait.
+priv fn inner_room(room: u64) -> u64 { room / 4 * 3 }
+
+priv fn drop_chunks(chunks: Vec<Chunk>) needs { Spill } { for c in chunks { c.free_temp() } }
+
+// ---------------------------------------------------------------- sort
+
+pub fn large_sort(p: Plan, db: Db, move rows: Vec<Chunk>, room: u64, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let fields = p.kids[0].fields.clone()
+    if p.level >= DEEPEST { return settle_chunks(sorted(p, all_from_temp(move rows, fields)?)?, keep)? }
+    let bins = bins_for(rows, room)
+    let cuts = cuts_for(p, rows, bins)?
+    // Rows with equal keys keep their order, and can be split, because their places differ.
+    let spec = p.sort.clone()
+    spec.push(OrderBy { expr: nth(fields.len(), .Int) })
+    let x = Scatter { bins, keys: [o.expr.clone() for o in spec], cuts: .Some(cuts), place: true }
+    let got = scatter(rows_plan(fields.clone(), move rows), db, x, [], room)?
+    let out: Vec<Chunk> = []
+    for b in move got.bins {
+        if b.len() == 0 { continue }
+        let q = shell_of(p)
+        q.sort = spec.clone()
+        q.kids.push(rows_plan(placed(fields), move b))
+        out.append_move(run(q, db, [], inner_room(room), still(keep, out))?)
+    }
+    out
+}
+
+/// Rows that cut the input into `bins` parts of about the same size, from a sample of it.
+priv fn cuts_for(p: Plan, rows: Vec<Chunk>, bins: u64) -> Cuts needs { std.tasks.Tasks, Spill } fails { Error } {
+    let from = std.num.min(bins * 2, rows.len())
+    let each = bins * 64 / from + 1
+    let picks: Vec<u64> = Vec.from_fn(from, { i => i * rows.len() / from })
+    let fields = p.kids[0].fields.clone()
+    let got: Vec<Result<Vec<Column>, Error>> = std.tasks.par_map_dynamic(picks, 1, { k => try sample_keys(p, rows[k], k, each, fields) })
+    let spec: Vec<SortBy> = [SortBy { ty: o.expr.ty, desc: o.desc, nulls_first: o.nulls_first } for o in p.sort]
+    spec.push(SortBy { ty: .Int })
+    let all: Vec<Column> = [Column.new(o.ty) for o in spec]
+    for g in got { match g { .Ok(cols) => { for i in 0..cols.len() { all[i].append(cols[i].arg()) } }, .Err(e) => fail Error.new(e.msg.clone()) } }
+    let n = all[0].len
+    let order = sort_rows(all, [OrderBy { expr: Expr.int_const(0), desc: o.desc, nulls_first: o.nulls_first } for o in spec], n)
+    let at: Vec<u32> = Vec.from_fn(bins - 1, { i => order[(i + 1) * n / bins] })
+    Cuts { cols: [gather(c.arg(), at) for c in all], spec }
+}
+
+/// The sort keys of some rows of a chunk, and their places.
+priv fn sample_keys(p: Plan, c: Chunk, k: u64, each: u64, fields: Vec<Field>) -> Vec<Column> needs { Spill } fails { Error } {
+    let m = std.num.min(each, c.len)
+    let sel: Vec<u32> = Vec.from_fn(m, { i => (i * c.len / m).to_u32() })
+    let some = Chunk { len: m, cols: [] }
+    for i in 0..fields.len() {
+        if c.in_temp() {
+            let x = Column.new(fields[i].ty)
+            c.temp_into(mut x, i, fields[i].ty)?
+            some.cols.push(gather(x.arg(), sel))
+        } else { some.cols.push(gather(c.cols[i].arg(), sel)) }
+    }
+    let out: Vec<Column> = []
+    let b = Batch { cols: args_of(some.cols), len: m }
+    for o in p.sort { out.push(eval(o.expr, b)?) }
+    out.push(Column { ty: .Int, len: m, ints: [((k << 40) + i.to_u64()).to_i64() for i in sel] })
+    out
+}
+
+// ---------------------------------------------------------------- joins
+
+/// Joins with `rows`, the right side of `p`, which are too many for one table. The left side has
+/// not run yet. `hints` are on the output.
+pub fn large_join(p: Plan, db: Db, hints: Vec<Hint>, move rows: Vec<Chunk>, room: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    if p.lkeys.len() == 0 || p.level >= DEEPEST { return join_pieces(p, db, hints, move rows, room)? }
+    let size = cost_of(rows)
+    let bins = bins_for(rows, room)
+    let right = scatter(rows_plan(p.kids[1].fields.clone(), move rows), db, Scatter { bins, keys: p.rkeys.clone(), level: p.level }, [], room)?
+    // Nothing is known to be missing from a list with a null in it.
+    if p.join == .AntiNull && right.nulls { for b in right.bins { drop_chunks(b) }; return [] }
+    let left = scatter(p.kids[0], db, Scatter { bins, keys: p.lkeys.clone(), level: p.level, strict: p.join == .AntiNull }, below(p, hints, 0), room)?
+    let out: Vec<Chunk> = []
+    for i in 0..bins {
+        let l = std.mem.take(mut left.bins[i])
+        let r = std.mem.take(mut right.bins[i])
+        let any = match p.join {
+            .Inner | .Cross | .Semi | .RightSemi => l.len() > 0 && r.len() > 0
+            .Left | .Anti | .AntiNull => l.len() > 0
+            .Right | .RightAnti => r.len() > 0
+            .Full => l.len() > 0 || r.len() > 0
+        }
+        if !any { drop_chunks(l); drop_chunks(r); continue }
+        let q = shell_of(p)
+        if p.join == .AntiNull { q.join = .Anti }
+        // Most rows have the same key, so another round would do no better.
+        if cost_of(r) / 9 > size / 10 { q.level = DEEPEST }
+        q.kids.push(rows_plan(p.kids[0].fields.clone(), move l))
+        q.kids.push(rows_plan(p.kids[1].fields.clone(), move r))
+        out.append_move(run(q, db, [], inner_room(room), still(share(room), out))?)
+    }
+    out
+}
+
+/// Joins the left side with one part of `rows` after the other. Where each left row has to know
+/// about all its partners, they have to be in memory together.
+priv fn join_pieces(p: Plan, db: Db, hints: Vec<Hint>, move rows: Vec<Chunk>, room: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let most = if p.join is .Inner | .Cross | .Right | .RightSemi | .RightAnti { share(room) } else { NONE }
+    let q = shell_of(p)
+    q.level = WHOLE
+    q.kids.push(rows_plan(p.kids[0].fields.clone(), run(p.kids[0], db, below(p, hints, 0), room, share(room) / 2)?))
+    q.kids[0].once = false
+    q.kids.push(rows_plan(p.kids[1].fields.clone(), []))
+    let out: Vec<Chunk> = []
+    let part: Vec<Chunk> = []
+    let size: u64 = 0
+    for c in move rows {
+        let n = if c.in_temp() { c.size } else { c.cost() }
+        if part.len() > 0 && size + n > most {
+            q.kids[1] = rows_plan(p.kids[1].fields.clone(), std.mem.take(mut part))
+            out.append_move(run(q, db, [], inner_room(room), still(share(room), out))?)
+            size = 0
+        }
+        size += n
+        part.push(move c)
+    }
+    q.kids[1] = rows_plan(p.kids[1].fields.clone(), move part)
+    out.append_move(run(q, db, [], inner_room(room), still(share(room), out))?)
+    drop_chunks(q.kids[0].rows)
+    out
+}
+
+// ---------------------------------------------------------------- groups
+
+/// Aggregates whose result can depend on the order of the input.
+priv fn is_ordered(p: Plan) -> bool { p.aggs.any({ a => keeps_row(a.kind) || a.kind is .StrAgg | .Mode }) }
+
+/// How to scatter the input of an aggregate: the group keys and arguments of each row, by the keys.
+pub fn agg_scatter(p: Plan, bins: u64) -> Scatter {
+    Scatter { bins, emit: p.exprs.clone(), keys: Vec.from_fn(p.nkeys, { i => nth(i, p.exprs[i].ty) }), level: p.level, place: is_ordered(p) }
+}
+
+/// The columns that `agg_scatter` makes.
+priv fn agg_fields(p: Plan) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in 0..p.exprs.len() { out.push(Field { id: i, name: "", ty: p.exprs[i].ty }) }
+    out
+}
+
+/// Groups the rows of each bin. No group is in two of them.
+pub fn large_groups(p: Plan, db: Db, move bins: Vec<Vec<Chunk>>, room: u64, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let fields = agg_fields(p)
+    let out: Vec<Chunk> = []
+    for b in move bins {
+        if b.len() == 0 { continue }
+        let q = shell_of(p)
+        q.exprs = Vec.from_fn(p.exprs.len(), { i => nth(i, p.exprs[i].ty) })
+        q.kids.push(if is_ordered(p) { in_order(fields, move b, q.level) } else { rows_plan(fields.clone(), move b) })
+        out.append_move(run(q, db, [], inner_room(room), still(keep, out))?)
+    }
+    out
+}
+
+/// True when all aggregates are over the different values of one expression.
+pub fn only_distinct(p: Plan) -> bool {
+    if p.aggs.len() == 0 { return false }
+    for a in p.aggs {
+        if !a.distinct || a.arg == NONE || a.arg != p.aggs[0].arg || a.cond != NONE || a.order.len() > 0 || keeps_row(a.kind) || keeps_list(a.kind) { return false }
+    }
+    true
+}
+
+/// The same in two steps: first the different values, as groups, and then the aggregates over them.
+pub fn without_distinct(p: Plan, kid: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let inner = shell_of(p)
+    inner.level = 0
+    inner.aggs = []
+    inner.nkeys = p.nkeys + 1
+    inner.exprs.truncate(p.nkeys)
+    inner.exprs.push(p.exprs[p.aggs[0].arg].clone())
+    inner.fields = agg_fields(inner)
+    let rows = aggregate(inner, kid, db, hints, room, share(room))?
+    let q = shell_of(p)
+    q.level = 0
+    q.exprs = Vec.from_fn(inner.exprs.len(), { i => nth(i, inner.exprs[i].ty) })
+    for a in mut q.aggs { a.distinct = false; a.arg = p.nkeys }
+    q.kids.push(rows_plan(inner.fields.clone(), move rows))
+    run(q, db, [], room, keep)?
+}
+
+// ---------------------------------------------------------------- windows
+
+/// The partition keys that all window calls have in common.
+priv fn shared_part(p: Plan) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for e in p.exprs[0].part { if p.exprs.all({ w => w.part.any({ x => expr_eq(x, e) }) }) { out.push(e.clone()) } }
+    out
+}
+
+pub fn large_window(p: Plan, db: Db, move rows: Vec<Chunk>, room: u64, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let fields = p.kids[0].fields.clone()
+    let keys = shared_part(p)
+    // A window over everything needs everything.
+    if keys.len() == 0 || p.level >= DEEPEST { return settle_chunks(windows(p, all_from_temp(move rows, fields)?)?, keep)? }
+    let bins = bins_for(rows, room)
+    let got = scatter(rows_plan(fields.clone(), move rows), db, Scatter { bins, keys, level: p.level, place: true }, [], room)?
+    let out: Vec<Chunk> = []
+    for b in move got.bins {
+        if b.len() == 0 { continue }
+        let q = shell_of(p)
+        q.kids.push(in_order(fields, move b, q.level))
+        out.append_move(run(q, db, [], inner_room(room), still(keep, out))?)
+    }
+    out
+}

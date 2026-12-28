@@ -60,6 +60,10 @@ pub struct Plan {
     pub limit: Option<u64> = .None
     pub offset: u64 = 0
     pub est: f64 = 1.0
+    /// How often the input was split because it did not fit in memory. See `large.blood`.
+    pub level: u64 = 0
+    /// Rows: they are read only once, so their space in the temporary file can be freed after that.
+    pub once: bool = false
 }
 
 pub fn Field.col(f: Field) -> Expr { Expr { op: .Col, ty: f.ty, index: f.id, text: f.name.clone() } }

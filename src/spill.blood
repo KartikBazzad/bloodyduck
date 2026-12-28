@@ -1,0 +1,330 @@
+namespace bloodyduck
+
+// Temporary data. A statement may use a certain amount of memory. What does not fit goes into one
+// temporary file, column by column in the same format as the database file, and is read back when
+// needed. Workers read and write it themselves. The file has no name while it is open, so nothing
+// is left behind even if the program is killed.
+
+/// The `id` of a `Place` in the temporary file.
+pub const TEMP: u64 = NONE
+
+/// The `id` of a `Place` that is no place at all: the column counts from `at` in steps of `size`.
+const MADE: u64 = NONE - 1
+
+/// The least limit. Every query still works with it, but slowly: it is for tests.
+const LEAST: u64 = 1000
+
+/// The memory limit and the temporary file of the running statement.
+pub shareable service Spill {
+    /// Bytes the statement may still use, or `NONE` for as many as it likes.
+    fn room() -> u64
+    /// The setting, and where temporary data goes.
+    fn limit() -> u64
+    fn folder() -> str
+    fn set_limit(bytes: u64)
+    fn set_folder(path: str)
+    /// Takes `bytes` from the room until `clear`.
+    fn hold(bytes: u64)
+    fn write(b: [u8]) -> u64 fails { Error }
+    fn read(at: u64, size: u64) -> Vec<u8> fails { Error }
+    /// Lets later writes reuse the space of an earlier one.
+    fn free(at: u64, size: u64)
+    /// Bytes the file has grown to.
+    fn used() -> u64
+    /// The statement is done: forgets everything but the settings.
+    fn clear()
+}
+
+/// Which parts of the file are in use. Sizes are rounded up, so that freed parts are easy to reuse.
+pub struct Space { folder: str = "", end: u64 = 0, free: Map<u64, Vec<u64>> = Map.new() }
+
+/// At most an eighth more than `size`.
+priv fn rounded(size: u64) -> u64 {
+    if size <= 256 { return 256 }
+    let step = 1u64 << (60 - size.leading_zeros())
+    (size + step - 1) / step * step
+}
+
+priv fn Space.take(mut s: Space, size: u64) -> u64 {
+    let want = rounded(size)
+    if s.free.contains(want) {
+        let old = s.free.remove(want) ?? []
+        let at = old.try_pop() ?? s.end
+        if old.len() > 0 { let _ = s.free.insert(want, move old) }
+        return at
+    }
+    s.end += want
+    s.end - want
+}
+
+priv fn Space.give(mut s: Space, at: u64, size: u64) {
+    let k = rounded(size)
+    let old = s.free.remove(k) ?? []
+    old.push(at)
+    let _ = s.free.insert(k, move old)
+}
+
+priv fn Space.reset(mut s: Space) {
+    s.end = 0
+    s.free = Map.new()
+}
+
+priv fn left_of(limit: u64, held: u64) -> u64 { if limit == NONE { NONE } else { std.num.max(limit.saturating_sub(held), limit / 4) } }
+
+/// Temporary data in a file, which is made when the first of it is written.
+pub layer Spill.Disk: Spill needs { std.os.Libc } {
+    let most: std.sync.Atomic<u64> = std.sync.Atomic.new(NONE)
+    let taken: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let file: std.sync.Atomic<i32> = std.sync.Atomic.new(-1i32)
+    let space: std.sync.Mutex<Space> = std.sync.Mutex.new(Space {})
+    fn room() -> u64 { left_of(most.load(.Relaxed), taken.load(.Relaxed)) }
+    fn limit() -> u64 { most.load(.Relaxed) }
+    fn folder() -> str { space.with({ mut s => s.folder.clone() }) }
+    fn set_limit(bytes: u64) { most.store(std.num.max(bytes, LEAST), .Relaxed) }
+    fn set_folder(path: str) { space.with({ mut s => s.folder = path.clone() }) }
+    fn hold(bytes: u64) { let _ = taken.fetch_add(bytes, .Relaxed) }
+    fn write(b: [u8]) -> u64 fails { Error } {
+        let got: Result<u64, Error> = space.with({ mut s => try {
+            if file.load(.Relaxed) < 0 { file.store(open_temp(s.folder)?, .Release) }
+            s.take(b.len())
+        } })
+        let at = match move got { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
+        write_temp(file.load(.Acquire), at, b)?
+        at
+    }
+    fn read(at: u64, size: u64) -> Vec<u8> fails { Error } { read_temp(file.load(.Acquire), at, size)? }
+    fn free(at: u64, size: u64) { space.with({ mut s => s.give(at, size) }) }
+    fn used() -> u64 { space.with({ mut s => s.end }) }
+    fn clear() {
+        taken.store(0, .Relaxed)
+        space.with({ mut s => s.reset() })
+        let fd = file.swap(-1, .AcqRel)
+        if fd >= 0 { std.os.close(std.os.from_raw(fd)) catch { std.os.Errno { .. } => {} } }
+    }
+}
+
+priv fn open_temp(folder: str) -> i32 needs { std.os.Libc } fails { Error } {
+    let path = std.path.join(if folder.len() == 0 { "." } else { folder }, ".bloodyduck-${std.perf.now_ns()}.tmp")
+    let how = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let fd = std.os.Libc.open(path, how, 384u32) catch { std.os.Errno { .. } => fail Error.new("IO Error: the query needs more memory than the limit, and no temporary file can be made in \"$folder\"; set temp_directory to a folder that can be written") }
+    let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => 0 }
+    fd
+}
+
+priv fn write_temp(fd: i32, at: u64, b: [u8]) needs { std.os.Libc } fails { Error } {
+    let done: u64 = 0
+    while done < b.len() {
+        let f = std.os.from_raw(fd)
+        let n: Result<u64, std.os.Errno> = try f.pwrite(b[done..], at + done)
+        let _ = std.os.into_raw(move f)
+        match n {
+            .Ok(0) => fail Error.new("IO Error: cannot write temporary data")
+            .Ok(k) => done += k
+            .Err(e) => if e.code != std.os.EINTR { fail Error.new("IO Error: cannot write temporary data${if e.code == std.os.ENOSPC { ": the disk is full" } else { "" }}") }
+        }
+    }
+}
+
+priv fn read_temp(fd: i32, at: u64, size: u64) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let out = Vec.filled<u8>(size, 0)
+    let done: u64 = 0
+    while done < size {
+        let n = std.os.Libc.pread(fd, mut out[done..size], (at + done).to_i64()) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            fail Error.new("IO Error: cannot read temporary data")
+        } }
+        if n <= 0 { fail Error.new("IO Error: cannot read temporary data") }
+        done += n.to_u64()
+    }
+    out
+}
+
+/// No limit, and nowhere to put temporary data. For the browser.
+pub layer Spill.None: Spill {
+    fn room() -> u64 { NONE }
+    fn limit() -> u64 { NONE }
+    fn folder() -> str { "" }
+    fn set_limit(bytes: u64) {}
+    fn set_folder(path: str) {}
+    fn hold(bytes: u64) {}
+    fn write(b: [u8]) -> u64 fails { Error } { fail Error.new("Out of Memory Error: there is no place for temporary data") }
+    fn read(at: u64, size: u64) -> Vec<u8> fails { Error } { fail Error.new("IO Error: cannot read temporary data") }
+    fn free(at: u64, size: u64) {}
+    fn used() -> u64 { 0 }
+    fn clear() {}
+}
+
+// ---------------------------------------------------------------- chunks
+
+/// About how many bytes of memory a column takes.
+pub fn Column.size(c: Column) -> u64 { c.ints.len() * 8 + c.floats.len() * 8 + c.bools.len() + c.offs.len() * 4 + c.bytes.len() + c.valid.len() + c.codes.len() * 4 }
+
+/// What sorting or hashing needs for each row besides its values.
+const ROW_COST: u64 = 24
+
+/// About how many bytes it takes to work on a chunk that is in memory.
+pub fn Chunk.cost(c: Chunk) -> u64 {
+    let n = c.len * ROW_COST
+    for x in c.cols { n += x.size() }
+    n
+}
+
+/// Row `first` and the `len - 1` after it of a column that counts, which is made when it is read.
+@overflow(wrap)
+pub fn counting(from: i64, step: i64, first: u64, len: u64) -> Chunk {
+    let a = from + first.to_i64() * step
+    let b = a + (len - 1).to_i64() * step
+    Chunk { len, cols: [], stats: [Stat { known: true, lo: std.num.min(a, b), hi: std.num.max(a, b) }], places: [Place { at: a.to_u64(), size: step.to_u64(), crc: 0, id: MADE }] }
+}
+
+pub fn Chunk.is_made(c: Chunk) -> bool { c.cols.len() == 0 && c.places.len() > 0 && c.places[0].id == MADE }
+
+@overflow(wrap)
+pub fn Chunk.make_into(c: Chunk, mut out: Column) {
+    let from = c.places[0].at.to_i64()
+    let step = c.places[0].size.to_i64()
+    if out.ty != .Int { out = Column.new(.Int) }
+    out.len = c.len
+    if out.ints.len() != c.len { out.ints = Vec.filled<i64>(c.len, 0) }
+    let v = out.ints.view_of_mut()
+    for i in 0..v.len() { v[i] = from + i.to_i64() * step }
+}
+
+pub fn Chunk.in_temp(c: Chunk) -> bool { c.cols.len() == 0 && c.places.len() > 0 && c.places[0].id == TEMP }
+
+pub fn any_in_temp(chunks: Vec<Chunk>) -> bool {
+    for c in chunks { if c.in_temp() { return true } }
+    false
+}
+
+/// What the chunks cost once they are in memory.
+pub fn cost_of(chunks: Vec<Chunk>) -> u64 {
+    let n: u64 = 0
+    for c in chunks { n += if c.in_temp() { c.size } else { c.cost() } }
+    n
+}
+
+/// Text as it is in memory, because it takes longer to make it small than to write it. Everything
+/// else has the format of the database file. Three counts, then offsets, text, codes and nulls.
+priv fn pack_temp(c: Column) -> Vec<u8> {
+    if c.ty != .Str { return pack(c) }
+    // Rows of a column that was cut out of a larger one need only their own part of the text.
+    let from = if c.offs.len() > 0 { c.offs[0].to_u64() } else { 0 }
+    let to = if c.offs.len() > 0 { c.offs[c.offs.len() - 1].to_u64() } else { 0 }
+    let out = Vec.with_capacity<u8>(24 + c.offs.len() * 4 + to - from + c.codes.len() * 4 + c.valid.len())
+    out.push_u64_le(c.offs.len())
+    out.push_u64_le(c.codes.len())
+    out.push_u64_le(c.valid.len())
+    for o in c.offs { out.push_u32_le(o - c.offs[0]) }
+    for k in c.codes { out.push_u32_le(k) }
+    out.push_bytes(c.valid)
+    out.push_bytes(c.bytes.view_of()[from..to])
+    out
+}
+
+/// Undoes `pack_temp`, in the memory of an old column.
+priv fn unpack_temp(mut c: Column, d: [u8], ty: Type, len: u64) fails { Error } {
+    if ty != .Str { unpack_into(mut c, d, ty, len)?; return }
+    if c.ty != .Str { c = Column.new(.Str) }
+    c.len = len
+    let offs = std.bytes.load_u64_le(d, 0)
+    let codes = std.bytes.load_u64_le(d, 8)
+    let valid = std.bytes.load_u64_le(d, 16)
+    let at: u64 = 24
+    c.offs = Vec.from_fn(offs, { i => std.bytes.load_u32_le(d, at + i * 4) })
+    at += offs * 4
+    c.codes = Vec.from_fn(codes, { i => std.bytes.load_u32_le(d, at + i * 4) })
+    at += codes * 4
+    c.valid.clear()
+    c.valid.push_bytes(d[at..at + valid])
+    c.bytes.clear()
+    c.bytes.push_bytes(d[at + valid..])
+}
+
+/// Moves a chunk to the temporary file.
+pub fn Chunk.to_temp(move c: Chunk) -> Chunk needs { Spill } fails { Error } {
+    let out = Chunk { len: c.len, cols: [], size: c.cost() }
+    for x in c.cols {
+        let b = pack_temp(x)
+        out.places.push(Place { at: Spill.write(b)?, size: b.len(), crc: 0, id: TEMP })
+    }
+    out
+}
+
+/// Reads column `i` of a chunk in the temporary file into the memory of an old column.
+pub fn Chunk.temp_into(c: Chunk, mut out: Column, i: u64, ty: Type) needs { Spill } fails { Error } {
+    let b = Spill.read(c.places[i].at, c.places[i].size)?
+    unpack_temp(mut out, b, ty, c.len)?
+}
+
+pub fn Chunk.free_temp(c: Chunk) needs { Spill } {
+    if c.in_temp() { for p in c.places { Spill.free(p.at, p.size) } }
+}
+
+/// The chunk in memory. Its place in the temporary file is given up.
+pub fn Chunk.from_temp(move c: Chunk, fields: Vec<Field>) -> Chunk needs { Spill } fails { Error } {
+    if !c.in_temp() { return c }
+    let out = Chunk { len: c.len, cols: [] }
+    for i in 0..fields.len() {
+        let x = Column.new(fields[i].ty)
+        c.temp_into(mut x, i, fields[i].ty)?
+        out.cols.push(move x)
+    }
+    c.free_temp()
+    out
+}
+
+/// Every chunk in memory.
+pub fn all_from_temp(move chunks: Vec<Chunk>, fields: Vec<Field>) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    if !any_in_temp(chunks) { return chunks }
+    let got: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(chunks, 1, { c => try c.clone().from_temp(fields) })
+    let out: Vec<Chunk> = []
+    for r in move got { match move r { .Ok(c) => out.push(move c), .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
+    out
+}
+
+/// Leaves at most `keep` bytes of the chunks in memory.
+pub fn settle_chunks(move chunks: Vec<Chunk>, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    if keep == NONE { return chunks }
+    let held: u64 = 0
+    let from = chunks.len()
+    for i in 0..chunks.len() { if !chunks[i].in_temp() { held += chunks[i].cost() }; if held > keep { from = i; break } }
+    if from == chunks.len() { return chunks }
+    let ids: Vec<u64> = Vec.from_fn(chunks.len(), { i => i })
+    let got: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(ids, 1, { i => if i < from || chunks[i].in_temp() || chunks[i].cols.len() == 0 { Result.Ok(Chunk { len: 0, cols: [] }) } else { try chunks[i].clone().to_temp() } })
+    let out: Vec<Chunk> = []
+    let i: u64 = 0
+    let old = move chunks
+    for r in move got {
+        match move r {
+            .Ok(c) => out.push(if c.len > 0 { move c } else { std.mem.replace(mut old[i], Chunk { len: 0, cols: [] }) })
+            .Err(e) => { let Error { msg } = move e; fail Error { msg } }
+        }
+        i += 1
+    }
+    out
+}
+
+test "text keeps its nulls, codes and offsets in temporary data" {
+    let a = Column { ty: .Str, len: 3, offs: [2, 4, 4, 7], bytes: b"xxduckie!".to_vec(), valid: [1, 0, 1] }
+    let b = Column { ty: .Str, len: 4, offs: [0, 1, 3], bytes: b"abb".to_vec(), codes: [1, 0, 1, 1] }
+    let c = Column.new(.Float)
+    unpack_temp(mut c, pack_temp(a), .Str, 3)?
+    assert std.slice.eq(c.arg().text(0), b"du") && std.slice.eq(c.arg().text(2), b"cki") && !c.arg().is_valid(1) && c.codes.len() == 0
+    unpack_temp(mut c, pack_temp(b), .Str, 4)?
+    assert std.slice.eq(c.arg().text(0), b"bb") && std.slice.eq(c.arg().text(1), b"a") && c.arg().is_valid(1)
+    unpack_temp(mut c, pack_temp(Column.new(.Str)), .Str, 0)?
+    assert c.len == 0 && c.bytes.len() == 0
+}
+
+test "freed space is used again" {
+    let s = Space {}
+    let a = s.take(100000)
+    let b = s.take(100000)
+    assert a == 0 && b >= 100000
+    let end = s.end
+    s.give(a, 100000)
+    assert s.take(99999) == a && s.end == end
+    assert s.take(100000) == end
+    for n in [1u64, 4096, 4097, 5000, 65537, 1000000, 123456789] { assert rounded(n) >= n && rounded(n) <= std.num.max(n + n / 8 + 1, 256) }
+}

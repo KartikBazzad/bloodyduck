@@ -39,6 +39,13 @@ bin/bloodyduck -c "select species, count(*) from 'sightings.parquet' group by sp
 bin/bloodyduck birds.bdb -c "copy t to 'sightings.parquet'"
 ```
 
+Sorts, joins, groups and windows may be larger than memory. What does not fit goes to a temporary
+file. A query aims to stay below 60% of the machine's memory, or below what you say:
+
+```sql
+set memory_limit = '2GB'; set temp_directory = '/Volumes/fast';
+```
+
 ## Speed
 
 TPC-H at scale 1 on an Apple M4, best of 10 warm runs, against DuckDB 2.0.0: BloodyDuck takes
@@ -85,6 +92,10 @@ python3 tests/transactions.py 100 1
 ```
 
 ```bash
+python3 tests/limits.py
+```
+
+```bash
 python3 tests/durability.py
 ```
 
@@ -96,8 +107,8 @@ python3 tests/parquet.py
 python3 tests/shell.py
 ```
 
-`tests/compare.py`, `tests/fuzz.py`, `tests/transactions.py` and `tests/parquet.py` compare against
-the `duckdb` command, so it must be installed. `tests/shell.py` types into the shell through a pseudo-terminal.
+`tests/compare.py`, `tests/fuzz.py`, `tests/transactions.py`, `tests/limits.py` and
+`tests/parquet.py` compare against the `duckdb` command, so it must be installed. `tests/shell.py` types into the shell through a pseudo-terminal.
 `bench/tpch_data.sh` makes the TPC-H data (about 2 GB) for `tests/compare.py tpch`,
 `bench/run.py` and `bench/parquet.py`.
 

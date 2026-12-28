@@ -115,6 +115,36 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
 
+## Larger than memory
+
+A query may use 60% of the machine's memory, or what `SET memory_limit = '4GB'` or `-memory 4GB`
+says. The limit is a target, not a wall: a few chunks per worker and the program itself come on top,
+which shows when the limit is small. What does not fit goes to one temporary file.
+
+- **Budgets go down the plan.** An operator gets some room and may leave a quarter of it filled with
+  its result. Workers count the bytes they produce, and past the budget each writes its finished
+  chunks to the file itself. Until then nothing is different, so a query that fits pays only for
+  the counting.
+- **Scatter, then do the usual.** If the input of a sort, join, aggregate or window went to the file, its
+  rows are scattered into bins that do fit, and the ordinary operator runs on each bin as a small
+  plan of its own. Bins are key ranges for a sort, cut at places found in a sample, and hashes of
+  the keys otherwise. A bin that is still too large is scattered again by another hash.
+- **Ties.** Rows get a column with their place in the input where that matters, so a sort keeps the
+  order of ties and `first()` finds the same row as in memory. Other than that, rows without an ORDER BY can
+  come out in another order.
+- **Groups** start in hash tables as usual. When those outgrow their budget they are dropped, and
+  the input is read again and scattered.
+- **DISTINCT inside aggregates** is turned into two steps when all aggregates are over the same
+  expression: group by the different values, then aggregate those. It splits well, and it is also
+  usually 2 to 10 times as fast in memory.
+- **One key with too many rows** cannot be split by a hash. After three rounds, or at once when most
+  rows are in one bin, a join takes the hashed side piece by piece. That works for joins where a
+  left row need not know about all its partners. The others then use the memory they need.
+- **The file** sits next to the database, or in the system's folder for temporary files, or in
+  `temp_directory`. It loses its name as soon as it is open, so a crash leaves nothing behind.
+  Freed parts are used again. Numbers are packed as in the database file; text is stored plainly, because
+  packing it took longer than writing it.
+
 ## Transactions
 
 `BEGIN`, `COMMIT` and `ROLLBACK` group statements, including `CREATE` and `DROP`. Outside of them,
@@ -172,13 +202,16 @@ it does no input or output. `src/shell.blood` does the rest.
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. `windows` and `sorts` at the end of the command run only random window frames, or full sorts compared row by row. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
+| `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, and what happens when temporary data cannot be written. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 
 ## Limits of this version
 
-- Imports, join tables, sorts and results must fit in memory.
+- Imports and results must fit in memory. So must a window without PARTITION BY, all values of one
+  group for a median, `string_agg` or `mode`, and the hashed side of an outer, SEMI or ANTI join
+  without an equality or with one key in most of its rows. A memory limit does not stop these.
 - One writing process, one statement at a time. No savepoints. On the web page, a transaction has
   to begin and commit in one run.
 - Correlated subqueries must be linked by equality, and cannot sit inside an OR or CASE.
@@ -188,8 +221,7 @@ it does no input or output. `src/shell.blood` does the rest.
 - One Parquet file at a time: no `*.parquet`, and no list of files.
 - Window frames have no `EXCLUDE`, window functions no `DISTINCT` or `IGNORE NULLS`, and a
   correlated subquery cannot contain one.
-- `string_agg`, medians, quantiles and `mode` keep all their input values in memory, and
-  `string_agg` can return 4 GB of text at most.
+- `string_agg` can return 4 GB of text at most.
 - No nested types, so no `list`, `array_agg` or `histogram`, no lists of quantiles, and no
   `arg_min(x, y, n)`. No BLOB, TIME, UUID or INTERVAL values: an interval can only be written
   directly after `+` or `-`, or in `date_add()` and `time_bucket()`.

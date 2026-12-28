@@ -16,7 +16,7 @@ priv fn session(sql: str, compact: bool) needs { std.sys.Fs, std.tasks.Tasks } f
     try {
         let d = open_disk(FILE, false, mut db)?
         try {
-            provide { Files.None } { for s in parse(sql)? { if s.kind == .Commit { d.commit_txn(mut db)?; committed = true } else { let _ = run_stmt(mut db, s)? } } }
+            provide { Files.None, Spill.None } { for s in parse(sql)? { if s.kind == .Commit { d.commit_txn(mut db)?; committed = true } else { let _ = run_stmt(mut db, s)? } } }
             if committed {} else if compact { d.compact(mut db)? } else { d.save(mut db)? }
         } catch { Error { msg } => { d.close(); fail Error { msg } } }
         d.close()
@@ -25,7 +25,7 @@ priv fn session(sql: str, compact: bool) needs { std.sys.Fs, std.tasks.Tasks } f
 }
 
 /// Runs statements, and returns the rows of the last query.
-priv fn run_all(mut db: Db, sql: str) -> str needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn run_all(mut db: Db, sql: str) -> str needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let out = ""
     for s in parse(sql)? {
         let o = run_stmt(mut db, s)?
@@ -44,7 +44,7 @@ priv fn answer(sql: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let out = ""
     try {
         let d = open_disk(FILE, false, mut db)?
-        try { provide { Files.None } { out = run_all(mut db, sql)? } } catch { Error { msg } => out = msg }
+        try { provide { Files.None, Spill.None } { out = run_all(mut db, sql)? } } catch { Error { msg } => out = msg }
         d.close()
     } catch { Error { msg } => out = msg }
     db.close()
@@ -184,7 +184,7 @@ test "a power cut during COMMIT leaves all of the transaction or none of it" {
 struct Tried { error: str = "", seen: str = "" }
 
 /// Commits a transaction while write or sync number `at` fails, or with `meta` a rename or the like. If it was taken back, does it all again.
-priv fn commit_twice(step: Step, at: u64, meta: bool) -> Tried needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, Files } fails { Error } {
+priv fn commit_twice(step: Step, at: u64, meta: bool) -> Tried needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, Files, Spill } fails { Error } {
     let work = "begin; insert into t values (-1, 'a'); update t set id = id + 1; $CHANGE_SQL; delete from t where id = 0; update t set id = id - 1 where id <= 3000 and name <> 'new'"
     let got = Tried {}
     let db = Db.new()
@@ -216,7 +216,7 @@ test "a COMMIT that cannot be written takes the transaction back, and the next o
         let failures: u64 = 0
         let kept: u64 = 0
         for k in 0..80u64 {
-            provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic, Files.None } {
+            provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic, Files.None, Spill.None } {
                 std.sys.Fs.make_dir_all("data")?
                 before(step)?
                 let got = commit_twice(step, k / 2 + 1, k % 2 == 1)?
@@ -235,7 +235,7 @@ test "a COMMIT that cannot be written takes the transaction back, and the next o
 
 /// Changes the table and saves twice, while write or sync number `first` of the disk's life fails,
 /// and then number `second`. With `lossy`, a failed sync drops what was not written yet. Returns how many of the saves failed.
-priv fn save_twice(first: u64, second: u64, lossy: bool) -> u64 needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, Files } fails { Error } {
+priv fn save_twice(first: u64, second: u64, lossy: bool) -> u64 needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, Files, Spill } fails { Error } {
     let db = Db.new()
     let failures: u64 = 0
     try {
@@ -261,7 +261,7 @@ test "after a failed save, the next one stores everything again, and power cuts 
     for first in 8..24u64 {
         for more in 0..12u64 {
             for seed in 0..12u64 {
-                provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic, Files.None } {
+                provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic, Files.None, Spill.None } {
                     std.sys.Fs.make_dir_all("data")?
                     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(""))?
                     before(.Change)?

@@ -26,7 +26,7 @@ priv fn table_of(names: [str], move cols: Vec<Column>) -> Rel {
     r
 }
 
-pub fn query(db: Db, q: Select) -> Rel needs { std.tasks.Tasks, Files } fails { Error } {
+pub fn query(db: Db, q: Select) -> Rel needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let c = Ctx {}
     let p = plan_select(mut c, db, q)?
     if c.corr.len() > 0 { fail bad("column not found") }
@@ -35,7 +35,7 @@ pub fn query(db: Db, q: Select) -> Rel needs { std.tasks.Tasks, Files } fails { 
 
 /// Runs one statement against `db`. In a transaction, only COMMIT makes the outcome `dirty`, and an
 /// error leaves nothing to do but to end it.
-pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files } fails { Error } {
+pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if s.kind == .Commit || s.kind == .Rollback {
         if db.txn.is_none() { fail txn_error("cannot ${if s.kind == .Commit { "commit" } else { "roll back" }}: no transaction is active") }
         if s.kind == .Commit && db.can_commit() { return Outcome { note: "committed", dirty: db.keep() } }
@@ -46,12 +46,52 @@ pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files }
         db.allow(s)?
         if s.kind == .Begin { db.begin(s.readonly)?; return Outcome { note: "transaction started" } }
         let o = run_linking(mut db, s)?
+        Spill.clear()
         if db.txn.is_some() { o.dirty = false }
         o
-    } catch { Error { msg } => { db.break_txn(); fail Error { msg } } }
+    } catch { Error { msg } => { Spill.clear(); db.break_txn(); fail Error { msg } } }
 }
 
-priv fn run_linking(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files } fails { Error } {
+/// Changes a setting, as in DuckDB.
+priv fn change_setting(name: str, value: str) -> str needs { Spill } fails { Error } {
+    if same(name, "memory_limit") || same(name, "max_memory") {
+        Spill.set_limit(parse_size(value)?)
+        return "memory_limit is ${if Spill.limit() == NONE { "off" } else { show_size(Spill.limit()) }}"
+    }
+    if same(name, "temp_directory") { Spill.set_folder(value); return "temp_directory is \"$value\"" }
+    fail Error.new("Catalog Error: there is no setting \"$name\"; memory_limit and temp_directory can be set")
+}
+
+/// A number of bytes such as 500MB or 1.5 GiB. "none" is no limit.
+pub fn parse_size(text: str) -> u64 fails { Error } {
+    let t = text.trim().lower()
+    if t == "none" || t == "-1" { return NONE }
+    let at: u64 = 0
+    let b: [u8] = t
+    while at < b.len() && ((b[at] >= '0' && b[at] <= '9') || b[at] == '.') { at += 1 }
+    let n: Option<f64> = try std.num.parse_f64(t[0..at])
+    let unit = t[at..t.len()].trim()
+    let units = ["b", "kb", "mb", "gb", "tb", "kib", "mib", "gib", "tib"]
+    let sizes: [f64; 9] = [1.0, 1e3, 1e6, 1e9, 1e12, 1024.0, 1048576.0, 1073741824.0, 1099511627776.0]
+    if n is .Some(x) { for i in 0..units.len() { if units[i] == unit { return (x * sizes[i]).to_u64() } } }
+    fail Error.new("Invalid Input Error: \"$text\" is not a size; write one like 500MB or 4GB")
+}
+
+pub fn show_size(n: u64) -> str {
+    let units = ["B", "kB", "MB", "GB", "TB"]
+    let x = n.to_f64()
+    let i: u64 = 0
+    while x >= 1000.0 && i < 4 { x = x / 1000.0; i += 1 }
+    "${(x * 10.0).round() / 10.0} ${units[i]}"
+}
+
+test "sizes" {
+    assert parse_size("500MB")? == 500000000 && parse_size("1.5 GiB")? == 1610612736 && parse_size("NONE")? == NONE
+    for bad in ["", "12", "MB", "4 ducks", "1.2.3GB"] { let r = try parse_size(bad); assert r.is_err() }
+    assert show_size(1234567890) == "1.2 GB" && show_size(16000000) == "16.0 MB"
+}
+
+priv fn run_linking(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let paths: Vec<str> = []
     for q in s.query { files_of(q, mut paths) }
     for e in s.filter { files_in(e, mut paths) }
@@ -96,7 +136,7 @@ priv fn files_in(e: Expr, mut out: Vec<str>) {
 /// COPY goes by the format it names, or else by the file name.
 priv fn Stmt.is_parquet(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format, "parquet") } else { s.path.lower().ends_with(".parquet") } }
 
-priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     match s.kind {
         .Query => Outcome { rel: .Some(query(db, s.query[0])?) }
         .Explain => {
@@ -190,6 +230,7 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
             Outcome { rel: .Some(table_of(["column_name", "column_type", "null"], [text_column(names), text_column(types), text_column(nulls)])) }
         }
         .Checkpoint => Outcome { note: "checkpoint", dirty: true }
+        .Set => Outcome { note: change_setting(s.name, s.value)? }
         .Begin | .Commit | .Rollback => Outcome {}
     }
 }
@@ -245,7 +286,7 @@ priv fn check_nulls(d: ColDef, c: Column) fails { Error } {
 }
 
 /// UPDATE and DELETE rebuild the table from a query over it.
-priv fn rewrite(mut db: Db, at: u64, s: Stmt) -> u64 needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn rewrite(mut db: Db, at: u64, s: Stmt) -> u64 needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let name = db.tables[at].name.clone()
     let hit: Expr = if s.filter.len() > 0 { Expr.bin(.NotDistinct, Expr { op: .Cast, ty: .Bool, args: [s.filter[0].clone()] }, Expr.bool_const(true)) } else { Expr.bool_const(true) }
     let count = Select { items: [Item { expr: Expr { op: .Call, text: "count" } }], from: [From { kind: .Table, name: name.clone() }], filter: [hit.clone()] }

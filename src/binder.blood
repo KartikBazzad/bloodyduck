@@ -284,14 +284,14 @@ priv fn agg_type(k: AggKind, arg: Type) -> Type fails { Error } {
     }
 }
 
-priv fn bind_all(mut c: Ctx, db: Db, es: Vec<Expr>, s: Scope) -> Vec<Expr> needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn bind_all(mut c: Ctx, db: Db, es: Vec<Expr>, s: Scope) -> Vec<Expr> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let out: Vec<Expr> = []
     for e in es { out.push(bind(mut c, db, e, s)?) }
     out
 }
 
 /// Resolves names, picks types and inserts casts.
-priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     match e.op {
         .Const => e.clone()
         .Name => {
@@ -411,7 +411,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
 /// First `n` bytes of text, for "similar column" hints.
 priv fn head_of(s: str, n: u64) -> str { s[0..s.floor_char_boundary(std.num.min(n, s.len()))].clone() }
 
-priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if match_agg(e.text) is .Some(kind) { return bind_agg(mut c, db, e, kind, s)? }
     if e.text == "interval" { fail bad("INTERVAL can only be added to or subtracted from a date") }
     if one_of(e.text, ["count_if", "countif"]) && e.args.len() > 0 { return bind_agg(mut c, db, counted_if(e), .Sum, s)? }
@@ -523,7 +523,7 @@ priv fn rewritten(e: Expr) -> Option<Expr> {
 }
 
 /// time_bucket(INTERVAL, moment). `int` is the width in microseconds, or in months below zero.
-priv fn bind_bucket(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn bind_bucket(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let x = bind(mut c, db, e.args[1], s)?
     if x.ty is .Str | .Null { x = coerce(move x, .Time)? }
     if !(x.ty is .Date | .Time) { fail bad("time_bucket() needs a DATE or TIMESTAMP, not ${x.ty.name()}") }
@@ -609,7 +609,7 @@ priv fn built_from(e: Expr, x: Expr) -> bool { expr_eq(e, x) || (e.op != .Col &&
 /// `args` holds the value first, then the separator or the quantile. `order` holds the keys that
 /// pick or order rows; for arg_min and arg_max the first is what they minimize. `part` holds a
 /// FILTER that has to drop rows; for most aggregates a null in place of the value does the same.
-priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let CallParts { args, order: by, filter } = call_parts(e.args)
     let cond: Vec<Expr> = []
     for f in filter { cond.push(boolean(bind(mut c, db, f, s)?, "FILTER")?) }
@@ -678,7 +678,7 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
     out
 }
 
-priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let out = Expr { op: .Window }
     if e.qual.len() > 0 { fail bad("window \"${e.qual}\" does not exist") }
     let all = e.args[0..std.num.min(e.frame.own, e.args.len())]
@@ -739,7 +739,7 @@ priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.t
 
 /// Adds the offset of one end of a frame. For RANGE that is the key it reaches, by the same
 /// arithmetic a query would use, and the row's own key in the same type.
-priv fn bind_edge(mut c: Ctx, db: Db, off: Expr, e: Expr, before: bool, s: Scope, mut out: Expr) needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn bind_edge(mut c: Ctx, db: Db, off: Expr, e: Expr, before: bool, s: Scope, mut out: Expr) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if e.frame.unit != .Range { out.args.push(coerce(bind(mut c, db, off, s)?, .Int)?); return }
     if e.order.len() != 1 { fail bad("a RANGE frame with an offset needs exactly one ORDER BY expression") }
     let key = out.order[0].expr.clone()
@@ -755,7 +755,7 @@ priv fn bind_edge(mut c: Ctx, db: Db, off: Expr, e: Expr, before: bool, s: Scope
 // ---------------------------------------------------------------- subqueries
 
 /// Runs a subquery that may not read the enclosing query.
-priv fn run_alone(mut c: Ctx, db: Db, q: Select, s: Scope) -> Rel needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn run_alone(mut c: Ctx, db: Db, q: Select, s: Scope) -> Rel needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let saved = std.mem.take(mut c.outer)
     let before = std.mem.replace(mut c.sealed, s.fields.clone())
     let p = plan_select(mut c, db, q)?
@@ -765,7 +765,7 @@ priv fn run_alone(mut c: Ctx, db: Db, q: Select, s: Scope) -> Rel needs { std.ta
 }
 
 /// A scalar subquery becomes a constant, or a left join when it reads the enclosing query.
-priv fn scalar_subquery(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn scalar_subquery(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let saved = std.mem.take(mut c.corr)
     c.outer.push(s.fields.clone())
     let p = plan_select(mut c, db, q)?
@@ -800,7 +800,7 @@ priv fn plain_not(move e: Expr) -> Expr {
 }
 
 /// EXISTS and IN become semi or anti joins.
-priv fn bind_membership(mut c: Ctx, db: Db, e: Expr, negated: bool, s: Scope) needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn bind_membership(mut c: Ctx, db: Db, e: Expr, negated: bool, s: Scope) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let q = e.sub[0].clone()
     let saved = std.mem.take(mut c.corr)
     let lhs: Vec<Expr> = if e.op == .InQuery { [bind(mut c, db, e.args[0], s)?] } else { [] }
@@ -878,7 +878,7 @@ priv fn wrap_project(mut c: Ctx, move p: Plan) -> Plan {
     out
 }
 
-priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let alias = if f.alias.len() > 0 { f.alias.clone() } else { f.name.clone() }
     match f.kind {
         .Sub => {
@@ -919,7 +919,17 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
     }
 }
 
-priv fn table_function(mut c: Ctx, db: Db, name: str, args: Vec<Expr>) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+/// How many numbers range() and generate_series() make.
+@overflow(wrap)
+priv fn count_steps(from: i64, to: i64, step: i64, closed: bool) -> u64 {
+    if from == to { return if closed { 1 } else { 0 } }
+    if (step > 0) != (from < to) { return 0 }
+    let span = (if from < to { to - from } else { from - to }).to_u64()
+    let by = (if step > 0 { step } else { -step }).to_u64()
+    span / by + (if closed || span % by != 0 { 1 } else { 0 })
+}
+
+priv fn table_function(mut c: Ctx, db: Db, name: str, args: Vec<Expr>) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if same(name, "range") || same(name, "generate_series") {
         let nums: Vec<i64> = []
         for a in args { if a.ty != .Int || a.flag { fail bad("$name() takes whole numbers") }; nums.push(a.int) }
@@ -928,22 +938,15 @@ priv fn table_function(mut c: Ctx, db: Db, name: str, args: Vec<Expr>) -> Plan n
         let to = if nums.len() > 1 { nums[1] } else { nums[0] }
         let step = if nums.len() > 2 { nums[2] } else { 1 }
         if step == 0 { fail bad("$name() needs a step other than 0") }
-        let closed = same(name, "generate_series")
         let p = Plan { kind: .Rows, fields: [Field { id: c.id(), name: name.lower(), ty: .Int }] }
-        let x = from
-        let done = false
-        while !done {
-            let col = Column.new(.Int)
-            while col.len < GROUP_ROWS {
-                if (step > 0 && (x > to || (x == to && !closed))) || (step < 0 && (x < to || (x == to && !closed))) { done = true; break }
-                col.ints.push(x)
-                col.len += 1
-                let next = x.saturating_add(step)
-                if next == x { done = true; break }
-                x = next
-            }
-            if col.len > 0 { p.est += col.len.to_f64(); p.rows.push(Chunk { len: col.len, cols: [move col] }.with_stats()) }
+        let n = count_steps(from, to, step, same(name, "generate_series"))
+        let at: u64 = 0
+        while at < n {
+            let len = std.num.min(n - at, GROUP_ROWS)
+            p.rows.push(counting(from, step, at, len))
+            at += len
         }
+        p.est = n.to_f64()
         p.fields[0].ndv = p.est
         return p
     }
@@ -985,7 +988,7 @@ priv fn table_function(mut c: Ctx, db: Db, name: str, args: Vec<Expr>) -> Plan n
 }
 
 /// A CTE that is read more than once runs once, and every reader gets the same rows.
-priv fn shared_cte(mut c: Ctx, db: Db, k: u64, alias: str, names: Vec<str>) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn shared_cte(mut c: Ctx, db: Db, k: u64, alias: str, names: Vec<str>) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if c.ctes[k].done.len() == 0 {
         let later = c.ctes.slice(k, c.ctes.len())
         c.ctes.truncate(k)
@@ -993,11 +996,11 @@ priv fn shared_cte(mut c: Ctx, db: Db, k: u64, alias: str, names: Vec<str>) -> P
         let p = plan_select(mut c, db, later[0].sel)?
         c.outer = move outer
         let fields = p.fields.clone()
-        let r = execute(move p, db)?
+        let r = execute_shared(move p, db)?
         let Rel { chunks, .. } = move r
         let rows: u64 = 0
         let ready: Vec<Chunk> = []
-        for x in move chunks { rows += x.len; ready.push(x.with_stats()) }
+        for x in move chunks { rows += x.len; ready.push(if x.in_temp() { move x } else { x.with_stats() }) }
         for f in mut fields { f.ndv = std.num.min(f.ndv, rows.to_f64()) }
         later[0].done.push(Plan { kind: .Rows, fields, est: rows.to_f64(), rows: ready })
         c.ctes.append_move(move later)
@@ -1041,7 +1044,7 @@ priv fn expr_uses(e: Expr, name: str) -> u64 {
 }
 
 /// Flattens inner joins into `rels` and `conds`; outer joins become a single input.
-priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds: Vec<Expr>) needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds: Vec<Expr>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if f.kind != .Join { rels.push(plan_table(mut c, db, f)?); return }
     let inner = f.join is .Inner | .Cross
     let lr: Vec<Plan> = []
@@ -1128,7 +1131,7 @@ priv fn hide(mut ps: Vec<Plan>, id: u64) {
 }
 
 /// FROM and WHERE. Conditions that read an enclosing query go to `c.corr`.
-priv fn plan_source(mut c: Ctx, db: Db, q: Select, subqueries: bool) -> (Plan, Vec<Field>) needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn plan_source(mut c: Ctx, db: Db, q: Select, subqueries: bool) -> (Plan, Vec<Field>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let rels: Vec<Plan> = []
     let conds: Vec<Expr> = []
     for f in q.from { collect_from(mut c, db, f, mut rels, mut conds)? }
@@ -1295,7 +1298,7 @@ priv fn dedupe(mut c: Ctx, move p: Plan) -> Plan {
     out
 }
 
-priv fn plan_values(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn plan_values(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let width = q.rows[0].len()
     let grid: Vec<Vec<Expr>> = []
     for r in q.rows {
@@ -1320,7 +1323,7 @@ priv fn plan_values(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tas
 }
 
 /// A whole query: core, set operations, ORDER BY, LIMIT.
-pub fn plan_select(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+pub fn plan_select(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     c.depth += 1
     if c.depth > 100 { fail bad("the query is nested too deeply") }
     let base = c.ctes.len()
@@ -1342,7 +1345,7 @@ pub fn plan_select(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Task
     p
 }
 
-priv fn plan_arms(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn plan_arms(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let core = q.clone()
     core.arms = []
     core.order = []
@@ -1398,7 +1401,7 @@ priv fn retype(mut c: Ctx, move p: Plan, types: Vec<Type>) -> Plan fails { Error
 }
 
 /// One SELECT without set operations.
-priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if q.rows.len() > 0 {
         let v = plan_values(mut c, db, q)?
         if order.len() == 0 { return v }

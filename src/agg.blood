@@ -539,6 +539,26 @@ pub fn Groups.expect(mut g: Groups, more: u64) {
 /// `into_rows`, on the worker that calls it.
 pub fn Groups.into_chunk(move g: Groups) -> Chunk fails { Error } { provide { std.tasks.Tasks.Deterministic } { g.into_rows()? } }
 
+/// About how many bytes the table and all states take.
+pub fn Groups.size(g: Groups) -> u64 {
+    let n = g.slots.len() * 8 + g.hashes.len() * 8
+    for k in g.keys { n += k.size() }
+    for a in g.aggs {
+        n += (a.count.len() + a.lo.len() + a.hi.len() + a.f.len() + a.f2.len()) * 8
+        if a.text.len() > 0 {
+            // Each text has its own allocation. Some of them stand for all.
+            let step = a.text.len() / 64 + 1
+            let some: u64 = 0
+            let i: u64 = 0
+            while i < a.text.len() { some += a.text[i].len() + 40; i += step }
+            n += some * step
+        }
+        for s in a.seen { n += s.size() }
+        n += a.rows_size()
+    }
+    n
+}
+
 /// Turns the table into rows: keys, then aggregates.
 pub fn Groups.into_rows(move g: Groups) -> Chunk needs { std.tasks.Tasks } fails { Error } {
     let c = Chunk { len: g.n, cols: move g.keys }

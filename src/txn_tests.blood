@@ -1,7 +1,7 @@
 namespace bloodyduck
 
 /// Rolls `sql` back over three small tables, and returns what is left of them.
-priv fn after_rollback(sql: str) -> str needs { std.tasks.Tasks, Files } {
+priv fn after_rollback(sql: str) -> str needs { std.tasks.Tasks, Files, Spill } {
     let db = Db.new()
     let out = ""
     try {
@@ -15,7 +15,7 @@ priv fn after_rollback(sql: str) -> str needs { std.tasks.Tasks, Files } {
 }
 
 test "ROLLBACK undoes changes in any order, also when tables move" {
-    provide { std.tasks.Tasks.Deterministic, Files.None } {
+    provide { std.tasks.Tasks.Deterministic, Files.None, Spill.None } {
         let whole = after_rollback("select 1")
         assert whole.contains("[\"1\",\"2\",\"3\"]")
         for sql in [
@@ -30,7 +30,7 @@ test "ROLLBACK undoes changes in any order, also when tables move" {
 }
 
 /// How much a transaction of many statements has noted, and the table after ROLLBACK.
-priv fn long_transaction() -> (u64, str) needs { std.tasks.Tasks, Files } {
+priv fn long_transaction() -> (u64, str) needs { std.tasks.Tasks, Files, Spill } {
     let db = Db.new()
     let notes: u64 = 0
     let out = ""
@@ -46,7 +46,7 @@ priv fn long_transaction() -> (u64, str) needs { std.tasks.Tasks, Files } {
 }
 
 test "a long transaction keeps no more than two old versions of a table" {
-    provide { std.tasks.Tasks.Deterministic, Files.None } {
+    provide { std.tasks.Tasks.Deterministic, Files.None, Spill.None } {
         let (notes, left) = long_transaction()
         assert notes == 2
         assert left == "[\"1000\",\"499500\"]"
