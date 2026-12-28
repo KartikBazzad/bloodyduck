@@ -92,46 +92,52 @@ test "sizes" {
 }
 
 priv fn run_linking(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let paths: Vec<str> = []
-    for q in s.query { files_of(q, mut paths) }
-    for e in s.filter { files_in(e, mut paths) }
-    for e in s.exprs { files_in(e, mut paths) }
-    if s.kind == .CopyFrom && s.is_parquet() { paths.push(s.path.clone()) }
+    let found: Vec<From> = []
+    db.named = false
+    for q in s.query { files_of(q, mut found, mut db.named) }
+    for e in s.filter { files_in(e, mut found, mut db.named) }
+    for e in s.exprs { files_in(e, mut found, mut db.named) }
+    if s.kind == .CopyFrom && s.is_parquet() { found.push(copy_source(s)) }
     try {
-        db.link(paths)?
+        for f in found { let key = file_args(db, f)?; db.link(key)? }
         let o = run_linked(mut db, s)?
         db.unlink()
         o
     } catch { Error { msg } => { db.unlink(); fail Error { msg } } }
 }
 
-/// Parquet files that a query names, in any part of it.
-priv fn files_of(q: Select, mut out: Vec<str>) {
-    for c in q.ctes { files_of(c.sel, mut out) }
-    for f in q.from { files_from(f, mut out) }
-    for i in q.items { files_in(i.expr, mut out) }
-    for e in q.filter { files_in(e, mut out) }
-    for e in q.group { files_in(e, mut out) }
-    for e in q.having { files_in(e, mut out) }
-    for e in q.qualify { files_in(e, mut out) }
-    for r in q.rows { for e in r { files_in(e, mut out) } }
-    for a in q.arms { files_of(a.sel, mut out) }
-    for o in q.order { files_in(o.expr, mut out) }
+/// The Parquet files that a query reads, in any part of it, and whether it names a column `filename`.
+priv fn files_of(q: Select, mut out: Vec<From>, mut named: bool) {
+    for c in q.ctes { files_of(c.sel, mut out, mut named) }
+    for f in q.from { files_from(f, mut out, mut named) }
+    for i in q.items { files_in(i.expr, mut out, mut named) }
+    for e in q.filter { files_in(e, mut out, mut named) }
+    for e in q.group { files_in(e, mut out, mut named) }
+    for e in q.having { files_in(e, mut out, mut named) }
+    for e in q.qualify { files_in(e, mut out, mut named) }
+    for r in q.rows { for e in r { files_in(e, mut out, mut named) } }
+    for a in q.arms { files_of(a.sel, mut out, mut named) }
+    for o in q.order { files_in(o.expr, mut out, mut named) }
 }
 
-priv fn files_from(f: From, mut out: Vec<str>) {
-    if f.kind == .Func && (same(f.name, "read_parquet") || same(f.name, "parquet_scan")) && f.args.len() == 1 && f.args[0].op == .Const { out.push(f.args[0].text.clone()) }
-    for s in f.sub { files_of(s, mut out) }
-    for k in f.kids { files_from(k, mut out) }
-    for e in f.on { files_in(e, mut out) }
+priv fn files_from(f: From, mut out: Vec<From>, mut named: bool) {
+    if f.kind == .Func && reads_parquet(f.name) { out.push(f.clone()) }
+    for c in f.using_cols { if same(c, "filename") { named = true } }
+    for s in f.sub { files_of(s, mut out, mut named) }
+    for k in f.kids { files_from(k, mut out, mut named) }
+    for e in f.on { files_in(e, mut out, mut named) }
 }
 
-priv fn files_in(e: Expr, mut out: Vec<str>) {
-    for s in e.sub { files_of(s, mut out) }
-    for a in e.args { files_in(a, mut out) }
-    for a in e.part { files_in(a, mut out) }
-    for o in e.order { files_in(o.expr, mut out) }
+priv fn files_in(e: Expr, mut out: Vec<From>, mut named: bool) {
+    if e.op == .Name && same(e.text, "filename") { named = true }
+    for s in e.sub { files_of(s, mut out, mut named) }
+    for a in e.args { files_in(a, mut out, mut named) }
+    for a in e.part { files_in(a, mut out, mut named) }
+    for o in e.order { files_in(o.expr, mut out, mut named) }
 }
+
+/// Files that COPY reads into a table. Their folders are not columns of it.
+priv fn copy_source(s: Stmt) -> From { From { kind: .Func, name: "read_parquet", args: [Expr.str_const(s.path.clone())], opts: [("hive_partitioning", Expr.bool_const(false))] } }
 
 /// COPY goes by the format it names, or else by the file name.
 priv fn Stmt.is_parquet(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format, "parquet") } else { s.path.lower().ends_with(".parquet") } }
@@ -185,17 +191,16 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
         .CopyFrom => {
             let at = db.need(s.name)?
             if s.is_parquet() {
-                let q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Func, name: "read_parquet", args: [Expr.str_const(s.path.clone())] }] }
+                let q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [copy_source(s)] }
                 let r = query(db, q)?
                 db.will_add(at)
                 let n = insert(mut db.tables[at], s.names, r)?
                 return Outcome { changed: .Some(n), dirty: n > 0 }
             }
             let defs = pick_columns(db.tables[at], s.names)?
-            let got = read_csv(Files.read(s.path)?, CsvOptions { header: s.header, delim: s.delim }, [db.tables[at].cols[i].clone() for i in defs])?
-            let r = Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty } for d in got.cols] }
-            let Table { groups, .. } = move got
-            r.chunks = move groups
+            let key = FileArgs { paths: [s.path.clone()], header: s.header, delim: s.delim }
+            let (cols, groups) = read_csvs(read_all(key)?, key, [db.tables[at].cols[i].clone() for i in defs], false)?
+            let r = Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty } for d in cols], chunks: groups }
             let n = r.rows()
             db.will_add(at)
             if s.names.len() == 0 { load_chunks(mut db.tables[at], move r.chunks) } else { let _ = insert(mut db.tables[at], s.names, r)? }
@@ -314,6 +319,13 @@ priv fn rewrite(mut db: Db, at: u64, s: Stmt) -> u64 needs { std.tasks.Tasks, Fi
     n
 }
 
+priv fn show_files(s: FileSet) -> str {
+    let named = std.text.join(s.key.paths, ", ")
+    if s.key.paths.len() == s.parts.len() && s.parts.len() < 4 { return named }
+    let short = if s.key.paths.len() < 4 { named } else { "${s.key.paths[0]}, ..." }
+    "$short (${s.parts.len()} file${if s.parts.len() == 1 { "" } else { "s" }})"
+}
+
 priv fn describe_plan(p: Plan, db: Db, depth: u64, mut out: Vec<str>) {
     let pad = ""
     for _ in 0..depth { pad.push("  ") }
@@ -322,7 +334,7 @@ priv fn describe_plan(p: Plan, db: Db, depth: u64, mut out: Vec<str>) {
     let named = [p.fields[i].name.clone() for i in 0..p.fields.len()]
     let exprs = [show_expr(e) for e in p.exprs]
     let what = match p.kind {
-        .Scan => "SCAN ${if p.link == NONE { db.tables[p.table].name.clone() } else { db.links.view_linear()[p.link].path.clone() }} [${std.text.join(named, ", ")}]"
+        .Scan => "SCAN ${if p.link == NONE { db.tables[p.table].name.clone() } else { show_files(db.sets[p.link]) }} [${std.text.join(named, ", ")}]"
         .Rows => "ROWS"
         .Filter => "FILTER ${std.text.join(exprs, " AND ")}"
         .Project => "PROJECT ${std.text.join(exprs, ", ")}"

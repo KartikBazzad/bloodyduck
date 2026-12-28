@@ -633,6 +633,7 @@ pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
     }
     if a.ty == .Bool && to == .Int { for i in 0..n { c.ints[i] = a.bools[i].to_i64() }; return c }
     if a.ty == .Bool && to == .Float { for i in 0..n { c.floats[i] = a.bools[i].to_f64() }; return c }
+    if a.ty == .Float && to == .Bool { for i in 0..n { c.bools[i] = if a.floats[i] != 0.0 { 1 } else { 0 } }; return c }
     if a.ty == .Int && to == .Bool { for i in 0..n { c.bools[i] = if a.ints[i] != 0 { 1 } else { 0 } }; return c }
     if a.ty == .Date && to == .Time { for i in 0..n { c.ints[i] = a.ints[i].wrapping_mul(DAY_US) }; return c }
     if a.ty == .Time && to == .Date { for i in 0..n { c.ints[i] = a.ints[i].div_floor(DAY_US) }; return c }

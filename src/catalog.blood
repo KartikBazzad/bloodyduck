@@ -26,6 +26,10 @@ pub linear struct Db {
     pub checked: Vec<std.sync.Atomic<u32>> = []
     /// Parquet files the running statement reads.
     pub links: Vec<Link>
+    /// What each `read_parquet()` of the statement reads.
+    pub sets: Vec<FileSet> = []
+    /// The statement names a column `filename`.
+    pub named: bool = false
     /// The open transaction. See `txn.blood`.
     pub txn: Option<Txn> = .None
 }
@@ -38,28 +42,37 @@ pub fn Db.close(move db: Db) {
     file.close() catch { std.os.Errno { .. } => {} }
 }
 
-/// Opens the Parquet files that `s` names. They stay open until `unlink`.
-pub fn Db.link(mut db: Db, paths: Vec<str>) needs { Files, Spill } fails { Error } {
+/// Opens the Parquet files that a query reads as one table. They stay open until `unlink`.
+pub fn Db.link(mut db: Db, key: FileArgs) needs { Files } fails { Error } {
+    if db.file_set(key).is_some() { return }
+    let paths = all_files(key.paths)?
+    let seen: Map<str, u64> = Map.new()
+    let k: u64 = 0
+    for l in db.links.view_linear() { let _ = seen.insert(l.path.clone(), k); k += 1 }
     for path in paths {
-        if db.linked(path).is_some() { continue }
+        if seen.contains(path) { continue }
+        let _ = seen.insert(path.clone(), db.links.len())
         let map = Files.map(path)?
         try {
             let pq = read_footer(map.view_of(), path)?
             db.links.push_linear(Link { path: path.clone(), map, pq })
         } catch { Error { msg } => {
             map.close() catch { std.os.Errno { .. } => {} }
-            fail Error { msg }
+            fail Error.new(if paths.len() == 1 || msg.contains(path) { msg } else { "$msg (\"$path\")" })
         } }
     }
+    let all = db.links.view_linear()
+    let from: Vec<u64> = [seen.get_cloned(p) ?? 0 for p in paths]
+    let heads: Vec<Head> = [Head { path: all[i].path.clone(), cols: [ColDef { name: c.name.clone(), ty: c.ty } for c in all[i].pq.cols] } for i in from]
+    let set = unite(key, heads, false, db.named)?
+    for i in 0..from.len() { set.parts[i].link = from[i] }
+    db.sets.push(move set)
 }
 
-pub fn Db.linked(db: Db, path: str) -> Option<u64> {
-    let all = db.links.view_linear()
-    for i in 0..all.len() { if all[i].path == path { return .Some(i) } }
-    .None
-}
+pub fn Db.file_set(db: Db, key: FileArgs) -> Option<u64> { db.sets.find_index({ s => s.key == key }) }
 
 pub fn Db.unlink(mut db: Db) {
+    db.sets.clear()
     let old = std.mem.replace(mut db.links, Vec.new_linear())
     old.drain_with({ move k => k.close() })
 }
@@ -79,6 +92,8 @@ pub service Files {
     fn read(path: str) -> Vec<u8> fails { Error }
     /// The same, but only the parts that are looked at are loaded.
     fn map(path: str) -> std.ReadMap from {} fails { Error }
+    /// The files whose names match a pattern, sorted.
+    fn find(pattern: str) -> Vec<str> fails { Error }
 }
 
 pub layer Files.Disk: Files needs { std.sys.Fs } {
@@ -88,11 +103,13 @@ pub layer Files.Disk: Files needs { std.sys.Fs } {
     fn map(path: str) -> std.ReadMap fails { Error } {
         std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot read file \"$path\"") }
     }
+    fn find(pattern: str) -> Vec<str> fails { Error } { find_files(pattern) }
 }
 
 pub layer Files.None: Files {
     fn read(path: str) -> Vec<u8> fails { Error } { fail Error.new("IO Error: \"$path\" cannot be opened: files are not available here") }
     fn map(path: str) -> std.ReadMap fails { Error } { fail Error.new("IO Error: \"$path\" cannot be opened: files are not available here") }
+    fn find(pattern: str) -> Vec<str> fails { Error } { fail Error.new("IO Error: \"$pattern\" cannot be opened: files are not available here") }
 }
 
 pub fn Table.rows(t: Table) -> u64 {

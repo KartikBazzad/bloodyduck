@@ -8,6 +8,8 @@ pub struct Field {
     pub ty: Type
     /// Hidden from `*` and unqualified lookup: the second copy of a USING column.
     pub hidden: bool = false
+    /// Left out of `*`, and found by its name only when nothing else is called that.
+    pub virt: bool = false
     /// Estimated distinct values.
     pub ndv: f64 = 1000.0
 }
@@ -44,7 +46,7 @@ pub struct Plan {
     /// Filter: conjuncts. Project: outputs. Agg: group keys, then arguments. Join: extra conditions.
     pub exprs: Vec<Expr> = []
     pub table: u64 = 0
-    /// Scan: read this Parquet file, a position in `Db.links`, instead of a table.
+    /// Scan: read these Parquet files, a position in `Db.sets`, instead of a table.
     pub link: u64 = NONE
     /// Input positions this node passes on. Scan: table columns.
     pub cols: Vec<u64> = []

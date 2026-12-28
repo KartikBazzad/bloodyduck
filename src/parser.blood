@@ -433,7 +433,7 @@ priv fn Parser.table(mut p: Parser) -> From fails { Error } {
         f.name = p.ident()?
         if p.eat("(") {
             f.kind = .Func
-            if !p.is(")") { f.args = p.expr_list()? }
+            if !p.is(")") { p.arguments(mut f)? }
             p.need(")")?
         }
     }
@@ -442,6 +442,26 @@ priv fn Parser.table(mut p: Parser) -> From fails { Error } {
     if f.alias.len() > 0 && p.is("(") { f.cols = p.names()? }
     if f.alias.len() == 0 { f.alias = move file }
     f
+}
+
+/// What goes between the parentheses of a table function: values or one list, then named options.
+priv fn Parser.arguments(mut p: Parser, mut f: From) fails { Error } {
+    loop {
+        let named = p.toks[p.i].kind is .Word | .Quoted && (p.is_at(1, "=") || p.is_at(1, ":=") || p.is_at(1, "=>"))
+        if named {
+            let name = p.ident()?
+            p.i += 1
+            if f.opts.any({ o => same(o.0, name) }) { fail bad("$name is given twice") }
+            f.opts.push((name, p.expr()?))
+        } else if f.opts.len() > 0 { fail bad("a value cannot come after the named options of ${f.name}()") }
+        else if f.args.len() == 0 && !f.list && p.eat("[") {
+            f.list = true
+            if !p.is("]") { f.args = p.expr_list()? }
+            p.need("]")?
+        } else if f.list { fail bad("${f.name}() takes one list") }
+        else { f.args.push(p.expr()?) }
+        if !p.eat(",") { return }
+    }
 }
 
 /// The name of a file up to its first dot, which stands for the table read from it.

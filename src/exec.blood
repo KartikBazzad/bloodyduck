@@ -54,8 +54,12 @@ pub struct Pipe {
     checked: [std.sync.Atomic<u32>]
     /// By chunk: its columns, when they were unpacked before the workers started.
     ready: Vec<Vec<Column>>
-    /// Set when the chunks are the row groups of a Parquet file, which `file` then is.
-    parquet: Option<view Parquet> = .None
+    /// Set when the chunks are row groups of Parquet files: for each chunk the file and the group,
+    /// and which columns of the set are read.
+    set: Option<view FileSet> = .None
+    links: [Link]
+    from: Vec<(u64, u64)>
+    set_cols: Vec<u64>
     types: Vec<Type>
     /// Source columns to read. Empty with `all` set means every column, in order.
     cols: Vec<u64>
@@ -227,12 +231,25 @@ pub fn drive(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64) -> (
     if ready && !made { own = run(cur, db, known, left, share(left))? }
     let linked = !made && cur.kind == .Scan && cur.link != NONE
     let links = db.links.view_linear()
-    let chunks: [Chunk] = if ready { own } else if linked { links[cur.link].pq.groups } else if cur.kind == .Scan { db.tables[cur.table].groups } else { cur.rows }
-    let cols: Vec<u64> = if ready { Vec.from_fn(cur.fields.len(), { i => i }) } else { cur.cols.clone() }
+    let from: Vec<(u64, u64)> = []
+    if linked {
+        let set = db.sets[cur.link]
+        let conds: [Expr] = if stages.len() > 0 && stages[0].kind == .Filter { stages[0].exprs } else { [] }
+        for k in 0..set.parts.len() {
+            if set.rules_out(k, cur.cols, conds) { continue }
+            let groups: [Chunk] = links[set.parts[k].link].pq.groups
+            for g in 0..groups.len() {
+                own.push(Chunk { len: groups[g].len, cols: [], stats: [set.stat(links, k, g, c) for c in cur.cols] })
+                from.push((k, g))
+            }
+        }
+    }
+    let chunks: [Chunk] = if ready || linked { own } else if cur.kind == .Scan { db.tables[cur.table].groups } else { cur.rows }
+    let cols: Vec<u64> = if ready || linked { Vec.from_fn(cur.fields.len(), { i => i }) } else { cur.cols.clone() }
     let types: Vec<Type> = if linked { [] } else if !ready && cur.kind == .Scan { [db.tables[cur.table].cols[c].ty for c in cols] } else { [f.ty for f in cur.fields] }
     let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
     if left != NONE { width = std.num.min(width, std.num.max(left / 8 / (GROUP_ROWS * 8 * (cols.len() + 1)), 2)) }
-    let pipe = Pipe { chunks, hints: known, file: if linked { links[cur.link].map.view_of() } else { db.file.view_of() }, checked: db.checked, ready: [], parquet: if linked { .Some(links[cur.link].pq) } else { .None }, types, cols, stages, joins, goal, once: ready || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width }
+    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: ready || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width }
     pipe.ready = unpack_early(pipe)
     let sinks = launch(pipe)?
     if sinks.any({ s => s.full }) {
@@ -265,7 +282,7 @@ priv fn Pipe.load(p: Pipe, c: Chunk, i: u64, mut out: Column) needs { Spill } fa
 /// leaving the other workers idle. A column that cannot be read is left for the worker to report.
 priv fn unpack_early(p: Pipe) -> Vec<Vec<Column>> needs { std.tasks.Tasks, Spill } {
     let out: Vec<Vec<Column>> = []
-    if p.parquet.is_some() || p.goal.stop != NONE || p.cols.len() < 2 || p.chunks.len() * 2 > std.tasks.Tasks.width() { return out }
+    if p.set.is_some() || p.goal.stop != NONE || p.cols.len() < 2 || p.chunks.len() * 2 > std.tasks.Tasks.width() { return out }
     let jobs: Vec<(u64, u64)> = []
     for at in 0..p.chunks.len() {
         let c = p.chunks[at]
@@ -313,7 +330,7 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             let early = at < p.ready.len() && p.ready[at].len() > 0
             let stored = c.cols.len() == 0
             if early {}
-            else if p.parquet is .Some(q) { held.clear(); for k in p.cols { held.push(q.load(p.file, at, k)?) } }
+            else if p.set is .Some(q) { held.clear(); for k in p.set_cols { held.push(q.load(p.links, p.from[at].0, p.from[at].1, k)?) } }
             else if stored {
                 while held.len() < p.cols.len() { held.push(Column.new(p.types[held.len()])) }
                 for i in 0..p.cols.len() { p.load(c, i, mut held[i])? }

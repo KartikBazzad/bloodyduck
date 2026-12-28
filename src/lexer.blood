@@ -72,7 +72,7 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
             continue
         }
         let two = if i + 1 < n { std.text.from_utf8_lossy(s[i..i + 2]) } else { "" }
-        if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "//" || two == "==" || two == "**" || two == "<<" || two == ">>" || two == "^@" {
+        if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "//" || two == "==" || two == "**" || two == ":=" || two == "=>" || two == "<<" || two == ">>" || two == "^@" {
             out.push(Tok { kind: .Sym, text: two, at })
             i += 2
             continue

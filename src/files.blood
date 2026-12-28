@@ -1,0 +1,376 @@
+namespace bloodyduck
+
+// Finding files by pattern, and reading several files as one table.
+
+/// What `read_parquet(...)` or `read_csv(...)` was asked to read.
+@derive(Eq)
+pub struct FileArgs {
+    /// File names and patterns, as written.
+    pub paths: Vec<str> = []
+    /// Put columns together by name, also those that only some files have.
+    pub union: bool = false
+    /// Name of a column that says which file a row came from.
+    pub filename: str = ""
+    /// Read `key=value` folders as columns. Without a value: if all files have the same keys.
+    pub hive: Option<bool> = .None
+    pub header: Option<bool> = .None
+    pub delim: Option<u8> = .None
+}
+
+pub struct SetCol {
+    pub name: str
+    pub ty: Type
+    /// Only there when asked for by name.
+    pub virt: bool = false
+}
+
+/// One file of a set. `cols` says where each column of the set comes from: a column of the file,
+/// `FIXED` plus a position in `fixed`, or `NONE` when the file does not have it.
+pub struct SetPart { pub link: u64 = NONE, pub cols: Vec<u64> = [], pub fixed: Vec<Expr> = [] }
+
+pub const FIXED: u64 = 0x100000000
+
+/// Files that are read as one table.
+pub struct FileSet { pub key: FileArgs, pub cols: Vec<SetCol>, pub parts: Vec<SetPart> }
+
+/// The columns of one file.
+pub struct Head { pub path: str, pub cols: Vec<ColDef> }
+
+// ---------------------------------------------------------------- patterns
+
+pub fn is_pattern(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b == '*' || b == '?' || b == '[' { return true } }
+    false
+}
+
+/// Matches the character after `[` at `p[at]` against `c`. Gives the place after `]` and whether
+/// `c` is in the set, or nothing when the bracket is never closed.
+priv fn in_brackets(p: [std.text.Char], open: u64, c: std.text.Char) -> Option<(u64, bool)> {
+    let i = open + 1
+    let not = i < p.len() && p[i] == '!'
+    if not { i += 1 }
+    let hit = false
+    let first = true
+    while i < p.len() {
+        if p[i] == ']' && !first { return .Some((i + 1, hit != not)) }
+        first = false
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            if c >= p[i] && c <= p[i + 2] { hit = true }
+            i += 3
+        } else {
+            if c == p[i] { hit = true }
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Whether a file name matches one part of a pattern: `*`, `?` and `[a-z]` or `[!a-z]`.
+pub fn name_matches(pattern: str, name: str) -> bool {
+    let p: Vec<std.text.Char> = [c for c in std.text.chars(pattern)]
+    let s: Vec<std.text.Char> = [c for c in std.text.chars(name)]
+    let i: u64 = 0
+    let k: u64 = 0
+    // Where to go on from after the last `*` once it takes one more character.
+    let star = NONE
+    let from: u64 = 0
+    while k < s.len() {
+        let next = NONE
+        if i < p.len() {
+            if p[i] == '*' { star = i; from = k; i += 1; continue }
+            if p[i] == '?' { next = i + 1 }
+            else if p[i] == '[' && in_brackets(p, i, s[k]) is .Some(r) { if r.1 { next = r.0 } }
+            else if p[i] == s[k] { next = i + 1 }
+        }
+        if next != NONE { i = next; k += 1; continue }
+        if star == NONE { return false }
+        from += 1
+        k = from
+        i = star + 1
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+
+/// The files that match `pattern`, in the order of their names. `**` stands for any number of
+/// folders. A file that is called exactly like the pattern counts when nothing else matches.
+pub fn find_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let parts: Vec<str> = [p.clone() for p in pattern.split("/")]
+    let out: Vec<str> = []
+    find_in("", parts, 0, mut out)
+    if out.len() == 0 && is_pattern(pattern) && kind_of(pattern) == .Some(.File) { out.push(pattern.clone()) }
+    out.sort()
+    let kept: Vec<str> = []
+    for p in move out { if kept.len() == 0 || kept[kept.len() - 1] != p { kept.push(p) } }
+    kept
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(s.kind)
+}
+
+/// `base` is the path so far, with a slash at the end.
+priv fn find_in(base: str, parts: Vec<str>, at: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let part = parts[at]
+    let last = at + 1 == parts.len()
+    if !is_pattern(part) {
+        let path = "$base$part"
+        if !last { find_in("$path/", parts, at + 1, mut out) } else if part.len() > 0 && kind_of(path) == .Some(.File) { out.push(path) }
+        return
+    }
+    let deep = part == "**"
+    if deep && !last { find_in(base, parts, at + 1, mut out) }
+    let found = std.sys.Fs.list(if base.len() == 0 { "." } else { base }) catch { std.sys.IoError { .. } => return }
+    for e in found {
+        if !deep && !name_matches(part, e.name) { continue }
+        let path = "$base${e.name}"
+        // `**` does not go through links, which could lead around in circles.
+        let kind = if e.kind == .Symlink && (!deep || last) { kind_of(path) ?? .Other } else { e.kind }
+        if kind == .File && last { out.push(path) }
+        else if kind == .Dir && deep { if e.kind == .Dir { find_in("$path/", parts, at, mut out) } }
+        else if kind == .Dir && !last { find_in("$path/", parts, at + 1, mut out) }
+    }
+}
+
+/// The files that `paths` stand for, in the order they are written.
+pub fn all_files(paths: Vec<str>) -> Vec<str> needs { Files } fails { Error } {
+    let out: Vec<str> = []
+    for p in paths {
+        if !is_pattern(p) { out.push(p.clone()); continue }
+        let got = Files.find(p)?
+        if got.len() == 0 { fail Error.new("IO Error: no files found that match the pattern \"$p\"") }
+        out.append_move(move got)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- folders with values
+
+/// The `key=value` folders of a path.
+priv fn folder_values(path: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parts: Vec<str> = [p.clone() for p in path.split("/")]
+    for i in 0..parts.len() - 1 {
+        let kv: Vec<str> = [p.clone() for p in parts[i].split("=")]
+        if kv.len() == 2 && kv[0].len() > 0 && !out.any({ x => same(x.0, kv[0]) }) { out.push((kv[0].clone(), kv[1].clone())) }
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+/// `text` as a value of type `ty`, if it would be written the same way again.
+priv fn value_as(text: str, ty: Type) -> Option<i64> {
+    let raw = std.bytes.of_str(text)
+    let v = parse_int_like(raw, ty) ?? return .None
+    let c = Column { ty, len: 1, ints: [v] }
+    let back: Vec<u8> = []
+    write_value(mut back, c.arg(), 0)
+    if std.bytes.eq(back, raw) { .Some(v) } else { .None }
+}
+
+/// Turns the texts of one key into whole numbers, dates or timestamps if all of them are.
+priv fn typed_values(texts: Vec<Option<str>>) -> (Type, Vec<Expr>) {
+    let options: Vec<Type> = [.Int, .Date, .Time]
+    for ty in options {
+        let out: Vec<Expr> = []
+        for t in texts {
+            match t {
+                .None => out.push(null_const(ty))
+                .Some(s) => { let v = value_as(s, ty) ?? break; out.push(Expr { op: .Const, ty, int: v }) }
+            }
+        }
+        if out.len() == texts.len() && texts.any({ t => t.is_some() }) { return (ty, out) }
+    }
+    (.Str, [match t { .None => null_const(.Str), .Some(s) => Expr.str_const(s.clone()) } for t in texts])
+}
+
+// ---------------------------------------------------------------- one table from many files
+
+/// The type that holds the values of both.
+pub fn wider(a: Type, b: Type) -> Type { common(Expr { op: .Col, ty: a }, Expr { op: .Col, ty: b }) catch { Error { .. } => .Str } }
+
+/// Lines up the columns of files. The first file says which columns there are; the types are its
+/// own too, unless `widen` is set. `virt` adds the column `filename` for queries that name it.
+pub fn unite(key: FileArgs, heads: Vec<Head>, widen: bool, virt: bool) -> FileSet fails { Error } {
+    let cols: Vec<SetCol> = [SetCol { name: c.name.clone(), ty: c.ty } for c in heads[0].cols]
+    let own = cols.len()
+    let parts: Vec<SetPart> = []
+    for k in 0..heads.len() {
+        let h = heads[k].cols
+        let at: Vec<u64> = []
+        // Most files have the same columns in the same places.
+        for i in 0..cols.len() { at.push(if i < h.len() && (k == 0 || same(h[i].name, cols[i].name)) { i } else { NONE }) }
+        for i in 0..cols.len() {
+            if at[i] != NONE { continue }
+            for j in 0..h.len() { if same(h[j].name, cols[i].name) && !at.contains(j) { at[i] = j; break } }
+        }
+        if key.union { for j in 0..h.len() { if !at.contains(j) { at.push(j); cols.push(SetCol { name: h[j].name.clone(), ty: h[j].ty }) } } }
+        for i in 0..cols.len() {
+            if at[i] == NONE {
+                if !key.union { fail Error.new("Invalid Input Error: column \"${cols[i].name}\" is in \"${heads[0].path}\" but not in \"${heads[k].path}\"; use union_by_name=true to fill it with NULL") }
+            } else if widen || key.union {
+                let t = h[at[i]].ty
+                // The words true and false in CSV files are not numbers.
+                let words = widen && t != cols[i].ty && t != .Null && cols[i].ty != .Null && (t == .Bool || cols[i].ty == .Bool)
+                cols[i].ty = if words { .Str } else { wider(cols[i].ty, t) }
+            }
+        }
+        parts.push(SetPart { cols: at })
+    }
+    own = cols.len()
+    for p in mut parts { while p.cols.len() < own { p.cols.push(NONE) } }
+
+    if key.filename.len() > 0 || (virt && !cols.any({ c => same(c.name, "filename") })) {
+        let name = if key.filename.len() > 0 { key.filename.clone() } else { "filename" }
+        if cols.any({ c => same(c.name, name) }) { fail bad("the files already have a column \"$name\"; choose another name with filename='...'") }
+        cols.push(SetCol { name, ty: .Str, virt: key.filename.len() == 0 })
+        for k in 0..parts.len() { parts[k].fix(cols.len() - 1, Expr.str_const(heads[k].path.clone())) }
+    }
+    if key.hive != .Some(false) { add_folders(key, heads, mut cols, mut parts)? }
+    // The column that is only there by name goes last.
+    if key.filename.len() == 0 && cols.len() > own && cols[own].virt {
+        let last = cols.len()
+        for i in own + 1..last { cols.swap(i - 1, i); for p in mut parts { p.cols.swap(i - 1, i) } }
+    }
+    FileSet { key: key.clone(), cols, parts }
+}
+
+priv fn SetPart.fix(mut p: SetPart, col: u64, move value: Expr) {
+    let at = FIXED + p.fixed.len()
+    p.fixed.push(move value)
+    if col < p.cols.len() { p.cols[col] = at } else { p.cols.push(at) }
+}
+
+priv fn add_folders(key: FileArgs, heads: Vec<Head>, mut cols: Vec<SetCol>, mut parts: Vec<SetPart>) fails { Error } {
+    let found: Vec<Vec<(str, str)>> = [folder_values(h.path) for h in heads]
+    let n = found[0].len()
+    for k in 1..found.len() {
+        let fits = found[k].len() == n && for i in 0..n { if found[k][i].0 != found[0][i].0 { break false } } else { true }
+        if fits { continue }
+        if key.hive == .Some(true) { fail bad("the folders of \"${heads[0].path}\" and \"${heads[k].path}\" do not have the same keys") }
+        return
+    }
+    for i in 0..n {
+        let name = found[0][i].0
+        let texts: Vec<Option<str>> = []
+        for f in found {
+            let s = ""
+            std.enc.push_percent_decode_lossy(mut s, f[i].1)
+            texts.push(if s == "__HIVE_DEFAULT_PARTITION__" { .None } else { .Some(s) })
+        }
+        let (ty, values) = typed_values(texts)
+        let at = cols.find_index({ c => same(c.name, name) }) ?? cols.len()
+        if at == cols.len() { cols.push(SetCol { name: name.clone(), ty }) }
+        else if key.filename.len() > 0 && same(cols[at].name, key.filename) { fail bad("the folders already have a column \"$name\"; choose another name with filename='...'") }
+        else { cols[at].ty = ty; cols[at].virt = false }
+        let k: u64 = 0
+        for v in move values { parts[k].fix(at, move v); k += 1 }
+    }
+}
+
+/// A column with the same value in all of its `n` rows. Text is stored once.
+pub fn fixed_column(e: Expr, n: u64) -> Column {
+    if e.ty != .Str || e.flag || n == 0 { return splat(e, n) }
+    let c = splat(e, 1)
+    c.len = n
+    c.codes = Vec.filled<u32>(n, 0)
+    c
+}
+
+/// Reads column `col` of the set from a row group.
+pub fn FileSet.load(s: FileSet, links: [Link], part: u64, group: u64, col: u64) -> Column fails { Error } {
+    let p = s.parts[part]
+    let l = links[p.link]
+    let from = p.cols[col]
+    let ty = s.cols[col].ty
+    let n = l.pq.groups[group].len
+    if from == NONE { return Column.nulls(ty, n) }
+    if from >= FIXED { return fixed_column(p.fixed[from - FIXED], n) }
+    try {
+        let c = l.pq.load(l.map.view_of(), group, from)?
+        if c.ty == ty { c } else { cast(c.arg(), ty, false)? }
+    } catch { Error { msg } => fail Error.new(if s.parts.len() == 1 { msg } else { "$msg (column \"${s.cols[col].name}\" of \"${l.path}\")" }) }
+}
+
+/// The range of values of a column of the set in a row group.
+pub fn FileSet.stat(s: FileSet, links: [Link], part: u64, group: u64, col: u64) -> Stat {
+    let p = s.parts[part]
+    let from = p.cols[col]
+    if from == NONE { return Stat {} }
+    if from >= FIXED {
+        let e = p.fixed[from - FIXED]
+        return if e.flag || !e.ty.is_int_like() { Stat {} } else { Stat { known: true, lo: e.int, hi: e.int } }
+    }
+    let q = links[p.link].pq
+    if q.cols[from].ty == s.cols[col].ty { q.groups[group].stats[from] } else { Stat {} }
+}
+
+/// True when the values that are the same in a whole file prove that no row passes `conds`.
+/// `cols` are the columns of the set that the conditions read.
+pub fn FileSet.rules_out(s: FileSet, part: u64, cols: Vec<u64>, conds: [Expr]) -> bool {
+    let p = s.parts[part]
+    if !p.cols.any({ c => c >= FIXED }) { return false }
+    let row: Vec<Column> = []
+    for e in conds {
+        let ids: Vec<u64> = []
+        col_ids(e, mut ids)
+        if ids.len() == 0 || ids.any({ i => p.cols[cols[i]] < FIXED }) { continue }
+        if row.len() == 0 {
+            for c in cols { row.push(if p.cols[c] < FIXED || p.cols[c] == NONE { Column.nulls(s.cols[c].ty, 1) } else { fixed_column(p.fixed[p.cols[c] - FIXED], 1) }) }
+        }
+        let r = eval(e, Batch { cols: [c.arg() for c in row], len: 1 }) catch { Error { .. } => continue }
+        if r.ty == .Bool && r.len == 1 && !(r.arg().is_valid(0) && r.bools[0] == 1) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- tests
+
+test "patterns match file names" {
+    for x in [("*.parquet", "a.parquet"), ("a*b*c", "axxbybc"), ("?.csv", "é.csv"), ("[a-c]1", "b1"), ("[!a-c]1", "d1"), ("*", ""), ("x[", "x["), ("[]x]", "]"), ("a[-]b", "a-b")] {
+        assert name_matches(x.0, x.1)
+    }
+    for x in [("*.parquet", "a.csv"), ("a*b", "abc"), ("?", ""), ("?", "ab"), ("[a-c]1", "d1"), ("[!a-c]1", "a1"), ("", "a"), ("a[b]", "a[b]")] {
+        assert !name_matches(x.0, x.1)
+    }
+}
+
+priv fn found_as(pattern: str) -> str needs { std.sys.Fs } { std.text.join(find_files(pattern), " ") }
+
+test "files are found by pattern" {
+    provide { std.sys.MemFs() } {
+        for p in ["d/b/2.x", "d/a/1.x", "d/a-b/3.x", "d/a/deep/er/4.x", "d/a/1.y", "d/q[1].x", "top.x"] {
+            let dir = p[..std.num.max(p.rfind("/") ?? 0, 1)].clone()
+            if p.contains("/") { std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => {} } }
+            std.sys.Fs.write(p, [1]) catch { std.sys.IoError { .. } => {} }
+        }
+        assert found_as("d/*/*.x") == "d/a-b/3.x d/a/1.x d/b/2.x"
+        assert found_as("d/**/*.x") == "d/a-b/3.x d/a/1.x d/a/deep/er/4.x d/b/2.x d/q[1].x"
+        assert found_as("d/**/er/*") == "d/a/deep/er/4.x"
+        assert found_as("d/a/**") == "d/a/1.x d/a/1.y d/a/deep/er/4.x"
+        assert found_as("d/a/1.x") == "d/a/1.x" && found_as("d/a") == "" && found_as("d/a/2.x") == "" && found_as("nope/*") == ""
+        assert found_as("d/q[1].x") == "d/q[1].x"
+    }
+}
+
+test "folders give typed values" {
+    assert folder_values("a/y=2024/z=b=c/m=01/k=1.parquet").len() == 2
+    let i = typed_values([.Some("2023"), .None, .Some("-4")])
+    assert i.0 == .Int && i.1[0].int == 2023 && i.1[1].flag
+    assert typed_values([.Some("01"), .Some("2")]).0 == .Str
+    assert typed_values([.Some("2024-02-29")]).0 == .Date
+    assert typed_values([.None]).0 == .Str
+}
+
+test "columns are lined up by name" {
+    let a = Head { path: "a", cols: [ColDef { name: "x", ty: .Int }, ColDef { name: "y", ty: .Str }] }
+    let b = Head { path: "b", cols: [ColDef { name: "Y", ty: .Str }, ColDef { name: "z", ty: .Bool }, ColDef { name: "X", ty: .Float }] }
+    let s = unite(FileArgs {}, [Head { path: "a", cols: a.cols.clone() }, Head { path: "b", cols: b.cols.clone() }], false, true)?
+    assert s.cols.len() == 3 && s.cols[0].ty == .Int && s.cols[2].virt
+    assert s.parts[1].cols[0] == 2 && s.parts[1].cols[1] == 0 && s.parts[1].cols[2] == FIXED
+    let r = try unite(FileArgs {}, [Head { path: "b", cols: b.cols.clone() }, Head { path: "a", cols: a.cols.clone() }], false, false)
+    assert r.is_err()
+    let u = unite(FileArgs { union: true }, [move a, move b], false, false)?
+    assert u.cols.len() == 3 && u.cols[0].ty == .Float && u.parts[0].cols[2] == NONE && u.parts[1].cols[2] == 1
+}

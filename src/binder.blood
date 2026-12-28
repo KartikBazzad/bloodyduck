@@ -28,9 +28,10 @@ pub fn bad(move m: str) -> Error { Error.new("Binder Error: $m") }
 
 priv fn find_field(fields: [Field], qual: str, name: str) -> Option<Field> fails { Error } {
     let hit = NONE
+    let virt = !fields.any({ f => !f.virt && same(f.name, name) && (qual.len() == 0 || same(f.qual, qual)) })
     for i in 0..fields.len() {
         let f = fields[i]
-        if !same(f.name, name) { continue }
+        if !same(f.name, name) || f.virt != virt { continue }
         if qual.len() > 0 { if !same(f.qual, qual) { continue } } else if f.hidden { continue }
         if hit != NONE && fields[hit].id != f.id {
             fail bad("column \"$name\" is ambiguous: it could be ${fields[hit].qual}.$name or ${f.qual}.$name")
@@ -178,8 +179,16 @@ priv fn narrow_dates(move l: Expr, move r: Expr) -> (Expr, Expr) {
     (l.args[0].clone(), r)
 }
 
+/// The type for `=` and IN, where a text can also stand for a value of the other type, so that
+/// `month = 1` finds the text `01`. `<` does not do that, as `'10' < 9` would surprise.
+priv fn equal_type(a: Expr, b: Expr) -> Type fails { Error } {
+    if a.ty == .Str && b.ty != .Null { return b.ty }
+    if b.ty == .Str && a.ty != .Null { return a.ty }
+    common(a, b)?
+}
+
 priv fn bind_compare(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
-    let ty = common(a, b)?
+    let ty = if op is .Eq | .Ne | .Distinct | .NotDistinct { equal_type(a, b)? } else { common(a, b)? }
     let sides = if ty.is_dec() && exact(a.ty) && exact(b.ty) && !is_null_const(a) && !is_null_const(b) {
         align(if a.ty == .Bool { coerce(move a, .Int)? } else { move a }, if b.ty == .Bool { coerce(move b, .Int)? } else { move b })
     } else { (coerce(move a, ty)?, coerce(move b, ty)?) }
@@ -311,7 +320,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
                 fail Error.new("Not implemented: a subquery inside OR, CASE or the select list's IN cannot read \"${e.text}\" from the enclosing query")
             }
             let near: Vec<str> = []
-            for f in s.fields { if near.len() < 5 && !f.hidden && (f.name.lower().starts_with(head_of(e.text.lower(), 2)) || e.text.lower().starts_with(f.name.lower())) { near.push(f.name.clone()) } }
+            for f in s.fields { if near.len() < 5 && !f.hidden && !f.virt && (f.name.lower().starts_with(head_of(e.text.lower(), 2)) || e.text.lower().starts_with(f.name.lower())) { near.push(f.name.clone()) } }
             let shown = if e.qual.len() > 0 { "${e.qual}.${e.text}" } else { e.text.clone() }
             fail bad(if near.len() > 0 { "column \"$shown\" not found; similar columns: ${std.text.join(near, ", ")}" } else { "column \"$shown\" not found" })
         }
@@ -355,7 +364,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
         .InList => {
             let args = bind_all(mut c, db, e.args, s)?
             let ty = args[0].ty
-            for i in 1..args.len() { ty = common(Expr { op: args[0].op, ty, int: args[0].int }, args[i])? }
+            for i in 1..args.len() { ty = equal_type(Expr { op: args[0].op, ty, int: args[0].int }, args[i])? }
             let out: Vec<Expr> = []
             for a in move args { out.push(if is_null_const(a) { null_const(.Null) } else { coerce(move a, ty)? }) }
             fold(Expr { op: .InList, ty: .Bool, args: out })
@@ -857,7 +866,9 @@ priv fn scan(mut c: Ctx, t: Table, at: u64, alias: str) -> Plan {
 }
 
 priv fn requalify(mut p: Plan, alias: str, cols: Vec<str>) fails { Error } {
-    if cols.len() > p.fields.len() { fail bad("\"$alias\" has ${p.fields.len()} columns but ${cols.len()} names were given") }
+    let shown: u64 = 0
+    for f in p.fields { if !f.virt { shown += 1 } }
+    if cols.len() > shown { fail bad("\"$alias\" has $shown columns but ${cols.len()} names were given") }
     for i in 0..p.fields.len() {
         p.fields[i].qual = alias.clone()
         p.fields[i].hidden = false
@@ -888,10 +899,7 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
             w
         }
         .Func => {
-            let empty = Scope { fields: [] }
-            let args = bind_all(mut c, db, f.args, empty)?
-            for a in args { if a.op != .Const { fail bad("arguments of ${f.name}() must be constants") } }
-            let p = table_function(mut c, db, f.name, args)?
+            let p = table_function(mut c, db, f)?
             requalify(mut p, alias, f.cols)?
             p
         }
@@ -929,7 +937,126 @@ priv fn count_steps(from: i64, to: i64, step: i64, closed: bool) -> u64 {
     span / by + (if closed || span % by != 0 { 1 } else { 0 })
 }
 
-priv fn table_function(mut c: Ctx, db: Db, name: str, args: Vec<Expr>) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+/// The arguments of a table function, which have to be constants.
+priv fn const_args(db: Db, f: From) -> Vec<Expr> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let c = Ctx {}
+    let out: Vec<Expr> = []
+    for a in f.args {
+        let e = bind(mut c, db, a, Scope { fields: [], subqueries: false })?
+        if e.op != .Const { fail bad("arguments of ${f.name}() must be constants") }
+        out.push(move e)
+    }
+    out
+}
+
+pub fn reads_parquet(name: str) -> bool { same(name, "read_parquet") || same(name, "parquet_scan") }
+
+/// What a function that reads files was asked to read.
+pub fn file_args(db: Db, f: From) -> FileArgs needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let out = FileArgs {}
+    if !f.list && f.args.len() != 1 { fail bad("${f.name}() takes one file name, or a list as in ['a', 'b']") }
+    for a in const_args(db, f)? {
+        if a.ty != .Str || a.flag { fail bad("${f.name}() takes file names") }
+        out.paths.push(a.text.clone())
+    }
+    if out.paths.len() == 0 { fail Error.new("IO Error: ${f.name}() needs at least one file to read") }
+    for o in f.opts {
+        let e = const_args(db, From { kind: .Func, name: f.name.clone(), args: [o.1.clone()] })?[0].clone()
+        let text = if e.ty == .Str { e.text.clone() } else if e.int != 0 { "true" } else { "false" }
+        let yes = parse_bool(std.bytes.of_str(text))
+        let on = !(same(f.name, "glob"))
+        if on && same(o.0, "filename") { out.filename = match yes { .Some(true) => "filename", .Some(false) => "", .None => text } }
+        else if on && same(o.0, "union_by_name") { out.union = yes ?? fail bad("${o.0} is true or false") }
+        else if on && same(o.0, "hive_partitioning") { out.hive = .Some(yes ?? fail bad("${o.0} is true or false")) }
+        else if on && !reads_parquet(f.name) && same(o.0, "header") { out.header = .Some(yes ?? fail bad("${o.0} is true or false")) }
+        else if on && !reads_parquet(f.name) && (same(o.0, "delim") || same(o.0, "sep") || same(o.0, "delimiter")) {
+            if text.len() != 1 { fail bad("a delimiter must be one byte") }
+            out.delim = .Some(text.byte(0))
+        }
+        else { fail bad("${f.name}() has no option \"${o.0}\"") }
+    }
+    out
+}
+
+/// Contents of the files that `key` names.
+pub fn read_all(key: FileArgs) -> Vec<(str, Vec<u8>)> needs { Files } fails { Error } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for p in all_files(key.paths)? { let d = Files.read(p)?; out.push((p.clone(), move d)) }
+    out
+}
+
+/// Distinct values of a column of a set, as far as the footers of the files tell.
+priv fn set_ndv(db: Db, s: FileSet, col: u64, rows: f64) -> f64 {
+    let links = db.links.view_linear()
+    let ty = s.cols[col].ty
+    if s.parts.any({ p => p.cols[col] >= FIXED && p.cols[col] != NONE }) {
+        let seen: Vec<Expr> = []
+        for p in s.parts { if p.cols[col] != NONE && seen.len() < 100 { let e = p.fixed[p.cols[col] - FIXED]; if !seen.any({ x => expr_eq(x, e) }) { seen.push(e.clone()) } } }
+        return if seen.len() < 100 { seen.len().to_f64() } else { s.parts.len().to_f64() }
+    }
+    let most = if ty == .Bool { 2.0 } else { rows }
+    let at: Vec<(u64, u64)> = []
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    for p in 0..s.parts.len() {
+        for g in 0..links[s.parts[p].link].pq.groups.len() {
+            at.push((p, g))
+            let st = s.stat(links, p, g, col)
+            if st.known { lo = std.num.min(lo, st.lo); hi = std.num.max(hi, st.hi) }
+        }
+    }
+    if lo <= hi { most = std.num.min(most, hi.to_f64() - lo.to_f64() + 1.0) }
+    // Texts and doubles have no usable range, but a dictionary tells how many there are.
+    if ty is .Str | .Float {
+        let known: u64 = 0
+        let tries = std.num.min(at.len(), 4)
+        for k in 0..tries {
+            let (p, g) = at[k * at.len() / tries]
+            let l = links[s.parts[p].link]
+            let from = s.parts[p].cols[col]
+            let n = if from == NONE { 0 } else { l.pq.dict_len(l.map.view_of(), g, from) }
+            if n == 0 { known = 0; break }
+            known = std.num.max(known, n)
+        }
+        if known > 0 { most = std.num.min(most, known.to_f64()) }
+    }
+    most
+}
+
+priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let name = f.name
+    if same(name, "read_csv") || same(name, "read_csv_auto") {
+        let key = file_args(db, f)?
+        let (cols, rows) = read_csvs(read_all(key)?, key, [], db.named)?
+        let p = Plan { kind: .Rows, est: 0.0 }
+        for g in rows { p.est += g.len.to_f64() }
+        p.est = std.num.max(p.est, 1.0)
+        for d in cols { p.fields.push(Field { id: c.id(), name: d.name.clone(), ty: d.ty, virt: d.virt }) }
+        p.rows = move rows
+        return p
+    }
+    if reads_parquet(name) {
+        let at = db.file_set(file_args(db, f)?) ?? fail bad("$name() cannot be used here")
+        let s = db.sets[at]
+        let p = Plan { kind: .Scan, link: at }
+        let rows: u64 = 0
+        for x in s.parts { for g in db.links.view_linear()[x.link].pq.groups { rows += g.len } }
+        p.est = std.num.max(rows, 1).to_f64()
+        for i in 0..s.cols.len() {
+            p.fields.push(Field { id: c.id(), name: s.cols[i].name.clone(), ty: s.cols[i].ty, ndv: set_ndv(db, s, i, p.est), virt: s.cols[i].virt })
+            p.cols.push(i)
+        }
+        return p
+    }
+    if same(name, "glob") {
+        let c1 = Column { ty: .Str }
+        for x in file_args(db, f)?.paths { for y in Files.find(x)? { c1.push_text(std.bytes.of_str(y)); c1.len += 1 } }
+        let p = Plan { kind: .Rows, fields: [Field { id: c.id(), name: "file", ty: .Str }], est: std.num.max(c1.len, 1).to_f64() }
+        if c1.len > 0 { p.rows.push(Chunk { len: c1.len, cols: [move c1] }) }
+        return p
+    }
+    if f.list || f.opts.len() > 0 { fail bad("$name() does not take ${if f.list { "a list" } else { "named options" }}") }
+    let args = const_args(db, f)?
     if same(name, "range") || same(name, "generate_series") {
         let nums: Vec<i64> = []
         for a in args { if a.ty != .Int || a.flag { fail bad("$name() takes whole numbers") }; nums.push(a.int) }
@@ -948,40 +1075,6 @@ priv fn table_function(mut c: Ctx, db: Db, name: str, args: Vec<Expr>) -> Plan n
         }
         p.est = n.to_f64()
         p.fields[0].ndv = p.est
-        return p
-    }
-    if same(name, "read_csv") || same(name, "read_csv_auto") {
-        if args.len() != 1 || args[0].ty != .Str { fail bad("read_csv() takes one file name") }
-        let t = read_csv(Files.read(args[0].text)?, CsvOptions {}, [])?
-        let p = Plan { kind: .Rows, est: est_rows(t) }
-        for d in t.cols { p.fields.push(Field { id: c.id(), name: d.name.clone(), ty: d.ty }) }
-        p.rows = move t.groups
-        return p
-    }
-    if same(name, "read_parquet") || same(name, "parquet_scan") {
-        if args.len() != 1 || args[0].ty != .Str { fail bad("read_parquet() takes one file name") }
-        let at = db.linked(args[0].text) ?? fail bad("the file name of read_parquet() must be written out")
-        let q = db.links.view_linear()[at].pq
-        let p = Plan { kind: .Scan, link: at }
-        let rows: u64 = 0
-        for g in q.groups { rows += g.len }
-        p.est = std.num.max(rows, 1).to_f64()
-        let file = db.links.view_linear()[at].map.view_of()
-        for i in 0..q.cols.len() {
-            let ndv = range_ndv(q.groups, i, if q.cols[i].ty == .Bool { 2.0 } else { p.est })
-            // Texts and doubles have no usable range, but a dictionary tells how many there are.
-            if q.cols[i].ty is .Str | .Float {
-                let most: u64 = 0
-                for g in 0..std.num.min(q.groups.len(), 4) {
-                    let n = q.dict_len(file, g * q.groups.len() / std.num.min(q.groups.len(), 4), i)
-                    if n == 0 { most = 0; break }
-                    most = std.num.max(most, n)
-                }
-                if most > 0 { ndv = std.num.min(ndv, most.to_f64()) }
-            }
-            p.fields.push(Field { id: c.id(), name: q.cols[i].name.clone(), ty: q.cols[i].ty, ndv })
-            p.cols.push(i)
-        }
         return p
     }
     fail Error.new("Catalog Error: table function \"$name\" does not exist")
@@ -1058,7 +1151,7 @@ priv fn collect_from(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds
     let names = f.using_cols.clone()
     if f.natural {
         let there = all_fields(rr)
-        for x in all_fields(lr) { if !x.hidden && !names.any({ n => same(n, x.name) }) && there.any({ y => !y.hidden && same(y.name, x.name) }) { names.push(x.name.clone()) } }
+        for x in all_fields(lr) { if !x.hidden && !x.virt && !names.any({ n => same(n, x.name) }) && there.any({ y => !y.hidden && !y.virt && same(y.name, x.name) }) { names.push(x.name.clone()) } }
         if names.len() == 0 { fail bad("the two sides of the NATURAL JOIN have no column in common; use CROSS JOIN to combine all rows") }
     }
     // For RIGHT and FULL the shared column is a new one, in the place of the left copy.
@@ -1276,6 +1369,7 @@ priv fn expand_items(q: Select, fields: [Field]) -> Vec<Item> fails { Error } {
         if it.expr.op != .Star { out.push(it.clone()); continue }
         let n = out.len()
         for f in fields {
+            if f.virt { continue }
             if it.expr.qual.len() > 0 { if !same(f.qual, it.expr.qual) { continue } } else if f.hidden { continue }
             // Bound already: the id says which column it is, even when names repeat.
             out.push(Item { expr: f.col(), alias: f.name.clone() })

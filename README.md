@@ -39,6 +39,14 @@ bin/bloodyduck -c "select species, count(*) from 'sightings.parquet' group by sp
 bin/bloodyduck birds.bdb -c "copy t to 'sightings.parquet'"
 ```
 
+Many files can be read as one table, by pattern or as a list. Folders named like `year=2024` become
+columns, and the column `filename` says which file a row came from. CSV files work the same way:
+
+```sql
+select year, count(*) from 'sightings/*/*.parquet' where year >= 2023 group by year;
+select filename, species from read_parquet(['may.parquet', 'june.parquet'], union_by_name=true);
+```
+
 Sorts, joins, groups and windows may be larger than memory. What does not fit goes to a temporary
 file. A query aims to stay below 60% of the machine's memory, or below what you say:
 
@@ -104,11 +112,15 @@ python3 tests/parquet.py
 ```
 
 ```bash
+python3 tests/files.py
+```
+
+```bash
 python3 tests/shell.py
 ```
 
-`tests/compare.py`, `tests/fuzz.py`, `tests/transactions.py`, `tests/limits.py` and
-`tests/parquet.py` compare against the `duckdb` command, so it must be installed. `tests/shell.py` types into the shell through a pseudo-terminal.
+`tests/compare.py`, `tests/fuzz.py`, `tests/transactions.py`, `tests/limits.py`,
+`tests/parquet.py` and `tests/files.py` compare against the `duckdb` command, so it must be installed. `tests/shell.py` types into the shell through a pseudo-terminal.
 `bench/tpch_data.sh` makes the TPC-H data (about 2 GB) for `tests/compare.py tpch`,
 `bench/run.py` and `bench/parquet.py`.
 

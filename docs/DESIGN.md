@@ -178,6 +178,31 @@ dictionary tells the optimizer how many distinct texts there are.
 - **Writes** version 1 pages with Snappy, a dictionary where it is smaller, and min/max for
   integers, dates, timestamps and decimals. The result is built in memory first.
 
+## Many files as one table
+
+`files.blood` finds the files and lines up their columns. A pattern knows `*`, `?`, `[a-z]`, `[!a-z]`
+and `**` for any depth of folders. Matches come in the order of their names, and a list keeps its own
+order. This works in FROM, `read_parquet`, `read_csv` and `COPY ... FROM`, and `glob('...')` lists
+the names.
+
+- **Columns** go by name, not place. In Parquet the first file sets names and types, and later files
+  are cast to them. In CSV the type is the one that fits all files. A file without one of the columns
+  is an error, unless `union_by_name=true` asks for the columns of all files, with NULL where a file
+  has none.
+- **Folders** named `key=value` become columns if every file has the same keys. The values are BIGINT,
+  DATE or TIMESTAMP if all of them are written the way we would write them, else VARCHAR, so `01`
+  stays text. `hive_partitioning=false` turns this off.
+- **`filename`** can be named in any query over files, and `filename=true` puts it into `*`. It is only
+  built when a query mentions it.
+- **The scan** is one list of the row groups of all files, so workers share many small files as well as
+  one big one. A condition on folders or `filename` drops whole files before anything is read from
+  them. The footers of all files are read first, one after the other: 2,400 files take about 80 ms.
+
+An error in one file of many names the file. DuckDB differs in three places: it types CSV columns by
+place when files order them differently, it refuses to combine numbers with dates under
+`union_by_name` where we give text, and it calls `filename` ambiguous when a file has a real column
+of that name.
+
 ## Shell
 
 `src/editor.blood` turns keys into edits and lays the statement out for the width of the terminal;
@@ -205,6 +230,7 @@ it does no input or output. `src/shell.blood` does the rest.
 | `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, and what happens when temporary data cannot be written. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
+| `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 
 ## Limits of this version
@@ -218,7 +244,7 @@ it does no input or output. `src/shell.blood` does the rest.
 - A DECIMAL can be declared with up to 38 digits, but its digits must fit in 64 bits, about 18 of
   them. DuckDB has 128. A result that does not fit is an error, never rounded. A written number
   that does not fit is read as DOUBLE.
-- One Parquet file at a time: no `*.parquet`, and no list of files.
+- Many files can be read as one table, but `COPY ... TO` writes one file: no `PARTITION_BY`.
 - Window frames have no `EXCLUDE`, window functions no `DISTINCT` or `IGNORE NULLS`, and a
   correlated subquery cannot contain one.
 - `string_agg` can return 4 GB of text at most.
