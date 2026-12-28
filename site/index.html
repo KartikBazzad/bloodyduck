@@ -18,7 +18,7 @@
     <a href="#inside">How it works</a>
     <a href="#files">Files</a>
     <a href="#sql-support">SQL</a>
-    <a href="#build">Build it</a>
+    <a href="#install">Install</a>
     <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">Docs</a>
     <button type="button" id="motion">Pause animations</button>
   </nav>
@@ -28,7 +28,7 @@
   <section class="sky">
     <div class="pitch">
       <h1>The duck is a query result</h1>
-      <p>BloodyDuck is an analytical SQL database written in Blood. The whole engine is running in this tab, and it draws this duck from a table, one query per frame. Change the SQL and the duck changes.</p>
+      <p>BloodyDuck is an analytical SQL database written in Blood. The whole engine is running in this tab, and it draws this duck from a table, one query per frame. Change the SQL and the duck changes. For your own data, <a href="#install">install it</a>.</p>
       <div class="poke"><button type="button" id="poke">Poke the duck</button><p id="frames"></p></div>
       <details><summary>Show the query behind a frame</summary><pre id="frame-sql" tabindex="0"></pre></details>
     </div>
@@ -154,13 +154,14 @@ group by all</code></pre>
     </div>
   </section>
 
-  <section class="page" id="build">
-    <h2>Build it</h2>
-    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 2.5 MB program with nothing to install beside it. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
-    <pre><code>blood build bloodyduck.main -o bin/bloodyduck
-
-bin/bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
-bin/bloodyduck birds.bdb -c "select species, count(*) from t group by species"</code></pre>
+  <section class="page" id="install">
+    <h2>Install it</h2>
+    <p class="lead">One 3 MB program with nothing to install beside it, for macOS 15 or newer on Apple silicon, and for Linux on x86-64 and arm64.</p>
+    <pre><code>curl -fsSL https://kartikbazzad.github.io/bloodyduck/install.sh | sh</code></pre>
+    <p>The <a href="install.sh">script</a> checks the download and puts it in <code>~/.local/bin</code>. You can also get the <a href="https://github.com/KartikBazzad/bloodyduck/releases">files</a> or the <a href="https://github.com/KartikBazzad/bloodyduck#work-on-it">source</a>. Then:</p>
+    <pre><code>bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
+bloodyduck birds.bdb -c "select species, count(*) from t group by species"</code></pre>
+    <p>The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
     <p class="caution">This is version 0.1, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
   </section>
 </main>

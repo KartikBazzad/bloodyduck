@@ -16,6 +16,7 @@ order by sightings desc;
 ```
 
 **This is version 0.1, and Blood is pre-alpha.** Use it to explore data, and keep the originals.
+Later versions will read the database files of this one.
 
 ## What it does
 
@@ -32,22 +33,26 @@ order by sightings desc;
 
 ## Start
 
-You need Blood 0.0.25.
+On macOS 15 or newer with Apple silicon, or on any Linux:
 
 ```bash
-blood build bloodyduck.main -o bin/bloodyduck
+curl -fsSL https://kartikbazzad.github.io/bloodyduck/install.sh | sh
 ```
+
+[The script](site/install.sh) puts one program in `~/.local/bin`. You can also
+[download it](https://github.com/KartikBazzad/bloodyduck/releases) yourself, or
+[build it](#work-on-it).
 
 Open a shell on a new database file:
 
 ```bash
-bin/bloodyduck birds.bdb
+bloodyduck birds.bdb
 ```
 
 Or run SQL and leave:
 
 ```bash
-bin/bloodyduck -c "select species, count(*) from 'sightings.parquet' group by species"
+bloodyduck -c "select species, count(*) from 'sightings.parquet' group by species"
 ```
 
 The [guide](docs/GUIDE.md) goes on from here, with made-up data you can create yourself.
@@ -80,8 +85,17 @@ BloodyDuck refuses what it cannot do, and never rounds behind your back.
 
 ## Work on it
 
+With Blood 0.0.25:
+
+```bash
+blood build bloodyduck.main -o bin/bloodyduck
+```
+
+`tools/build-linux.sh` makes the programs for Linux, on Linux or a Mac. It also needs clang 16 and zig 0.17.
+
 | Command | Checks |
 |---|---|
+| `python3 tests/all.py` | All of these |
 | `blood test` | Units, storage formats and simulated power cuts |
 | `python3 tests/compare.py sql` | 1,130 edge cases of SQL against DuckDB |
 | `python3 tests/compare.py tpch` | The 22 TPC-H answers |
