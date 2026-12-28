@@ -47,6 +47,12 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
     to a single total has to wait for the addition before it.
   - A single integer key is hashed so that 8 neighbouring keys share a cache line. Stored keys
     often come in order, and then most lookups hit memory that was just used.
+  - `string_agg`, `median`, quantiles and `mode` keep their values, in columns that all groups
+    share. The others that need rows, such as `arg_min` and `first`, keep one row per group. Each
+    row carries its place in the input, so the answer never depends on which worker came first:
+    without an `ORDER BY`, `string_agg` joins text in input order, `arg_min` takes the first of
+    equal keys, and `mode` the first of equally frequent values. DuckDB leaves these to chance.
+  - A median is found by selection, not by sorting the list.
 - **Joins:** hash joins built in parallel on the smaller input, for inner, left, right, full,
   semi and anti. A finished build sends its key range, and a bitmap when the range is small,
   down to the scan on the other side, which skips row groups and rows that cannot match.
@@ -56,7 +62,8 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 - **Window functions:** windows that can share an order are sorted once, and blocks of 65,536
   sorted rows run in parallel. A frame is a range of sorted places. Counts and exact sums are the
   difference of two running totals. Sums of DOUBLE, deviations, `min` and `max` extend the last
-  row's result, or combine partial results over 16, 256, 4,096 and more rows.
+  row's result, or combine partial results over 16, 256, 4,096 and more rows. Quantiles, modes,
+  products and joined text add and remove the rows by which one frame differs from the next.
 - **Text:** stays as dictionary codes through scans, filters, grouping and joins where it can,
   so a comparison runs once per distinct value instead of once per row.
 - **Optimizer:** filter pushdown, including per-table filters taken out of an OR that spans
@@ -109,7 +116,7 @@ dictionary tells the optimizer how many distinct texts there are.
 | `blood test` | Units, and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save and a compaction, 16 ways each. Failed writes too. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
-| `tests/fuzz.py` | Random queries, compared with DuckDB. `windows` and `sorts` at the end of the command run only random window frames, or full sorts compared row by row. |
+| `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. `windows` and `sorts` at the end of the command run only random window frames, or full sorts compared row by row. |
 | `tests/durability.py` | Kills the real program mid-write, damages a block on purpose, and opens a file written before DECIMAL existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 
@@ -124,7 +131,18 @@ dictionary tells the optimizer how many distinct texts there are.
 - One Parquet file at a time: no `*.parquet`, and no list of files.
 - Window frames have no `EXCLUDE`, window functions no `DISTINCT` or `IGNORE NULLS`, and a
   correlated subquery cannot contain one.
-- No nested types, `string_agg` or `FULL JOIN USING`.
+- `string_agg`, medians, quantiles and `mode` keep all their input values in memory, and
+  `string_agg` can return 4 GB of text at most.
+- No nested types, so no `list`, `array_agg` or `histogram`, no lists of quantiles, and no
+  `arg_min(x, y, n)`. No BLOB, TIME, UUID or INTERVAL values: an interval can only be written
+  directly after `+` or `-`, or in `date_add()` and `time_bucket()`.
+- No regular expressions or `SIMILAR TO`, as Blood's library has none, and no `format()` or `printf()`.
+- No `now()`, `current_date` or `random()`, and no time zones.
+- No `covar_*`, `corr`, `regr_*`, `skewness`, `bit_and` and its kin, or `approx_*` aggregates.
+- Every whole number is a BIGINT. Where DuckDB's answer depends on a smaller type, as in
+  `bit_count(-1)` or `typeof(1)`, or needs 128 bits, as in `factorial(21)`, ours differs or is
+  an error.
+- `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
 - Files are about twice the size of DuckDB's on TPC-H.
 - Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
 - The shell has no line editing or history.
