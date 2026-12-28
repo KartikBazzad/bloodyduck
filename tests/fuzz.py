@@ -155,7 +155,7 @@ with tempfile.TemporaryDirectory() as tmp:
         b, eb, cb = cmp.theirs_ro(theirs, q)
         if ca and cb: return "both"
         # DuckDB has 128 bits for a DECIMAL and we have 64.
-        if "Not implemented" in ea or "64 bits" in ea: return "refused"
+        if "Not implemented" in ea or "64 bits" in ea or "add an explicit CAST" in ea: return "refused"
         if ca or cb: print(f"FAIL {SEED}/{i}: {'ours: ' + ea if ca else 'only DuckDB fails: ' + eb.splitlines()[0]}\n     {q}", flush=True); return "bad"
         d = cmp.differ(cmp.rows(a), cmp.rows(b), q.endswith("-- ordered"))
         if d: print(f"FAIL {SEED}/{i}: {d}\n     {q}", flush=True); return "bad"

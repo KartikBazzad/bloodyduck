@@ -179,6 +179,6 @@ it does no input or output. `src/shell.blood` does the rest.
   an error.
 - `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
 - The first change to a file of an older version rewrites all of it, and needs the space for both.
-- Q18 and Q1 of TPC-H take 1.6 and 1.4 times as long as in DuckDB. Both are heavy aggregations.
+- Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
 - Ctrl-C during a query ends the shell; there is no way to stop only the query. The shell cannot
   search its history.

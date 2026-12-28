@@ -69,9 +69,9 @@
     </figure>
     <div class="notes">
       <p>Money columns are DECIMAL(15,2) in both databases. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
-      <p>All 22 answers match DuckDB’s to the last digit. So do 444 edge-case queries, and more than 10,000 random ones, apart from two things BloodyDuck refuses to do: one correlated subquery form, and DECIMAL results too long for 64 bits.</p>
-      <p>Importing the 174 MB orders CSV into a new file takes 0.33 s, against 0.57 s for DuckDB. The file it writes is larger: 612 MB for all of TPC-H, against 292 MB.</p>
-      <p>The same 22 queries run straight from Parquet files take 1.21 times as long as in DuckDB. Importing the 205 MB lineitem file from Parquet takes 0.41 s, against 0.62 s.</p>
+      <p>All 22 answers match DuckDB’s to the last digit. So do 1,103 edge-case queries, and more than 10,000 random ones, apart from three things BloodyDuck refuses to do: one correlated subquery form, DECIMAL results too long for 64 bits, and comparing text with numbers without a CAST.</p>
+      <p>Importing the 174 MB orders CSV into a new file takes 0.35 s, against 0.57 s for DuckDB. All of TPC-H takes 197 MB on disk, against 292 MB.</p>
+      <p>The same 22 queries run straight from Parquet files take 1.20 times as long as in DuckDB. Importing the 205 MB lineitem file from Parquet takes 0.49 s, against 0.66 s.</p>
     </div>
   </section>
 
@@ -111,8 +111,10 @@
       <div>
         <h3>Works today</h3>
         <ul>
-          <li>Inner, left, right, full, semi and anti joins</li>
+          <li>Inner, left, right, full, semi and anti joins, with ON, USING or NATURAL</li>
           <li>GROUP BY, HAVING, DISTINCT and FILTER</li>
+          <li>string_agg, median, quantiles, mode, arg_min and other aggregates, with FILTER, DISTINCT and ORDER BY inside the call</li>
+          <li>Trigonometry, text, hash and date functions, including strftime, strptime and time_bucket</li>
           <li>Window functions with ROWS, RANGE and GROUPS frames, named windows and QUALIFY</li>
           <li>Common table expressions, UNION, EXCEPT and INTERSECT</li>
           <li>IN, EXISTS and scalar subqueries, including correlated ones linked by equality</li>
@@ -128,6 +130,7 @@
           <li>DECIMAL values of more than about 18 digits. They are refused, never rounded behind your back</li>
           <li>Transactions that span several statements</li>
           <li>Correlated subqueries inside an OR</li>
+          <li>Regular expressions, now() and time zones</li>
           <li>Lists, structs, indexes and extensions</li>
           <li>Joins and sorts larger than memory</li>
         </ul>
@@ -137,7 +140,7 @@
 
   <section class="page" id="build">
     <h2>Build it</h2>
-    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 1.9 MB program with nothing to install beside it.</p>
+    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 2.2 MB program with nothing to install beside it.</p>
     <pre><code>blood build bloodyduck.main -o bin/bloodyduck
 
 bin/bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
