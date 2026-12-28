@@ -16,17 +16,20 @@ SETUP = "".join(f"""create table {t} as select range as id,
   case when range % 11 = 3 then null else ((range * 37) % 4000) / 8.0 - 100 end as f,
   case when range % 13 = 5 then null when range % 13 = 6 then '' else 'k' || ((range * 17) % {max(n // 50, 7)}) end as s,
   date '2020-01-01' + cast((range * 13) % 900 as int) as d,
-  range % 3 = 0 as b
+  range % 3 = 0 as b,
+  case when range % 17 = 2 then null else cast(((range * 7873) % 2000000 - 700000) / 100.0 as decimal(12,2)) end as m,
+  cast(((range * 911) % 2001 - 1000) / 1000.0 as decimal(4,3)) as r
 from range({n});
 """ for t, n in TABLES.items())
 
 INTS, STRS = ["id", "i", "j"], ["s"]
 def num(a, depth=0):
     k = R.random()
-    if depth > 2 or k < .55: return f"{a}.{R.choice(INTS + ['f'])}"
-    if k < .7: return str(R.choice([0, 1, 2, 3, 10, 100, -5, 2.5]))
+    if depth > 2 or k < .55: return f"{a}.{R.choice(INTS + ['f', 'm', 'r'])}"
+    if k < .7: return str(R.choice([0, 1, 2, 3, 10, 100, -5, 2.5, 0.01, 1.125, '1e-1']))
     if k < .9: return f"({num(a, depth + 1)} {R.choice('+-*')} {num(a, depth + 1)})"
-    return R.choice([f"abs({num(a, depth + 1)})", f"coalesce({a}.i, {num(a, depth + 1)})", f"length({a}.s)", f"year({a}.d)",
+    return R.choice([f"abs({num(a, depth + 1)})", f"round({a}.{R.choice('mr')}, {R.randint(-2, 3)})", f"cast({num(a, depth + 1)} as decimal(18,{R.randint(0, 4)}))", f"{a}.m % 7.5",
+                     f"coalesce({a}.i, {num(a, depth + 1)})", f"length({a}.s)", f"year({a}.d)",
                      f"case when {cond(a, depth + 2)} then {num(a, depth + 1)} else {num(a, depth + 1)} end"])
 def text(a): return R.choice([f"{a}.s", f"{a}.s", f"upper({a}.s)", f"coalesce({a}.s, 'none')", f"substring({a}.s, 1, 2)", f"{a}.s || 'x'"])
 def cond(a, depth=0):
@@ -43,10 +46,11 @@ def cond(a, depth=0):
         lambda: f"{a}.s in ('k1', 'k3', '')",
         lambda: f"{a}.d {R.choice(['<', '>='])} date '2021-0{R.randint(1, 9)}-15'",
         lambda: f"{a}.f between {R.randint(-100, 0)} and {R.randint(0, 300)}",
+        lambda: f"{a}.m {R.choice(['=', '<', '>', '<=', '>=', '<>'])} {R.randint(-7000, 13000) / R.choice([1, 10, 100, 1000])}",
         lambda: f"{a}.b",
         lambda: f"{a}.i {R.choice(['', 'not '])}in (select y.{R.choice(INTS)} from {R.choice(['small', 'mid'])} y where {cond('y', 3)})",
         lambda: f"{R.choice(['', 'not '])}exists (select 1 from {R.choice(['small', 'mid'])} y where y.i = {a}.{R.choice(INTS)}{R.choice(['', ' and y.j < ' + a + '.j'])})",
-    ][R.randrange(10 if depth >= 2 else 12)]()
+    ][R.randrange(11 if depth >= 2 else 13)]()
 def agg(a):
     return R.choice([lambda: "count(*)", lambda: f"count({a}.{R.choice(['i', 's', 'f'])})", lambda: f"sum({num(a, 2)})", lambda: f"avg({num(a, 2)})",
         lambda: f"min({R.choice([text, num])(a)})", lambda: f"max({R.choice([text, num])(a)})", lambda: f"count(distinct {a}.{R.choice(['i', 's', 'f', 'd'])})",
@@ -57,7 +61,7 @@ def query():
     joined = R.random() < .45
     if joined:
         u = R.choice(["small", "small", "mid"])
-        on = R.choice(["a.i = c.i", "a.id = c.id", "a.s = c.s" if t == "small" else "a.id = c.i", "a.id = c.j and a.b = c.b", "a.i = c.id"])
+        on = R.choice(["a.i = c.i", "a.id = c.id", "a.s = c.s" if t == "small" else "a.id = c.i", "a.id = c.j and a.b = c.b", "a.i = c.id", "a.i = c.m", "a.m = c.m"])
         if R.random() < .3: on += f" and {cond('c', 2)}" if R.random() < .5 else (" and a.j < c.j")
         src += f" {R.choice(['join', 'left join', 'right join', 'full join'])} {u} c on {on}"
     pickc = lambda: R.choice(["a", "c"]) if joined else "a"
@@ -66,7 +70,7 @@ def query():
     if k < .3:
         return f"select {', '.join(agg(pickc()) for _ in range(3))} from {src}{where}"
     if k < .7:
-        keys = [R.choice([lambda: f"{pickc()}.{R.choice(['i', 's', 'b', 'd'])}", lambda: f"{pickc()}.j % 7", lambda: text(pickc())])() for _ in range(R.choice([1, 1, 2]))]
+        keys = [R.choice([lambda: f"{pickc()}.{R.choice(['i', 's', 'b', 'd', 'r'])}", lambda: f"{pickc()}.j % 7", lambda: text(pickc())])() for _ in range(R.choice([1, 1, 2]))]
         having = f" having count(*) > {R.randint(1, 4)}" if R.random() < .3 else ""
         return f"select {', '.join(keys)}, {agg(pickc())}, {agg(pickc())} from {src}{where} group by {', '.join(str(i + 1) for i in range(len(keys)))}{having}"
     if k < .85 and not joined:
@@ -87,7 +91,8 @@ with tempfile.TemporaryDirectory() as tmp:
         a, ea, ca = cmp.ours(ours, q)
         b, eb, cb = cmp.theirs_ro(theirs, q)
         if ca and cb: return "both"
-        if "Not implemented" in ea: return "refused"
+        # DuckDB has 128 bits for a DECIMAL and we have 64.
+        if "Not implemented" in ea or "64 bits" in ea: return "refused"
         if ca or cb: print(f"FAIL {SEED}/{i}: {'ours: ' + ea if ca else 'only DuckDB fails: ' + eb.splitlines()[0]}\n     {q}", flush=True); return "bad"
         d = cmp.differ(cmp.rows(a), cmp.rows(b), False)
         if d: print(f"FAIL {SEED}/{i}: {d}\n     {q}", flush=True); return "bad"

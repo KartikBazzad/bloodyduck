@@ -71,7 +71,7 @@ pub fn pack(c: Column) -> Vec<u8> {
     let nulls = c.valid.len() > 0
     match c.ty {
         .Bool | .Null => { head(mut out, K_BOOL, 1, nulls, 0); out.push_bytes(c.bools); if c.ty == .Null { for _ in 0..c.len { out.push(0) } } }
-        .Int | .Date | .Time => {
+        .Int | .Date | .Time | .Dec { .. } => {
             let (lo, hi) = bounds(c.ints)
             let w = width_for(distance(hi, lo))
             head(mut out, K_INT, w, nulls, 0)

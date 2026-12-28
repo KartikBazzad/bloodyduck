@@ -65,6 +65,7 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
             .Float => { let v: Option<f64> = try std.num.parse_f64_bytes(s); v.is_some() }
             .Date => parse_date(s).is_some()
             .Time => parse_time(s).is_some()
+            .Dec { .. } => parse_int_like(s, t).is_some()
             .Str => true
         }
         if ok { return if t == .Null { .Bool } else { t } }

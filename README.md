@@ -30,8 +30,9 @@ several processes read one file.
 ## Speed
 
 TPC-H at scale 1 on an Apple M4, best of 10 warm runs, against DuckDB 2.0.0: BloodyDuck takes
-1.06 times as long (geometric mean), 283 ms against 247 ms for all 22 queries. It is clearly
-faster on 7 queries and furthest behind on Q18, at 1.7 times. Money columns are DOUBLE in both.
+as long on average (geometric mean 1.00), and 267 ms against 241 ms for all 22 queries together.
+It is clearly faster on 9 queries and furthest behind on Q18, at 1.6 times. Money columns are
+DECIMAL(15,2) in both, and all 22 answers are the same to the last digit.
 Its files are about twice as large.
 
 ## Website

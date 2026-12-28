@@ -90,17 +90,31 @@ pub fn sub_ints(a: [i64], b: [i64], mut out: [i64]) -> i64 {
     bad
 }
 
-/// Multiplies when both sides fit in 32 bits, which cannot overflow. Returns false otherwise.
+/// Multiplies, and returns in how many bits every product is sure to fit. Past 62 some may have overflowed.
 @overflow(wrap)
-pub fn mul_ints_small(a: [i64], b: [i64], mut out: [i64]) -> bool {
+pub fn mul_ints(a: [i64], b: [i64], mut out: [i64]) -> u64 {
     let n = out.len()
-    let big: i64 = 0
-    if a.len() != n || b.len() != n { return false }
+    let x: i64 = 0
+    let y: i64 = 0
+    if a.len() != n || b.len() != n { return 64 }
     for i in 0..n {
-        big = big | ((a[i] + 0x40000000) >> 31) | ((b[i] + 0x40000000) >> 31)
+        // The bits of a value, inverted when it is negative.
+        x = x | (a[i] ^ (a[i] >> 63))
+        y = y | (b[i] ^ (b[i] >> 63))
         out[i] = a[i] * b[i]
     }
-    big == 0
+    let p = 64 - x.to_u64().leading_zeros()
+    let q = 64 - y.to_u64().leading_zeros()
+    p + q
+}
+
+/// Whether every value lies strictly between `-m` and `m`.
+@overflow(wrap)
+pub fn all_within(a: [i64], m: i64) -> bool {
+    // Both differences are negative for a value inside, so the sign bit stays set.
+    let k: i64 = -1
+    for x in a { k = k & (x - m) & (-m - x) }
+    k < 0
 }
 
 pub fn add_floats(a: [f64], b: [f64], mut out: [f64]) {
@@ -324,5 +338,8 @@ test "adding past the end of BIGINT is noticed" {
     let out = Vec.filled<i64>(2, 0)
     assert add_ints([1, 2], [3, 4], mut out) >= 0
     assert add_ints([1, std.i64.MAX], [3, 1], mut out) < 0
-    assert !mul_ints_small([5000000000, 1], [2, 1], mut out)
+    assert mul_ints([5000000000, 1], [2, -1], mut out) <= 62 && out[0] == 10000000000 && out[1] == -1
+    assert mul_ints([5000000000, 1], [2, -5000000000], mut out) > 62
+    assert mul_ints([std.i64.MIN, 1], [1, 1], mut out) > 62
+    assert all_within([99, -99], 100) && !all_within([1, 100], 100) && !all_within([-100, 1], 100) && !all_within([std.i64.MIN, 1], 100)
 }

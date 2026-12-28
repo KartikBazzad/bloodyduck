@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Changes survive reopening, and a process killed at any moment leaves a readable database."""
-import pathlib, random, subprocess, sys, tempfile, time
+import pathlib, random, shutil, subprocess, sys, tempfile, time
 DUCK = str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
 def sql(db, *qs, ok=True):
     p = subprocess.run([DUCK, db, "-csv", *(x for q in qs for x in ("-c", q))], capture_output=True, text=True)
@@ -26,6 +26,17 @@ with tempfile.TemporaryDirectory() as t:
     sql(db, "insert into t values (1, 'x')", ok=False)
     sql(db, "drop table t", "create table u (x bigint not null)")
     expect(sql(db, "show tables"), [["u", "0"]])
+
+    # Every type survives, and so do files written before DECIMAL existed.
+    sql(db, "create table d (a decimal(15,2), b decimal(4,4), c decimal(38,10) not null)", "insert into d values (1.255, -.5, 3), (null, null, -0.0000000001)", "checkpoint")
+    expect(sql(db, "select * from d"), [["1.26", "-.5000", "3.0000000000"], ["", "", "-0.0000000001"]])
+    expect(sql(db, "select a * 2 from d where b < 0"), [["2.52"]])
+    shutil.copy(pathlib.Path(__file__).with_name("before-decimal.bdb"), f"{t}/old.bdb")
+    want = [["1", "1.5", "duck", "2024-01-31", "2024-01-31 10:20:30", "true"], ["-2", "0.1", "\"\"", "1969-12-31", "1999-12-31 00:00:00", "false"], [""] * 6]
+    expect(sql(f"{t}/old.bdb", "select * from t"), want)
+    sql(f"{t}/old.bdb", "create table n as select a, b::decimal(5,2) d from t")
+    expect(sql(f"{t}/old.bdb", "select * from n"), [["1", "1.50"], ["-2", "0.10"], ["", ""]])
+    expect(sql(f"{t}/old.bdb", "select * from t"), want)
 
     # A damaged block is reported, never returned as data.
     sql(db, "insert into u select range from range(200000)")

@@ -101,7 +101,7 @@ function setBusy(on) {
 }
 
 const cell = (tag, text, cls) => { const c = document.createElement(tag); c.textContent = text; if (cls) c.className = cls; return c; };
-const numeric = (type) => type === "BIGINT" || type === "DOUBLE";
+const numeric = (type) => type === "BIGINT" || type === "DOUBLE" || type.startsWith("DECIMAL");
 function show(out) {
   const box = $("answer");
   box.replaceChildren();
@@ -211,7 +211,7 @@ const ratio = Math.exp(data.reduce((s, d) => s + Math.log(d.bloodyduck_ms / d.du
 // DuckDB reports whole milliseconds, so a smaller lead than half of one is a tie.
 const wins = data.filter((d) => d.duckdb_ms - d.bloodyduck_ms > .5).length;
 const worst = data.reduce((a, d) => d.bloodyduck_ms / d.duckdb_ms > a.bloodyduck_ms / a.duckdb_ms ? d : a);
-$("speed-lead").textContent = `On the 22 TPC-H queries, BloodyDuck takes ${ratio.toFixed(2)} times as long as DuckDB on average (geometric mean). It is clearly faster on ${wins} of them, and furthest behind on Q${+worst.query.slice(1)}, where it takes ${(worst.bloodyduck_ms / worst.duckdb_ms).toFixed(1)} times as long.`;
+$("speed-lead").textContent = `On the 22 TPC-H queries, BloodyDuck takes ${Math.abs(ratio - 1) < .005 ? "as long" : `${ratio.toFixed(2)} times as long`} as DuckDB on average (geometric mean). It is clearly faster on ${wins} of them, and furthest behind on Q${+worst.query.slice(1)}, where it takes ${(worst.bloodyduck_ms / worst.duckdb_ms).toFixed(1)} times as long.`;
 const table = $("numbers"), head = table.createTHead().insertRow();
 for (const h of ["Query", "BloodyDuck, ms", "DuckDB, ms", "Ratio"]) { const c = cell("th", h); c.scope = "col"; head.append(c); }
 const body = table.createTBody();

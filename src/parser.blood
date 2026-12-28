@@ -190,12 +190,24 @@ priv fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
 
 priv fn Parser.type_name(mut p: Parser) -> Type fails { Error } {
     let w = p.ident()?.lower()
+    if one_of(w, ["decimal", "numeric", "dec"]) { return p.decimal_type()? }
     let ty: Type = match_type(w) ?? .Null
     if ty == .Null { fail Error.new("Not implemented: type ${w.upper()} is not supported") }
     if w == "double" { let _ = p.eat("precision") }
     if w == "timestamp" && p.eat("without") { p.need("time")?; p.need("zone")? }
     if ty == .Str && p.eat("(") { let _ = p.count()?; p.need(")")? }
     ty
+}
+
+/// `(width, scale)` after DECIMAL. Without it, the type is DECIMAL(18,3).
+priv fn Parser.decimal_type(mut p: Parser) -> Type fails { Error } {
+    if !p.eat("(") { return .Dec { w: 18, s: 3 } }
+    let w = p.count()?
+    let s = if p.eat(",") { p.count()? } else { 0 }
+    p.need(")")?
+    if w < 1 || w > 38 { fail Error.new("Parser Error: the width of a DECIMAL must be between 1 and 38, not $w") }
+    if s > w { fail Error.new("Parser Error: the scale of a DECIMAL cannot be greater than its width: DECIMAL($w,$s)") }
+    .Dec { w: w.to_u8(), s: s.to_u8() }
 }
 
 pub fn one_of(w: str, xs: [str]) -> bool {
@@ -490,11 +502,21 @@ priv fn Parser.casts(mut p: Parser, move a: Expr) -> Expr fails { Error } {
     e
 }
 
-/// Whole numbers that fit are BIGINT; everything else is DOUBLE.
+/// Whole numbers that fit are BIGINT and numbers with a point are DECIMAL, as wide as written.
+/// Anything too long for those, or with an exponent, is DOUBLE.
 priv fn number(s: str) -> Expr fails { Error } {
     if !s.contains(".") && !s.contains("e") && !s.contains("E") {
         let n: Option<i64> = try std.num.parse_i64(s)
         if n is .Some(v) { return Expr.int_const(v) }
+    }
+    if s.contains(".") && !s.contains("e") && !s.contains("E") {
+        let w: u64 = 0
+        let after: u64 = 0
+        let point = false
+        for i in 0..s.len() { let c = s.byte(i); if c == '.' { point = true } else if c != '-' { w += 1; if point { after += 1 } } }
+        if w > 0 && w <= 38 && parse_decimal(s, 38, after.to_u8()) is .Some(v) {
+            return Expr { op: .Const, ty: .Dec { w: w.to_u8(), s: after.to_u8() }, int: v }
+        }
     }
     let f = std.num.parse_f64(s) catch { _ => fail Error.new("Parser Error: \"$s\" is not a number") }
     Expr { op: .Const, ty: .Float, float: f }

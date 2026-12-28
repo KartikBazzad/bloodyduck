@@ -44,7 +44,7 @@ pub fn eval(e: Expr, b: Batch) -> Column fails { Error } {
         .Case => case_when(e, b)?
         .Cast => {
             let own = eval_own(e.args[0], b)?
-            cast(pick(e.args[0], b, own), e.ty, e.flag)?
+            if e.int == 1 { stretched(pick(e.args[0], b, own), e.ty) } else { cast(pick(e.args[0], b, own), e.ty, e.flag)? }
         }
         .Func => call_func(e, b)?
         _ => fail Error.new("Internal Error: an unbound expression reached the evaluator")
@@ -230,8 +230,10 @@ priv fn logic(e: Expr, b: Batch) -> Column fails { Error } {
     c
 }
 
-priv fn out_of_range(op: Op) -> Error {
+priv fn out_of_range(op: Op, ty: Type) -> Error {
     let w = match op { .Add => "addition", .Sub => "subtraction", .Mul => "multiplication", _ => "arithmetic" }
+    if ty is .Dec { w: 18, .. } { return Error.new("Out of Range Error: overflow in $w of DECIMAL(18); cast an operand to a wider DECIMAL") }
+    if ty.is_dec() { return Error.new("Out of Range Error: overflow in $w of ${ty.name()}: its digits must fit in 64 bits here") }
     Error.new("Out of Range Error: overflow in $w of BIGINT")
 }
 
@@ -256,7 +258,7 @@ priv fn arith(e: Expr, b: Batch) -> Column fails { Error } {
                         if l.is_valid(i) && r.is_valid(i) { fail zero_division() }
                         continue
                     }
-                    c.floats[i] = if e.op == .Div { q } else if e.op == .IntDiv { q.trunc() } else { l.floats[i] - q.trunc() * d }
+                    c.floats[i] = if e.op is .Div | .IntDiv { q } else { l.floats[i] - q.trunc() * d }
                 }
             }
         }
@@ -266,14 +268,21 @@ priv fn arith(e: Expr, b: Batch) -> Column fails { Error } {
     match e.op {
         .Add => { if add_ints(l.ints, r.ints, mut c.ints) < 0 { checked_rows(e.op, l, r, mut c)? } }
         .Sub => { if sub_ints(l.ints, r.ints, mut c.ints) < 0 { checked_rows(e.op, l, r, mut c)? } }
-        .Mul => { if !mul_ints_small(l.ints, r.ints, mut c.ints) { checked_rows(e.op, l, r, mut c)? } }
+        .Mul => {
+            let bits = mul_ints(l.ints, r.ints, mut c.ints)
+            if bits > 62 { checked_rows(e.op, l, r, mut c)? }
+            // 2^59 is below 10^18.
+            if bits > 59 && e.ty is .Dec { w: 18, .. } && !all_within(c.ints, dec_limit(18)) {
+                for i in 0..n { if (c.valid.len() == 0 || c.valid[i] != 0) && !dec_fits(c.ints[i], 18) { fail out_of_range(e.op, e.ty) } }
+            }
+        }
         _ => {
             for i in 0..n {
                 let d = r.ints[i]
                 if d == 0 { if l.is_valid(i) && r.is_valid(i) { fail zero_division() }; continue }
                 if d == -1 {
                     if e.op == .IntDiv {
-                        if l.ints[i] == std.i64.MIN { fail out_of_range(e.op) }
+                        if l.ints[i] == std.i64.MIN { fail out_of_range(e.op, e.ty) }
                         c.ints[i] = -l.ints[i]
                     }
                     continue
@@ -299,7 +308,7 @@ priv fn checked_rows(op: Op, l: Arg, r: Arg, mut c: Column) fails { Error } {
                 .Sub => x.checked_sub(y)?
                 _ => x.checked_mul(y)?
             }
-        } catch { std.Overflow { .. } => fail out_of_range(op) }
+        } catch { std.Overflow { .. } => fail out_of_range(op, c.ty) }
     }
 }
 
@@ -445,6 +454,8 @@ priv fn like_const(l: Arg, p: [u8], mut out: [u8]) {
     test_text(l, mut out, { s => if like_match(s, p) { 1 } else { 0 } })
 }
 
+priv fn lower_text(a: Arg) -> Column { map_text(a, { mut out, s => out.push_str(std.text.from_utf8_lossy(s).lower()) }) }
+
 priv fn like(e: Expr, b: Batch) -> Column fails { Error } {
     let lo = eval_own(e.args[0], b)?
     if is_scalar(e.args[1]) && e.op == .Like {
@@ -454,15 +465,11 @@ priv fn like(e: Expr, b: Batch) -> Column fails { Error } {
         return c
     }
     let ro = eval_own(e.args[1], b)?
-    let ls = Column.new(.Str)
-    let rs = Column.new(.Str)
     let fold = e.op == .ILike
-    if fold {
-        ls = map_text(pick(e.args[0], b, lo), { mut out, s => out.push_str(std.text.from_utf8_lossy(s).lower()) })
-        rs = map_text(pick(e.args[1], b, ro), { mut out, s => out.push_str(std.text.from_utf8_lossy(s).lower()) })
-    }
-    let l = if fold { ls.arg() } else { pick(e.args[0], b, lo) }
-    let r = if fold { rs.arg() } else { pick(e.args[1], b, ro) }
+    let ls = if fold { lower_text(pick(e.args[0], b, lo)) } else { pick(e.args[0], b, lo).to_column() }
+    let rs = if fold { lower_text(pick(e.args[1], b, ro)) } else { pick(e.args[1], b, ro).to_column() }
+    let l = ls.arg()
+    let r = rs.arg()
     let c = Column { ty: .Bool, len: b.len, bools: Vec.filled<u8>(b.len, 0), valid: both_valid(l, r) }
     if is_scalar(e.args[1]) && b.len > 0 { like_const(l, r.text(0), mut c.bools); return c }
     for i in 0..b.len { c.bools[i] = if like_match(l.text(i), r.text(i)) { 1 } else { 0 } }
@@ -499,10 +506,11 @@ pub fn write_value(mut out: Vec<u8>, a: Arg, i: u64) {
         .Str => out.push_bytes(a.text(i))
         .Date => write_date(mut out, a.ints[i])
         .Time => write_time(mut out, a.ints[i])
+        .Dec { w, s } => write_decimal(mut out, a.ints[i], w, s)
     }
 }
 
-priv fn trim_bytes(s: [u8]) -> [u8] {
+pub fn trim_bytes(s: [u8]) -> [u8] {
     let from: u64 = 0
     let to = s.len()
     while from < to && s[from] <= ' ' { from += 1 }
@@ -523,6 +531,7 @@ pub fn parse_int_like(s0: [u8], ty: Type) -> Option<i64> {
         }
         .Date => parse_date(s)
         .Time => parse_time(s)
+        .Dec { w, s: digits } => parse_decimal(s, w, digits)
         _ => .None
     }
 }
@@ -532,6 +541,40 @@ pub fn parse_bool(s0: [u8]) -> Option<bool> {
     if one_of(t, ["true", "t", "1", "yes"]) { return .Some(true) }
     if one_of(t, ["false", "f", "0", "no"]) { return .Some(false) }
     .None
+}
+
+/// A DECIMAL or BIGINT with more digits after the point. Values too big for that become the biggest
+/// there is, which still compares correctly with every value that does fit.
+priv fn stretched(a: Arg, to: Type) -> Column {
+    let c = Column { ty: to, len: a.len, valid: a.valid.to_vec(), ints: Vec.filled<i64>(a.len, 0) }
+    let m = pow10_or_max(to.scale().to_u64() - a.ty.scale().to_u64())
+    for i in 0..a.len { c.ints[i] = a.ints[i].saturating_mul(m) }
+    c
+}
+
+/// Converts numbers to DECIMAL, rounding halves away from zero.
+priv fn cast_decimal(a: Arg, w: u8, s: u8, soft: bool) -> Column fails { Error } {
+    let n = a.len
+    let c = Column { ty: .Dec { w, s }, len: n, valid: a.valid.to_vec(), ints: Vec.filled<i64>(n, 0) }
+    let from = a.ty.scale().to_u64()
+    let to = s.to_u64()
+    let limit = dec_limit(w)
+    let top = if w <= 18 { limit.to_f64() } else { 9223372036854774784.0 }
+    for i in 0..n {
+        if !a.is_valid(i) { continue }
+        let v: Option<i64> = if a.ty == .Float {
+            let x = (a.floats[i] * f64_pow10(s)).round()
+            if x > -top && x < top { .Some(x.to_i64()) } else { .None }
+        } else { rescale(if a.ty == .Bool { a.bools[i].to_i64() } else { a.ints[i] }, from, to) }
+        if v is .Some(x) && x < limit && x > -limit { c.ints[i] = x; continue }
+        if !soft {
+            let shown: Vec<u8> = []
+            write_value(mut shown, a, i)
+            fail Error.new("Conversion Error: ${std.text.from_utf8_lossy(shown)} is out of range for ${c.ty.name()}${if w > 18 { ": its digits must fit in 64 bits here" } else { "" }}")
+        }
+        clear_valid(mut c, i)
+    }
+    c
 }
 
 /// Converts a column. With `soft` (TRY_CAST) bad values become null instead of an error.
@@ -567,6 +610,15 @@ pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
             }
         }
         return c
+    }
+    if to is .Dec { w, s } && a.ty is .Int | .Float | .Bool | .Dec { .. } { return cast_decimal(a, w, s, soft)? }
+    if a.ty is .Dec { s, .. } {
+        match to {
+            .Float => { for i in 0..n { c.floats[i] = dec_to_f64(a.ints[i], s) }; return c }
+            .Int => { for i in 0..n { c.ints[i] = rescale(a.ints[i], s.to_u64(), 0) ?? 0 }; return c }
+            .Bool => { for i in 0..n { c.bools[i] = if a.ints[i] != 0 { 1 } else { 0 } }; return c }
+            _ => {}
+        }
     }
     if a.ty == .Int && to == .Float { for i in 0..n { c.floats[i] = a.ints[i].to_f64() }; return c }
     if a.ty == .Float && to == .Int {

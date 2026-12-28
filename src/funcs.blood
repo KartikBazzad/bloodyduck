@@ -123,7 +123,23 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         .Abs => {
             if a.ty == .Float { return map_float(a, { x => x.abs() }) }
             for i in 0..n { if a.ints[i] == std.i64.MIN { fail Error.new("Out of Range Error: overflow in abs of BIGINT") } }
-            map_int(a, .Int, { x => x.abs() })
+            map_int(a, a.ty, { x => x.abs() })
+        }
+        .Round | .Floor | .Ceil if a.ty.is_dec() => {
+            let s = a.ty.scale()
+            if e.ty == a.ty { return a.to_column() }
+            let m = pow10_or_max(s.to_u64())
+            if e.func == .Floor { return map_int(a, e.ty, { x => x.div_floor(m) }) }
+            if e.func == .Ceil { return map_int(a, e.ty, { x => -((-x).div_floor(m)) }) }
+            // Digits before the point can be rounded away too: round(155.5, -1) is 160.
+            let places = if v.len() > 1 && n > 0 && v[1].is_valid(0) { std.num.max(v[1].ints[0], -30) } else { 0 }
+            let back = if places < 0 { (-places).to_u64() } else { 0 }
+            let c = Column { ty: e.ty, len: n, valid: if v.len() > 1 { both_valid(a, v[1]) } else { a.valid.to_vec() }, ints: Vec.filled<i64>(n, 0) }
+            for i in 0..n {
+                let short = rescale(a.ints[i], s.to_u64() + back, e.ty.scale().to_u64()) ?? 0
+                c.ints[i] = rescale(short, 0, back) ?? fail Error.new("Out of Range Error: overflow in round of ${a.ty.name()}")
+            }
+            c
         }
         .Round => {
             if a.ty == .Int { return a.to_column() }
@@ -170,7 +186,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         .NullIf => {
             let c = Column { ty: e.ty }
             let blank = Column.nulls(e.ty, 1)
-            for i in 0..n { if a.is_valid(i) && row_eq(a, i, v[1], i) { c.push_from(blank.arg(), 0) } else { c.push_from(a, i) } }
+            for i in 0..n { if v[1].is_valid(i) && v[1].bools[i] != 0 { c.push_from(blank.arg(), 0) } else { c.push_from(a, i) } }
             c
         }
         .Lower => map_text(a, { mut out, s => out.push_str(std.text.from_utf8_lossy(s).lower()) })

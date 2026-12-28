@@ -1,0 +1,143 @@
+namespace bloodyduck
+
+// DECIMAL(w, s) holds numbers of up to `w` digits, `s` of them after the point. A value is
+// stored as an integer, times 10^s, in the integer vector. DuckDB stores more than 18 digits in
+// 128 bits; here they must fit in 64, and a value that does not is an error, never rounded.
+
+const POW10: [i64; 19] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000,
+    1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000]
+
+const FPOW10: [f64; 39] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38]
+
+/// Digits after the point: 0 for every type but DECIMAL.
+pub fn Type.scale(t: Type) -> u8 { if t is .Dec { s, .. } { s } else { 0 } }
+
+pub fn Type.is_dec(t: Type) -> bool { t is .Dec { .. } }
+
+/// Stored values with `w` digits lie strictly between minus this and this.
+pub fn dec_limit(w: u8) -> i64 { if w <= 18 { POW10[w] } else { std.i64.MAX } }
+
+pub fn dec_fits(v: i64, w: u8) -> bool { let m = dec_limit(w); v < m && v > -m }
+
+/// The nearest DOUBLE. Long values are split first, as DuckDB does, so that no digit is lost early.
+pub fn dec_to_f64(v: i64, s: u8) -> f64 {
+    if (v < 9007199254740992 && v > -9007199254740992) || s > 18 { return v.to_f64() / FPOW10[s] }
+    let m = POW10[s]
+    (v / m).to_f64() + (v % m).to_f64() / FPOW10[s]
+}
+
+pub fn f64_pow10(s: u8) -> f64 { FPOW10[s] }
+
+/// `10^n`, or the largest BIGINT when that is too big, which divides every value down to 0.
+pub fn pow10_or_max(n: u64) -> i64 { if n <= 18 { POW10[n] } else { std.i64.MAX } }
+
+/// Moves a value from `from` to `to` digits after the point, rounding halves away from zero.
+pub fn rescale(v: i64, from: u64, to: u64) -> Option<i64> {
+    if from == to || v == 0 { return .Some(v) }
+    if to > from {
+        if to - from > 18 { return .None }
+        let r: Option<i64> = try v.checked_mul(POW10[to - from])
+        return r
+    }
+    let k = from - to
+    if k > 19 { return .Some(0) }
+    if k == 19 { return .Some(if v >= 5000000000000000000 { 1 } else if v <= -5000000000000000000 { -1 } else { 0 }) }
+    let m = POW10[k]
+    let q = v / m
+    let rest = v % m
+    if rest >= m - rest { q += 1 } else if rest <= -m - rest { q -= 1 }
+    .Some(q)
+}
+
+/// Reads text such as `-12.345` or `1.5e3`, rounding digits past the scale.
+pub fn parse_decimal(s0: [u8], w: u8, s: u8) -> Option<i64> {
+    let t = trim_bytes(s0)
+    let from: u64 = 0
+    let end = t.len()
+    let neg = end > 0 && t[0] == '-'
+    if end > 0 && (t[0] == '-' || t[0] == '+') { from = 1 }
+    let dot = end
+    let exp: i64 = 0
+    for i in from..t.len() {
+        if t[i] == '.' && dot == t.len() { dot = i }
+        if t[i] == 'e' || t[i] == 'E' {
+            let x: Option<i64> = try std.num.parse_i64_bytes(if i + 1 < t.len() && t[i + 1] == '+' { t[i + 2..] } else { t[i + 1..] })
+            exp = x ?? return .None
+            if exp.abs() > 1000 { return .None }
+            end = i
+            break
+        }
+    }
+    if dot > end { dot = end }
+    // How many stored digits the next digit is from the last one that is kept.
+    let place = dot.to_i64() - from.to_i64() - 1 + exp + s.to_i64()
+    let v: i64 = 0
+    let up = false
+    let any = false
+    for i in from..end {
+        if i == dot { continue }
+        if t[i] < '0' || t[i] > '9' { return .None }
+        any = true
+        if place >= 0 {
+            if v > 922337203685477579 { return .None }
+            v = v * 10 + (t[i] - '0').to_i64()
+        } else if place == -1 { up = t[i] >= '5' }
+        place -= 1
+    }
+    if !any { return .None }
+    while place >= 0 && v != 0 {
+        if v > 922337203685477579 { return .None }
+        v = v * 10
+        place -= 1
+    }
+    if up { v += 1 }
+    if !dec_fits(v, w) { return .None }
+    .Some(if neg { -v } else { v })
+}
+
+/// Writes every digit of the scale. Like DuckDB, no 0 before the point when the type has no room for one.
+pub fn write_decimal(mut out: Vec<u8>, v: i64, w: u8, s: u8) {
+    if s == 0 { out.push_i64(v); return }
+    if v < 0 { out.push('-') }
+    let u = v.unsigned_abs()
+    let rest = u
+    if s <= 18 {
+        let m = POW10[s].to_u64()
+        rest = u % m
+        if u >= m || w > s { out.push_i64((u / m).to_i64()) }
+    } else if w > s { out.push('0') }
+    out.push('.')
+    let k = s.to_u64()
+    while k > 0 {
+        k -= 1
+        out.push(if k > 18 { '0' } else { ((rest / POW10[k].to_u64()) % 10).to_u8() + '0' })
+    }
+}
+
+test "decimals parse, round and print" {
+    assert parse_decimal(b"1.255", 10, 2) == .Some(126)
+    assert parse_decimal(b"-1.255", 10, 2) == .Some(-126)
+    assert parse_decimal(b" 1.5e2 ", 5, 1) == .Some(1500)
+    assert parse_decimal(b"1500e-3", 5, 1) == .Some(15)
+    assert parse_decimal(b".5", 3, 2) == .Some(50) && parse_decimal(b"5.", 3, 2) == .Some(500)
+    assert parse_decimal(b"99.995", 4, 2).is_none() && parse_decimal(b"", 4, 2).is_none()
+    assert parse_decimal(b"1.2.3", 9, 2).is_none() && parse_decimal(b"-", 9, 2).is_none() && parse_decimal(b"1x", 9, 2).is_none()
+    assert parse_decimal(b"99999999999999999999", 38, 0).is_none()
+    let out: Vec<u8> = []
+    write_decimal(mut out, -5, 4, 2)
+    out.push(' ')
+    write_decimal(mut out, 5, 2, 2)
+    out.push(' ')
+    write_decimal(mut out, 123456, 8, 3)
+    out.push(' ')
+    write_decimal(mut out, 1, 20, 20)
+    assert std.bytes.eq(out, b"-0.05 .05 123.456 .00000000000000000001")
+}
+
+test "rescaling rounds halves away from zero and notices overflow" {
+    assert rescale(125, 2, 1) == .Some(13) && rescale(-125, 2, 1) == .Some(-13) && rescale(124, 2, 1) == .Some(12)
+    assert rescale(7, 0, 3) == .Some(7000) && rescale(std.i64.MAX, 0, 1).is_none()
+    assert rescale(6000000000000000000, 19, 0) == .Some(1) && rescale(std.i64.MAX, 30, 0) == .Some(0)
+    assert rescale(999999999999999999, 18, 0) == .Some(1)
+}

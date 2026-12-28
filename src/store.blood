@@ -264,7 +264,28 @@ pub fn Disk.compact(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
 
 priv fn put_str(mut out: Vec<u8>, s: str) { out.push_u64_le(s.len()); out.push_str(s) }
 
-priv fn type_code(t: Type) -> u8 { match t { .Bool => 1, .Int => 2, .Float => 3, .Str => 4, .Date => 5, .Time => 6, .Null => 0 } }
+priv fn put_type(mut out: Vec<u8>, t: Type) {
+    out.push(match t { .Bool => 1, .Int => 2, .Float => 3, .Str => 4, .Date => 5, .Time => 6, .Dec { .. } => 7, .Null => 0 })
+    if t is .Dec { w, s } { out.push(w); out.push(s) }
+}
+
+priv fn next_type(d: [u8], mut at: u64) -> Type fails { Error } {
+    match next_byte(d, mut at)? {
+        1 => .Bool
+        2 => .Int
+        3 => .Float
+        4 => .Str
+        5 => .Date
+        6 => .Time
+        7 => {
+            let w = next_byte(d, mut at)?
+            let s = next_byte(d, mut at)?
+            if w < 1 || w > 38 || s > w { fail broken() }
+            .Dec { w, s }
+        }
+        _ => fail broken()
+    }
+}
 
 priv fn write_catalog(db: Db) -> Vec<u8> {
     let out: Vec<u8> = []
@@ -272,7 +293,7 @@ priv fn write_catalog(db: Db) -> Vec<u8> {
     for t in db.tables {
         put_str(mut out, t.name)
         out.push_u64_le(t.cols.len())
-        for c in t.cols { put_str(mut out, c.name); out.push(type_code(c.ty)); out.push(if c.not_null { 1 } else { 0 }) }
+        for c in t.cols { put_str(mut out, c.name); put_type(mut out, c.ty); out.push(if c.not_null { 1 } else { 0 }) }
         out.push_u64_le(t.groups.len())
         for g in t.groups {
             out.push_u64_le(g.len)
@@ -317,7 +338,7 @@ priv fn parse_catalog(d: [u8], mut blocks: u64) -> Vec<Table> fails { Error } {
         let t = Table { name: next_str(d, mut at)?, cols: [] }
         for _ in 0..next_u64(d, mut at)? {
             let name = next_str(d, mut at)?
-            let ty: Type = match next_byte(d, mut at)? { 1 => .Bool, 2 => .Int, 3 => .Float, 4 => .Str, 5 => .Date, 6 => .Time, _ => fail broken() }
+            let ty = next_type(d, mut at)?
             t.cols.push(ColDef { name, ty, not_null: next_byte(d, mut at)? != 0 })
         }
         for _ in 0..next_u64(d, mut at)? {

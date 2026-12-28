@@ -158,7 +158,7 @@ priv fn insert(mut t: Table, names: Vec<str>, r: Rel) -> u64 fails { Error } {
 }
 
 priv fn can_store(from: Type, to: Type) -> bool {
-    from == to || from is .Null | .Str || (from is .Int | .Float | .Bool && to is .Int | .Float | .Bool) || (from is .Date | .Time && to is .Date | .Time) || to == .Str
+    from == to || from is .Null | .Str || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time && to is .Date | .Time) || to == .Str
 }
 
 priv fn check_nulls(d: ColDef, c: Column) fails { Error } {

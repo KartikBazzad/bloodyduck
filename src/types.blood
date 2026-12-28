@@ -11,7 +11,7 @@ pub struct Error { pub msg: str }
 pub fn Error.new(move msg: str) -> Error { Error { msg } }
 
 @derive(Copy, Eq)
-pub enum Type { Null, Bool, Int, Float, Str, Date, Time }
+pub enum Type { Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 } }
 
 pub fn Type.name(t: Type) -> str {
     match t {
@@ -22,13 +22,12 @@ pub fn Type.name(t: Type) -> str {
         .Str => "VARCHAR"
         .Date => "DATE"
         .Time => "TIMESTAMP"
+        .Dec { w, s } => "DECIMAL($w,$s)"
     }
 }
 
 /// Types stored in the integer vector.
-pub fn Type.is_int_like(t: Type) -> bool { t is .Int | .Date | .Time | .Null }
-
-pub fn Type.is_num(t: Type) -> bool { t is .Int | .Float | .Null }
+pub fn Type.is_int_like(t: Type) -> bool { t is .Int | .Date | .Time | .Null | .Dec { .. } }
 
 /// One column of values. Only the vector for `ty` is used. An empty `valid` means no nulls.
 pub struct Column {

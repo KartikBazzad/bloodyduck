@@ -86,6 +86,14 @@ pub fn common(a: Expr, b: Expr) -> Type fails { Error } {
     if x == y || y == .Null { return x }
     if x == .Null { return y }
     if x is .Int | .Float && y is .Int | .Float { return .Float }
+    if x.is_dec() || y.is_dec() {
+        if x == .Float || y == .Float { return .Float }
+        if exact(x) && exact(y) {
+            let p = dec_shape(a)
+            let q = dec_shape(b)
+            return dec_type(std.num.max(p.0 - p.1, q.0 - q.1), std.num.max(p.1, q.1))
+        }
+    }
     if x is .Date | .Time && y is .Date | .Time { return .Time }
     if x == .Str && a.op == .Const { return y }
     if y == .Str && b.op == .Const { return x }
@@ -94,8 +102,70 @@ pub fn common(a: Expr, b: Expr) -> Type fails { Error } {
     fail bad("cannot combine ${x.name()} with ${y.name()}; add an explicit CAST")
 }
 
+/// Types that turn into DECIMAL without losing anything.
+priv fn exact(t: Type) -> bool { t is .Dec { .. } | .Int | .Bool }
+
+/// Width and scale of a value as a DECIMAL. DuckDB counts whole constants as INTEGER when they fit.
+priv fn dec_shape(e: Expr) -> (u64, u64) {
+    match e.ty {
+        .Dec { w, s } => (w.to_u64(), s.to_u64())
+        .Bool => (1, 0)
+        _ => if e.op == .Const && e.int >= -2147483648 && e.int <= 2147483647 { (10, 0) } else { (19, 0) }
+    }
+}
+
+priv fn dec_type(before: u64, after: u64) -> Type { .Dec { w: std.num.min(before + after, 38).to_u8(), s: after.to_u8() } }
+
+/// `e` with `s` digits after the point, whatever its width.
+priv fn to_scale(move e: Expr, s: u8) -> Expr fails { Error } {
+    if e.ty != .Bool && e.ty.scale() == s { return e }
+    coerce(move e, .Dec { w: 38, s })?
+}
+
+/// Arithmetic on two DECIMALs, or a DECIMAL and a whole number, typed as DuckDB does.
+priv fn dec_arith(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
+    let p = dec_shape(a)
+    let q = dec_shape(b)
+    if op == .Mul {
+        let s = p.1 + q.1
+        if s > 38 { fail Error.new("Out of Range Error: a product with $s digits after the point does not fit in a DECIMAL; cast an operand to a smaller scale or to DOUBLE") }
+        let w = std.num.min(p.0 + q.0, 38)
+        // Two values of up to 18 digits give one of up to 18, and an error if that overflows,
+        // unless that leaves no digit before the point.
+        if w > 18 && p.0 <= 18 && q.0 <= 18 && s < 18 { w = 18 }
+        return fold(Expr { op, ty: .Dec { w: w.to_u8(), s: s.to_u8() }, args: [to_scale(move a, p.1.to_u8())?, to_scale(move b, q.1.to_u8())?] })
+    }
+    let s = std.num.max(p.1, q.1)
+    let ty = dec_type(std.num.max(p.0 - p.1, q.0 - q.1) + (if op == .Mod { 0 } else { 1 }), s)
+    fold(Expr { op, ty, args: [to_scale(move a, s.to_u8())?, to_scale(move b, s.to_u8())?] })
+}
+
+/// A constant rewritten to `s` digits after the point, when that changes nothing.
+priv fn restate(e: Expr, ty: Type) -> Option<Expr> {
+    let from = e.ty.scale().to_u64()
+    let to = ty.scale().to_u64()
+    let v = rescale(e.int, from, to) ?? return .None
+    if rescale(v, to, from) != .Some(e.int) { return .None }
+    .Some(Expr { op: .Const, ty, int: v })
+}
+
+/// Gives both sides of a comparison the same scale. A constant takes the other side's type if it
+/// can, so that a plain column stays one and row groups can be skipped by their min and max.
+priv fn align(move a: Expr, move b: Expr) -> (Expr, Expr) {
+    if b.op == .Const && a.op != .Const && restate(b, a.ty) is .Some(k) { return (a, k) }
+    if a.op == .Const && b.op != .Const && restate(a, b.ty) is .Some(k) { return (k, b) }
+    let x = a.ty.scale()
+    let y = b.ty.scale()
+    if x < y { return (stretch(move a, y), b) }
+    if y < x { return (a, stretch(move b, x)) }
+    (a, b)
+}
+
+/// More digits after the point, for comparing only: a value too big for that becomes the biggest.
+priv fn stretch(move e: Expr, s: u8) -> Expr { fold(Expr { op: .Cast, ty: .Dec { w: 38, s }, int: 1, args: [move e] }) }
+
 priv fn boolean(move e: Expr, place: str) -> Expr fails { Error } {
-    if e.ty is .Bool | .Null | .Int { return coerce(move e, .Bool)? }
+    if e.ty is .Bool | .Null | .Int | .Dec { .. } { return coerce(move e, .Bool)? }
     fail bad("$place needs a BOOLEAN, not ${e.ty.name()}")
 }
 
@@ -110,8 +180,11 @@ priv fn narrow_dates(move l: Expr, move r: Expr) -> (Expr, Expr) {
 
 priv fn bind_compare(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
     let ty = common(a, b)?
-    let l = coerce(move a, ty)?
-    let r = coerce(move b, ty)?
+    let sides = if ty.is_dec() && exact(a.ty) && exact(b.ty) && !is_null_const(a) && !is_null_const(b) {
+        align(if a.ty == .Bool { coerce(move a, .Int)? } else { move a }, if b.ty == .Bool { coerce(move b, .Int)? } else { move b })
+    } else { (coerce(move a, ty)?, coerce(move b, ty)?) }
+    let l = move sides.0
+    let r = move sides.1
     let flipped = op
     // Constants go on the right, where the kernels expect them.
     if l.op == .Const && r.op != .Const {
@@ -159,6 +232,13 @@ priv fn bind_arith(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
         fail bad("no arithmetic between ${a.ty.name()} and ${b.ty.name()}; use INTERVAL or date_diff")
     }
     let ty = common(a, b)?
+    if ty.is_dec() {
+        if exact(a.ty) && exact(b.ty) && !(op is .Div | .IntDiv) {
+            if is_null_const(a) || is_null_const(b) { return null_const(ty) }
+            return dec_arith(op, move a, move b)?
+        }
+        ty = .Float
+    }
     if ty == .Str { ty = .Float }
     if ty is .Bool | .Null { ty = .Int }
     if op == .Div { ty = .Float }
@@ -184,8 +264,8 @@ pub fn match_agg(w: str) -> Option<AggKind> {
 priv fn agg_type(k: AggKind, arg: Type) -> Type fails { Error } {
     match k {
         .CountStar | .Count | .RowNumber | .Rank | .DenseRank => .Int
-        .Sum => if arg == .Float { .Float } else if arg is .Int | .Bool | .Null { .Int } else { fail bad("sum() needs a number, not ${arg.name()}") }
-        .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop => if arg is .Int | .Float | .Bool | .Null { .Float } else { fail bad("this aggregate needs a number, not ${arg.name()}") }
+        .Sum => if arg == .Float { .Float } else if arg is .Dec { s, .. } { .Dec { w: 38, s } } else if arg is .Int | .Bool | .Null { .Int } else { fail bad("sum() needs a number, not ${arg.name()}") }
+        .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop => if arg is .Int | .Float | .Bool | .Null | .Dec { .. } { .Float } else { fail bad("this aggregate needs a number, not ${arg.name()}") }
         _ => arg
     }
 }
@@ -242,7 +322,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
         }
         .Neg => {
             let x = bind(mut c, db, e.args[0], s)?
-            if !(x.ty is .Int | .Float | .Null) { fail bad("cannot negate ${x.ty.name()}") }
+            if !(x.ty is .Int | .Float | .Null | .Dec { .. }) { fail bad("cannot negate ${x.ty.name()}") }
             let ty: Type = if x.ty == .Null { .Int } else { x.ty }
             fold(Expr { op: .Neg, ty, args: [coerce(move x, ty)?] })
         }
@@ -261,7 +341,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
         .InList => {
             let args = bind_all(mut c, db, e.args, s)?
             let ty = args[0].ty
-            for i in 1..args.len() { ty = common(Expr { op: args[0].op, ty }, args[i])? }
+            for i in 1..args.len() { ty = common(Expr { op: args[0].op, ty, int: args[0].int }, args[i])? }
             let out: Vec<Expr> = []
             for a in move args { out.push(if is_null_const(a) { null_const(.Null) } else { coerce(move a, ty)? }) }
             fold(Expr { op: .InList, ty: .Bool, args: out })
@@ -345,13 +425,29 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
         if info.func == .DateTrunc { return date_call(info.func, p, coerce(args[1].clone(), .Time)?, .Time)? }
         return date_call(info.func, p, args[1].clone(), .Int)?
     }
+    if info.func == .NullIf {
+        // Compared like any two values, but the result keeps the type of the first.
+        let ty: Type = if args[0].ty == .Null { .Int } else { args[0].ty }
+        return fold(Expr { op: .Func, func: .NullIf, ty, args: [coerce(args[0].clone(), ty)?, bind_compare(.Eq, args[0].clone(), args[1].clone())?] })
+    }
     let want: Vec<Type> = []
     let ty: Type = .Int
     match info.func {
+        .Abs | .Floor | .Ceil | .Sign | .Round if args[0].ty.is_dec() => {
+            let w = dec_shape(args[0]).0.to_u8()
+            let digits = args[0].ty.scale()
+            want = [args[0].ty, .Int]
+            ty = match info.func { .Sign => .Int, .Abs => args[0].ty, _ => .Dec { w, s: 0 } }
+            if args.len() == 2 {
+                if args[1].op != .Const { fail bad("round() of a DECIMAL needs a constant number of digits; cast the value to DOUBLE to use a column") }
+                let n = coerce(args[1].clone(), .Int)?.int
+                if n >= digits.to_i64() { ty = args[0].ty } else if n > 0 { ty = .Dec { w, s: n.to_u8() } }
+            }
+        }
         .Abs | .Floor | .Ceil | .Sign => { ty = if args[0].ty == .Float { .Float } else { .Int }; want.push(ty); if info.func == .Sign { ty = .Int } }
         .Round => { ty = if args[0].ty is .Int | .Bool && args.len() == 1 { .Int } else { .Float }; want = [ty, .Int] }
         .Sqrt | .Ln | .Log10 | .Log2 | .Exp | .Pow => { ty = .Float; want = [.Float, .Float] }
-        .Greatest | .Least | .Coalesce | .NullIf => {
+        .Greatest | .Least | .Coalesce => {
             let seed = args[0].clone()
             for i in 1..args.len() { let t = common(seed, args[i])?; seed = if t == seed.ty { move seed } else { Expr { op: args[i].op, ty: t } } }
             ty = if seed.ty == .Null { .Int } else { seed.ty }
@@ -396,7 +492,7 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
     if e.int == 0 && contains_op(x, .Agg) { fail bad("aggregate calls cannot be nested") }
     if contains_op(x, .Window) { fail bad("a window function cannot be inside an aggregate") }
     let ty = agg_type(kind, x.ty)?
-    let floaty = kind is .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop && x.ty != .Int
+    let floaty = kind is .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop && !(x.ty == .Int || (kind == .Avg && x.ty.is_dec()))
     let arg = if x.ty is .Bool | .Null && kind is .Sum | .Avg { coerce(move x, .Int)? } else if floaty { coerce(move x, .Float)? } else { move x }
     // DISTINCT changes nothing for MIN and MAX.
     Expr { op: .Agg, agg: kind, ty, args: [move arg], flag: e.flag && !(kind is .Min | .Max | .First) }
@@ -926,7 +1022,7 @@ priv fn plan_values(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tas
     let cols: Vec<Column> = []
     for k in 0..width {
         let seed = null_const(.Null)
-        for r in grid { let t = common(seed, r[k])?; seed = Expr { op: r[k].op, ty: t } }
+        for r in grid { let t = common(seed, r[k])?; seed = Expr { op: r[k].op, ty: t, int: r[k].int } }
         let ty = seed.ty
         let col = Column.new(ty)
         for r in grid { col.append(splat(coerce(r[k].clone(), ty)?, 1).arg()) }

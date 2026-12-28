@@ -48,7 +48,7 @@ priv fn line(mut out: str, widths: Vec<u64>, row: Vec<str>, fields: Vec<Field>, 
     out.push("\u{2502}")
     for i in 0..row.len() {
         let pad = widths[i] - char_count(row[i]).to_u64()
-        let right = align && fields[i].ty is .Int | .Float
+        let right = align && fields[i].ty is .Int | .Float | .Dec { .. }
         out.push(" ")
         if right { for _ in 0..pad { out.push(" ") } }
         out.push(row[i])
@@ -76,6 +76,7 @@ pub fn to_json(r: Rel) -> Vec<u8> {
                 if !a.is_valid(i) { out.push_str("null"); continue }
                 cell.clear()
                 write_value(mut cell, a, i)
+                // DECIMAL is written as text, as DuckDB does: a reader may only have DOUBLEs.
                 let bare = a.ty is .Int | .Bool || (a.ty == .Float && a.floats[i].is_finite())
                 if bare { out.push_bytes(cell) } else { json_text(mut out, cell) }
             }

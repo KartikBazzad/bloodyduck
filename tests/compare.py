@@ -32,12 +32,22 @@ def same_cell(a, b):
     except ValueError: return False
     return (math.isnan(x) and math.isnan(y)) or math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-9)
 
-def differ(a, b, ordered):
+def types(sql):
+    """Result types of the last query on both sides, with '' for those that are not DECIMAL."""
+    box = subprocess.run([DUCK, "-box", "-c", sql], capture_output=True, text=True, timeout=120).stdout
+    a = [x.strip().upper() for x in box.split("\n\u251c")[0].rsplit("\n", 1)[-1].strip("\u2502").split("\u2502")]
+    setup, _, query = sql.rpartition("-- end setup\n")
+    head, _, query = query.strip().rpartition("; ")
+    setup += head + ";"
+    b = [r[1] for r in rows(theirs(None, setup.replace(".mode", "--") + "DESCRIBE " + query)[0])]
+    return [[t if t.startswith("DECIMAL") else "" for t in x] for x in (a, b)]
+
+def differ(a, b, ordered, exact=False):
     a, b = ([r or [''] for r in t] for t in (a, b))
     if len(a) != len(b): return f"{len(a)} rows, DuckDB has {len(b)}"
     if not ordered: a, b = sorted(a), sorted(b)
     for i, (x, y) in enumerate(zip(a, b)):
-        if len(x) != len(y) or not all(map(same_cell, x, y)): return f"row {i}: {x}\n      DuckDB: {y}"
+        if len(x) != len(y) or not (x == y if exact else all(map(same_cell, x, y))): return f"row {i}: {x}\n      DuckDB: {y}"
     return None
 
 show_errors = False
@@ -51,7 +61,12 @@ def check(name, sql, ours_db=None, theirs_db=None, may_fail=False):
         if show_errors: print(f'     {name}: {ea}')
         return True
     if ca or cb: print(f"FAIL {name}: {'ours: ' + ea if ca else 'only DuckDB fails: ' + eb.splitlines()[0]}\n     {sql.split('-- end setup')[-1].strip()[-300:]}"); return False
-    d = differ(rows(a), rows(b), ordered)
+    # In files about DECIMAL every digit counts, and so does the type.
+    exact = name.startswith("decimal") or ours_db is not None
+    d = differ(rows(a), rows(b), ordered, exact)
+    if exact and not d and not ours_db:
+        x, y = types(sql)
+        if x != y: d = f"types {x}\n      DuckDB: {y}"
     if d: print(f"FAIL {name}: {d}\n     {sql.split('-- end setup')[-1].strip()[-300:]}"); return False
     return True
 

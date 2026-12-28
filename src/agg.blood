@@ -190,13 +190,46 @@ priv fn AggCol.update_few(mut a: AggCol, x: Arg, gid: [u32], rows: [i64; 16]) ->
     if a.kind != .CountStar {
         if x.valid.len() > 0 { return false }
         if a.kind is .Sum | .Avg {
-            if a.input != .Float { return false }
+            if a.input != .Float {
+                let sums = sum_few_ints(x.ints, gid) ?? return false
+                for g in 0..a.lo.len() {
+                    let s = (sums[g * 4] + sums[g * 4 + 1]) + (sums[g * 4 + 2] + sums[g * 4 + 3])
+                    a.lo[g] = a.lo[g].wrapping_add(s & 0xffffffff)
+                    a.hi[g] = a.hi[g].wrapping_add(s >> 32)
+                }
+                for g in 0..a.count.len() { a.count[g] += rows[g] }
+                return true
+            }
             let part = sum_few(x.floats, gid)
             for g in 0..a.f.len() { a.f[g] += (part[g * 4] + part[g * 4 + 1]) + (part[g * 4 + 2] + part[g * 4 + 3]) }
         } else if a.kind != .Count { return false }
     }
     for g in 0..a.count.len() { a.count[g] += rows[g] }
     true
+}
+
+/// None when there are too many or too large values to rule out an overflow.
+@overflow(wrap)
+priv fn sum_few_ints(xs: [i64], gid: [u32]) -> Option<[i64; 64]> {
+    let t: [i64; 64] = [0; 64]
+    let n = std.num.min(xs.len(), gid.len())
+    let bits: i64 = 0
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = xs[i]
+        let b = xs[i + 1]
+        let c = xs[i + 2]
+        let d = xs[i + 3]
+        t[(gid[i] & 15) * 4] += a
+        t[(gid[i + 1] & 15) * 4 + 1] += b
+        t[(gid[i + 2] & 15) * 4 + 2] += c
+        t[(gid[i + 3] & 15) * 4 + 3] += d
+        bits = bits | (a ^ (a >> 63)) | (b ^ (b >> 63)) | (c ^ (c >> 63)) | (d ^ (d >> 63))
+        i += 4
+    }
+    while i < n { t[(gid[i] & 15) * 4] += xs[i]; bits = bits | (xs[i] ^ (xs[i] >> 63)); i += 1 }
+    // 2^12 values of up to 2^50.
+    if n > 4096 || bits >= 1125899906842624 { .None } else { .Some(t) }
 }
 
 priv fn sum_few(xs: [f64], gid: [u32]) -> [f64; 64] {
@@ -447,13 +480,13 @@ pub fn AggCol.finish(a: AggCol, kind: AggKind, g: u64, mut out: Column) fails { 
             if a.input == .Float { out.floats.push(a.f[g]) }
             else {
                 let hi = a.hi[g].wrapping_add(a.lo[g] >> 32)
-                if hi < -2147483648 || hi > 2147483647 { fail Error.new("Out of Range Error: sum() does not fit in BIGINT; cast the input to DOUBLE") }
+                if hi < -2147483648 || hi > 2147483647 { fail Error.new("Out of Range Error: sum() does not fit in ${if a.ty.is_dec() { "64 bits" } else { "BIGINT" }}; cast the input to DOUBLE") }
                 out.ints.push((hi << 32) | (a.lo[g] & 0xffffffff))
             }
         }
         .Avg => {
             let s = if a.input == .Float { a.f[g] } else { a.hi[g].to_f64() * 4294967296.0 + a.lo[g].to_f64() }
-            out.floats.push(s / n.to_f64())
+            out.floats.push(if a.input is .Dec { s: digits, .. } { s / f64_pow10(digits) / n.to_f64() } else { s / n.to_f64() })
         }
         .VarSamp => out.floats.push(a.f2[g] / (n - 1).to_f64())
         .VarPop => out.floats.push(a.f2[g] / n.to_f64())

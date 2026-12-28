@@ -27,8 +27,13 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
                               catalog  <-------------  storage
 ```
 
-- **Types:** BOOLEAN, BIGINT, DOUBLE, VARCHAR, DATE, TIMESTAMP. Smaller integer names map to
-  BIGINT. DECIMAL is refused, not silently approximated.
+- **Types:** BOOLEAN, BIGINT, DOUBLE, VARCHAR, DECIMAL, DATE, TIMESTAMP. Smaller integer names map
+  to BIGINT.
+- **DECIMAL(w,s)** is a 64-bit integer times 10^s, so it uses the integer code for filters,
+  joins, grouping, sorting and min/max skipping. Types, rounding and overflow follow DuckDB:
+  numbers written with a point are DECIMAL, `/` gives DOUBLE, products add their scales, and sums
+  widen to 38 digits. A constant in a comparison is rewritten to the column's scale when that is
+  exact, so row groups can still be skipped.
 - **Columns:** one flat struct holding typed vectors plus a validity vector that is empty when
   nothing is null. Tables are split into row groups of 122,880 rows with min/max per column.
 - **Expressions:** a tree evaluated one vector (2,048 rows) at a time. Column references borrow
@@ -80,16 +85,19 @@ The browser build uses the same format in memory, so a database made there opens
 |---|---|
 | `blood test` | Units, and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save and a compaction, 16 ways each. Failed writes too. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
-| `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB. |
+| `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries, compared with DuckDB. |
-| `tests/durability.py` | Kills the real program mid-write, and damages a block on purpose. |
+| `tests/durability.py` | Kills the real program mid-write, damages a block on purpose, and opens a file written before DECIMAL existed. |
 
 ## Limits of this version
 
 - Imports, join tables, sorts and results must fit in memory.
 - One writing process, one statement at a time. No multi-statement transactions.
 - Correlated subqueries must be linked by equality, and cannot sit inside an OR or CASE.
-- No DECIMAL, nested types, Parquet, window frames, `string_agg` or `FULL JOIN USING`.
+- A DECIMAL can be declared with up to 38 digits, but its digits must fit in 64 bits, about 18 of
+  them. DuckDB has 128. A result that does not fit is an error, never rounded. A written number
+  that does not fit is read as DOUBLE.
+- No nested types, Parquet, window frames, `string_agg` or `FULL JOIN USING`.
 - Files are about twice the size of DuckDB's on TPC-H.
-- Q18 and Q1 of TPC-H take 1.7 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
+- Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
 - The shell has no line editing or history.
