@@ -118,6 +118,7 @@
           <li>IN, EXISTS and scalar subqueries, including correlated ones linked by equality</li>
           <li>CREATE, INSERT, UPDATE, DELETE, and COPY to and from CSV and Parquet</li>
           <li>Queries straight from a file: FROM 'sightings.parquet'</li>
+          <li>A shell with line editing, saved history and Tab completion</li>
           <li>BIGINT, DOUBLE, DECIMAL, VARCHAR, BOOLEAN, DATE and TIMESTAMP</li>
         </ul>
       </div>
@@ -129,7 +130,6 @@
           <li>Correlated subqueries inside an OR</li>
           <li>Lists, structs, indexes and extensions</li>
           <li>Joins and sorts larger than memory</li>
-          <li>Line editing and history in the shell</li>
         </ul>
       </div>
     </div>
@@ -137,7 +137,7 @@
 
   <section class="page" id="build">
     <h2>Build it</h2>
-    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 1.8 MB program with nothing to install beside it.</p>
+    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 1.9 MB program with nothing to install beside it.</p>
     <pre><code>blood build bloodyduck.main -o bin/bloodyduck
 
 bin/bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
