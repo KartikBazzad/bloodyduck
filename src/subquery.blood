@@ -1,0 +1,644 @@
+namespace bloodyduck
+
+// Subqueries that read the query around them.
+//
+// Such a subquery is planned like any other, only that some of its expressions read columns its own
+// plan does not have. `attach` joins it to the rows around it, in one of two ways. When those columns
+// are only in conditions that can move up (`unlink`), they become the conditions of the join. Otherwise
+// the plan is worked out for all the different values of these columns at once (`widen`): every step
+// carries them along, so an aggregate has one more key and a LIMIT counts for each value.
+
+/// A subquery that still has to be joined to the rows around it.
+pub struct Pending {
+    pub plan: Plan
+    /// Conditions of the join, over the columns of both sides.
+    pub conds: Vec<Expr> = []
+    pub kind: JoinKind
+    /// The plan is one aggregate without keys, and nulls from the join stand for no rows.
+    pub loose: bool = false
+}
+
+/// The different values of the columns that a subquery reads.
+priv struct Domain { plan: Plan, fields: Vec<Field>, nulls: bool = true }
+
+/// Every column of the queries around the current one.
+pub fn Ctx.around(c: Ctx) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for f in c.outer { out.append_cloned(f) }
+    out
+}
+
+/// Whether a step of `p` reads one of `fields`.
+pub fn reads_out(p: Plan, fields: [Field]) -> bool {
+    if fields.len() == 0 { return false }
+    p.exprs.any({ e => reads_any(e, fields) }) || p.lkeys.any({ e => reads_any(e, fields) }) || p.rkeys.any({ e => reads_any(e, fields) }) || p.sort.any({ o => reads_any(o.expr, fields) }) || p.kids.any({ k => reads_out(k, fields) })
+}
+
+priv fn plan_ids(p: Plan, mut ids: Vec<u64>) {
+    for e in p.exprs { col_ids(e, mut ids) }
+    for e in p.lkeys { col_ids(e, mut ids) }
+    for e in p.rkeys { col_ids(e, mut ids) }
+    for o in p.sort { col_ids(o.expr, mut ids) }
+    for k in p.kids { plan_ids(k, mut ids) }
+}
+
+/// Reads the columns `to` instead of `from`.
+priv fn swap_cols(mut e: Expr, from: [Field], to: [Field]) {
+    if e.op == .Col {
+        for i in 0..from.len() { if from[i].id == e.index { e = to[i].col(); return } }
+        return
+    }
+    for i in 0..e.args.len() { swap_cols(mut e.args[i], from, to) }
+    for i in 0..e.part.len() { swap_cols(mut e.part[i], from, to) }
+    for i in 0..e.order.len() { swap_cols(mut e.order[i].expr, from, to) }
+}
+
+// ---------------------------------------------------------------- binding
+
+/// Plans a subquery, and says whether it reads the queries around it.
+priv fn plan_inside(mut c: Ctx, db: Db, q: Select, s: Scope) -> (Plan, bool) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    c.outer.push(s.fields.clone())
+    let p = plan_select(mut c, db, q)?
+    let open = reads_out(p, c.around())
+    let _ = c.outer.try_pop()
+    (move p, open)
+}
+
+priv fn need_place(s: Scope) fails { Error } {
+    if !s.subqueries { fail Error.new("Not implemented: a correlated subquery is not supported here") }
+}
+
+/// A subquery as a value: a constant, or a column of a join when it reads the query around it.
+pub fn scalar_subquery(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let (p, open) = plan_inside(mut c, db, q, s)?
+    if p.fields.len() != 1 { fail bad("a scalar subquery must return one column, not ${p.fields.len()}") }
+    if !open {
+        let rel = execute(move p, db)?
+        if rel.rows() > 1 { fail Error.new("Invalid Input Error: a scalar subquery returned more than one row") }
+        for ch in rel.chunks { if ch.len > 0 { return const_of(ch.cols[0].arg()) } }
+        return null_const(rel.fields[0].ty)
+    }
+    need_place(s)?
+    // `(SELECT a + 1)` is only an expression.
+    if p.kind == .Project && p.kids[0].kind == .Rows && p.kids[0].fields.len() == 0 { return p.exprs[0].clone() }
+    if over_agg(p, [p.fields[0].col()]) is .Some(found) {
+        let (agg, exprs) = found.clone()
+        let vals = pend(mut c, db, move agg, true)?
+        let ids = found.0.fields
+        for e in mut exprs { substitute(mut e, ids, vals) }
+        let out = exprs[0].clone()
+        if exprs.len() == 1 { return out }
+        let cond = exprs[1].clone()
+        for i in 2..exprs.len() { cond = Expr { op: .And, ty: .Bool, args: [move cond, exprs[i].clone()] } }
+        return Expr { op: .Case, ty: out.ty, args: [move cond, move out] }
+    }
+    let single = one_row(p)
+    let x = p.fields[0].col()
+    if x.ty == .Null { x = coerce(move x, .Int)? }
+    let a = Plan { kind: .Agg, est: 1.0, aggs: [AggCall { kind: .FirstRow, arg: 0, ty: x.ty }], fields: [Field { id: c.id(), name: p.fields[0].name.clone(), ty: x.ty }] }
+    if !single {
+        a.aggs.push(AggCall { kind: .CountStar, arg: NONE, ty: .Int })
+        a.fields.push(Field { id: c.id(), name: "rows", ty: .Int })
+    }
+    a.exprs.push(move x)
+    a.kids.push(move p)
+    let vals = pend(mut c, db, move a, true)?
+    if single { return vals[0].clone() }
+    Expr { op: .Func, func: .OnlyRow, ty: vals[0].ty, text: "only_row", args: move vals }
+}
+
+/// The aggregate without keys that `p` is about, and `exprs` over its columns. What follows are
+/// conditions the row has to meet.
+priv fn over_agg(p: Plan, move exprs: Vec<Expr>) -> Option<(Plan, Vec<Expr>)> {
+    match p.kind {
+        .Agg if p.nkeys == 0 => .Some((p.clone(), move exprs))
+        .Project => {
+            if p.exprs.any({ e => is_random(e) }) { return .None }
+            for e in mut exprs { substitute(mut e, p.fields, p.exprs) }
+            over_agg(p.kids[0], move exprs)
+        }
+        .Filter => { exprs.append_cloned(p.exprs); over_agg(p.kids[0], move exprs) }
+        .Sort => over_agg(p.kids[0], move exprs)
+        .Limit if keeps_first(p) => over_agg(p.kids[0], move exprs)
+        _ => .None
+    }
+}
+
+/// A LIMIT that never drops the first row.
+priv fn keeps_first(p: Plan) -> bool { p.offset == 0 && p.percent.is_none() && (p.limit ?? 1) > 0 }
+
+/// Whether `p` never has more than one row.
+priv fn one_row(p: Plan) -> bool {
+    match p.kind {
+        .Agg => p.nkeys == 0
+        .Rows => { let n: u64 = 0; for ch in p.rows { n += ch.len }; n <= 1 }
+        .Limit => (p.limit ?? 2) <= 1 || one_row(p.kids[0])
+        .Filter | .Project | .Sort | .Window => one_row(p.kids[0])
+        .Join => if p.join is .Semi | .Anti | .AntiNull { one_row(p.kids[0]) } else { p.join is .Inner | .Cross | .Left && one_row(p.kids[0]) && one_row(p.kids[1]) }
+        _ => false
+    }
+}
+
+/// What an aggregate comes to without any rows, unless that is null.
+priv fn on_nothing(k: AggKind, move x: Expr) -> Expr {
+    let zero = match k {
+        .Count | .CountStar | .ApproxCount => Expr.int_const(0)
+        .Entropy => Expr { op: .Const, ty: .Float }
+        _ => return x
+    }
+    Expr { op: .Func, func: .Coalesce, ty: x.ty, text: "coalesce", args: [move x, move zero] }
+}
+
+/// The columns of the aggregate `a`, which has no keys: known values, or those of a join.
+priv fn pend(mut c: Ctx, db: Db, move a: Plan, open: bool) -> Vec<Expr> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let out: Vec<Expr> = []
+    if open {
+        for i in 0..a.fields.len() { out.push(on_nothing(a.aggs[i].kind, a.fields[i].col())) }
+        c.pending.push(Pending { plan: move a, kind: .Left, loose: true })
+        return out
+    }
+    let rel = execute(move a, db)?
+    for ch in rel.chunks { if ch.len > 0 { for x in ch.cols { out.push(const_of(x.window(0, 1))) } } }
+    out
+}
+
+/// How many rows `p` has, and in how many of them each of `exprs` is not null.
+priv fn count_rows(mut c: Ctx, move p: Plan, exprs: Vec<Expr>) -> Plan {
+    let a = Plan { kind: .Agg, est: 1.0, aggs: [AggCall { kind: .CountStar, arg: NONE, ty: .Int }], fields: [Field { id: c.id(), name: "rows", ty: .Int }] }
+    for i in 0..exprs.len() {
+        a.aggs.push(AggCall { kind: .Count, arg: i, ty: .Int })
+        a.fields.push(Field { id: c.id(), name: "values", ty: .Int })
+    }
+    a.exprs = exprs.clone()
+    a.kids.push(move p)
+    a
+}
+
+/// Drops what cannot matter when only asking whether there are rows.
+priv fn any_rows(move p: Plan) -> Plan {
+    let out = move p
+    while out.kind == .Sort || (out.kind == .Limit && keeps_first(out)) { out = out.kids.try_pop() ?? Plan { kind: .Rows } }
+    out
+}
+
+priv fn more_than(move a: Expr, move b: Expr) -> Expr { fold(Expr { op: .Gt, ty: .Bool, args: [move a, move b] }) }
+
+/// EXISTS as a value.
+pub fn exists_value(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let (p, open) = plan_inside(mut c, db, q, s)?
+    if !open {
+        let rel = execute(Plan { kind: .Limit, limit: .Some(1), fields: p.fields.clone(), est: 1.0, kids: [move p] }, db)?
+        return Expr.bool_const(rel.rows() > 0)
+    }
+    need_place(s)?
+    let vals = pend(mut c, db, count_rows(mut c, any_rows(move p), []), true)?
+    more_than(vals[0].clone(), Expr.int_const(0))
+}
+
+/// `x IN (SELECT ...)` as a value.
+pub fn in_value(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let x = bind(mut c, db, e.args[0], s)?
+    let (p, open) = plan_inside(mut c, db, e.sub[0], s)?
+    if p.fields.len() != 1 { fail bad("a subquery after IN must return one column") }
+    if !open {
+        let rel = execute(move p, db)?
+        let args: Vec<Expr> = [move x]
+        for ch in rel.chunks { for i in 0..ch.len { args.push(const_of(ch.cols[0].window(i, i + 1))) } }
+        if args.len() == 1 { return Expr.bool_const(false) }
+        let ty = common(args[0], args[1])?
+        let out: Vec<Expr> = []
+        for a in move args { out.push(if is_null_const(a) { null_const(.Null) } else { coerce(move a, ty)? }) }
+        return fold(Expr { op: .InList, ty: .Bool, args: out })
+    }
+    need_place(s)?
+    let y = p.fields[0].col()
+    let hit = bind_compare(.Eq, x.clone(), y.clone())?
+    let equal = Plan { kind: .Filter, exprs: [move hit], fields: p.fields.clone(), est: p.est, kids: [p.clone()] }
+    let found = pend(mut c, db, count_rows(mut c, move equal, []), true)?
+    let all = pend(mut c, db, count_rows(mut c, move p, [move y]), true)?
+    three_ways(more_than(found[0].clone(), Expr.int_const(0)), move x, all[0], all[1])
+}
+
+/// `x > ANY (SELECT ...)`: comparing with the smallest or the largest value is enough.
+pub fn any_value(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let x = bind(mut c, db, e.args[0], s)?
+    let (p, open) = plan_inside(mut c, db, e.sub[0], s)?
+    if p.fields.len() != 1 { fail bad("a subquery after ANY or ALL must return one column") }
+    if open { need_place(s)? }
+    let y = p.fields[0].col()
+    if y.ty == .Null { y = coerce(move y, .Int)? }
+    let ty = y.ty
+    let a = count_rows(mut c, move p, [move y])
+    for k in [AggKind.Min, AggKind.Max] {
+        a.aggs.push(AggCall { kind: k, arg: 0, ty })
+        a.fields.push(Field { id: c.id(), name: "edge", ty })
+    }
+    let v = pend(mut c, db, move a, open)?
+    let op: Op = match e.text { "<>" => .Ne, "<" => .Lt, "<=" => .Le, ">" => .Gt, _ => .Ge }
+    let hit = bind_compare(op, x.clone(), v[if op is .Gt | .Ge { 2 } else { 3 }].clone())?
+    if op == .Ne { hit = Expr { op: .Or, ty: .Bool, args: [move hit, bind_compare(op, x.clone(), v[2].clone())?] } }
+    three_ways(move hit, move x, v[0], v[1])
+}
+
+/// True for a hit, otherwise null when a null took part, otherwise false.
+priv fn three_ways(move hit: Expr, move x: Expr, rows: Expr, values: Expr) -> Expr {
+    let unknown = Expr { op: .Or, ty: .Bool, args: [more_than(rows.clone(), values.clone()), Expr { op: .And, ty: .Bool, args: [Expr { op: .IsNull, ty: .Bool, args: [move x] }, more_than(rows.clone(), Expr.int_const(0))] }] }
+    Expr { op: .Case, ty: .Bool, flag: true, args: [move hit, Expr.bool_const(true), move unknown, null_const(.Bool), Expr.bool_const(false)] }
+}
+
+/// EXISTS and IN as a condition of WHERE become semi or anti joins.
+pub fn bind_membership(mut c: Ctx, db: Db, e: Expr, negated: bool, s: Scope) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let q = e.sub[0]
+    if e.op == .Exists {
+        let simple = q.arms.len() == 0 && q.group.len() == 0 && !q.group_all && q.sets.len() == 0 && q.having.len() == 0 && q.qualify.len() == 0 && q.rows.len() == 0 && !q.is_cut() && q.on.len() == 0 && q.ctes.len() == 0
+        let kind: JoinKind = if negated { .Anti } else { .Semi }
+        if simple && !q.items.any({ i => has_agg_call(i.expr) }) {
+            // Only the rows matter, so skip the select list.
+            c.outer.push(s.fields.clone())
+            let p = plan_source(mut c, db, q)?
+            let _ = c.outer.try_pop()
+            c.pending.push(Pending { plan: p.0.clone(), kind })
+            return
+        }
+        let p = plan_inside(mut c, db, q, s)?
+        c.pending.push(Pending { plan: any_rows(p.0.clone()), kind })
+        return
+    }
+    let x = bind(mut c, db, e.args[0], s)?
+    let (p, open) = plan_inside(mut c, db, q, s)?
+    if p.fields.len() != 1 { fail bad("a subquery after IN must return one column") }
+    let hit = bind_compare(.Eq, move x, p.fields[0].col())?
+    if !negated { c.pending.push(Pending { plan: move p, conds: [move hit], kind: .Semi }); return }
+    if !open { c.pending.push(Pending { plan: move p, conds: [move hit], kind: .AntiNull }); return }
+    // A row stays when it is certainly different from every value.
+    let maybe = Expr { op: .Distinct, ty: .Bool, args: [move hit, Expr.bool_const(false)] }
+    c.pending.push(Pending { plan: move p, conds: [move maybe], kind: .Anti })
+}
+
+priv fn has_agg_call(e: Expr) -> bool {
+    (e.op == .Call && (match_agg(e.text).is_some() || is_formula(e.text) || one_of(e.text, ["count_if", "countif", "grouping", "grouping_id"]))) || e.args.any({ a => has_agg_call(a) })
+}
+
+// ---------------------------------------------------------------- joining
+
+/// Joins the subqueries that are waiting to `p`.
+pub fn attach_pending(mut c: Ctx, db: Db, move p: Plan) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let out = move p
+    for j in move std.mem.take(mut c.pending) { out = attach(mut c, db, move out, move j)? }
+    out
+}
+
+pub fn attach(mut c: Ctx, db: Db, move left: Plan, move j: Pending) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let Pending { plan, conds, kind, loose } = move j
+    let ids: Vec<u64> = []
+    plan_ids(plan, mut ids)
+    let reads: Vec<Field> = [f.clone() for f in left.fields if ids.contains(f.id)]
+    if reads.len() == 0 { return make_join(kind, move left, move plan, move conds) }
+    // Columns that only help to join stay out of sight.
+    let fields = left.fields.clone()
+    if !(kind is .Semi | .Anti) { fields.append_cloned(plan.fields) }
+    if unlink(mut c, plan, reads, loose) is .Some(u) {
+        conds.append_cloned(u.1)
+        let out = make_join(kind, move left, u.0.clone(), move conds)
+        out.fields = move fields
+        return out
+    }
+    let (from, d) = domain(mut c, db, move left, move reads)?
+    let (right, keys) = widen(mut c, plan, d, loose)?
+    let rows = from.est
+    let share = right.est / std.num.max(d.plan.est, 1.0)
+    let out = make_join(if kind == .Cross { .Inner } else { kind }, move from, move right, move conds)
+    tie(mut out, d.fields, keys, d.nulls)
+    if kind is .Inner | .Cross | .Left { out.est = std.num.max(rows * std.num.max(share, 1.0), 1.0) }
+    out.fields = move fields
+    out
+}
+
+/// Moves the conditions of `p` that read `out` out of it, if they are all it reads of them.
+priv fn unlink(mut c: Ctx, p: Plan, out: [Field], loose: bool) -> Option<(Plan, Vec<Expr>)> {
+    if !reads_out(p, out) { return .Some((p.clone(), [])) }
+    let own = p.kind != .Filter && (p.exprs.any({ e => reads_any(e, out) }) || p.sort.any({ o => reads_any(o.expr, out) }))
+    if own || p.kids.len() == 0 { return .None }
+    let .Some(below) = unlink(mut c, p.kids[0], out, false) else { return .None }
+    let (kid, links) = move below
+    let q = Plan { kind: p.kind, exprs: p.exprs.clone(), sort: p.sort.clone(), est: p.est }
+    match p.kind {
+        .Filter => {
+            let kept: Vec<Expr> = []
+            for e in p.exprs {
+                if !reads_any(e, out) { kept.push(e.clone()) } else if is_random(e) { return .None } else { links.push(e.clone()) }
+            }
+            if kept.len() == 0 { return .Some((move kid, links)) }
+            q.est = kid.est
+            for e in kept { q.est = std.num.max(q.est * selectivity(e, kid.fields), 1.0) }
+            q.exprs = move kept
+            q.fields = kid.fields.clone()
+        }
+        .Join => {
+            if !(p.join is .Inner | .Cross | .Left | .Semi | .Anti | .AntiNull) { return .None }
+            let other = p.kids[1].clone()
+            if reads_out(other, out) {
+                if !(p.join is .Inner | .Cross) { return .None }
+                let .Some(r) = unlink(mut c, other, out, false) else { return .None }
+                links.append_cloned(r.1)
+                other = r.0.clone()
+            }
+            q = p.clone()
+            q.fields = kid.fields.clone()
+            if p.join is .Inner | .Cross | .Left { q.fields.append_cloned(other.fields) }
+            q.kids = [move kid, move other]
+            return .Some((move q, links))
+        }
+        .Project | .Sort => {
+            // The columns that the conditions read have to come out as well.
+            q.fields = p.fields.clone()
+            for f in kid.fields {
+                if has_id(q.fields, f.id) || !links.any({ e => reads_any(e, [f.clone()]) }) { continue }
+                if p.kind == .Project { q.exprs.push(f.col()) }
+                q.fields.push(f.clone())
+            }
+        }
+        .Agg if p.nkeys > 0 || loose => {
+            let keys: Vec<Expr> = []
+            let fields: Vec<Field> = []
+            for l in mut links {
+                if l.op != .Eq { return .None }
+                let k: u64 = if covered(l.args[0], kid.fields) { 0 } else { 1 }
+                if !covered(l.args[k], kid.fields) || !reads_any(l.args[k], kid.fields) || reads_any(l.args[1 - k], kid.fields) { return .None }
+                let f = Field { id: c.id(), name: show_expr(l.args[k]), ty: l.args[k].ty }
+                keys.push(std.mem.replace(mut l.args[k], f.col()))
+                fields.push(move f)
+            }
+            q = Plan { kind: .Agg, exprs: p.exprs.clone(), fields: p.fields.clone(), aggs: p.aggs.clone(), nkeys: p.nkeys }
+            add_keys(mut q, keys, fields)
+            q.est = group_est(q.exprs.view_of()[0..q.nkeys], kid.fields, kid.est)
+        }
+        _ => return .None
+    }
+    q.kids.push(move kid)
+    .Some((move q, links))
+}
+
+/// Gives an aggregate more keys, after those it has.
+priv fn add_keys(mut a: Plan, keys: Vec<Expr>, fields: Vec<Field>) {
+    let n = keys.len()
+    for g in mut a.aggs {
+        if g.arg != NONE { g.arg += n }
+        if g.cond != NONE { g.cond += n }
+        for o in mut g.order { o.at += n }
+    }
+    let exprs = a.exprs.slice(0, a.nkeys)
+    exprs.append_cloned(keys)
+    exprs.append_cloned(a.exprs.slice(a.nkeys, a.exprs.len()))
+    a.exprs = move exprs
+    let all = a.fields.slice(0, a.nkeys)
+    all.append_cloned(fields)
+    all.append_cloned(a.fields.slice(a.nkeys, a.fields.len()))
+    a.fields = move all
+    a.nkeys += n
+}
+
+/// Runs `p` now, for a plan that reads its rows more than once.
+priv fn keep_rows(move p: Plan, db: Db) -> Plan needs { std.tasks.Tasks, Spill } fails { Error } {
+    let fields = p.fields.clone()
+    // A join may swap its sides, and with them the order of the columns.
+    let ordered = if p.kind == .Project { move p } else { Plan { kind: .Project, exprs: [f.col() for f in fields], fields: fields.clone(), est: p.est, kids: [move p] } }
+    let r = execute_shared(move ordered, db)?
+    let Rel { chunks, .. } = move r
+    let rows: u64 = 0
+    let ready: Vec<Chunk> = []
+    for x in move chunks { rows += x.len; ready.push(if x.in_temp() { move x } else { x.with_stats() }) }
+    for f in mut fields { f.ndv = std.num.min(f.ndv, rows.to_f64()) }
+    Plan { kind: .Rows, fields, est: rows.to_f64(), rows: ready }
+}
+
+/// Whether running `p` again gives the very same rows.
+priv fn is_steady(p: Plan) -> bool {
+    !(p.kind is .Limit | .Agg | .Window) && !p.exprs.any({ e => is_random(e) }) && p.kids.all({ k => is_steady(k) })
+}
+
+/// The different values that `left` has in `fields`. `left` comes back too, as its rows may be known now.
+priv fn domain(mut c: Ctx, db: Db, move left: Plan, move fields: Vec<Field>) -> (Plan, Domain) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let open = reads_out(left, c.around())
+    let from = if open || is_steady(left) { move left } else { keep_rows(move left, db)? }
+    let cols = Plan { kind: .Project, exprs: [f.col() for f in fields], fields: fields.clone(), est: from.est, kids: [from.clone()] }
+    let plan = dedupe(mut c, move cols)
+    if open { return (move from, Domain { plan, fields }) }
+    plan = keep_rows(move plan, db)?
+    let nulls = plan.rows.any({ x => x.in_temp() || x.cols.any({ k => k.valid.any({ v => v == 0 }) }) })
+    (move from, Domain { plan, fields, nulls })
+}
+
+/// The rows of `d` with column ids of their own.
+priv fn Domain.again(d: Domain, mut c: Ctx) -> Plan {
+    if d.plan.kind != .Rows { return wrap_project(mut c, d.plan.clone()) }
+    let p = d.plan.clone()
+    for f in mut p.fields { f.id = c.id() }
+    p
+}
+
+/// Makes rows match only when `a` on the left is the same as `b` on the right, null or not.
+priv fn tie(mut j: Plan, a: Vec<Field>, b: Vec<Field>, nulls: bool) {
+    if nulls && !j.null_eq {
+        // For the keys there are, a null still matches nothing, so such rows can go.
+        let side: u64 = if j.join == .Right { 0 } else { 1 }
+        let keys = if side == 0 { j.lkeys.clone() } else { j.rkeys.clone() }
+        for k in keys {
+            let kid = std.mem.replace(mut j.kids[side], Plan { kind: .Rows })
+            j.kids[side] = push_filter(move kid, Expr { op: .IsNotNull, ty: .Bool, args: [k.clone()] })
+        }
+        j.null_eq = true
+    }
+    for f in a { j.lkeys.push(f.col()) }
+    for f in b { j.rkeys.push(f.col()) }
+}
+
+/// `p` for every row of `d` at once. The columns that come with it say which row of `d` one is for.
+priv fn widen(mut c: Ctx, p: Plan, d: Domain, loose: bool) -> (Plan, Vec<Field>) fails { Error } {
+    let out = d.fields.view_of()
+    if !reads_out(p, out) {
+        let all = d.again(mut c)
+        let keys = all.fields.clone()
+        return (make_join(.Cross, p.clone(), move all, []), keys)
+    }
+    let q = Plan { kind: p.kind, exprs: p.exprs.clone(), sort: p.sort.clone(), est: p.est, fields: p.fields.clone() }
+    match p.kind {
+        .Filter => {
+            let conds = p.exprs.clone()
+            let kid = p.kids[0].clone()
+            while kid.kind == .Filter {
+                conds.append_cloned(kid.exprs)
+                kid = kid.kids.try_pop() ?? Plan { kind: .Rows }
+            }
+            if reads_out(kid, out) {
+                let (k, keys) = widen(mut c, kid, d, false)?
+                for e in mut conds { swap_cols(mut e, out, keys) }
+                for e in move conds { k = push_filter(move k, move e) }
+                return (move k, keys)
+            }
+            let links: Vec<Expr> = []
+            let last: Vec<Expr> = []
+            for e in move conds { if is_random(e) { last.push(move e) } else if reads_any(e, out) { links.push(move e) } else { kid = push_filter(move kid, move e) } }
+            let all = d.again(mut c)
+            let keys = all.fields.clone()
+            for e in mut links { swap_cols(mut e, out, keys) }
+            for e in mut last { swap_cols(mut e, out, keys) }
+            let j = make_join(.Inner, move kid, move all, move links)
+            for e in move last { j = push_filter(move j, move e) }
+            (move j, keys)
+        }
+        .Project => {
+            let (k, keys) = widen(mut c, p.kids[0], d, false)?
+            for e in mut q.exprs { swap_cols(mut e, out, keys) }
+            for f in keys { q.exprs.push(f.col()); q.fields.push(f.clone()) }
+            q.est = k.est
+            q.kids.push(move k)
+            (move q, keys)
+        }
+        .Sort => {
+            let (k, keys) = widen(mut c, p.kids[0], d, false)?
+            for o in mut q.sort { swap_cols(mut o.expr, out, keys) }
+            q.fields.append_cloned(keys)
+            q.est = k.est
+            q.kids.push(move k)
+            (move q, keys)
+        }
+        .Limit => {
+            if p.percent.is_some() { fail Error.new("Not implemented: LIMIT with a percentage in a correlated subquery") }
+            let sorted = p.kids[0].kind == .Sort
+            let (k, keys) = widen(mut c, if sorted { p.kids[0].kids[0] } else { p.kids[0] }, d, false)?
+            let order: Vec<OrderBy> = if sorted { p.kids[0].sort.clone() } else { [] }
+            for o in mut order { swap_cols(mut o.expr, out, keys) }
+            let f = Field { id: c.id(), name: "", ty: .Int }
+            let place = Expr { op: .Window, agg: .RowNumber, ty: .Int, text: "row_number", part: [x.col() for x in keys], order: order.clone(), frame: Frame { own: 0 } }
+            let fields = k.fields.clone()
+            fields.push(f.clone())
+            let w = Plan { kind: .Window, fields, exprs: [move place], est: k.est, kids: [move k] }
+            if p.offset > 0 { w = push_filter(move w, Expr { op: .Gt, ty: .Bool, args: [f.col(), Expr.int_const(p.offset.to_i64())] }) }
+            if p.limit is .Some(n) { w = push_filter(move w, Expr { op: .Le, ty: .Bool, args: [f.col(), Expr.int_const((std.num.min(p.offset, 1u64 << 62) + std.num.min(n, 1u64 << 61)).to_i64())] }) }
+            if !sorted { return (move w, keys) }
+            q.fields.append_cloned(keys)
+            (Plan { kind: .Sort, fields: q.fields.clone(), sort: order, est: w.est, kids: [move w] }, keys)
+        }
+        .Window => {
+            let (k, keys) = widen(mut c, p.kids[0], d, false)?
+            for e in mut q.exprs {
+                swap_cols(mut e, out, keys)
+                for f in keys { e.part.push(f.col()) }
+            }
+            q.fields = k.fields.clone()
+            q.fields.append_cloned(p.fields.slice(p.fields.len() - p.exprs.len(), p.fields.len()))
+            q.est = k.est
+            q.kids.push(move k)
+            (move q, keys)
+        }
+        .UnionAll => {
+            let mine: Vec<Field> = []
+            for f in out { let g = f.clone(); g.id = c.id(); mine.push(move g) }
+            q.fields.append_cloned(mine)
+            q.est = 0.0
+            for x in p.kids {
+                let (k, keys) = widen(mut c, x, d, false)?
+                let fields = x.fields.clone()
+                fields.append_cloned(keys)
+                q.est += k.est
+                q.kids.push(Plan { kind: .Project, exprs: [f.col() for f in fields], fields: fields.clone(), est: k.est, kids: [move k] })
+            }
+            (move q, mine)
+        }
+        .Agg => {
+            let (k, keys) = widen(mut c, p.kids[0], d, false)?
+            q.aggs = p.aggs.clone()
+            q.nkeys = p.nkeys
+            for e in mut q.exprs { swap_cols(mut e, out, keys) }
+            let mine: Vec<Field> = []
+            for f in keys { let g = f.clone(); g.id = c.id(); mine.push(move g) }
+            add_keys(mut q, [f.col() for f in keys], mine)
+            q.est = group_est(q.exprs.view_of()[0..q.nkeys], k.fields, k.est)
+            q.kids.push(move k)
+            if p.nkeys > 0 || loose { return (move q, mine) }
+            // There is a row even for values without any.
+            let all = d.again(mut c)
+            let own = all.fields.clone()
+            let est = all.est
+            let j = make_join(.Left, move all, move q, [])
+            tie(mut j, own, mine, d.nulls)
+            j.est = est
+            let top = Plan { kind: .Project, est, fields: p.fields.clone() }
+            for i in 0..p.fields.len() { top.exprs.push(on_nothing(p.aggs[i].kind, p.fields[i].col())) }
+            for f in own { top.exprs.push(f.col()); top.fields.push(f.clone()) }
+            top.kids.push(move j)
+            (move top, own)
+        }
+        .Join => {
+            let l = p.kids[0].clone()
+            let r = p.kids[1].clone()
+            let j = p.clone()
+            j.kids = []
+            let at_left = !reads_out(r, out) && p.join is .Inner | .Cross | .Left | .Semi | .Anti | .AntiNull
+            let at_right = !at_left && !reads_out(l, out) && p.join is .Inner | .Cross | .Right
+            if !at_left && !at_right && p.join is .Full | .AntiNull { fail Error.new("Not implemented: a FULL JOIN of something that reads the enclosing query") }
+            let lk: Vec<Field> = []
+            let rk: Vec<Field> = []
+            if !at_right { let (x, keys) = widen(mut c, l, d, false)?; l = move x; lk = move keys }
+            if !at_left { let (x, keys) = widen(mut c, r, d, false)?; r = move x; rk = move keys }
+            let keys = if at_right || p.join == .Right { rk.clone() } else { lk.clone() }
+            for e in mut j.exprs { swap_cols(mut e, out, keys) }
+            j.fields = l.fields.clone()
+            if !(p.join is .Semi | .Anti | .AntiNull) { j.fields.append_cloned(r.fields) }
+            j.est = std.num.max(p.est * d.plan.est, 1.0)
+            j.kids = [move l, move r]
+            if !at_left && !at_right { tie(mut j, lk, rk, d.nulls) }
+            if j.join == .Cross && (j.exprs.len() > 0 || j.lkeys.len() > 0) { j.join = .Inner }
+            (move j, keys)
+        }
+        .AsOf if p.join is .Inner | .Left && !reads_out(p.kids[1], out) => {
+            let (k, keys) = widen(mut c, p.kids[0], d, false)?
+            let j = p.clone()
+            for e in mut j.exprs { swap_cols(mut e, out, keys) }
+            j.fields = k.fields.clone()
+            j.fields.append_cloned(p.kids[1].fields)
+            j.est = k.est
+            j.kids = [move k, p.kids[1].clone()]
+            (move j, keys)
+        }
+        _ => fail Error.new("Not implemented: this subquery cannot read the enclosing query")
+    }
+}
+
+// ---------------------------------------------------------------- in a grouped query
+
+/// Splits the subqueries of a grouped query into those that work on its rows, because an aggregate or a
+/// key reads them, and those that work on its groups.
+pub fn split_pending(move all: Vec<Pending>, exprs: Vec<Expr>, keys: Vec<Expr>) -> (Vec<Pending>, Vec<Pending>) {
+    let ids: Vec<u64> = []
+    for k in keys { col_ids(k, mut ids) }
+    for e in exprs { agg_ids(e, mut ids) }
+    let early: Vec<bool> = [false for _ in all]
+    for n in 0..all.len() {
+        let i = all.len() - 1 - n
+        if !all[i].plan.fields.any({ f => ids.contains(f.id) }) { continue }
+        early[i] = true
+        plan_ids(all[i].plan, mut ids)
+        for e in all[i].conds { col_ids(e, mut ids) }
+    }
+    let first: Vec<Pending> = []
+    let last: Vec<Pending> = []
+    let i: u64 = 0
+    for j in move all { if early[i] { first.push(move j) } else { last.push(move j) }; i += 1 }
+    (first, last)
+}
+
+priv fn agg_ids(e: Expr, mut ids: Vec<u64>) {
+    if e.op == .Agg { col_ids(e, mut ids); return }
+    for a in e.args { agg_ids(a, mut ids) }
+    for a in e.part { agg_ids(a, mut ids) }
+    for o in e.order { agg_ids(o.expr, mut ids) }
+}
+
+/// Lets a plan read the keys of the groups around it.
+pub fn regroup(mut p: Plan, keys: [Expr], fields: [Field]) {
+    for i in 0..p.exprs.len() { use_groups(mut p.exprs[i], keys, fields) }
+    for i in 0..p.sort.len() { use_groups(mut p.sort[i].expr, keys, fields) }
+    for i in 0..p.kids.len() { regroup(mut p.kids[i], keys, fields) }
+}

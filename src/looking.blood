@@ -1,0 +1,144 @@
+namespace bloodyduck
+
+// DESCRIBE, SUMMARIZE and the tables that list what is in the database. All of them are tables a query
+// can read, so that `select column_name from (describe t)` works.
+
+
+/// What DEFAULT says about a column, if anything.
+priv fn default_of(d: ColDef) -> Option<str> { if d.default.len() > 0 { .Some(d.default.clone()) } else { .None } }
+
+priv fn yes_no(b: bool) -> str { if b { "YES" } else { "NO" } }
+
+/// A plan that returns `rows`. The types are written as letters: `s` text, `i` a whole number, `b` a
+/// boolean, `p` a percentage.
+priv fn made_table(mut c: Ctx, names: [str], types: str, rows: Vec<Vec<Option<str>>>) -> Plan fails { Error } {
+    let p = Plan { kind: .Rows, est: std.num.max(rows.len(), 1).to_f64() }
+    let cols: Vec<Column> = []
+    for i in 0..names.len() {
+        let ty: Type = match types.byte(i) { 'i' => .Int, 'b' => .Bool, 'p' => .Dec { w: 9, s: 2 }, _ => .Str }
+        let col = Column.new(.Str)
+        for r in rows { col.append(if r[i] is .Some(t) { splat(Expr.str_const(t.clone()), 1).arg() } else { Column.nulls(.Str, 1).arg() }) }
+        if col.offs.len() == 0 { col.offs.push(0) }
+        cols.push(cast(col.arg(), ty, false)?)
+        p.fields.push(Field { id: c.id(), name: names[i].clone(), ty })
+        p.cols.push(i)
+    }
+    if rows.len() > 0 { p.rows.push(Chunk { len: rows.len(), cols }) }
+    p
+}
+
+/// The table that a query like `select * from t` is about, if it is as simple as that.
+pub fn plain_table(q: Select) -> Option<From> {
+    if q.from.len() != 1 || q.items.len() != 1 || q.items[0].expr.op != .Star || !(q.from[0].kind is .Table | .Func) { return .None }
+    let e = q.items[0].expr
+    if q.filter.len() + q.group.len() + q.having.len() + q.qualify.len() + q.on.len() + q.arms.len() + q.order.len() + q.ctes.len() + e.args.len() + e.part.len() > 0 { return .None }
+    if q.distinct || q.group_all || q.is_cut() || q.from[0].cols.len() > 0 { return .None }
+    .Some(q.from[0].clone())
+}
+
+/// The table functions and `information_schema` tables that are about the database.
+pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let name = f.name.lower()
+    let rows: Vec<Vec<Option<str>>> = []
+    if f.kind == .Func {
+        match name {
+            "describe" if f.sub.len() > 0 => { return .Some(describe(mut c, db, f.sub[0])?) }
+            "summarize" if f.sub.len() > 0 => { return .Some(summarize(mut c, db, f.sub[0])?) }
+            "pragma_table_info" => {
+                if f.args.len() != 1 || f.args[0].ty != .Str { fail bad("pragma_table_info() takes the name of a table") }
+                let t = db.tables[db.find(f.args[0].text) ?? db.need(f.args[0].text)?]
+                for i in 0..t.cols.len() { rows.push([.Some("$i"), .Some(t.cols[i].name.clone()), .Some(t.cols[i].ty.name()), .Some("${t.cols[i].not_null}"), default_of(t.cols[i]), .Some("false")]) }
+                return .Some(made_table(mut c, ["cid", "name", "type", "notnull", "dflt_value", "pk"], "issbsb", rows)?)
+            }
+            "duckdb_tables" => {
+                for t in db.tables { if t.view.len() == 0 { rows.push([.Some("main"), .Some(t.name.clone()), .Some("${t.temp}"), .Some("${t.rows()}"), .Some("${t.cols.len()}"), .Some(create_text(t))]) } }
+                return .Some(made_table(mut c, ["schema_name", "table_name", "temporary", "estimated_size", "column_count", "sql"], "ssbiis", rows)?)
+            }
+            "duckdb_views" => {
+                for t in db.tables { if t.view.len() > 0 { rows.push([.Some("main"), .Some(t.name.clone()), .Some("false"), .Some("${t.temp}"), .Some("${t.cols.len()}"), .Some(create_text(t))]) } }
+                return .Some(made_table(mut c, ["schema_name", "view_name", "internal", "temporary", "column_count", "sql"], "ssbbis", rows)?)
+            }
+            "duckdb_columns" => {
+                for t in db.tables { for i in 0..t.cols.len() { rows.push([.Some("main"), .Some(t.name.clone()), .Some(t.cols[i].name.clone()), .Some("${i + 1}"), default_of(t.cols[i]), .Some("${!t.cols[i].not_null}"), .Some(t.cols[i].ty.name())]) } }
+                return .Some(made_table(mut c, ["schema_name", "table_name", "column_name", "column_index", "column_default", "is_nullable", "data_type"], "sssisbs", rows)?)
+            }
+            _ => { return .None }
+        }
+    }
+    match name {
+        "tables" => {
+            for t in db.tables { rows.push([.Some("main"), .Some(t.name.clone()), .Some(if t.view.len() > 0 { "VIEW" } else if t.temp { "LOCAL TEMPORARY" } else { "BASE TABLE" }), .Some(yes_no(t.view.len() == 0))]) }
+            .Some(made_table(mut c, ["table_schema", "table_name", "table_type", "is_insertable_into"], "ssss", rows)?)
+        }
+        "columns" => {
+            for t in db.tables { for i in 0..t.cols.len() {
+                let d = t.cols[i]
+                let digits: Option<str> = match d.ty { .Dec { w, .. } => .Some("$w"), .Int => .Some("64"), .Float => .Some("53"), _ => .None }
+                let scale: Option<str> = match d.ty { .Dec { s, .. } => .Some("$s"), .Int | .Float => .Some("0"), _ => .None }
+                rows.push([.Some("main"), .Some(t.name.clone()), .Some(d.name.clone()), .Some("${i + 1}"), default_of(d), .Some(yes_no(!d.not_null)), .Some(d.ty.name()), digits, scale])
+            } }
+            .Some(made_table(mut c, ["table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable", "data_type", "numeric_precision", "numeric_scale"], "sssisssii", rows)?)
+        }
+        "schemata" => .Some(made_table(mut c, ["schema_name"], "s", [[.Some("main")], [.Some("information_schema")]])?)
+        _ => fail Error.new("Catalog Error: information_schema has tables, columns and schemata, but no \"${f.name}\"")
+    }
+}
+
+/// A name as it has to be written in SQL.
+pub fn quoted(name: str) -> str {
+    let b: [u8] = name
+    let plain = b.len() > 0 && !(b[0] >= '0' && b[0] <= '9') && !is_reserved(name)
+    for x in b { if !((x >= 'a' && x <= 'z') || (x >= '0' && x <= '9') || x == '_') { plain = false } }
+    if plain { name.clone() } else { "\"${name.replace("\"", "\"\"")}\"" }
+}
+
+/// The statement that makes such a table or view.
+pub fn create_text(t: Table) -> str {
+    let temp = if t.temp { "TEMP " } else { "" }
+    if t.view.len() > 0 { return "CREATE ${temp}VIEW ${quoted(t.name)} AS ${t.view};" }
+    let cols = ["${quoted(d.name)} ${d.ty.name()}${if d.default.len() > 0 { " DEFAULT ${d.default}" } else { "" }}${if d.not_null { " NOT NULL" } else { "" }}" for d in t.cols]
+    "CREATE ${temp}TABLE ${quoted(t.name)}(${std.text.join(cols, ", ")});"
+}
+
+priv fn describe(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let fields = plan_select(mut c, db, q)?.fields
+    let own: Vec<ColDef> = []
+    if plain_table(q) is .Some(f) && f.kind == .Table && f.schema.len() == 0 && !c.ctes.any({ x => same(x.name, f.name) }) {
+        if db.find(f.name) is .Some(i) { own = db.tables[i].cols.clone() }
+    }
+    let rows: Vec<Vec<Option<str>>> = []
+    for i in 0..fields.len() { if !fields[i].virt { rows.push([.Some(fields[i].name.clone()), .Some(fields[i].ty.name()), .Some(yes_no(i >= own.len() || !own[i].not_null)), .None, if i < own.len() { default_of(own[i]) } else { .None }, .None]) } }
+    made_table(mut c, ["column_name", "column_type", "null", "key", "default", "extra"], "ssssss", rows)?
+}
+
+const SUMMARY: str = "the rows to summarize"
+
+/// Smallest and largest value, number of different ones, mean and so on of each column.
+priv fn summarize(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let fields = [f.clone() for f in plan_select(mut c, db, q)?.fields if !f.virt]
+    let base = c.ctes.len()
+    // One column after the other, so that only one is in memory. A table is read again for each, and
+    // any other query runs once.
+    let names: Vec<str> = Vec.from_fn(fields.len(), { i => "c$i" })
+    c.ctes.push(Cte { name: SUMMARY.clone(), cols: names, sel: q.clone(), uses: if plain_table(q).is_some() { 1 } else { 2 }, level: c.outer.len() })
+    let rows: Vec<Vec<Option<str>>> = []
+    for i in 0..fields.len() {
+        let ty = fields[i].ty
+        let amount = ty is .Int | .Float | .Dec { .. }
+        let moment = ty is .Date | .Time
+        let kind = ty.name()
+        let mean = if amount { "avg(x)::varchar" } else if moment { "make_timestamp(avg(epoch_us(x))::bigint)::varchar" } else { "null" }
+        let parts = [if amount || moment { "quantile_cont(x, $n)::$kind::varchar" } else { "null" } for n in ["0.25", "0.5", "0.75"]]
+        let text = "select min(x)::varchar, max(x)::varchar, approx_count_distinct(x)::varchar, $mean, ${if amount { "stddev(x)::varchar" } else { "null" }}, ${std.text.join(parts, ", ")}, count(*)::varchar, case when count(*) > 0 then ((count(*) - count(x)) * 100.0::double / count(*))::decimal(9,2)::varchar end from (select c$i as x from \"$SUMMARY\")"
+        let ask = parse(text)?[0].query[0].clone()
+        let r = execute(plan_select(mut c, db, ask)?, db)?
+        let row: Vec<Option<str>> = [.Some(fields[i].name.clone()), .Some(kind)]
+        for col in r.chunks[0].cols {
+            let v = const_of(col.arg())
+            row.push(if is_null_const(v) { .None } else { .Some(v.text.clone()) })
+        }
+        rows.push(move row)
+    }
+    c.ctes.truncate(base)
+    made_table(mut c, ["column_name", "column_type", "min", "max", "approx_unique", "avg", "std", "q25", "q50", "q75", "count", "null_percentage"], "ssssisssssip", rows)?
+}

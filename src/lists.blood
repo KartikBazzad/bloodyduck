@@ -43,10 +43,10 @@ const FULL: u64 = 4000000000
 
 pub fn keeps_row(k: AggKind) -> bool { k is .First | .FirstRow | .LastRow | .ArgMin | .ArgMax }
 
-pub fn keeps_list(k: AggKind) -> bool { k is .StrAgg | .QuantCont | .QuantDisc | .Mode }
+pub fn keeps_list(k: AggKind) -> bool { k is .StrAgg | .QuantCont | .QuantDisc | .Mode | .Entropy | .Mad }
 
 /// Lists whose rows can be dropped down to different values.
-priv fn AggCol.tallies(a: AggCol) -> bool { a.kind == .Mode || (a.distinct && keeps_list(a.kind)) }
+priv fn AggCol.tallies(a: AggCol) -> bool { a.kind is .Mode | .Entropy || (a.distinct && keeps_list(a.kind)) }
 
 /// About how many bytes the kept rows and lists take.
 pub fn AggCol.rows_size(a: AggCol) -> u64 {
@@ -327,6 +327,7 @@ pub fn AggCol.row_values(mut a: AggCol, want: AggCol, n: u64) -> Column needs { 
     if a.full { fail Error.new("Out of Range Error: ${agg_name(want.kind)}() needs more than 4 GB of text at once") }
     if a.kept.len() > 0 { return gather_or_null(a.kept[0].vals.arg(), a.kept[0].at) }
     if a.kind == .Mode { return a.mode_values(n) }
+    if a.kind == .Entropy { return if a.tally.len() > 0 { entropies(a.tally[0], n) } else { Column { ty: .Float, len: n, floats: Vec.filled<f64>(n, 0.0) } } }
     if a.tally.len() > 0 {
         let t = a.tally[0]
         a.listed = [Listed { vals: t.vals().to_column(), by: t.by.clone(), pos: t.first.clone() }]
@@ -449,6 +450,7 @@ priv fn quantiles(l: Listed, ty: Type, want: AggCol, n: u64) -> Column {
         let m = starts[g + 1] - starts[g]
         if m == 0 { out.push_from(Column.nulls(want.ty, 1).arg(), 0); continue }
         let part: [u64] = keys[starts[g]..starts[g + 1]]
+        if want.kind == .Mad { push_mad(mut out, ty, part); continue }
         if want.kind == .QuantDisc { push_bits(mut out, nth_value(part, disc_place(want.q, m))); continue }
         let (a, b, along) = cont_place(want.q, m)
         let lo = nth_value(part, a)

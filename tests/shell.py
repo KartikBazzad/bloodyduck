@@ -439,7 +439,7 @@ def completing():
     s.keys("spe\tfrom si\t"); s.ready("select species from sightings ")
     s.keys("\x15da\t"); s.ready("date")
     s.keys("\t"); s.until("date  date_diff  date_part  date_trunc"); s.ready("date")
-    s.keys("\x15.sc\tsightings\r"); s.until("CREATE TABLE sightings (species VARCHAR, weight DOUBLE);"); s.ready()
+    s.keys("\x15.sc\tsightings\r"); s.until("CREATE TABLE sightings(species VARCHAR, weight DOUBLE);"); s.ready()
     s.keys("\t"); s.ready(); s.keys("\x04"); s.ended()
 
 

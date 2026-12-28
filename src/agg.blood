@@ -14,6 +14,8 @@ pub struct AggCol {
     pub hi: Vec<i64> = []
     pub f: Vec<f64> = []
     pub f2: Vec<f64> = []
+    /// Covariances.
+    pub pairs: Vec<Pair> = []
     pub text: Vec<Vec<u8>> = []
     /// Distinct (group, value) pairs seen so far.
     pub seen: Vec<Groups> = []
@@ -60,7 +62,8 @@ priv fn Groups.widen(mut g: Groups) {
         for _ in from..n { a.count.push(0) }
         if a.input == .Float || a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop | .Avg { for _ in from..n { a.f.push(0.0) } }
         if a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop { for _ in from..n { a.f2.push(0.0) } }
-        if a.input == .Str { for _ in from..n { a.text.push([]) } }
+        if a.kind == .CovPop { for _ in from..n { a.pairs.push(Pair {}) }; continue }
+        if a.input == .Str || a.kind == .ApproxCount { for _ in from..n { a.text.push([]) } }
         else if a.input != .Float { for _ in from..n { a.lo.push(0); a.hi.push(0) } }
     }
 }
@@ -130,6 +133,24 @@ pub fn Groups.find(mut g: Groups, keys: [Arg], hashes: [u64], mut gid: [u32]) {
     }
 }
 
+/// Like `find`, without adding anything. Rows without a group get `NO_ROW`.
+@overflow(wrap)
+pub fn Groups.look_up(g: Groups, keys: [Arg], hashes: [u64], mut gid: [u32]) {
+    let step = g.step()
+    for i in 0..hashes.len() {
+        let h = hashes[i]
+        let at = h & g.mask
+        gid[i] = NO_ROW
+        loop {
+            let s = g.slots[at]
+            if s == 0 { break }
+            let k = (s & 0xffffffff) - 1
+            if s >> 32 == h >> 32 && g.hashes[k] == h && keys_match(g.keys, k, keys, i) { gid[i] = k.to_u32(); break }
+            at = (at + step) & g.mask
+        }
+    }
+}
+
 pub fn hash_keys(keys: [Arg], n: u64) -> Vec<u64> {
     let h = Vec.filled<u64>(n, 0)
     for k in 0..keys.len() { hash_column(keys[k], k == 0, mut h) }
@@ -192,6 +213,7 @@ pub fn Groups.add_rows(mut g: Groups, keys: [Arg], args: [Arg], vals: [Arg], n: 
     for k in 0..g.aggs.len() {
         if g.aggs[k].same != NONE { continue }
         if keeps_row(g.aggs[k].kind) || keeps_list(g.aggs[k].kind) { g.aggs[k].collect(vals, gid, n, pos); continue }
+        if g.aggs[k].kind == .CovPop { g.aggs[k].add_pairs(args[k], vals[g.aggs[k].order[0].at], gid, n); continue }
         if is_few && g.aggs[k].update_few(args[k], gid, few) { continue }
         g.aggs[k].update(args[k], gid, n)
     }
@@ -269,6 +291,7 @@ priv fn sum_few(xs: [f64], gid: [u32]) -> [f64; 64] {
 /// Adds `n` values. An empty `gid` means every row belongs to group 0.
 pub fn AggCol.update(mut a: AggCol, x: Arg, gid: [u32], n: u64) {
     if a.distinct { a.remember(x, gid, n); return }
+    if a.kind == .ApproxCount { a.add_hashes(x, gid, n); return }
     let nulls = x.valid.len() > 0 && a.kind != .CountStar
     if a.kind is .CountStar | .Count {
         if gid.len() == 0 {
@@ -344,6 +367,7 @@ pub fn AggCol.step(mut a: AggCol, x: Arg, i: u64, g: u64) {
             else { a.lo[g] = a.lo[g].wrapping_add(x.ints[i] & 0xffffffff); a.hi[g] = a.hi[g].wrapping_add(x.ints[i] >> 32) }
         }
         .Product => a.f[g] = if first { x.floats[i] } else { a.f[g] * x.floats[i] }
+        .BitAnd | .BitOr | .BitXor => a.lo[g] = if first { x.ints[i] } else { join_bits(a.kind, a.lo[g], x.ints[i]) }
         .Min | .Max | .First => {
             let want: Ordering = if a.kind == .Min { .Less } else { .Greater }
             match a.input {
@@ -457,6 +481,7 @@ priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
         }
         return
     }
+    if a.kind == .ApproxCount { for k in 0..ids.len() { sketch_join(mut a.text[to[k]], o.text[ids[k]]) }; return }
     if a.kind is .Sum | .Avg && a.input == .Float {
         for k in 0..ids.len() { a.f[to[k]] += o.f[ids[k]]; a.count[to[k]] += o.count[ids[k]] }
         return
@@ -471,6 +496,8 @@ priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
                 a.hi[g] = a.hi[g].wrapping_add(o.hi[i])
             }
             .Product => a.f[g] = if a.count[g] == 0 { o.f[i] } else { a.f[g] * o.f[i] }
+            .BitAnd | .BitOr | .BitXor => a.lo[g] = if a.count[g] == 0 { o.lo[i] } else { join_bits(a.kind, a.lo[g], o.lo[i]) }
+            .CovPop => a.pairs[g].join(o.pairs[i])
             .Min | .Max | .First => {
                 let want: Ordering = if a.kind == .Min { .Less } else { .Greater }
                 let first = a.count[g] == 0
@@ -498,6 +525,7 @@ priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
 pub fn AggCol.finish(a: AggCol, kind: AggKind, g: u64, mut out: Column) fails { Error } {
     let n = a.count[g]
     if kind is .CountStar | .Count { out.ints.push(n); out.len += 1; return }
+    if kind == .ApproxCount { out.ints.push(sketch_count(a.text[g])); out.len += 1; return }
     let few: i64 = if kind is .VarSamp | .StdSamp { 1 } else { 0 }
     if n <= few { out.push_from(Column.nulls(out.ty, 1).arg(), 0); return }
     if out.valid.len() > 0 { out.valid.push(1) }
@@ -515,6 +543,7 @@ pub fn AggCol.finish(a: AggCol, kind: AggKind, g: u64, mut out: Column) fails { 
             let s = if a.input == .Float { a.f[g] } else { a.hi[g].to_f64() * 4294967296.0 + a.lo[g].to_f64() }
             out.floats.push(if a.input is .Dec { s: digits, .. } { s / f64_pow10(digits) / n.to_f64() } else { s / n.to_f64() })
         }
+        .CovPop => out.floats.push(a.pairs[g].s / n.to_f64())
         .VarSamp => out.floats.push(a.f2[g] / (n - 1).to_f64())
         .VarPop => out.floats.push(a.f2[g] / n.to_f64())
         .StdSamp => out.floats.push((a.f2[g] / (n - 1).to_f64()).sqrt())
@@ -544,7 +573,7 @@ pub fn Groups.size(g: Groups) -> u64 {
     let n = g.slots.len() * 8 + g.hashes.len() * 8
     for k in g.keys { n += k.size() }
     for a in g.aggs {
-        n += (a.count.len() + a.lo.len() + a.hi.len() + a.f.len() + a.f2.len()) * 8
+        n += (a.count.len() + a.lo.len() + a.hi.len() + a.f.len() + a.f2.len() + a.pairs.len() * 4) * 8
         if a.text.len() > 0 {
             // Each text has its own allocation. Some of them stand for all.
             let step = a.text.len() / 64 + 1

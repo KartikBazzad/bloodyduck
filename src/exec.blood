@@ -74,6 +74,11 @@ pub struct Pipe {
     full: std.sync.Atomic<u32>
     /// How many workers there are.
     width: u64 = 1
+    /// For EXPLAIN ANALYZE: the time spent in each stage and all after it. The first is the source and
+    /// the last the goal, and `tags` says which steps of the plan these are.
+    work: Vec<std.sync.Atomic<u64>> = []
+    tags: Vec<u64> = []
+    trace: view Trace
 }
 
 /// What becomes of the rows that leave a pipeline.
@@ -125,14 +130,33 @@ pub fn share(room: u64) -> u64 { std.num.min(room / 4, 3500000000) }
 /// Runs `p` in about `room` bytes of memory. At most `keep` bytes of the result are in memory, and
 /// the rest is in the temporary file.
 pub fn run(p: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    if !db.trace.is_on() { return run_step(p, db, hints, room, keep)? }
+    let t0 = std.perf.now_ns()
+    let before = db.trace.spent()
+    let out = run_step(p, db, hints, room, keep)?
+    // What the steps below took is theirs.
+    db.trace.took(p.tag, (std.perf.now_ns() - t0).saturating_sub(db.trace.spent() - before))
+    if !(p.kind is .Scan | .Rows) && !is_streaming(p) { db.trace.settle(p.tag, out) }
+    out
+}
+
+priv fn run_step(p: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
     Spill.check()?
     match p.kind {
         .Limit => {
+            if p.percent is .Some(part) {
+                let rows = run(p.kids[0], db, [], room, keep)?
+                let n: u64 = 0
+                for c in rows { n += c.len }
+                return trim(move rows, p.offset, .Some((n.to_f64() * part / 100.0).to_u64()), p.fields)?
+            }
             let want = (p.limit ?? NONE).saturating_add(p.offset)
             let kid = p.kids[0]
             if kid.kind == .Sort && want <= 50000 {
                 let rows = stream(kid.kids[0], db, Goal { top: .Some(kid), top_rows: want }, [], room)?
-                return trim(sorted(kid, flat(rows))?, p.offset, p.limit, p.fields)?
+                let top = sorted(kid, flat(rows))?
+                db.trace.settle(kid.tag, top)
+                return trim(move top, p.offset, p.limit, p.fields)?
             }
             let rows = if is_streaming(kid) || kid.kind is .Scan | .Rows | .Join { stream(kid, db, Goal { stop: want, keep }, [], room)? } else { run(kid, db, [], room, keep)? }
             trim(move rows, p.offset, p.limit, p.fields)?
@@ -153,6 +177,7 @@ pub fn run(p: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: u64) -> Vec<Chunk
             if any_in_temp(rows) { return large_window(p, db, move rows, room, keep)? }
             settle_chunks(windows(p, move rows)?, keep)?
         }
+        .AsOf => asof_join(p, db, room, keep)?
         _ => stream(p, db, Goal { keep }, hints, room)?
     }
 }
@@ -194,7 +219,9 @@ pub fn stream(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64) -> 
     for t in move parts { let Tagged { chunk, .. } = move t; if chunk.len > 0 { out.push(move chunk) } }
     // Without tables, this join was done in pieces, and these rows are among the others.
     if p.kind == .Join && keeps_build(p.join) && sinks.1.len() > 0 {
-        out.append_move(unmatched(p, sinks.1))
+        let more = unmatched(p, sinks.1)
+        for c in more { db.trace.gave(p.tag, c.len) }
+        out.append_move(move more)
         return settle_chunks(move out, keep)?
     }
     out
@@ -216,7 +243,9 @@ pub fn drive(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64) -> (
             let rows = run(cur.kids[1], db, below(cur, known, 1), left, if cur.level == WHOLE { NONE } else { share(left) })?
             if any_in_temp(rows) { own = large_join(cur, db, known, move rows, left)?; made = true; break }
             let cost = cost_of(rows)
+            let t0 = if db.trace.is_on() { std.perf.now_ns() } else { 0 }
             let t = build(cur, move rows)?
+            if db.trace.is_on() { db.trace.took(cur.tag, std.perf.now_ns() - t0) }
             // The tables of all joins are in memory at once.
             if left != NONE { left = std.num.max(left.saturating_sub(cost), room / 4) }
             known = below(cur, known, 0)
@@ -250,7 +279,15 @@ pub fn drive(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64) -> (
     let types: Vec<Type> = if linked { [] } else if !ready && cur.kind == .Scan { [db.tables[cur.table].cols[c].ty for c in cols] } else { [f.ty for f in cur.fields] }
     let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
     if left != NONE { width = std.num.min(width, std.num.max(left / 8 / (GROUP_ROWS * 8 * (cols.len() + 1)), 2)) }
-    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: ready || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width }
+    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: ready || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace }
+    if db.trace.is_on() {
+        let top = if pipe.goal.agg is .Some(a) { a.tag } else if pipe.goal.top is .Some(t) { t.tag } else { NONE }
+        pipe.tags = [cur.tag]
+        for s in pipe.stages { pipe.tags.push(s.tag) }
+        pipe.tags.push(top)
+        pipe.work = Vec.from_fn(pipe.tags.len(), { _ => std.sync.Atomic.new(0u64) })
+    }
+    let t0 = if db.trace.is_on() { std.perf.now_ns() } else { 0 }
     pipe.ready = unpack_early(pipe)
     let sinks = launch(pipe)?
     if sinks.any({ s => s.full }) {
@@ -259,6 +296,7 @@ pub fn drive(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64) -> (
         pipe.full.store(0, .Relaxed)
         sinks = launch(pipe)?
     } else if pipe.once && pipe.goal.agg.is_some() { for c in pipe.chunks { c.free_temp() } }
+    if db.trace.is_on() { db.trace.divide(pipe.tags, pipe.work, std.perf.now_ns() - t0) }
     let Pipe { joins, .. } = move pipe
     (sinks, joins)
 }
@@ -313,6 +351,7 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
     if p.goal.agg is .Some(a) { s.groups.push(new_groups(a)) }
     else if p.goal.scatter is .Some(x) { s.bins = Vec.from_fn(x.bins, { _ => Bin {} }) }
     let stop = p.goal.stop
+    let t0 = if p.work.len() > 0 { std.perf.now_ns() } else { 0 }
     let trials = Vec.filled<(u64, u64)>(p.hints.len(), (0, 0))
     // The columns of a stored chunk. The next one is unpacked in the same memory.
     let held: Vec<Column> = []
@@ -344,7 +383,7 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
                 let to = std.num.min(from + VEC, c.len)
                 let cols: Vec<Arg> = []
                 for i in 0..p.cols.len() { if early { cols.push(p.ready[at][i].window(from, to)) } else if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) } }
-                screen(p, Batch { cols, len: to - from }, mut trials, mut s)?
+                screen(p, Batch { cols, len: to - from, seed: Spill.ticket() }, mut trials, mut s)?
                 from = to
                 if (stop != NONE && s.total + s.len >= stop) || s.full { break }
             }
@@ -353,6 +392,7 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
         if p.goal.top is .Some(t) { s.keep_top(t, p.goal.top_rows)?; s.flush(p)? }
         if p.goal.scatter is .Some(x) { if p.goal.agg.is_none() { s.spread(p, x)?; for k in 0..s.bins.len() { s.empty(p, k)? } } }
     } catch { Error { msg } => { s.error = .Some(msg) } }
+    if p.work.len() > 0 { let _ = p.work[0].fetch_add(std.perf.now_ns() - t0, .Relaxed) }
     s
 }
 
@@ -458,7 +498,7 @@ priv fn screen(p: Pipe, b: Batch, mut trials: Vec<(u64, u64)>, mut s: Sink) need
     }
     if !used || sel.len() * 10 > b.len * 9 { push(p, 0, 0, b, mut s)?; return }
     let own = gather_batch(b, sel)
-    push(p, 0, 0, Batch { cols: args_of(own), len: sel.len() }, mut s)?
+    push(p, 0, 0, Batch { cols: args_of(own), len: sel.len(), seed: Spill.ticket() }, mut s)?
 }
 
 /// True when a chunk's value range misses every join key.
@@ -513,6 +553,15 @@ priv fn can_skip(p: Pipe, c: Chunk) -> bool {
 /// Sends a batch through stage `st` and everything above it.
 priv fn push(p: Pipe, st: u64, joined: u64, b: Batch, mut s: Sink) needs { Spill } fails { Error } {
     if b.len == 0 { return }
+    if p.work.len() == 0 { stage(p, st, joined, b, mut s)?; return }
+    let t0 = std.perf.now_ns()
+    // A source that is a step of its own has been counted there.
+    if st > 0 || !p.once { p.trace.gave(p.tags[st], b.len) }
+    stage(p, st, joined, b, mut s)?
+    let _ = p.work[st + 1].fetch_add(std.perf.now_ns() - t0, .Relaxed)
+}
+
+priv fn stage(p: Pipe, st: u64, joined: u64, b: Batch, mut s: Sink) needs { Spill } fails { Error } {
     if st == p.stages.len() { consume(p, b, mut s)?; return }
     let plan = p.stages[st]
     match plan.kind {
@@ -522,7 +571,7 @@ priv fn push(p: Pipe, st: u64, joined: u64, b: Batch, mut s: Sink) needs { Spill
             for e in plan.exprs { own.push(eval_own(e, b)?) }
             let cols: Vec<Arg> = []
             for i in 0..own.len() { cols.push(pick(plan.exprs[i], b, own[i])) }
-            push(p, st + 1, joined, Batch { cols, len: b.len }, mut s)?
+            push(p, st + 1, joined, Batch { cols, len: b.len, seed: Spill.ticket() }, mut s)?
         }
         _ => probe(p, plan, st, joined, b, mut s)?
     }
@@ -551,7 +600,7 @@ priv fn filter(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, mut s: Sink)
     let cols: Vec<Arg> = b.cols.clone()
     let len = b.len
     if hits < b.len { sel.truncate(hits); own = gather_batch(b, sel); len = hits }
-    let cur = Batch { cols: if hits < b.len { args_of(own) } else { move cols }, len }
+    let cur = Batch { cols: if hits < b.len { args_of(own) } else { move cols }, len, seed: Spill.ticket() }
     narrow(p, plan, st, joined, 0, cur, mut s)?
 }
 
@@ -562,7 +611,7 @@ priv fn narrow(p: Pipe, plan: Plan, st: u64, joined: u64, from: u64, b: Batch, m
     if i == plan.exprs.len() {
         let cols: Vec<Arg> = []
         for c in plan.cols { cols.push(b.cols[c].clone()) }
-        push(p, st + 1, joined, Batch { cols, len: b.len }, mut s)?
+        push(p, st + 1, joined, Batch { cols, len: b.len, seed: Spill.ticket() }, mut s)?
         return
     }
     let sel = Vec.filled<u32>(b.len, 0)
@@ -571,7 +620,7 @@ priv fn narrow(p: Pipe, plan: Plan, st: u64, joined: u64, from: u64, b: Batch, m
     if hits == b.len { narrow(p, plan, st, joined, i + 1, b, mut s)?; return }
     sel.truncate(hits)
     let own = gather_batch(b, sel)
-    narrow(p, plan, st, joined, i + 1, Batch { cols: args_of(own), len: hits }, mut s)?
+    narrow(p, plan, st, joined, i + 1, Batch { cols: args_of(own), len: hits, seed: Spill.ticket() }, mut s)?
 }
 
 // ---------------------------------------------------------------- joins
@@ -589,8 +638,8 @@ pub fn concat(move chunks: Vec<Chunk>, fields: [Field]) -> Chunk {
     out
 }
 
-priv fn eval_all(es: Vec<Expr>, c: Chunk) -> Vec<Column> fails { Error } {
-    let b = Batch { cols: args_of(c.cols), len: c.len }
+priv fn eval_all(es: Vec<Expr>, c: Chunk) -> Vec<Column> needs { Spill } fails { Error } {
+    let b = Batch { cols: args_of(c.cols), len: c.len, seed: Spill.ticket() }
     let out: Vec<Column> = []
     for e in es { out.push(eval(e, b)?) }
     out
@@ -733,7 +782,7 @@ priv fn emit(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, ls: Vec<u32>, 
     if plan.exprs.len() > 0 {
         let own = gather_batch(b, l)
         for c in t.cols { own.push(gather(c.arg(), r)) }
-        let pairs = Batch { cols: args_of(own), len: l.len() }
+        let pairs = Batch { cols: args_of(own), len: l.len(), seed: Spill.ticket() }
         let ok = Vec.filled<u8>(l.len(), 1)
         for e in plan.exprs {
             let x = eval(e, pairs)?
@@ -763,7 +812,7 @@ priv fn forward(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, ls: Vec<u32
     }
     let cols: Vec<Arg> = []
     for i in 0..own.len() { if whole && plan.cols[i] < b.cols.len() { cols.push(b.cols[plan.cols[i]].clone()) } else { cols.push(own[i].arg()) } }
-    push(p, st + 1, joined + 1, Batch { cols, len: ls.len() }, mut s)?
+    push(p, st + 1, joined + 1, Batch { cols, len: ls.len(), seed: Spill.ticket() }, mut s)?
 }
 
 priv fn unmatched(plan: Plan, joins: Vec<JoinTable>) -> Vec<Chunk> {
@@ -812,7 +861,7 @@ priv fn consume(p: Pipe, b: Batch, mut s: Sink) needs { Spill } fails { Error } 
 const MUCH_TEXT: u64 = 64000000
 
 /// Keeps only the first `k` rows in sort order.
-priv fn Sink.keep_top(mut s: Sink, plan: Plan, k: u64) fails { Error } {
+priv fn Sink.keep_top(mut s: Sink, plan: Plan, k: u64) needs { Spill } fails { Error } {
     if s.len <= k { return }
     let c = Chunk { len: s.len, cols: std.mem.take(mut s.cur) }
     let es: Vec<Expr> = []

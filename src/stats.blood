@@ -1,0 +1,322 @@
+namespace bloodyduck
+
+// Statistics: what goes beyond sums and variances. Most functions are formulas over simpler
+// aggregates. Those that need a state of their own are the covariance, bit_and and its kin, the
+// estimated number of different values, the entropy and the median absolute deviation.
+
+// ---------------------------------------------------------------- formulas
+
+/// `x` and `y` are the arguments, as doubles; the ones with two arguments take y first. `xx` is x
+/// where y is there too, and `yy` the other way around.
+priv fn formula(name: str) -> Option<str> {
+    match name {
+        "fsum" | "kahan_sum" | "sumkahan" => .Some("sum(x)")
+        "favg" => .Some("avg(x)")
+        "geomean" | "geometric_mean" => .Some("exp(avg(ln(x)))")
+        "sem" => .Some("sqrt(var_pop(x) / count(x))")
+        "corr" => .Some("covar_pop(y, x) / (stddev_pop(yy) * stddev_pop(xx))")
+        "covar_samp" => .Some("case when count(xx) > 1 then covar_pop(y, x) * count(xx) / (count(xx) - 1) end")
+        "regr_count" => .Some("count(xx)")
+        "regr_avgx" => .Some("avg(xx)")
+        "regr_avgy" => .Some("avg(yy)")
+        "regr_sxx" => .Some("var_pop(xx) * count(xx)")
+        "regr_syy" => .Some("var_pop(yy) * count(xx)")
+        "regr_sxy" => .Some("covar_pop(y, x) * count(xx)")
+        "regr_slope" => .Some("covar_pop(y, x) / var_pop(xx)")
+        "regr_intercept" => .Some("case when var_pop(xx) <> 0 then avg(yy) - covar_pop(y, x) / var_pop(xx) * avg(xx) end")
+        "regr_r2" => .Some("case when var_pop(xx) <> 0 then case when var_pop(yy) = 0 then 1 else power(covar_pop(y, x) / (stddev_pop(yy) * stddev_pop(xx)), 2) end end")
+        // From here on z is the sum of the squared distances to the mean, divided by the count.
+        "skewness" => .Some("case when count(x) > 2 and z > 0 then sqrt(count(x) * (count(x) - 1.0::double)) / (count(x) - 2) * (sum(x * x * x) - 3 * sum(x * x) * sum(x) / count(x) + 2 * power(sum(x), 3) / count(x) / count(x)) / count(x) / sqrt(power(z, 3)) end")
+        "kurtosis" => .Some("case when count(x) > 3 and z <> 0 then (count(x) - 1.0::double) * ((count(x) + 1) * m / (z * z) - 3 * (count(x) - 1)) / ((count(x) - 2.0::double) * (count(x) - 3)) end")
+        "kurtosis_pop" => .Some("case when count(x) > 1 and z <> 0 then m / (z * z) - 3 end")
+        _ => .None
+    }
+}
+
+const SECOND: str = "(sum(x * x) - sum(x) * sum(x) / count(x)) / count(x)"
+const FOURTH: str = "(sum(x * x * x * x) - 4 * sum(x * x * x) * sum(x) / count(x) + 6 * sum(x * x) * sum(x) * sum(x) / count(x) / count(x) - 3 * power(sum(x), 4) / count(x) / count(x) / count(x)) / count(x)"
+
+pub fn is_formula(name: str) -> bool { formula(name).is_some() }
+
+/// A statistics function as a formula over other aggregates. `e` can be a window function.
+pub fn as_formula(e: Expr) -> Option<Expr> fails { Error } {
+    let .Some(text) = formula(e.text) else { return .None }
+    let own = call_parts(e.args[0..std.num.min(e.frame.own, e.args.len())]).args
+    let two = e.text.starts_with("regr") || one_of(e.text, ["corr", "covar_samp"])
+    if own.len() != (if two { 2 } else { 1 }) || own[0].op == .Star { fail bad("${e.text}() takes ${if two { "two arguments, y and x" } else { "one argument" }}") }
+    if e.flag && !one_of(e.text, ["fsum", "kahan_sum", "sumkahan", "favg", "geomean", "geometric_mean", "sem"]) { fail Error.new("Not implemented: DISTINCT in ${e.text}()") }
+    for a in own { used_twice(a)? }
+    let as_float = [Expr { op: .Cast, ty: .Float, args: [a.clone()] } for a in own]
+    let y = as_float[0].clone()
+    let x = as_float[own.len() - 1].clone()
+    let names: Vec<(str, Expr)> = [("x", x.clone()), ("y", y.clone()), ("xx", where_not_null(x, y)), ("yy", where_not_null(y, x))]
+    let out = parse_formula(text)?
+    fill(mut out, e, own.len(), names)?
+    .Some(move out)
+}
+
+priv fn where_not_null(a: Expr, b: Expr) -> Expr { Expr { op: .Case, args: [Expr.un(.IsNotNull, b.clone()), a.clone()] } }
+
+priv fn parse_formula(text: str) -> Expr fails { Error } {
+    let p = Parser { toks: lex(text)?, src: text.clone() }
+    p.expr()?
+}
+
+/// Puts in the arguments, and gives the aggregates the FILTER and the window of `e`.
+priv fn fill(mut f: Expr, e: Expr, many: u64, names: Vec<(str, Expr)>) fails { Error } {
+    if f.op == .Name {
+        if f.text == "z" || f.text == "m" {
+            f = parse_formula(if f.text == "z" { SECOND } else { FOURTH })?
+            fill(mut f, e, many, names)?
+            return
+        }
+        for n in names { if n.0 == f.text { f = n.1.clone(); return } }
+        return
+    }
+    for a in mut f.args { fill(mut a, e, many, names)? }
+    if f.op != .Call || match_agg(f.text).is_none() { return }
+    let was = f.clone()
+    f = e.clone()
+    f.text = was.text.clone()
+    f.args = was.args.clone()
+    for i in many..e.args.len() { f.args.push(e.args[i].clone()) }
+    // The ends of the frame come after the arguments.
+    if e.frame.own != NONE { f.frame.own = e.frame.own + was.args.len() - many }
+    if e.frame.lo_at != NONE { f.frame.lo_at = e.frame.lo_at + was.args.len() - many }
+    if e.frame.hi_at != NONE { f.frame.hi_at = e.frame.hi_at + was.args.len() - many }
+}
+
+// ---------------------------------------------------------------- covariance
+
+/// The covariance of some rows, as far as it is known: how many, both means, and the sum of the
+/// products of the distances to them.
+@derive(Copy)
+pub struct Pair { pub n: i64 = 0, pub x: f64 = 0.0, pub y: f64 = 0.0, pub s: f64 = 0.0 }
+
+@inline
+pub fn Pair.add(mut p: Pair, x: f64, y: f64) {
+    p.n += 1
+    let d = x - p.x
+    p.x += d / p.n.to_f64()
+    p.y += (y - p.y) / p.n.to_f64()
+    p.s += d * (y - p.y)
+}
+
+pub fn Pair.join(mut p: Pair, o: Pair) {
+    if o.n == 0 { return }
+    if p.n == 0 { p = o; return }
+    let a = p.n.to_f64()
+    let b = o.n.to_f64()
+    let dx = o.x - p.x
+    let dy = o.y - p.y
+    p.s += o.s + dx * dy * a * b / (a + b)
+    p.x += dx * b / (a + b)
+    p.y += dy * b / (a + b)
+    p.n += o.n
+}
+
+pub fn AggCol.add_pairs(mut a: AggCol, x: Arg, y: Arg, gid: [u32], n: u64) {
+    for i in 0..n {
+        if !x.is_valid(i) || !y.is_valid(i) { continue }
+        let g = if gid.len() == 0 { 0 } else { gid[i].to_u64() }
+        a.pairs[g].add(x.floats[i], y.floats[i])
+        a.count[g] = a.pairs[g].n
+    }
+}
+
+/// Covariances over window frames, from partial results over 16, 256, 4,096 ... places.
+pub fn pair_tree(k: Call, c: Chunk, pl: Places) -> Vec<Vec<Pair>> {
+    let x = c.cols[k.args[0]].arg()
+    let y = c.cols[k.args[1]].arg()
+    let low: Vec<Pair> = []
+    for b in 0..c.len / 16 { let p = Pair {}; for i in b * 16..b * 16 + 16 { add_place(mut p, x, y, pl.rows[i].to_u64()) }; low.push(p) }
+    let out: Vec<Vec<Pair>> = [move low]
+    while out[out.len() - 1].len() >= 32 {
+        let up: Vec<Pair> = []
+        let below: [Pair] = out[out.len() - 1]
+        for j in 0..below.len() / 16 { let p = Pair {}; for i in j * 16..j * 16 + 16 { p.join(below[i]) }; up.push(p) }
+        out.push(move up)
+    }
+    out
+}
+
+@inline
+priv fn add_place(mut p: Pair, x: Arg, y: Arg, row: u64) { if x.is_valid(row) && y.is_valid(row) { p.add(x.floats[row], y.floats[row]) } }
+
+pub fn pair_values(k: Call, c: Chunk, pl: Places, tree: Vec<Vec<Pair>>, los: Vec<u32>, his: Vec<u32>) -> Column {
+    let x = c.cols[k.args[0]].arg()
+    let y = c.cols[k.args[1]].arg()
+    let out = Column.new(k.ty)
+    let blank = Column.nulls(k.ty, 1)
+    let p = Pair {}
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for i in 0..los.len() {
+        let l = los[i].to_u64()
+        let h = his[i].to_u64()
+        if l == lo && h >= hi && h - hi < 32 { while hi < h { add_place(mut p, x, y, pl.rows[hi].to_u64()); hi += 1 } }
+        else {
+            p = Pair {}
+            lo = l
+            hi = h
+            let level: u64 = 0
+            while l < h {
+                // The largest step that starts here and does not go too far.
+                level = 0
+                while level < tree.len() && l & ((16 << (level * 4)) - 1) == 0 && l + (16 << (level * 4)) <= h && (l >> (level * 4 + 4)) < tree[level].len() { level += 1 }
+                if level == 0 { add_place(mut p, x, y, pl.rows[l].to_u64()); l += 1 }
+                else { p.join(tree[level - 1][l >> (level * 4)]); l += 1 << (level * 4) }
+            }
+        }
+        if p.n == 0 { out.push_from(blank.arg(), 0) } else { if out.valid.len() > 0 { out.valid.push(1) }; out.floats.push(p.s / p.n.to_f64()); out.len += 1 }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- bits
+
+pub fn is_bits(k: AggKind) -> bool { k is .BitAnd | .BitOr | .BitXor }
+
+@inline
+pub fn join_bits(k: AggKind, a: i64, b: i64) -> i64 { match k { .BitAnd => a & b, .BitOr => a | b, _ => a ^ b } }
+
+/// Bits over window frames. How many values have each bit says what the result is, and values can
+/// be taken away from that.
+pub fn bit_values(k: Call, c: Chunk, pl: Places, los: Vec<u32>, his: Vec<u32>) -> Column {
+    let x = c.cols[k.args[0]].arg()
+    let out = Column.new(k.ty)
+    let blank = Column.nulls(k.ty, 1)
+    let have: [i64; 64] = [0; 64]
+    let n: i64 = 0
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for i in 0..los.len() {
+        let l = los[i].to_u64()
+        let h = his[i].to_u64()
+        // Far from the last frame it is less work to begin again.
+        if l >= hi || h <= lo || (std.num.max(l, lo) - std.num.min(l, lo)) + (std.num.max(h, hi) - std.num.min(h, hi)) > h - l { have = [0; 64]; n = 0; lo = l; hi = l }
+        while hi < h { count_bits(mut have, mut n, x, pl.rows[hi].to_u64(), 1); hi += 1 }
+        while lo > l { lo -= 1; count_bits(mut have, mut n, x, pl.rows[lo].to_u64(), 1) }
+        while hi > h { hi -= 1; count_bits(mut have, mut n, x, pl.rows[hi].to_u64(), -1) }
+        while lo < l { count_bits(mut have, mut n, x, pl.rows[lo].to_u64(), -1); lo += 1 }
+        if n == 0 { out.push_from(blank.arg(), 0); continue }
+        let v: u64 = 0
+        for b in 0..64u64 { if (match k.kind { .BitAnd => have[b] == n, .BitOr => have[b] > 0, _ => have[b] & 1 == 1 }) { v = v | (1u64 << b) } }
+        if out.valid.len() > 0 { out.valid.push(1) }
+        out.ints.push(v.to_i64())
+        out.len += 1
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn count_bits(mut have: [i64; 64], mut n: i64, x: Arg, row: u64, by: i64) {
+    if !x.is_valid(row) { return }
+    let v = x.ints[row]
+    for b in 0..64u64 { have[b & 63] += ((v >> b.to_i64()) & 1) * by }
+    n += by
+}
+
+// ---------------------------------------------------------------- different values, estimated
+
+// HyperLogLog. Up to 32 different hashes are kept as they are, so that small groups are exact and
+// small. After that there are 2,048 counters, and the estimate is off by 2.3% on average.
+
+const EXACT: u64 = 32
+const COUNTERS: u64 = 2048
+
+pub fn AggCol.add_hashes(mut a: AggCol, x: Arg, gid: [u32], n: u64) {
+    let h = Vec.filled<u64>(n, 0)
+    hash_column(x, true, mut h)
+    for i in 0..n { if x.is_valid(i) { sketch_add(mut a.text[if gid.len() == 0 { 0 } else { gid[i].to_u64() }], mix_bits(h[i])) } }
+}
+
+priv fn sketch_add(mut s: Vec<u8>, h: u64) {
+    if s.len() < COUNTERS {
+        let k: u64 = 0
+        while k < s.len() { if std.bytes.load_u64_le(s, k) == h { return }; k += 8 }
+        if k < EXACT * 8 { s.push_u64_le(h); return }
+        let old = std.mem.replace(mut s, Vec.filled<u8>(COUNTERS, 0))
+        for i in 0..EXACT { count_hash(mut s, std.bytes.load_u64_le(old, i * 8)) }
+    }
+    count_hash(mut s, h)
+}
+
+@inline
+priv fn count_hash(mut s: Vec<u8>, h: u64) {
+    let at = h & (COUNTERS - 1)
+    let zeros = (h | (COUNTERS - 1)).leading_zeros().to_u8() + 1
+    if zeros > s[at] { s[at] = zeros }
+}
+
+pub fn sketch_join(mut s: Vec<u8>, o: Vec<u8>) {
+    if o.len() < COUNTERS {
+        for i in 0..o.len() / 8 { sketch_add(mut s, std.bytes.load_u64_le(o, i * 8)) }
+        return
+    }
+    if s.len() < COUNTERS {
+        let few = std.mem.replace(mut s, o.clone())
+        for i in 0..few.len() / 8 { count_hash(mut s, std.bytes.load_u64_le(few, i * 8)) }
+        return
+    }
+    for i in 0..COUNTERS { s[i] = std.num.max(s[i], o[i]) }
+}
+
+pub fn sketch_count(s: Vec<u8>) -> i64 {
+    if s.len() < COUNTERS { return (s.len() / 8).to_i64() }
+    let sum = 0.0
+    let empty: u64 = 0
+    for v in s { sum += 1.0 / (1u64 << v.to_u64()).to_f64(); if v == 0 { empty += 1 } }
+    let m = COUNTERS.to_f64()
+    let guess = 0.7213 / (1.0 + 1.079 / m) * m * m / sum
+    if guess <= 2.5 * m && empty > 0 { guess = m * (m / empty.to_f64()).ln() }
+    guess.round().to_i64()
+}
+
+test "different values are counted exactly at first, and then well" {
+    for n in [0u64, 1, 32, 33, 1000, 6000, 100000] {
+        let a: Vec<u8> = []
+        let b: Vec<u8> = []
+        // Two workers that see some of the same values.
+        for i in 0..n { if i % 3 != 0 { sketch_add(mut a, mix_bits(i + 1)) }; if i % 3 != 1 { sketch_add(mut b, mix_bits(i + 1)) } }
+        sketch_join(mut a, b)
+        let off = (sketch_count(a).to_f64() - n.to_f64()).abs()
+        assert if n <= 32 { off == 0.0 } else { off < n.to_f64() * 0.08 }
+    }
+}
+
+// ---------------------------------------------------------------- over lists
+
+/// How evenly the values of each group are spread, in bits. A group without values has 0.
+pub fn entropies(t: Tally, n: u64) -> Column {
+    let total = Vec.filled<f64>(n, 0.0)
+    let out = Column { ty: .Float, len: n, floats: Vec.filled<f64>(n, 0.0) }
+    let group: Vec<u64> = if t.pairs.keys.len() > 1 { [g.to_u64() for g in t.pairs.keys[0].ints] } else { Vec.filled<u64>(t.pairs.n, 0) }
+    for i in 0..t.pairs.n { total[group[i]] += t.count[i].to_f64() }
+    for i in 0..t.pairs.n {
+        let share = t.count[i].to_f64() / total[group[i]]
+        out.floats[group[i]] -= share * share.log2()
+    }
+    out
+}
+
+/// The median distance of `part` to its median, appended to `out`.
+pub fn push_mad(mut out: Column, ty: Type, part: [u64]) {
+    let mid = Column.new(out.ty)
+    push_middle(mut mid, ty, part)
+    let far = Column.new(out.ty)
+    for b in part {
+        let v = from_bits(ty, b)
+        if out.ty == .Float { far.floats.push(((if ty == .Float { v.1 } else { v.0.to_f64() }) - mid.floats[0]).abs()) }
+        else { far.ints.push((v.0 - mid.ints[0]).abs()) }
+        far.len += 1
+    }
+    let bits: Vec<u64> = Vec.from_fn(far.len, { i => order_bits(far.arg(), i) })
+    push_middle(mut out, out.ty, bits)
+}
+
+priv fn push_middle(mut out: Column, ty: Type, part: [u64]) {
+    let (a, b, along) = cont_place(0.5, part.len())
+    let lo = nth_value(part, a)
+    push_between(mut out, ty, lo, if a == b { lo } else { nth_value(part, b) }, along)
+}

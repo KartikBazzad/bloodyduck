@@ -7,6 +7,7 @@ every core. This document explains how it works inside. To use it, read the [gui
 
 - [Layers](#layers) · [Where things are](#where-things-are)
 - [Storage](#storage) · [Transactions](#transactions) · [Larger than memory](#larger-than-memory)
+- [Subqueries](#subqueries) · [Recursion and ASOF joins](#recursion-and-asof-joins) · [Views and defaults](#views-and-defaults)
 - [Parquet](#parquet) · [Many files as one table](#many-files-as-one-table)
 - [Shell](#shell) · [How it is tested](#how-it-is-tested) · [Known weak spots](#known-weak-spots)
 - [Measurements that started it](#measurements-that-started-it)
@@ -60,7 +61,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
   so a comparison runs once per distinct value instead of once per row.
 - **Optimizer:** filter pushdown, including per-table filters taken out of an OR that spans
   tables; join order by estimated size; column pruning; row-group skipping; top-N; and
-  subqueries turned into joins. A common table expression read more than once runs once, which
+  [subqueries](#subqueries) turned into joins. A common table expression read more than once runs once, which
   is also needed for correctness: two runs can add floating-point numbers in different orders.
 
 ## Where things are
@@ -69,17 +70,20 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 |---|---|
 | `lexer` `parser` `ast` | Text to syntax tree |
 | `binder` `funcs` `plan` | Names, types and functions; the plan and its optimizer |
+| `subquery` `recursive` `asof` `pivot` | Subqueries, recursive queries, ASOF joins, PIVOT and UNPIVOT |
 | `types` `exec` `eval` `kernels` | Columns, pipelines, expressions, and the loops over vectors |
-| `agg` `lists` `sort` `window` `window_lists` | The operators that need all of their input |
+| `agg` `stats` `lists` `sort` `window` `window_lists` | The operators that need all of their input |
 | `spill` `large` | The temporary file, and what to do when an operator does not fit |
 | `text_funcs` `date_funcs` `math_funcs` `dates` `decimal` | Functions and number formats |
 | `catalog` `store` `pack` `codec` `words` `txn` | Tables, the database file, its encodings, transactions |
 | `parquet` `parquet_write` `csv` `files` `partition` | Other files, one or many, and writing them into folders |
-| `session` `main` `shell` `editor` `render` `web` | Statements, the program, the shell, results, the browser |
+| `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
+| `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
+| `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
 
 ## Storage
 
-A database is one file, at format version `BDUCK002`:
+A database is one file, at format version `BDUCK002`, or `BDUCK003` if it has views or defaults:
 
 ```text
 header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | catalog
@@ -116,7 +120,8 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
 - **Files of format `BDUCK001`** open as before, and reading leaves them alone. The first save
   rewrites the whole file, through a temporary one like compaction, because blocks of both formats
   behind an old header would be misread by an older program. Older programs refuse the new format,
-  and this one refuses later formats by name.
+  and this one refuses later formats by name. A file is only marked `BDUCK003` while it has a view or a default, so
+  version 0.1 can open all others.
 - **Locking:** one process can write, or several can read with `-readonly`.
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
@@ -150,6 +155,44 @@ which shows when the limit is small. What does not fit goes to one temporary fil
   `temp_directory`. It loses its name as soon as it is open, so a crash leaves nothing behind.
   Freed parts are used again. Numbers are packed as in the database file; text is stored plainly, because
   packing it took longer than writing it.
+
+## Subqueries
+
+A subquery is planned like any query. Where it reads a column of the query around it, the plan keeps a reference to that
+column, and the subquery waits until the tables it reads are joined. Then it becomes a join, in one of two ways:
+
+- **Unlink.** Conditions that link it to the outside, such as `b.k = a.k`, move up through the plan and become the
+  condition of the join. An aggregate on the way is grouped by `b.k` as well. This is the fast way and takes most of
+  them.
+- **Widen.** If a link cannot move up, for instance because it is an inequality below an aggregate, the subquery is worked out
+  for all different outer values at once. Those values are joined in at the bottom, become extra group keys and window
+  partitions on the way up, and link the result to the outer rows. `LIMIT` becomes a `row_number()` for each value.
+
+What is left is the kind of join. `EXISTS` and `IN` in a `WHERE` are a semi join. Inside an `OR` or `CASE` they become a value,
+with NULL where SQL wants it. `ANY` and `ALL` compare with a minimum or maximum and two counts. A scalar subquery is a
+left join, and `count(*)` over no rows gives 0. `LATERAL` is the same with more columns. A subquery that reads nothing
+from outside runs once, before the rest.
+
+## Recursion and ASOF joins
+
+**A recursive query** runs its first half, then the second half on the rows that were new in the last round, until
+there are none. With `UNION`, a hash table of all rows seen says what is new. The second half is planned
+again in every round, so the join order fits the number of new rows. 100,000 rounds of one row take 0.27 s.
+
+**An ASOF join** sorts the right side by the equal columns and then by the one to compare. A hash table, the one
+that aggregation uses, says where the rows with the same equal columns are, and each left row finds the nearest of
+them by binary search. Other conditions move it on from there. The left side is worked through in parallel. Five million rows against three million take 0.22 s.
+
+## Views and defaults
+
+A view is kept as its text and planned again each time, so it follows changes to its tables. Defaults are text as well.
+`ALTER TABLE` renames and drops columns in place. A new column or another type rewrites the table, like an `UPDATE`.
+`ROLLBACK` undoes all of it. Temporary tables and views are ordinary ones that a save leaves out.
+
+`PIVOT` runs a small query for the values first, and is then a `GROUP BY` with one filtered aggregate for each. `ROLLUP`
+and its kin run one aggregate for each set of columns. If the input is more than a table with a filter, such as a join,
+it is worked out once and kept for all of them. `corr`, `regr_*`, `skewness` and others
+are formulas over simpler aggregates, which share their sums.
 
 ## Transactions
 
@@ -257,7 +300,7 @@ kinds of processor.
 | `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a commit, a compaction and the upgrade of an old file, 16 ways each. Failed writes and syncs too, two in a row, followed by a power cut. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
-| `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. `windows` and `sorts` at the end of the command run only random window frames, or full sorts compared row by row. |
+| `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
 | `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, and what happens when temporary data cannot be written. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |

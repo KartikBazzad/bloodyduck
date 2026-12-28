@@ -1,7 +1,8 @@
 namespace bloodyduck
 
 /// Up to `VEC` rows flowing through a pipeline. Columns are borrowed.
-pub struct Batch { pub cols: Vec<Arg>, pub len: u64 }
+/// `seed` tells the batches of a statement apart, for random().
+pub struct Batch { pub cols: Vec<Arg>, pub len: u64, pub seed: u64 = 0 }
 
 /// Evaluates `e` for every row of `b` into a new column.
 pub fn eval(e: Expr, b: Batch) -> Column fails { Error } {
@@ -357,7 +358,7 @@ priv fn case_when(e: Expr, b: Batch) -> Column fails { Error } {
         if last && !e.flag { break }
         let all = left.len() == n
         let own: Vec<Column> = if all { [] } else { gather_batch(b, left) }
-        let part = Batch { cols: if all { b.cols.clone() } else { args_of(own) }, len: left.len() }
+        let part = Batch { cols: if all { b.cols.clone() } else { args_of(own) }, len: left.len(), seed: b.seed }
         if last {
             results.push(eval(e.args[e.args.len() - 1], part)?)
             for i in 0..left.len() { which[left[i]] = results.len().to_u32() - 1; place[left[i]] = i.to_u32() }
@@ -370,7 +371,7 @@ priv fn case_when(e: Expr, b: Batch) -> Column fails { Error } {
         if hits == part.len { results.push(eval(e.args[k * 2 + 1], part)?) }
         else {
             let sub = gather_batch(part, sel)
-            results.push(eval(e.args[k * 2 + 1], Batch { cols: args_of(sub), len: hits })?)
+            results.push(eval(e.args[k * 2 + 1], Batch { cols: args_of(sub), len: hits, seed: b.seed })?)
         }
         let id = results.len().to_u32() - 1
         for i in 0..hits { which[left[sel[i]]] = id; place[left[sel[i]]] = i.to_u32() }

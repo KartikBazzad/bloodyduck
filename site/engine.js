@@ -17,7 +17,7 @@ export class Engine {
   async #start() {
     const imports = { env: { bduck_emit: (kind, at, len) => {
       this.sink(kind, new Uint8Array(this.wasm.memory.buffer, at >>> 0, len >>> 0).slice());
-    } } };
+    }, bduck_clock: () => performance.timeOrigin + performance.now() - new Date().getTimezoneOffset() * 60000 } };
     this.wasm = (await WebAssembly.instantiate(this.module, imports)).exports;
     this.wasm.__wasm_call_ctors?.();
   }

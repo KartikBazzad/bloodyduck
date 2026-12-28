@@ -1,0 +1,92 @@
+namespace bloodyduck
+
+// What EXPLAIN ANALYZE measures: for each step of a plan, how many rows came out of it and how much
+// of the time it took. Steps that run together in one pipeline share its time by the work that the
+// workers did for each, so that the times of all steps add up to that of the query.
+
+/// Indexed by `Plan.tag`. Empty unless a statement is being measured.
+pub struct Trace {
+    rows: Vec<std.sync.Atomic<u64>> = []
+    ns: Vec<std.sync.Atomic<u64>> = []
+    /// The sum of `ns`.
+    all: Vec<std.sync.Atomic<u64>> = []
+}
+
+pub fn Trace.new(steps: u64) -> Trace {
+    Trace { rows: Vec.from_fn(steps, { _ => std.sync.Atomic.new(0u64) }), ns: Vec.from_fn(steps, { _ => std.sync.Atomic.new(0u64) }), all: [std.sync.Atomic.new(0u64)] }
+}
+
+pub fn Trace.is_on(t: Trace) -> bool { t.all.len() > 0 }
+
+/// Nanoseconds that belong to some step already.
+pub fn Trace.spent(t: Trace) -> u64 { if t.is_on() { t.all[0].load(.Relaxed) } else { 0 } }
+
+pub fn Trace.took(t: Trace, tag: u64, ns: u64) {
+    if tag >= t.ns.len() { return }
+    let _ = t.ns[tag].fetch_add(ns, .Relaxed)
+    let _ = t.all[0].fetch_add(ns, .Relaxed)
+}
+
+pub fn Trace.gave(t: Trace, tag: u64, rows: u64) { if tag < t.rows.len() { let _ = t.rows[tag].fetch_add(rows, .Relaxed) } }
+
+/// The number of rows once a step is finished, whatever its parts counted.
+pub fn Trace.settle(t: Trace, tag: u64, chunks: Vec<Chunk>) {
+    if tag >= t.rows.len() { return }
+    let n: u64 = 0
+    for c in chunks { n += c.len }
+    t.rows[tag].store(n, .Relaxed)
+}
+
+/// Divides the time that a pipeline took between its steps. `work` holds the time that workers spent
+/// in each step and in all that follow it.
+pub fn Trace.divide(t: Trace, tags: Vec<u64>, work: Vec<std.sync.Atomic<u64>>, ns: u64) {
+    let whole = std.num.max(work[0].load(.Relaxed), 1)
+    for i in 0..tags.len() {
+        let here = work[i].load(.Relaxed)
+        let after = if i + 1 < work.len() { work[i + 1].load(.Relaxed) } else { 0 }
+        t.took(tags[i], (here.saturating_sub(after).to_f64() / whole.to_f64() * ns.to_f64()).to_u64())
+    }
+}
+
+/// Numbers the steps of a plan and says how many there are.
+priv fn number_steps(mut p: Plan, from: u64) -> u64 {
+    p.tag = from
+    let n = from + 1
+    for i in 0..p.kids.len() { n = number_steps(mut p.kids[i], n) }
+    n
+}
+
+/// Runs a query for EXPLAIN ANALYZE, and drops the result.
+pub fn analyze(mut db: Db, q: Select) -> Vec<str> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let t0 = std.perf.now_ns()
+    let c = Ctx {}
+    let p = plan_select(mut c, db, q)?
+    let need: Vec<u64> = [f.id for f in p.fields]
+    resolve(mut p, need)?
+    db.trace = Trace.new(number_steps(mut p, 0))
+    let t1 = std.perf.now_ns()
+    let got = try run(p, db, [], Spill.room(), NONE)
+    let t2 = std.perf.now_ns()
+    let trace = std.mem.replace(mut db.trace, Trace {})
+    let chunks = match move got { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
+    trace.settle(0, chunks)
+    let lines: Vec<str> = []
+    describe_plan(p, db, 0, trace, mut lines)
+    lines.push("Total: ${show_ms(t2 - t1)}, after ${show_ms(t1 - t0)} of planning")
+    if Spill.used() > 0 { lines.push("Temporary file: ${show_size(Spill.used())}") }
+    lines
+}
+
+/// What the steps of a plan really did, next to what was expected.
+pub fn Trace.note(t: Trace, p: Plan) -> str {
+    if !t.is_on() { return "(~${p.est.to_u64()} rows)" }
+    let n = t.rows[p.tag].load(.Relaxed)
+    "(${n} row${if n == 1 { "" } else { "s" }}, expected ~${p.est.to_u64()}, ${show_ms(t.ns[p.tag].load(.Relaxed))})"
+}
+
+pub fn show_ms(ns: u64) -> str {
+    let ms = ns.to_f64() / 1000000.0
+    let digits = if ms < 10.0 { 100.0 } else if ms < 100.0 { 10.0 } else { 1.0 }
+    let x = (ms * digits).round() / digits
+    if x == x.floor() { "${x.to_u64()} ms" } else { "$x ms" }
+}

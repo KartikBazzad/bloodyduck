@@ -16,6 +16,8 @@ priv enum Undo {
 
 pub struct Txn {
     undo: Vec<Undo> = []
+    /// It changed more than temporary tables.
+    saves: bool = false
     readonly: bool = false
     /// A statement failed, so all that is left to do is end the transaction.
     broken: bool = false
@@ -23,8 +25,8 @@ pub struct Txn {
 
 priv fn txn_error(what: str) -> Error { Error.new("TransactionContext Error: $what") }
 
-/// Whether a transaction is open that has changed something.
-pub fn Db.has_changes(db: Db) -> bool { db.txn is .Some(t) && t.undo.len() > 0 }
+/// Whether a transaction is open that has changed something to be saved.
+pub fn Db.has_changes(db: Db) -> bool { db.txn is .Some(t) && t.saves }
 
 /// Whether COMMIT would keep what the open transaction did.
 pub fn Db.can_commit(db: Db) -> bool { db.txn is .Some(t) && !t.broken }
@@ -34,10 +36,10 @@ pub fn Db.begin(mut db: Db, readonly: bool) fails { Error } {
     db.txn = .Some(Txn { readonly })
 }
 
-/// Ends the transaction and keeps its changes. True if there were any.
+/// Ends the transaction and keeps its changes. True if any have to be saved.
 pub fn Db.keep(mut db: Db) -> bool {
     let .Some(t) = std.mem.replace(mut db.txn, .None) else { return false }
-    t.undo.len() > 0
+    t.saves
 }
 
 /// Ends the transaction and takes its changes back.
@@ -70,9 +72,11 @@ pub fn Db.break_txn(mut db: Db) {
 pub fn Db.allow(db: Db, s: Stmt) fails { Error } {
     let .Some(t) = db.txn else { return }
     if t.broken { fail txn_error("the current transaction is aborted because a statement in it failed; use ROLLBACK") }
-    // Dropping a table that is not there changes nothing.
-    if t.readonly && (s.kind is .CreateTable | .Insert | .CopyFrom | .Delete | .Update || (s.kind == .Drop && db.find(s.name).is_some())) { fail txn_error("cannot change data in a transaction that is READ ONLY") }
-    if s.kind == .Checkpoint && t.undo.len() > 0 { fail txn_error("cannot CHECKPOINT: the current transaction has made changes") }
+    // Dropping a table that is not there changes nothing, and temporary ones are never saved.
+    let at = db.find(s.name)
+    let temp = s.temp || (at is .Some(i) && db.tables[i].temp)
+    if t.readonly && !temp && (s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update || (s.kind == .Drop && at.is_some())) { fail txn_error("cannot change data in a transaction that is READ ONLY") }
+    if s.kind == .Checkpoint && t.saves { fail txn_error("cannot CHECKPOINT: the current transaction has made changes") }
 }
 
 /// Whether taking back what is noted already restores table `at` as a whole, or with `rows` its
@@ -91,9 +95,10 @@ priv fn Txn.covers(t: Txn, at: u64, rows: bool) -> bool {
     false
 }
 
-priv fn Db.note(mut db: Db, move u: Undo) {
+priv fn Db.note(mut db: Db, move u: Undo, temp: bool) {
     let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
     t.undo.push(move u)
+    if !temp { t.saves = true }
     db.txn = .Some(move t)
 }
 
@@ -102,20 +107,30 @@ pub fn Db.will_add(mut db: Db, at: u64) {
     if db.txn is .Some(t) && !t.covers(at, true) {
         let groups = db.tables[at].groups.len()
         let last: Vec<Chunk> = if groups > 0 && db.tables[at].groups[groups - 1].len < GROUP_ROWS { [db.tables[at].groups[groups - 1].clone()] } else { [] }
-        db.note(.Added { at, groups, last })
+        db.note(.Added { at, groups, last }, db.tables[at].temp)
+    }
+}
+
+/// Must come before table `at` is changed in place in any other way.
+pub fn Db.will_change(mut db: Db, at: u64) {
+    if db.txn is .Some(t) && !t.covers(at, false) {
+        let was = db.tables[at].clone()
+        let temp = was.temp
+        db.note(.Replaced { at, was }, temp)
     }
 }
 
 pub fn Db.put_table(mut db: Db, at: u64, move t: Table) {
     let was = std.mem.replace(mut db.tables[at], move t)
-    if db.txn is .Some(x) && !x.covers(at, false) { db.note(.Replaced { at, was }) }
+    if db.txn is .Some(x) && !x.covers(at, false) { db.note(.Replaced { at, was }, db.tables[at].temp) }
 }
 
 pub fn Db.add_table(mut db: Db, move t: Table) {
     db.tables.push(move t)
-    db.note(.Created { at: db.tables.len() - 1 })
+    let at = db.tables.len() - 1
+    db.note(.Created { at }, db.tables[at].temp)
 }
 
 pub fn Db.drop_table(mut db: Db, at: u64) {
-    if db.tables.try_remove(at) is .Some(was) { db.note(.Dropped { at, was }) }
+    if db.tables.try_remove(at) is .Some(was) { let temp = was.temp; db.note(.Dropped { at, was }, temp) }
 }

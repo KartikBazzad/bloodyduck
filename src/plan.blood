@@ -15,7 +15,7 @@ pub struct Field {
 }
 
 @derive(Copy, Eq)
-pub enum PlanKind { Scan, Rows, Filter, Project, Join, Agg, Sort, Limit, UnionAll, Window }
+pub enum PlanKind { Scan, Rows, Filter, Project, Join, Agg, Sort, Limit, UnionAll, Window, AsOf }
 
 pub const NONE: u64 = 0xffffffffffffffff
 
@@ -52,6 +52,8 @@ pub struct Plan {
     pub cols: Vec<u64> = []
     pub rows: Vec<Chunk> = []
     pub join: JoinKind = .Inner
+    /// AsOf: how the last of `lkeys` compares with the last of `rkeys`. See `asof.blood`.
+    pub near: Op = .Eq
     pub lkeys: Vec<Expr> = []
     pub rkeys: Vec<Expr> = []
     /// Join keys treat null as equal to null (INTERSECT, EXCEPT).
@@ -60,12 +62,16 @@ pub struct Plan {
     pub aggs: Vec<AggCall> = []
     pub sort: Vec<OrderBy> = []
     pub limit: Option<u64> = .None
+    /// LIMIT as a share of the rows.
+    pub percent: Option<f64> = .None
     pub offset: u64 = 0
     pub est: f64 = 1.0
     /// How often the input was split because it did not fit in memory. See `large.blood`.
     pub level: u64 = 0
     /// Rows: they are read only once, so their space in the temporary file can be freed after that.
     pub once: bool = false
+    /// Which step this is for EXPLAIN ANALYZE. See `trace.blood`.
+    pub tag: u64 = NONE
 }
 
 pub fn Field.col(f: Field) -> Expr { Expr { op: .Col, ty: f.ty, index: f.id, text: f.name.clone() } }
@@ -98,6 +104,8 @@ pub fn reads_any(e: Expr, fields: [Field]) -> bool {
 }
 
 pub fn expr_eq(a: Expr, b: Expr) -> bool {
+    // Two calls of random() give two values.
+    if a.op == .Func && a.func == .Random { return false }
     if a.op != b.op || a.ty != b.ty || a.flag != b.flag || a.args.len() != b.args.len() { return false }
     match a.op {
         .Col => { return a.index == b.index }
@@ -111,6 +119,11 @@ pub fn expr_eq(a: Expr, b: Expr) -> bool {
     for i in 0..a.part.len() { if !expr_eq(a.part[i], b.part[i]) { return false } }
     for i in 0..a.order.len() { if a.order[i].desc != b.order[i].desc || a.order[i].nulls_first != b.order[i].nulls_first || !expr_eq(a.order[i].expr, b.order[i].expr) { return false } }
     true
+}
+
+/// Whether `e` can be different each time it is worked out, so that it must be done once and in place.
+pub fn is_random(e: Expr) -> bool {
+    (e.op == .Func && e.func == .Random) || (e.op == .Call && same(e.text, "random")) || e.args.any({ a => is_random(a) }) || e.part.any({ a => is_random(a) }) || e.order.any({ o => is_random(o.expr) })
 }
 
 pub fn contains_op(e: Expr, op: Op) -> bool {
@@ -157,6 +170,14 @@ pub fn substitute(mut e: Expr, fields: [Field], with: [Expr]) {
     for i in 0..e.args.len() { substitute(mut e.args[i], fields, with) }
 }
 
+/// Whether a column that `e` reads comes from an expression that must not be done twice.
+priv fn reads_random(e: Expr, fields: [Field], with: [Expr]) -> bool {
+    let ids: Vec<u64> = []
+    col_ids(e, mut ids)
+    for i in 0..fields.len() { if ids.contains(fields[i].id) && is_random(with[i]) { return true } }
+    false
+}
+
 pub fn selectivity(e: Expr, fields: [Field]) -> f64 {
     match e.op {
         .Eq => {
@@ -182,6 +203,7 @@ pub fn selectivity(e: Expr, fields: [Field]) -> f64 {
 /// Moves one condition as far down the plan as it can go.
 pub fn push_filter(move p: Plan, move cond: Expr) -> Plan {
     match p.kind {
+        _ if is_random(cond) => {}
         .Filter => {
             let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
             if kid.kind is .Join | .Project | .Agg {
@@ -196,7 +218,7 @@ pub fn push_filter(move p: Plan, move cond: Expr) -> Plan {
         }
         .Project => {
             // Safe only when the outputs it reads are plain expressions.
-            if !contains_op(cond, .Window) {
+            if !contains_op(cond, .Window) && !reads_random(cond, p.fields, p.exprs) {
                 let c = cond.clone()
                 substitute(mut c, p.fields, p.exprs)
                 let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
@@ -211,7 +233,7 @@ pub fn push_filter(move p: Plan, move cond: Expr) -> Plan {
             col_ids(cond, mut ids)
             let on_keys = ids.len() > 0 && p.nkeys > 0
             for i in ids { if !has_id(p.fields.view_of()[0..p.nkeys], i) { on_keys = false } }
-            if on_keys {
+            if on_keys && !reads_random(cond, p.fields.view_of()[0..p.nkeys], p.exprs.view_of()[0..p.nkeys]) {
                 let c = cond.clone()
                 substitute(mut c, p.fields.view_of()[0..p.nkeys], p.exprs.view_of()[0..p.nkeys])
                 let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
@@ -227,6 +249,14 @@ pub fn push_filter(move p: Plan, move cond: Expr) -> Plan {
                 let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
                 p.kids.push(push_filter(move kid, move cond))
                 p.est = p.kids[0].est
+                return p
+            }
+        }
+        .AsOf => {
+            if p.join is .Inner | .Left && covered(cond, p.kids[0].fields) {
+                let r = p.kids.try_pop() ?? Plan { kind: .Rows }
+                let l = p.kids.try_pop() ?? Plan { kind: .Rows }
+                p.kids = [push_filter(move l, move cond), move r]
                 return p
             }
         }
@@ -312,7 +342,10 @@ priv fn part_of_or(c: Expr, fields: [Field]) -> Option<Expr> {
 pub fn join_all(move rels: Vec<Plan>, move conds: Vec<Expr>) -> Plan {
     let parts = move rels
     let rest: Vec<Expr> = []
+    // These look at each row of the result once.
+    let last: Vec<Expr> = []
     for c in move conds {
+        if is_random(c) { last.push(move c); continue }
         let home = NONE
         for i in 0..parts.len() { if covered(c, parts[i].fields) { home = i; break } }
         if home == NONE { rest.push(move c); continue }
@@ -360,6 +393,7 @@ pub fn join_all(move rels: Vec<Plan>, move conds: Vec<Expr>) -> Plan {
     }
     let out = parts.try_pop() ?? Plan { kind: .Rows }
     for c in move rest { out = push_filter(move out, move c) }
+    for c in move last { out = push_filter(move out, move c) }
     out
 }
 
@@ -367,7 +401,7 @@ pub fn join_all(move rels: Vec<Plan>, move conds: Vec<Expr>) -> Plan {
 priv fn locate(mut e: Expr, fields: [Field]) fails { Error } {
     if e.op == .Col {
         for i in 0..fields.len() { if fields[i].id == e.index { e.index = i; return } }
-        fail Error.new("Internal Error: column \"${e.text}\" was lost during planning")
+        fail Error.new("Not implemented: this part of the query cannot read \"${e.text}\" from the query around it")
     }
     for i in 0..e.args.len() { locate(mut e.args[i], fields)? }
     for i in 0..e.part.len() { locate(mut e.part[i], fields)? }
@@ -432,8 +466,8 @@ pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
             p.exprs = move exprs
             p.fields = move fields
         }
-        .Join => {
-            swap_sides(mut p)
+        .Join | .AsOf => {
+            if p.kind == .Join { swap_sides(mut p) }
             let below = need.clone()
             for e in p.exprs { col_ids(e, mut below) }
             for e in p.lkeys { col_ids(e, mut below) }

@@ -66,7 +66,7 @@ pub fn Sink.spread(mut s: Sink, p: Pipe, x: Scatter) needs { Spill } fails { Err
     if n == 0 { return }
     let c = Chunk { len: n, cols: std.mem.take(mut s.cur) }
     s.len = 0
-    let b = Batch { cols: args_of(c.cols), len: n }
+    let b = Batch { cols: args_of(c.cols), len: n, seed: Spill.ticket() }
     let own: Vec<Column> = []
     for e in x.keys { own.push(eval_own(e, b)?) }
     let keys: Vec<Arg> = []
@@ -143,7 +143,7 @@ priv fn scatter(p: Plan, db: Db, x: Scatter, hints: Vec<Hint>, room: u64) -> Sca
 
 /// `p` without its inputs.
 priv fn shell_of(p: Plan) -> Plan {
-    Plan { kind: p.kind, fields: p.fields.clone(), exprs: p.exprs.clone(), cols: p.cols.clone(), join: p.join, lkeys: p.lkeys.clone(), rkeys: p.rkeys.clone(), null_eq: p.null_eq, nkeys: p.nkeys, aggs: p.aggs.clone(), sort: p.sort.clone(), est: p.est, level: p.level + 1 }
+    Plan { kind: p.kind, fields: p.fields.clone(), exprs: p.exprs.clone(), cols: p.cols.clone(), join: p.join, lkeys: p.lkeys.clone(), rkeys: p.rkeys.clone(), null_eq: p.null_eq, nkeys: p.nkeys, aggs: p.aggs.clone(), sort: p.sort.clone(), est: p.est, level: p.level + 1, tag: p.tag }
 }
 
 priv fn rows_plan(move fields: Vec<Field>, move rows: Vec<Chunk>) -> Plan {
@@ -240,7 +240,7 @@ priv fn sample_keys(p: Plan, c: Chunk, k: u64, each: u64, fields: Vec<Field>) ->
         } else { some.cols.push(gather(c.cols[i].arg(), sel)) }
     }
     let out: Vec<Column> = []
-    let b = Batch { cols: args_of(some.cols), len: m }
+    let b = Batch { cols: args_of(some.cols), len: m, seed: Spill.ticket() }
     for o in p.sort { out.push(eval(o.expr, b)?) }
     out.push(Column { ty: .Int, len: m, ints: [((k << 40) + i.to_u64()).to_i64() for i in sel] })
     out

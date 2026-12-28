@@ -3,7 +3,8 @@ namespace bloodyduck
 @derive(Copy, Eq)
 pub enum TokKind { Word, Quoted, Number, Text, Sym, End }
 
-pub struct Tok { pub kind: TokKind, pub text: str, pub at: u64 }
+/// `at` and `end` are where it is in the text.
+pub struct Tok { pub kind: TokKind, pub text: str, pub at: u64, pub end: u64 = 0 }
 
 priv fn is_word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
@@ -16,6 +17,8 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
     let i: u64 = 0
     while i < n {
         let c = s[i]
+        let last = out.len()
+        if last > 0 && out[last - 1].end == 0 { out[last - 1].end = i }
         if c == ' ' || c == '\n' || c == '\t' || c == '\r' { i += 1; continue }
         if c == '-' && i + 1 < n && s[i + 1] == '-' {
             while i < n && s[i] != '\n' { i += 1 }
@@ -77,7 +80,7 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
             i += 2
             continue
         }
-        if "()+-*/%<>=,.;[]&|~^".contains(std.text.from_utf8_lossy(s[i..i + 1])) {
+        if "()+-*/%<>=,.;:[]&|~^".contains(std.text.from_utf8_lossy(s[i..i + 1])) {
             out.push(Tok { kind: .Sym, text: std.text.from_utf8_lossy(s[i..i + 1]), at })
             i += 1
             continue
@@ -85,6 +88,8 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
         let bad = std.text.from_utf8_lossy(s[i..i + 1])
         fail Error.new("Parser Error: unexpected character \"$bad\" at byte $at")
     }
+    let last = out.len()
+    if last > 0 && out[last - 1].end == 0 { out[last - 1].end = n }
     out.push(Tok { kind: .End, text: "", at: n })
     out
 }

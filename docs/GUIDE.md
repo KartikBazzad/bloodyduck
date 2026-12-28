@@ -7,8 +7,12 @@ the order it is written. For the details of the language, see the [SQL reference
 - [The shell](#the-shell)
 - [Making a table](#making-a-table)
 - [Asking questions](#asking-questions)
+- [Getting to know a table](#getting-to-know-a-table)
+- [Totals and tables for reading](#totals-and-tables-for-reading)
+- [Matching by the nearest time](#matching-by-the-nearest-time)
 - [Files](#files)
 - [Many files as one table](#many-files-as-one-table)
+- [Views and changing tables](#views-and-changing-tables)
 - [Changing data safely](#changing-data-safely)
 - [Data larger than memory](#data-larger-than-memory)
 - [Why is it slow?](#why-is-it-slow)
@@ -72,15 +76,15 @@ describe sightings;
 ```
 
 ```text
-┌─────────────┬─────────────┬─────────┐
-│ column_name │ column_type │ null    │
-│ varchar     │ varchar     │ varchar │
-├─────────────┼─────────────┼─────────┤
-│ id          │ BIGINT      │ YES     │
-│ day         │ DATE        │ YES     │
-│ species     │ VARCHAR     │ YES     │
-│ birds       │ BIGINT      │ YES     │
-└─────────────┴─────────────┴─────────┘
+┌─────────────┬─────────────┬─────────┬─────────┬─────────┬─────────┐
+│ column_name │ column_type │ null    │ key     │ default │ extra   │
+│ varchar     │ varchar     │ varchar │ varchar │ varchar │ varchar │
+├─────────────┼─────────────┼─────────┼─────────┼─────────┼─────────┤
+│ id          │ BIGINT      │ YES     │ NULL    │ NULL    │ NULL    │
+│ day         │ DATE        │ YES     │ NULL    │ NULL    │ NULL    │
+│ species     │ VARCHAR     │ YES     │ NULL    │ NULL    │ NULL    │
+│ birds       │ BIGINT      │ YES     │ NULL    │ NULL    │ NULL    │
+└─────────────┴─────────────┴─────────┴─────────┴─────────┴─────────┘
 4 rows
 ```
 
@@ -140,6 +144,102 @@ from sightings
 group by day
 order by day
 limit 10;
+```
+
+A subquery can read the row it is in. This finds the days with more birds than usual for their month:
+
+```sql
+with days as (select day, sum(birds) as total from sightings group by all)
+select day, total from days d
+where total > 1.02 * (select avg(total) from days where date_trunc('month', day) = date_trunc('month', d.day))
+order by all limit 5;
+```
+
+## Getting to know a table
+
+`SUMMARIZE` shows the range, the spread and the missing values of every column. It works for files too, and its
+result can be used like a table:
+
+```sql
+summarize sightings;
+```
+
+```sql
+select column_name, min, max, null_percentage from (summarize sightings);
+```
+
+```text
+┌─────────────┬────────────┬────────────┬─────────────────┐
+│ column_name │ min        │ max        │ null_percentage │
+│ varchar     │ varchar    │ varchar    │ decimal(9,2)    │
+├─────────────┼────────────┼────────────┼─────────────────┤
+│ id          │ 0          │ 99999      │            0.00 │
+│ day         │ 2023-01-01 │ 2024-12-30 │            0.00 │
+│ species     │ mallard    │ teal       │            0.00 │
+│ birds       │ 1          │ 40         │            0.00 │
+└─────────────┴────────────┴────────────┴─────────────────┘
+4 rows
+```
+
+`* EXCLUDE` leaves columns out, and `COLUMNS(*)` does the same with many columns at once:
+
+```sql
+select * exclude (id) from sightings order by all limit 3;
+select min(columns(* exclude (id, species))) from sightings;
+```
+
+## Totals and tables for reading
+
+`ROLLUP` adds a total for each group, and one for everything. `PIVOT` turns values into columns:
+
+```sql
+select species, year(day) as year, sum(birds) as birds
+from sightings
+where species in ('teal', 'pintail')
+group by rollup (species, year(day))
+order by species nulls last, year nulls last;
+```
+
+```sql
+pivot sightings on year(day) using sum(birds) group by species order by species;
+```
+
+```text
+┌────────────┬────────┬────────┐
+│ species    │ 2023   │ 2024   │
+│ varchar    │ bigint │ bigint │
+├────────────┼────────┼────────┤
+│ mallard    │ 184661 │ 185339 │
+│ pintail    │ 194692 │ 195308 │
+│ ruddy duck │ 214674 │ 215326 │
+│ teal       │ 429348 │ 430652 │
+└────────────┴────────┴────────┘
+4 rows
+```
+
+## Matching by the nearest time
+
+An `ASOF` join finds, for each row, the last one before it. Here it is the water level that was measured
+most recently:
+
+```sql
+create table levels (measured date, cm bigint);
+insert into levels values ('2022-12-30', 80), ('2023-01-03', 95), ('2023-01-05', 90);
+select id, day, measured, cm from sightings asof join levels on day >= measured order by id limit 5;
+```
+
+```text
+┌────────┬────────────┬────────────┬────────┐
+│ id     │ day        │ measured   │ cm     │
+│ bigint │ date       │ date       │ bigint │
+├────────┼────────────┼────────────┼────────┤
+│      0 │ 2023-01-01 │ 2022-12-30 │     80 │
+│      1 │ 2023-01-02 │ 2022-12-30 │     80 │
+│      2 │ 2023-01-03 │ 2023-01-03 │     95 │
+│      3 │ 2023-01-04 │ 2023-01-03 │     95 │
+│      4 │ 2023-01-05 │ 2023-01-05 │     90 │
+└────────┴────────────┴────────────┴────────┘
+5 rows
 ```
 
 ## Files
@@ -264,6 +364,25 @@ select max(year) from 'years/*/*.parquet';
 CSV files work the same way. The reference lists all options for [reading](SQL.md#reading-files) and
 [writing](SQL.md#writing-files).
 
+## Views and changing tables
+
+A view is a query with a name. It always shows the data of the moment:
+
+```sql
+create view ducks_by_day as select day, sum(birds) as birds from sightings where species <> 'teal' group by day;
+select * from ducks_by_day order by birds desc, day limit 3;
+```
+
+Columns can be added, removed and renamed later. `RETURNING` shows the rows that a statement changed:
+
+```sql
+alter table spots add column hides bigint default 1;
+update spots set hides = 2 where area > 5 returning name, hides;
+create temp table todo as from spots;
+```
+
+A temporary table is gone when the program ends, and never gets into the file.
+
 ## Changing data safely
 
 `INSERT`, `UPDATE` and `DELETE` are saved when the statement ends. To change several things together,
@@ -328,6 +447,8 @@ explain select species, sum(birds) from 'years/*/*.parquet' where year = 2024 gr
   That works best on columns the data is more or less sorted by, such as a date.
 - **A table beats a file** that is read many times. From Parquet, TPC-H takes about twice as long as from
   a database.
+
+`EXPLAIN ANALYZE` runs the query, and shows how long each step took and how many rows came out of it.
 
 ## Using it from a script
 

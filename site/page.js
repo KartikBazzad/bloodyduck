@@ -140,6 +140,8 @@ const DATA_QUERIES = {
   "Group a million rows": "select species, count(*) as sightings, sum(birds) as birds\nfrom sightings\ngroup by species\norder by birds desc;",
   "Join and filter": "select p.name, sum(s.birds) as ruddy_ducks\nfrom sightings s\njoin ponds p on p.id = s.pond\nwhere s.species = 'Ruddy duck'\n  and s.day >= date '2024-01-01'\ngroup by p.name\norder by ruddy_ducks desc;",
   "Rank with a window": "select * from (\n  select year(day) as year, p.name as pond, sum(birds) as birds,\n    rank() over (partition by year(day) order by sum(birds) desc) as place\n  from sightings s join ponds p on p.id = s.pond\n  group by year(day), p.name\n) t\nwhere place <= 3\norder by year, place;",
+  "Turn years into columns": "pivot (\n  select year(day) as year, species, birds\n  from sightings\n)\non year\nusing sum(birds)\ngroup by species\norder by species;",
+  "Look at a table": "summarize sightings;",
   "Show the plan": "explain\nselect p.region, max(s.day)\nfrom sightings s\njoin ponds p on p.id = s.pond\nwhere s.birds > 20 and p.region = 'north'\ngroup by p.region;",
 };
 const POND_SQL = `

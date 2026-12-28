@@ -1,24 +1,24 @@
 namespace bloodyduck
 
-pub struct Parser { toks: Vec<Tok>, i: u64 = 0 }
+pub struct Parser { pub toks: Vec<Tok>, pub i: u64 = 0, pub src: str = "" }
 
 /// Words that end an expression or table, so they cannot be a bare alias.
-const RESERVED: [str; 42] = [
+const RESERVED: [str; 43] = [
     "from", "where", "group", "having", "order", "limit", "offset", "union", "except", "intersect",
     "on", "using", "join", "inner", "left", "right", "full", "cross", "natural", "as",
     "and", "or", "not", "is", "in", "like", "ilike", "between", "case", "when",
     "then", "else", "end", "asc", "desc", "nulls", "select", "with", "values", "set",
-    "window", "qualify",
+    "window", "qualify", "returning",
 ]
 
-priv fn reserved(w: str) -> bool {
+pub fn is_reserved(w: str) -> bool {
     for r in RESERVED { if same(r, w) { return true } }
     false
 }
 
 /// Parses one or more statements separated by `;`.
 pub fn parse(sql: str) -> Vec<Stmt> fails { Error } {
-    let p = Parser { toks: lex(sql)? }
+    let p = Parser { toks: lex(sql)?, src: sql.clone() }
     let out: Vec<Stmt> = []
     loop {
         while p.eat(";") {}
@@ -29,36 +29,36 @@ pub fn parse(sql: str) -> Vec<Stmt> fails { Error } {
     out
 }
 
-priv fn Parser.at_end(p: Parser) -> bool { p.toks[p.i].kind == .End }
+pub fn Parser.at_end(p: Parser) -> bool { p.toks[p.i].kind == .End }
 
 /// True when the current token is this symbol or keyword.
-priv fn Parser.is(p: Parser, w: str) -> bool { p.is_at(0, w) }
+pub fn Parser.is(p: Parser, w: str) -> bool { p.is_at(0, w) }
 
-priv fn Parser.is_at(p: Parser, ahead: u64, w: str) -> bool {
+pub fn Parser.is_at(p: Parser, ahead: u64, w: str) -> bool {
     if p.i + ahead >= p.toks.len() { return false }
     let t = p.toks[p.i + ahead]
     (t.kind == .Word || t.kind == .Sym) && same(t.text, w)
 }
 
-priv fn Parser.eat(mut p: Parser, w: str) -> bool {
+pub fn Parser.eat(mut p: Parser, w: str) -> bool {
     if p.is(w) { p.i += 1; true } else { false }
 }
 
-priv fn Parser.eat2(mut p: Parser, a: str, b: str) -> bool {
+pub fn Parser.eat2(mut p: Parser, a: str, b: str) -> bool {
     if p.is(a) && p.is_at(1, b) { p.i += 2; true } else { false }
 }
 
-priv fn Parser.unexpected(p: Parser, want: str) -> Error {
+pub fn Parser.unexpected(p: Parser, want: str) -> Error {
     let t = p.toks[p.i]
     if t.kind == .End { return Error.new("Parser Error: expected $want but the query ended") }
     Error.new("Parser Error: expected $want at or near \"${t.text}\" (byte ${t.at})")
 }
 
-priv fn Parser.need(mut p: Parser, w: str) fails { Error } {
+pub fn Parser.need(mut p: Parser, w: str) fails { Error } {
     if !p.eat(w) { fail p.unexpected("\"$w\"") }
 }
 
-priv fn Parser.ident(mut p: Parser) -> str fails { Error } {
+pub fn Parser.ident(mut p: Parser) -> str fails { Error } {
     let k = p.toks[p.i].kind
     if k != .Word && k != .Quoted { fail p.unexpected("a name") }
     let s = p.toks[p.i].text.clone()
@@ -66,21 +66,51 @@ priv fn Parser.ident(mut p: Parser) -> str fails { Error } {
     s
 }
 
-priv fn Parser.text(mut p: Parser) -> str fails { Error } {
+pub fn Parser.text(mut p: Parser) -> str fails { Error } {
     if p.toks[p.i].kind != .Text { fail p.unexpected("a quoted string") }
     let s = p.toks[p.i].text.clone()
     p.i += 1
     s
 }
 
-priv fn Parser.count(mut p: Parser) -> u64 fails { Error } {
+pub fn Parser.count(mut p: Parser) -> u64 fails { Error } {
     if p.toks[p.i].kind != .Number { fail p.unexpected("a whole number") }
     let n = std.num.parse_u64(p.toks[p.i].text) catch { _ => fail p.unexpected("a whole number") }
     p.i += 1
     n
 }
 
-priv fn Parser.names(mut p: Parser) -> Vec<str> fails { Error } {
+/// LIMIT: a number, a share such as `10%`, or something to work out.
+pub fn Parser.limit(mut p: Parser, mut s: Select) fails { Error } {
+    s.limit = .None
+    s.percent = .None
+    s.limit_by = []
+    if p.eat("all") || p.eat("null") { return }
+    if p.toks[p.i].kind == .Number && (p.is_at(1, "%") || p.is_at(1, "percent")) && !(p.toks[p.i + 2].kind == .Number) {
+        let x = std.num.parse_f64(p.toks[p.i].text) catch { _ => fail p.unexpected("a number") }
+        if !(x >= 0.0 && x <= 100.0) { fail Error.new("Out of Range Error: LIMIT takes between 0 and 100 percent") }
+        s.percent = .Some(x)
+        p.i += 2
+        return
+    }
+    if p.is_plain_count() { s.limit = .Some(p.count()?) } else { s.limit_by = [p.additive()?] }
+}
+
+pub fn Parser.offset(mut p: Parser, mut s: Select) fails { Error } {
+    s.offset = 0
+    s.offset_by = []
+    if p.is_plain_count() { s.offset = p.count()? } else { s.offset_by = [p.additive()?] }
+    if !p.eat("rows") { let _ = p.eat("row") }
+}
+
+/// A number that is not the start of something longer, such as `1 + 1`.
+pub fn Parser.is_plain_count(p: Parser) -> bool {
+    if p.toks[p.i].kind != .Number { return false }
+    let t = p.toks[p.i + 1]
+    t.kind == .End || t.kind == .Word || p.is_at(1, ")") || p.is_at(1, ";")
+}
+
+pub fn Parser.names(mut p: Parser) -> Vec<str> fails { Error } {
     let out: Vec<str> = []
     p.need("(")?
     loop {
@@ -91,29 +121,51 @@ priv fn Parser.names(mut p: Parser) -> Vec<str> fails { Error } {
     out
 }
 
-priv fn Parser.is_query(p: Parser) -> bool { p.is("select") || p.is("with") || p.is("values") || p.is("from") }
+/// The name of a table, which can have `main.` in front.
+pub fn Parser.table_name(mut p: Parser) -> str fails { Error } {
+    if p.is("main") && p.is_at(1, ".") { p.i += 2 }
+    p.ident()?
+}
 
-priv fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
-    if p.is_query() || p.is("(") { return Stmt { kind: .Query, query: [p.select()?] } }
-    if p.eat("explain") { return Stmt { kind: .Explain, query: [p.select()?] } }
+/// The text from token `from` up to the current one.
+pub fn Parser.text_since(p: Parser, from: u64) -> str { std.text.from_utf8_lossy(std.bytes.of_str(p.src)[p.toks[from].at..p.toks[p.i - 1].end]) }
+
+pub fn Parser.is_query(p: Parser) -> bool { p.is("select") || p.is("with") || p.is("values") || p.is("from") }
+
+pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
+    if p.is_query() || p.is("(") || p.is("summarize") || p.is("describe") || p.is("desc") || p.is("pivot") || p.is("unpivot") { return Stmt { kind: .Query, query: [p.select()?] } }
+    if p.eat("explain") { return Stmt { kind: .Explain, analyze: p.eat("analyze"), query: [p.select()?] } }
     if p.eat("create") { return p.create()? }
     if p.eat2("insert", "into") {
-        let name = p.ident()?
-        let names: Vec<str> = if p.is("(") && !p.is_at(1, "select") { p.names()? } else { [] }
-        return Stmt { kind: .Insert, name, names, query: [p.select()?] }
+        let s = Stmt { kind: .Insert, name: p.table_name()? }
+        if p.is("(") && !p.is_at(1, "(") && !p.is_at(1, "select") && !p.is_at(1, "with") && !p.is_at(1, "values") && !p.is_at(1, "from") { s.names = p.names()? }
+        if p.eat2("by", "name") { s.by_name = true } else { let _ = p.eat2("by", "position") }
+        if s.by_name && s.names.len() > 0 { fail Error.new("Parser Error: BY NAME takes the names of the query, so none can be listed") }
+        // One row without values.
+        s.query.push(if p.eat2("default", "values") { Select { rows: [[]] } } else { p.select()? })
+        p.returning(mut s)?
+        return s
     }
-    if p.eat2("drop", "table") {
+    if p.is("drop") && (p.is_at(1, "table") || p.is_at(1, "view")) {
+        let view = p.is_at(1, "view")
+        p.i += 2
         let if_exists = p.eat2("if", "exists")
-        return Stmt { kind: .Drop, name: p.ident()?, if_exists }
+        let s = Stmt { kind: .Drop, name: p.table_name()?, if_exists, view }
+        p.end_drop()
+        return s
     }
+    if p.is("alter") && (p.is_at(1, "table") || p.is_at(1, "view")) { return p.alter()? }
     if p.eat("copy") { return p.copy_stmt()? }
     if p.eat2("delete", "from") {
-        let name = p.ident()?
-        let filter: Vec<Expr> = if p.eat("where") { [p.expr()?] } else { [] }
-        return Stmt { kind: .Delete, name, filter }
+        let s = Stmt { kind: .Delete, name: p.table_name()? }
+        p.other_name(mut s)?
+        if p.eat("where") { s.filter.push(p.expr()?) }
+        p.returning(mut s)?
+        return s
     }
     if p.eat("update") {
-        let s = Stmt { kind: .Update, name: p.ident()? }
+        let s = Stmt { kind: .Update, name: p.table_name()? }
+        p.other_name(mut s)?
         p.need("set")?
         loop {
             s.names.push(p.ident()?)
@@ -122,10 +174,21 @@ priv fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
             if !p.eat(",") { break }
         }
         if p.eat("where") { s.filter.push(p.expr()?) }
+        p.returning(mut s)?
         return s
     }
+    if p.eat("truncate") { let _ = p.eat("table"); return Stmt { kind: .Delete, name: p.table_name()? } }
     if p.eat2("show", "tables") { return Stmt { kind: .ShowTables } }
-    if p.eat("describe") || p.eat("desc") { return Stmt { kind: .Describe, name: p.ident()? } }
+    // SHOW t is DESCRIBE t.
+    if p.eat("show") { return Stmt { kind: .Query, query: [p.about("describe")?] } }
+    if p.eat("pragma") {
+        if p.eat("show_tables") { return Stmt { kind: .ShowTables } }
+        if !p.eat("table_info") { fail Error.new("Not implemented: PRAGMA ${p.toks[p.i].text}; there is table_info('t') and show_tables") }
+        p.need("(")?
+        let f = From { kind: .Func, name: "pragma_table_info", args: [Expr.str_const(if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? })] }
+        p.need(")")?
+        return Stmt { kind: .Query, query: [Select { items: [Item { expr: Expr.leaf(.Star) }], from: [move f] }] }
+    }
     if p.eat("checkpoint") || p.eat("vacuum") { return Stmt { kind: .Checkpoint } }
     if p.eat("begin") || p.eat2("start", "transaction") {
         p.txn_word()
@@ -148,32 +211,113 @@ priv fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
 }
 
 /// The word that may follow BEGIN, COMMIT and ROLLBACK, and means nothing.
-priv fn Parser.txn_word(mut p: Parser) { if !p.eat("transaction") { let _ = p.eat("work") } }
+pub fn Parser.txn_word(mut p: Parser) { if !p.eat("transaction") { let _ = p.eat("work") } }
 
-priv fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
-    let replace = p.eat2("or", "replace")
-    p.need("table")?
-    let exists = false
-    if p.eat("if") { p.need("not")?; p.need("exists")?; exists = true }
-    let s = Stmt { kind: .CreateTable, name: p.ident()?, if_exists: exists, replace }
-    if p.eat("as") { s.query.push(p.select()?); return s }
+pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
+    let s = Stmt { kind: .CreateTable, replace: p.eat2("or", "replace"), temp: p.eat("temp") || p.eat("temporary") }
+    if p.eat("view") { s.kind = .CreateView } else { p.need("table")? }
+    if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
+    s.name = p.table_name()?
+    if p.is("(") && (s.kind == .CreateView || p.is_at(2, ",") || p.is_at(2, ")")) { s.names = p.names()?; if !p.is("as") { fail p.unexpected("\"AS\"") } }
+    if p.eat("as") {
+        let from = p.i
+        s.query.push(p.select()?)
+        s.text = p.text_since(from)
+        if s.kind == .CreateTable && p.eat("with") { s.empty = p.eat("no"); p.need("data")? }
+        return s
+    }
     p.need("(")?
     loop {
-        let name = p.ident()?
-        let ty = p.type_name()?
-        let not_null = false
-        if p.eat("not") { p.need("null")?; not_null = true } else { let _ = p.eat("null") }
-        if p.is("primary") || p.is("unique") || p.is("references") || p.is("default") || p.is("check") {
-            fail Error.new("Not implemented: ${p.toks[p.i].text.upper()} constraints are not supported")
-        }
-        s.cols.push(ColDef { name, ty, not_null })
+        s.cols.push(p.column()?)
         if !p.eat(",") { break }
     }
     p.need(")")?
     s
 }
 
-priv fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
+/// A column in CREATE TABLE or ALTER TABLE ... ADD.
+pub fn Parser.column(mut p: Parser) -> ColDef fails { Error } {
+    let d = ColDef { name: p.ident()?, ty: p.type_name()? }
+    loop {
+        if p.eat("not") { p.need("null")?; d.not_null = true }
+        else if p.eat("default") { d.default = p.default_text()? }
+        else if !p.eat("null") { break }
+    }
+    if p.is("primary") || p.is("unique") || p.is("references") || p.is("check") {
+        fail Error.new("Not implemented: ${p.toks[p.i].text.upper()} constraints are not supported")
+    }
+    d
+}
+
+/// What follows DEFAULT. It is kept as text, and worked out when a row needs it.
+pub fn Parser.default_text(mut p: Parser) -> str fails { Error } {
+    let from = p.i
+    if has_query(p.other()?) { fail bad("a DEFAULT cannot have subqueries") }
+    p.text_since(from)
+}
+
+pub fn has_query(e: Expr) -> bool { e.sub.len() > 0 || e.args.any({ a => has_query(a) }) || e.part.any({ a => has_query(a) }) || e.order.any({ o => has_query(o.expr) }) }
+
+/// CASCADE and RESTRICT mean nothing here: a view whose table is gone fails when it is used.
+pub fn Parser.end_drop(mut p: Parser) { if !p.eat("cascade") { let _ = p.eat("restrict") } }
+
+/// The other name in `UPDATE t AS x`.
+pub fn Parser.other_name(mut p: Parser, mut s: Stmt) fails { Error } {
+    if p.eat("as") || p.toks[p.i].kind == .Quoted || (p.toks[p.i].kind == .Word && !is_reserved(p.toks[p.i].text)) { s.alias = p.ident()? }
+}
+
+pub fn Parser.returning(mut p: Parser, mut s: Stmt) fails { Error } {
+    if !p.eat("returning") { return }
+    s.returning = p.items()?
+    if s.returning.any({ i => has_query(i.expr) }) { fail bad("RETURNING cannot have subqueries") }
+}
+
+pub fn Parser.alter(mut p: Parser) -> Stmt fails { Error } {
+    let s = Stmt { kind: .Alter, view: p.is_at(1, "view") }
+    p.i += 2
+    s.if_exists = p.eat2("if", "exists")
+    s.name = p.table_name()?
+    if s.view && !(p.is("rename") && p.is_at(1, "to")) { fail p.unexpected("RENAME TO") }
+    if p.eat("add") {
+        let _ = p.eat("column")
+        if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_column = true }
+        s.alter = .AddColumn
+        s.cols.push(p.column()?)
+    } else if p.eat("drop") {
+        let _ = p.eat("column")
+        s.if_column = p.eat2("if", "exists")
+        s.alter = .DropColumn
+        s.names.push(p.ident()?)
+        p.end_drop()
+    } else if p.eat("rename") {
+        s.alter = .Rename
+        if !p.eat("to") {
+            s.alter = .RenameColumn
+            let _ = p.eat("column")
+            s.names.push(p.ident()?)
+            p.need("to")?
+        }
+        s.names.push(p.ident()?)
+    } else if p.eat("alter") {
+        let _ = p.eat("column")
+        s.names.push(p.ident()?)
+        if p.eat2("drop", "default") { s.alter = .DropDefault }
+        else if p.eat2("set", "default") { s.alter = .SetDefault; s.text = p.default_text()? }
+        else if p.eat("drop") { p.need("not")?; p.need("null")?; s.alter = .DropNotNull }
+        else if p.eat2("set", "not") { p.need("null")?; s.alter = .SetNotNull }
+        else {
+            if p.eat("set") { p.need("data")? }
+            p.need("type")?
+            s.alter = .Retype
+            s.cols.push(ColDef { name: "", ty: p.type_name()? })
+            if p.eat("using") { s.exprs.push(p.expr()?) }
+        }
+    } else { fail p.unexpected("ADD, DROP, RENAME or ALTER") }
+    if p.is(",") { fail Error.new("Not implemented: ALTER TABLE makes one change at a time") }
+    s
+}
+
+pub fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
     let s = Stmt { kind: .CopyFrom }
     if p.eat("(") {
         s.query.push(p.select()?)
@@ -181,7 +325,7 @@ priv fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
         s.kind = .CopyTo
         p.need("to")?
     } else {
-        s.name = p.ident()?
+        s.name = p.table_name()?
         if p.is("(") { s.names = p.names()? }
         if p.eat("to") { s.kind = .CopyTo } else { p.need("from")? }
     }
@@ -228,13 +372,13 @@ priv fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
 }
 
 /// What follows the name of an option that is on or off. Nothing means on.
-priv fn Parser.on_or_off(mut p: Parser) -> bool {
+pub fn Parser.on_or_off(mut p: Parser) -> bool {
     if p.eat("false") || p.eat("off") { return false }
     if !p.eat("true") { let _ = p.eat("on") }
     true
 }
 
-priv fn Parser.type_name(mut p: Parser) -> Type fails { Error } {
+pub fn Parser.type_name(mut p: Parser) -> Type fails { Error } {
     let w = p.ident()?.lower()
     if one_of(w, ["decimal", "numeric", "dec"]) { return p.decimal_type()? }
     let ty: Type = match_type(w) ?? .Null
@@ -246,7 +390,7 @@ priv fn Parser.type_name(mut p: Parser) -> Type fails { Error } {
 }
 
 /// `(width, scale)` after DECIMAL. Without it, the type is DECIMAL(18,3).
-priv fn Parser.decimal_type(mut p: Parser) -> Type fails { Error } {
+pub fn Parser.decimal_type(mut p: Parser) -> Type fails { Error } {
     if !p.eat("(") { return .Dec { w: 18, s: 3 } }
     let w = p.count()?
     let s = if p.eat(",") { p.count()? } else { 0 }
@@ -275,15 +419,17 @@ pub fn match_type(w: str) -> Option<Type> {
 pub fn Parser.select(mut p: Parser) -> Select fails { Error } {
     let ctes: Vec<Cte> = []
     if p.eat("with") {
-        if p.is("recursive") { fail Error.new("Not implemented: recursive CTEs are not supported") }
+        let recursive = p.eat("recursive")
         loop {
             let name = p.ident()?
             let cols: Vec<str> = if p.is("(") { p.names()? } else { [] }
             p.need("as")?
+            // Whether the rows are kept makes no difference to what they are.
+            if !p.eat("materialized") { let _ = p.eat2("not", "materialized") }
             p.need("(")?
             let sel = p.select()?
             p.need(")")?
-            ctes.push(Cte { name, cols, sel })
+            ctes.push(Cte { name, cols, sel, recursive })
             if !p.eat(",") { break }
         }
     }
@@ -293,21 +439,19 @@ pub fn Parser.select(mut p: Parser) -> Select fails { Error } {
             else if p.eat("except") { .Except }
             else if p.eat("intersect") { .Intersect }
             else { break }
-        if s.order.len() > 0 || s.limit.is_some() { s = wrap(move s) }
-        s.arms.push(Arm { op, sel: p.core()? })
+        let by_name = op is .Union | .UnionAll && p.eat2("by", "name")
+        if s.order.len() > 0 || s.is_cut() { s = wrap(move s) }
+        s.arms.push(Arm { op, sel: p.core()?, by_name })
     }
     if p.is("order") || p.is("limit") || p.is("offset") {
-        if s.order.len() > 0 || s.limit.is_some() { s = wrap(move s) }
+        if s.order.len() > 0 || s.is_cut() { s = wrap(move s) }
     }
     if p.eat2("order", "by") {
         s.order = p.order_list()?
         for i in 0..s.order.len() { use_windows(mut s.order[i].expr, s.windows)? }
     }
     loop {
-        if p.eat("limit") {
-            if !p.eat("all") { s.limit = .Some(p.count()?) }
-        } else if p.eat("offset") { s.offset = p.count()?; let _ = p.eat("rows") }
-        else { break }
+        if p.eat("limit") { p.limit(mut s)? } else if p.eat("offset") { p.offset(mut s)? } else { break }
     }
     if s.ctes.len() > 0 && ctes.len() > 0 { s = wrap(move s) }
     if ctes.len() > 0 { s.ctes = move ctes }
@@ -319,10 +463,11 @@ priv fn wrap(move s: Select) -> Select {
     Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Sub, sub: [move s] }] }
 }
 
-priv fn Parser.order_list(mut p: Parser) -> Vec<OrderBy> fails { Error } {
+pub fn Parser.order_list(mut p: Parser) -> Vec<OrderBy> fails { Error } {
     let out: Vec<OrderBy> = []
     loop {
-        let expr = p.expr()?
+        // ORDER BY ALL is every column of the result.
+        let expr = if p.eat("all") { Expr.leaf(.Star) } else { p.expr()? }
         let desc = p.eat("desc")
         if !desc { let _ = p.eat("asc") }
         let nulls_first = false
@@ -335,7 +480,17 @@ priv fn Parser.order_list(mut p: Parser) -> Vec<OrderBy> fails { Error } {
     out
 }
 
-priv fn Parser.core(mut p: Parser) -> Select fails { Error } {
+/// What follows DESCRIBE or SUMMARIZE: a query, a table, a file or a table function.
+pub fn Parser.about(mut p: Parser, what: str) -> Select fails { Error } {
+    let q = if p.is_query() || p.is("(") || p.is("summarize") || p.is("describe") { p.select()? } else { Select { items: [Item { expr: Expr.leaf(.Star) }], from: [p.table()?] } }
+    Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Func, name: what.clone(), sub: [move q] }] }
+}
+
+pub fn Parser.core(mut p: Parser) -> Select fails { Error } {
+    if p.eat("describe") || p.eat("desc") { return p.about("describe")? }
+    if p.eat("pivot") { return p.pivot()? }
+    if p.eat("unpivot") { return p.unpivot()? }
+    if p.eat("summarize") { return p.about("summarize")? }
     if p.eat("(") {
         let s = p.select()?
         p.need(")")?
@@ -355,22 +510,16 @@ priv fn Parser.core(mut p: Parser) -> Select fails { Error } {
     let early = p.eat("from")
     if early { s.from = p.from_list()? }
     if p.eat("select") {
-        if p.eat("distinct") { s.distinct = true } else { let _ = p.eat("all") }
-        loop {
-            if p.is("from") && s.items.len() > 0 { break }
-            let expr = p.expr()?
-            let alias = ""
-            if p.eat("as") { alias = p.ident()? }
-            else if p.toks[p.i].kind == .Quoted || (p.toks[p.i].kind == .Word && !reserved(p.toks[p.i].text)) { alias = p.ident()? }
-            s.items.push(Item { expr, alias })
-            if !p.eat(",") { break }
-        }
+        if p.eat("distinct") {
+            if p.eat2("on", "(") { s.on = p.expr_list()?; p.need(")")? } else { s.distinct = true }
+        } else { let _ = p.eat("all") }
+        s.items = p.items()?
     } else if early { s.items.push(Item { expr: Expr.leaf(.Star) }) }
     else { fail p.unexpected("SELECT") }
     if !early && p.eat("from") { s.from = p.from_list()? }
     if p.eat("where") { s.filter.push(p.expr()?) }
     if p.eat2("group", "by") {
-        if p.eat("all") { s.group_all = true } else { s.group = p.expr_list()? }
+        if p.eat("all") { s.group_all = true } else { p.grouping(mut s)? }
     }
     if p.eat("having") { s.having.push(p.expr()?) }
     if p.eat("window") {
@@ -386,12 +535,100 @@ priv fn Parser.core(mut p: Parser) -> Select fails { Error } {
         }
     }
     if p.eat("qualify") { s.qualify.push(p.expr()?) }
+    for i in 0..s.on.len() { use_windows(mut s.on[i], s.windows)? }
     for i in 0..s.items.len() { use_windows(mut s.items[i].expr, s.windows)? }
     for i in 0..s.qualify.len() { use_windows(mut s.qualify[i], s.windows)? }
     s
 }
 
-priv fn Parser.expr_list(mut p: Parser) -> Vec<Expr> fails { Error } {
+/// What SELECT and RETURNING list.
+pub fn Parser.items(mut p: Parser) -> Vec<Item> fails { Error } {
+    let out: Vec<Item> = []
+    loop {
+        if p.is("from") && out.len() > 0 { break }
+        // The name may also come first: `total: sum(x)`.
+        let first = p.toks[p.i].kind is .Word | .Quoted && p.is_at(1, ":")
+        let alias = if first { p.ident()? } else { "" }
+        if first { p.i += 1 }
+        let expr = p.expr()?
+        if first {}
+        else if p.eat("as") { alias = p.ident()? }
+        else if p.toks[p.i].kind == .Quoted || (p.toks[p.i].kind == .Word && !is_reserved(p.toks[p.i].text)) { alias = p.ident()? }
+        out.push(Item { expr, alias })
+        if !p.eat(",") { break }
+    }
+    out
+}
+
+/// GROUP BY with everything it can have. Every item stands for some sets of keys, and the query has all
+/// combinations of one set from each.
+pub fn Parser.grouping(mut p: Parser, mut s: Select) fails { Error } {
+    let all: Vec<Vec<Expr>> = [[]]
+    let plain = true
+    loop {
+        let sets = p.key_sets(mut plain)?
+        if all.len() * sets.len() > 4096 { fail Error.new("Parser Error: GROUP BY makes more than 4096 grouping sets") }
+        let next: Vec<Vec<Expr>> = []
+        for a in all { for b in sets { let x = a.clone(); x.append_cloned(b); next.push(move x) } }
+        all = move next
+        if !p.eat(",") { break }
+    }
+    for x in all {
+        let at: Vec<u64> = []
+        for e in x {
+            let i = s.group.find_index({ g => expr_eq(g, e) }) ?? s.group.len()
+            if i == s.group.len() { s.group.push(e.clone()) }
+            if !at.contains(i) { at.push(i) }
+        }
+        s.sets.push(move at)
+    }
+    if plain { s.sets = [] }
+}
+
+pub fn Parser.key_sets(mut p: Parser, mut plain: bool) -> Vec<Vec<Expr>> fails { Error } {
+    let out: Vec<Vec<Expr>> = []
+    if p.is("grouping") && p.is_at(1, "sets") {
+        p.i += 2
+        plain = false
+        p.need("(")?
+        loop { out.append_move(p.key_sets(mut plain)?); if !p.eat(",") { break } }
+        p.need(")")?
+        return out
+    }
+    let cube = p.is("cube")
+    if !(cube || p.is("rollup")) || !p.is_at(1, "(") { return [p.tuple_or_expr()?] }
+    p.i += 2
+    plain = false
+    let parts: Vec<Vec<Expr>> = []
+    loop { parts.push(p.tuple_or_expr()?); if !p.eat(",") { break } }
+    p.need(")")?
+    if cube && parts.len() > 12 { fail Error.new("Parser Error: CUBE takes up to 12 keys") }
+    let n = if cube { 1u64 << parts.len() } else { parts.len() + 1 }
+    for k in 0..n {
+        let one: Vec<Expr> = []
+        for i in 0..parts.len() { if (if cube { (k >> i) & 1 == 0 } else { i < parts.len() - k }) { one.append_cloned(parts[i]) } }
+        out.push(move one)
+    }
+    out
+}
+
+/// `(a, b)`, `()` or one expression.
+pub fn Parser.tuple_or_expr(mut p: Parser) -> Vec<Expr> fails { Error } {
+    let from = p.i
+    if p.eat("(") {
+        if p.eat(")") { return [] }
+        let xs: Option<Vec<Expr>> = try p.expr_list()
+        if xs is .Some(list) && p.eat(")") {
+            let t = p.toks[p.i]
+            // `(a) + 1` is not over yet.
+            if t.kind is .End | .Word || p.is(",") || p.is(")") || p.is(";") { return list.clone() }
+        }
+        p.i = from
+    }
+    [p.expr()?]
+}
+
+pub fn Parser.expr_list(mut p: Parser) -> Vec<Expr> fails { Error } {
     let out: Vec<Expr> = []
     loop {
         out.push(p.expr()?)
@@ -400,7 +637,7 @@ priv fn Parser.expr_list(mut p: Parser) -> Vec<Expr> fails { Error } {
     out
 }
 
-priv fn Parser.from_list(mut p: Parser) -> Vec<From> fails { Error } {
+pub fn Parser.from_list(mut p: Parser) -> Vec<From> fails { Error } {
     let out: Vec<From> = []
     loop {
         out.push(p.joined()?)
@@ -409,11 +646,16 @@ priv fn Parser.from_list(mut p: Parser) -> Vec<From> fails { Error } {
     out
 }
 
-priv fn Parser.joined(mut p: Parser) -> From fails { Error } {
+/// `asof` is still free as a name.
+pub fn Parser.is_asof(p: Parser) -> bool { p.is("asof") && ["join", "left", "right", "full", "inner"].any({ w => p.is_at(1, w) }) }
+
+pub fn Parser.joined(mut p: Parser) -> From fails { Error } {
     let left = p.table()?
     loop {
         let kind: JoinKind = .Inner
         let natural = p.eat("natural")
+        let asof = !natural && p.is_asof()
+        if asof { p.i += 1 }
         if p.eat("cross") { kind = .Cross }
         else if p.eat("inner") {}
         else if p.eat("left") { let _ = p.eat("outer"); kind = .Left }
@@ -424,7 +666,7 @@ priv fn Parser.joined(mut p: Parser) -> From fails { Error } {
         else if !p.is("join") { break }
         p.need("join")?
         let right = p.table()?
-        let j = From { kind: .Join, join: kind, kids: [move left, move right], natural }
+        let j = From { kind: .Join, join: kind, kids: [move left, move right], natural, asof }
         if natural && kind == .Cross { fail Error.new("Parser Error: a NATURAL JOIN cannot be a CROSS JOIN") }
         if kind != .Cross && !natural {
             if p.eat("using") { j.using_cols = p.names()? }
@@ -435,11 +677,13 @@ priv fn Parser.joined(mut p: Parser) -> From fails { Error } {
     left
 }
 
-priv fn Parser.table(mut p: Parser) -> From fails { Error } {
+pub fn Parser.table(mut p: Parser) -> From fails { Error } {
     let f = From { kind: .Table }
     let file = ""
+    if p.is("lateral") && p.is_at(1, "(") { p.i += 1 }
     if p.eat("(") {
-        if p.is_query() || p.is("(") {
+        let about = (p.is("describe") || p.is("summarize") || p.is("pivot") || p.is("unpivot")) && !p.is_at(1, ")") && !p.is_at(1, ",") && !p.is_at(1, "join")
+        if p.is_query() || p.is("(") || about {
             f.kind = .Sub
             f.sub.push(p.select()?)
             p.need(")")?
@@ -458,21 +702,36 @@ priv fn Parser.table(mut p: Parser) -> From fails { Error } {
     } else {
         f.at = p.i + 1
         f.name = p.ident()?
+        if p.eat(".") {
+            let schema = f.name.lower()
+            if !one_of(schema, ["main", "information_schema"]) { fail Error.new("Catalog Error: there is no schema \"${f.name}\"; tables are in main") }
+            f.name = p.ident()?
+            if schema != "main" { f.schema = schema }
+        }
         if p.eat("(") {
             f.kind = .Func
             if !p.is(")") { p.arguments(mut f)? }
             p.need(")")?
         }
     }
-    if p.eat("as") { f.alias = p.ident()? }
-    else if p.toks[p.i].kind == .Quoted || (p.toks[p.i].kind == .Word && !reserved(p.toks[p.i].text) && !p.is("semi") && !p.is("anti")) { f.alias = p.ident()? }
-    if f.alias.len() > 0 && p.is("(") { f.cols = p.names()? }
+    p.alias(mut f)?
     if f.alias.len() == 0 { f.alias = move file }
+    while (p.is("pivot") && p.is_at(1, "(")) || (p.is("unpivot") && (p.is_at(1, "(") || p.is_at(1, "include") || p.is_at(1, "exclude"))) {
+        f = p.pivot_tail(move f)?
+        p.alias(mut f)?
+    }
     f
 }
 
+pub fn Parser.alias(mut p: Parser, mut f: From) fails { Error } {
+    if p.is("pivot") && p.is_at(1, "(") || p.is("unpivot") { return }
+    if p.eat("as") { f.alias = p.ident()? }
+    else if p.toks[p.i].kind == .Quoted || (p.toks[p.i].kind == .Word && !is_reserved(p.toks[p.i].text) && !p.is("semi") && !p.is("anti") && !p.is_asof()) { f.alias = p.ident()? }
+    if f.alias.len() > 0 && p.is("(") { f.cols = p.names()? }
+}
+
 /// What goes between the parentheses of a table function: values or one list, then named options.
-priv fn Parser.arguments(mut p: Parser, mut f: From) fails { Error } {
+pub fn Parser.arguments(mut p: Parser, mut f: From) fails { Error } {
     loop {
         let named = p.toks[p.i].kind is .Word | .Quoted && (p.is_at(1, "=") || p.is_at(1, ":=") || p.is_at(1, "=>"))
         if named {
@@ -506,24 +765,28 @@ pub fn Parser.expr(mut p: Parser) -> Expr fails { Error } {
     a
 }
 
-priv fn Parser.and_expr(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.and_expr(mut p: Parser) -> Expr fails { Error } {
     let a = p.not_expr()?
     while p.eat("and") { a = Expr.bin(.And, move a, p.not_expr()?) }
     a
 }
 
-priv fn Parser.not_expr(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.not_expr(mut p: Parser) -> Expr fails { Error } {
     if p.is("not") && !p.is_at(1, "exists") { p.i += 1; return Expr.un(.Not, p.not_expr()?) }
     p.comparison()?
 }
 
-priv fn Parser.comparison(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.comparison(mut p: Parser) -> Expr fails { Error } {
     let a = p.other()?
     loop {
         let op: Op = if p.eat("=") || p.eat("==") { .Eq } else if p.eat("<>") || p.eat("!=") { .Ne }
             else if p.eat("<=") { .Le } else if p.eat(">=") { .Ge } else if p.eat("<") { .Lt } else if p.eat(">") { .Gt }
             else { .Name }
-        if op != .Name { a = Expr.bin(op, move a, p.other()?); continue }
+        if op != .Name {
+            if (p.is("any") || p.is("some") || p.is("all")) && p.is_at(1, "(") { a = p.any_all(op, move a)?; continue }
+            a = Expr.bin(op, move a, p.other()?)
+            continue
+        }
         if p.eat("is") {
             let neg = p.eat("not")
             if p.eat("null") { a = Expr.un(if neg { .IsNotNull } else { .IsNull }, move a); continue }
@@ -540,6 +803,7 @@ priv fn Parser.comparison(mut p: Parser) -> Expr fails { Error } {
         if neg { p.i += 1 }
         let made: Option<Expr> = .None
         if p.eat("between") {
+            used_twice(a)?
             let lo = p.other()?
             p.need("and")?
             let hi = p.other()?
@@ -563,8 +827,23 @@ priv fn Parser.comparison(mut p: Parser) -> Expr fails { Error } {
     a
 }
 
+/// What follows `x >`: ANY or ALL with a query. ALL holds when the opposite holds for none.
+pub fn Parser.any_all(mut p: Parser, op: Op, move x: Expr) -> Expr fails { Error } {
+    let all = p.is("all")
+    p.i += 2
+    if !p.is_query() { fail Error.new("Not implemented: ANY and ALL take a query") }
+    let q = p.select()?
+    p.need(")")?
+    let not: Op = match op { .Eq => .Ne, .Ne => .Eq, .Lt => .Ge, .Le => .Gt, .Gt => .Le, _ => .Lt }
+    let one = if all { not } else { op }
+    let e = if one == .Eq { Expr { op: .InQuery, args: [move x], sub: [move q] } } else {
+        Expr { op: .AnyQuery, text: match one { .Ne => "<>", .Lt => "<", .Le => "<=", .Gt => ">", _ => ">=" }, args: [move x], sub: [move q] }
+    }
+    if all { Expr.un(.Not, move e) } else { e }
+}
+
 /// Bit operators and `||`, which all bind alike: looser than `+`, tighter than `=`.
-priv fn Parser.other(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.other(mut p: Parser) -> Expr fails { Error } {
     let a = p.other_side()?
     loop {
         if p.eat("||") { a = Expr.bin(.Concat, move a, p.other_side()?); continue }
@@ -574,13 +853,13 @@ priv fn Parser.other(mut p: Parser) -> Expr fails { Error } {
     a
 }
 
-priv fn Parser.other_side(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.other_side(mut p: Parser) -> Expr fails { Error } {
     // `~1 + 1` is `~(1 + 1)`.
     if p.eat("~") { return Expr { op: .Call, text: "~", args: [p.other_side()?] } }
     p.additive()?
 }
 
-priv fn Parser.additive(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.additive(mut p: Parser) -> Expr fails { Error } {
     let a = p.term()?
     loop {
         let op: Op = if p.eat("+") { .Add } else if p.eat("-") { .Sub } else { break }
@@ -589,7 +868,7 @@ priv fn Parser.additive(mut p: Parser) -> Expr fails { Error } {
     a
 }
 
-priv fn Parser.term(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.term(mut p: Parser) -> Expr fails { Error } {
     let a = p.power()?
     loop {
         let op: Op = if p.eat("*") { .Mul } else if p.eat("/") { .Div } else if p.eat("//") { .IntDiv } else if p.eat("%") { .Mod } else { break }
@@ -599,13 +878,13 @@ priv fn Parser.term(mut p: Parser) -> Expr fails { Error } {
 }
 
 /// `^` and `**` start from the left, and a sign binds tighter: `-2 ^ 2` is 4.
-priv fn Parser.power(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.power(mut p: Parser) -> Expr fails { Error } {
     let a = p.unary()?
     while p.eat("^") || p.eat("**") { a = Expr { op: .Call, text: "pow", args: [move a, p.unary()?] } }
     a
 }
 
-priv fn Parser.unary(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.unary(mut p: Parser) -> Expr fails { Error } {
     if p.eat("-") {
         // Folded here so that the smallest BIGINT can be written. Zero is
         // not, as a DOUBLE keeps its sign.
@@ -622,7 +901,7 @@ priv fn Parser.unary(mut p: Parser) -> Expr fails { Error } {
     p.casts(move a)?
 }
 
-priv fn Parser.casts(mut p: Parser, move a: Expr) -> Expr fails { Error } {
+pub fn Parser.casts(mut p: Parser, move a: Expr) -> Expr fails { Error } {
     let e = move a
     while p.eat("::") { e = Expr { op: .Cast, ty: p.type_name()?, args: [move e] } }
     e
@@ -654,7 +933,7 @@ priv fn number(s: str) -> Expr fails { Error } {
     Expr { op: .Const, ty: .Float, float: f }
 }
 
-priv fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
     let kind = p.toks[p.i].kind
     if kind == .Number {
         let e = number(p.toks[p.i].text)?
@@ -662,7 +941,7 @@ priv fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
         return e
     }
     if kind == .Text { return Expr.str_const(p.text()?) }
-    if p.eat("*") { return Expr.leaf(.Star) }
+    if p.eat("*") { return p.star("")? }
     if p.eat("(") {
         if p.is_query() {
             let q = p.select()?
@@ -700,6 +979,14 @@ priv fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
             return Expr { op: .Cast, ty, args: [Expr.str_const(p.text()?)] }
         }
         if p.is("interval") && (p.toks[p.i + 1].kind is .Text | .Number || p.is_at(1, "(")) { return p.interval()? }
+        if p.is("columns") && p.is_at(1, "(") {
+            p.i += 2
+            let e = p.primary()?
+            if e.op != .Star { fail Error.new("Not implemented: COLUMNS() takes *, as in COLUMNS(* EXCLUDE (a))") }
+            p.need(")")?
+            e.flag = true
+            return e
+        }
         if p.is("extract") && p.is_at(1, "(") {
             p.i += 2
             let part = if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? }
@@ -708,19 +995,48 @@ priv fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
             p.need(")")?
             return Expr { op: .Call, text: "date_part", args: [Expr.str_const(move part), move e] }
         }
-        if reserved(p.toks[p.i].text) && !((p.is("left") || p.is("right")) && p.is_at(1, "(")) { fail p.unexpected("an expression") }
+        if is_reserved(p.toks[p.i].text) && !((p.is("left") || p.is("right")) && p.is_at(1, "(")) { fail p.unexpected("an expression") }
     } else if kind != .Quoted { fail p.unexpected("an expression") }
     let name = p.ident()?
     if p.is("(") { return p.call(move name)? }
     if p.eat(".") {
-        if p.eat("*") { return Expr { op: .Star, qual: name } }
+        if p.eat("*") { return p.star(name)? }
         return Expr.name(move name, p.ident()?)
     }
     Expr.name("", move name)
 }
 
+/// What may follow `*`: names in EXCLUDE go to `part`, and what REPLACE and RENAME give to `args`,
+/// as a call of that name with the column in `qual`.
+pub fn Parser.star(mut p: Parser, qual: str) -> Expr fails { Error } {
+    let e = Expr { op: .Star, qual: qual.clone() }
+    if p.is("exclude") && (p.is_at(1, "(") || p.toks[p.i + 1].kind is .Word | .Quoted) {
+        p.i += 1
+        let many = p.eat("(")
+        loop {
+            let name = p.ident()?
+            e.part.push(if p.eat(".") { Expr.name(move name, p.ident()?) } else { Expr.name("", move name) })
+            if !many || !p.eat(",") { break }
+        }
+        if many { p.need(")")? }
+    }
+    for how in ["replace", "rename"] {
+        if !p.eat2(how, "(") { continue }
+        loop {
+            let x = if how == "replace" { p.expr()? } else { Expr.leaf(.Star) }
+            let old = if how == "rename" { p.ident()? } else { "" }
+            p.need("as")?
+            let name = p.ident()?
+            e.args.push(if how == "replace" { Expr { op: .Call, text: how.clone(), qual: name, args: [move x] } } else { Expr { op: .Call, text: how.clone(), qual: old, args: [Expr.str_const(move name)] } })
+            if !p.eat(",") { break }
+        }
+        p.need(")")?
+    }
+    e
+}
+
 /// `INTERVAL '3' DAY` and `INTERVAL '3 months'` become a call the binder folds into date math.
-priv fn Parser.interval(mut p: Parser) -> Expr fails { Error } {
+pub fn Parser.interval(mut p: Parser) -> Expr fails { Error } {
     p.i += 1
     if p.eat("(") {
         let n = p.expr()?
@@ -736,9 +1052,15 @@ priv fn Parser.interval(mut p: Parser) -> Expr fails { Error } {
     Expr { op: .Call, text: "interval", args: [Expr.int_const(n), Expr.str_const(unit.lower())] }
 }
 
-priv fn Parser.case_expr(mut p: Parser) -> Expr fails { Error } {
+/// Fails if `e`, which gets worked out more than once, would be different each time.
+pub fn used_twice(e: Expr) fails { Error } {
+    if is_random(e) { fail Error.new("Not implemented: random() cannot be used here, where its value is needed more than once; give it a name in a subquery") }
+}
+
+pub fn Parser.case_expr(mut p: Parser) -> Expr fails { Error } {
     let e = Expr.leaf(.Case)
     let subject: Vec<Expr> = if p.is("when") { [] } else { [p.expr()?] }
+    if subject.len() > 0 { used_twice(subject[0])? }
     while p.eat("when") {
         let c = p.expr()?
         e.args.push(if subject.len() > 0 { Expr.bin(.Eq, subject[0].clone(), move c) } else { move c })
@@ -768,7 +1090,7 @@ pub fn call_parts(args: [Expr]) -> CallParts {
     p
 }
 
-priv fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
+pub fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
     p.need("(")?
     let e = Expr { op: .Call, text: name.lower() }
     if e.text == "position" {
@@ -833,7 +1155,7 @@ priv fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
 }
 
 /// What follows OVER: a window's name, or a window in parentheses.
-priv fn Parser.over(mut p: Parser, mut e: Expr) fails { Error } {
+pub fn Parser.over(mut p: Parser, mut e: Expr) fails { Error } {
     if !p.eat("(") { e.qual = p.ident()?; e.frame.bare = true; return }
     let unit = p.is("rows") || p.is("range") || p.is("groups")
     if !unit && !p.is(")") && !(p.is("partition") && p.is_at(1, "by")) && !(p.is("order") && p.is_at(1, "by")) { e.qual = p.ident()? }
@@ -864,7 +1186,7 @@ priv fn Parser.over(mut p: Parser, mut e: Expr) fails { Error } {
 }
 
 /// One end of a frame. An offset is added to the arguments of `e`.
-priv fn Parser.edge(mut p: Parser, mut e: Expr) -> (Edge, u64) fails { Error } {
+pub fn Parser.edge(mut p: Parser, mut e: Expr) -> (Edge, u64) fails { Error } {
     if p.eat("unbounded") {
         if p.eat("preceding") { return (.Start, NONE) }
         p.need("following")?

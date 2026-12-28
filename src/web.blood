@@ -9,6 +9,8 @@ const EMIT_ERROR: u32 = 3
 
 extern service Page {
     fn emit(kind: u32, bytes: [u8]) = "bduck_emit"
+    /// Milliseconds since 1970 by the local clock.
+    fn clock() -> f64 = "bduck_clock"
 }
 
 /// Runs `sql` against a database image and emits one JSON object per statement, then the new image
@@ -22,7 +24,11 @@ pub fn bduck_run(image: [u8], sql: [u8]) -> i32 needs { Page } {
             if image.len() > 0 { let _ = db.read_image(std.ReadMap.from_vec(image.to_vec()), "the image")? }
             let dirty = false
             for s in parse(std.text.from_utf8_lossy(sql))? {
-                let o = run_stmt(mut db, s)?
+                db.set_clock((Page.clock() * 1000.0).to_i64())
+                // The next run starts from the image, so a temporary table would be gone by then.
+                let own = s.clone()
+                own.temp = false
+                let o = run_stmt(mut db, own)?
                 if o.dirty { dirty = true }
                 if o.file.is_some() { fail Error.new("IO Error: COPY TO writes files, which a web page cannot do") }
                 Page.emit(EMIT_RESULT, outcome_json(o))

@@ -46,6 +46,8 @@ priv struct Ready {
     ids: Vec<u32> = []
     kinds: u64 = 0
     products: Vec<Vec<f64>> = []
+    /// Covariances, see `stats.blood`.
+    pairs: Vec<Vec<Pair>> = []
 }
 
 priv struct Made { col: Column, error: Option<str> = .None }
@@ -157,7 +159,7 @@ pub fn place(mut c: Chunk, mut seen: Vec<Expr>, mut at: Vec<u64>, e: Expr) -> u6
         let to = std.num.min((b + 1) * BLOCK, n)
         let cols: Vec<Arg> = []
         for x in c.cols { cols.push(x.window(b * BLOCK, to)) }
-        try { Made { col: eval(e, Batch { cols, len: to - b * BLOCK })? } } catch { Error { msg } => Made { col: Column.new(.Int), error: .Some(msg) } }
+        try { Made { col: eval(e, Batch { cols, len: to - b * BLOCK, seed: b })? } } catch { Error { msg } => Made { col: Column.new(.Int), error: .Some(msg) } }
     })
     let whole = Column.new(e.ty)
     for m in made {
@@ -331,6 +333,8 @@ priv fn prepare(k: Call, c: Chunk, pl: Places, blocks: Vec<u64>) -> Ready needs 
         let v = c.cols[k.args[0]].arg()
         for i in 0..n { if v.is_valid(i) && v.ints[i] <= 0 { fail Error.new("Invalid Input Error: ntile() needs at least one bucket") } }
     }
+    if k.kind is .ApproxCount | .Entropy | .Mad { fail Error.new("Not implemented: ${agg_name(k.kind)}() as a window function") }
+    if k.kind == .CovPop { r.pairs = pair_tree(k, c, pl); return r }
     if k.kind is .QuantCont | .QuantDisc | .Mode | .Product { prepare_list(k, c, pl, mut r); return r }
     if !(k.kind is .Count | .Sum | .Avg | .Min | .Max | .ArgMin | .ArgMax | .First | .VarSamp | .VarPop | .StdSamp | .StdPop) { return r }
     // For arg_min and arg_max the key decides, and only rows that also have a value count.
@@ -693,6 +697,8 @@ priv fn block_values(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64
         })
         return gather_or_null(x, sel)
     }
+    if k.kind == .CovPop { return pair_values(k, c, pl, r.pairs, los, his) }
+    if is_bits(k.kind) { return bit_values(k, c, pl, los, his) }
     if keeps_list(k.kind) || k.kind == .Product { return list_values(k, c, pl, r, los, his)? }
     if r.lo.len() > 0 {
         let a = AggCol { kind: k.kind, input: x.ty, ty: k.ty, count: [0], lo: [0], hi: [0] }

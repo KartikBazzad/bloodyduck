@@ -16,6 +16,8 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "random, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "250", "41"],
     "random windows": [PY, "tests/fuzz.py", "150", "43", "windows"],
     "random sorts": [PY, "tests/fuzz.py", "150", "45", "sorts"],
+    "random, wider": [PY, "tests/fuzz.py", "200", "46", "wider"],
+    "wider, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "150", "47", "wider"],
     "parquet": [PY, "tests/parquet.py"],
     "partition": [PY, "tests/partition.py", "60", "700"],
     "sql": [PY, "tests/compare.py", "sql"],

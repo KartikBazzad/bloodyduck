@@ -3,7 +3,9 @@
 BloodyDuck follows DuckDB's dialect. What works, works the same, unless
 [this list](#where-answers-differ) says otherwise. New here? Start with the [guide](GUIDE.md).
 
-- [Statements](#statements) · [Queries](#queries) · [Types](#types) · [Operators](#operators)
+- [Statements](#statements) · [Changing tables](#changing-tables) · [Looking around](#looking-around)
+- [Queries](#queries) · [Joins](#joins) · [Subqueries and recursion](#subqueries-and-recursion) · [Totals and pivots](#totals-and-pivots)
+- [Types](#types) · [Operators](#operators)
 - [Reading files](#reading-files) · [Writing files](#writing-files)
 - [Functions](#functions) · [Aggregates](#aggregates) · [Window functions](#window-functions)
 - [Where answers differ](#where-answers-differ) · [Not supported](#not-supported)
@@ -21,49 +23,141 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | Statement | Notes |
 |---|---|
 | `SELECT`, `FROM ...`, `VALUES` | See [Queries](#queries) |
-| `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (a INT NOT NULL, ...)` | `NOT NULL` is the only constraint |
-| `CREATE TABLE t AS SELECT ...` | |
-| `DROP TABLE [IF EXISTS] t` | |
-| `INSERT INTO t [(a, b)] VALUES ...` or `SELECT ...` | |
-| `UPDATE t SET a = ... [WHERE ...]` | |
-| `DELETE FROM t [WHERE ...]` | |
+| `CREATE [OR REPLACE] [TEMP] TABLE [IF NOT EXISTS] t (a INT NOT NULL DEFAULT 0, ...)` | `NOT NULL` is the only constraint |
+| `CREATE TABLE t AS SELECT ...` | `WITH NO DATA` takes only the columns |
+| `CREATE [OR REPLACE] [TEMP] VIEW [IF NOT EXISTS] v [(a, b)] AS SELECT ...` | |
+| `DROP TABLE [IF EXISTS] t`, `DROP VIEW [IF EXISTS] v` | |
+| `ALTER TABLE t ...`, `ALTER VIEW v RENAME TO w` | See [Changing tables](#changing-tables) |
+| `INSERT INTO t [(a, b)] VALUES ...` or `SELECT ...` | Also `BY NAME`, `DEFAULT VALUES` and `RETURNING` |
+| `UPDATE t SET a = ... [WHERE ...] [RETURNING ...]` | |
+| `DELETE FROM t [WHERE ...] [RETURNING ...]`, `TRUNCATE t` | |
 | `COPY t FROM 'file'`, `COPY t TO 'file'`, `COPY (SELECT ...) TO 'file'` | See [reading](#reading-files) and [writing](#writing-files) files |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Also around `CREATE` and `DROP` |
 | `CHECKPOINT` or `VACUUM` | Rewrites the file without its gaps |
-| `DESCRIBE t`, `SHOW TABLES` | |
-| `EXPLAIN SELECT ...` | Shows the plan |
+| `SUMMARIZE`, `DESCRIBE`, `SHOW TABLES`, `EXPLAIN [ANALYZE]` | See [Looking around](#looking-around) |
 | `SET memory_limit = '2GB'`, `SET temp_directory = '...'` | `'none'` turns the limit off |
 
 A failed statement inside a transaction leaves only one way on: ending the transaction.
 
+## Changing tables
+
+```sql
+create temp table flock as from birds;
+alter table flock add column ringed boolean default false;
+alter table flock rename column seen to n;
+alter table flock alter n type double;
+insert into flock by name select 5 as id, 'coot' as species returning id, ringed;
+update flock set n = default where id = 1 returning *;
+create view named as select * from flock where species is not null;
+```
+
+`ALTER TABLE` makes one change at a time: `ADD COLUMN`, `DROP COLUMN`, `RENAME TO`, `RENAME COLUMN a TO b`, and
+`ALTER COLUMN a` with `TYPE ... [USING ...]`, `SET DEFAULT`, `DROP DEFAULT`, `SET NOT NULL` or `DROP NOT NULL`.
+
+- **A view** is a stored query, and runs each time it is used.
+- **Temporary tables and views** are never in the file, and are gone when the program ends.
+- **`DEFAULT`** can be any expression without columns, such as `current_date` or `random()`.
+
+## Looking around
+
+```sql
+summarize birds;
+describe select species, sum(seen) as total from birds group by all;
+select column_name, max from (summarize birds) where null_percentage > 0;
+select table_name, data_type from information_schema.columns where column_name = 'species';
+```
+
+| | |
+|---|---|
+| `SUMMARIZE t`, `SUMMARIZE SELECT ...` | Range, spread, quartiles and share of NULLs of each column |
+| `DESCRIBE t`, `DESCRIBE SELECT ...`, `PRAGMA table_info('t')` | Columns and their types |
+| `SHOW TABLES`, `information_schema.tables`, `.columns` and `.schemata` | What is in the database |
+| `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()` | The same, with the SQL that makes each one |
+| `EXPLAIN SELECT ...` | The plan |
+| `EXPLAIN ANALYZE SELECT ...` | Runs the query, and shows the time and rows of each step |
+
+`SUMMARIZE` and `DESCRIBE` in parentheses can be used in `FROM` like a table.
+
 ## Queries
 
 ```text
-[WITH name AS (...), ...]
-SELECT [DISTINCT] items
+[WITH [RECURSIVE] name AS (...), ...]
+SELECT [DISTINCT [ON (...)]] items
 FROM tables and joins
 WHERE ...
-GROUP BY expressions, numbers, aliases or ALL
+GROUP BY expressions, numbers, aliases, ALL, ROLLUP, CUBE or GROUPING SETS
 HAVING ...
 WINDOW w AS (...)
 QUALIFY ...
-ORDER BY ... [ASC|DESC] [NULLS FIRST|LAST]
-LIMIT n OFFSET m
+ORDER BY ... or ALL [ASC|DESC] [NULLS FIRST|LAST]
+LIMIT n or 10% OFFSET m
 ```
 
-- **Joins:** `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI` and `ANTI`, with `ON`, `USING` or `NATURAL`.
-- **Sets:** `UNION`, `UNION ALL`, `EXCEPT` and `INTERSECT`.
-- **Subqueries** anywhere a value can be, and with `IN` and `EXISTS`. They can read the outer query's columns
-  if the condition between the two is an equality.
+- **Sets:** `UNION`, `UNION ALL`, `EXCEPT` and `INTERSECT`. `UNION [ALL] BY NAME` matches columns by name.
 - **`FROM` first:** `from birds` is short for `select * from birds`.
+- **All but some columns:** `* EXCLUDE (a)`, `* REPLACE (a + 1 AS a)` and `* RENAME (a AS b)`.
+- **The same for many columns:** `max(columns(*))` or `columns(* exclude (a)) + 1`.
+- **One row for each:** `DISTINCT ON (a)` keeps the first row for each `a`, in the order of `ORDER BY`.
 - **Aliases** from the select list work in `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY`.
 - **NULLs** come last unless you say otherwise.
 
 ```sql
 select species, count(*) as n from birds where species is not null group by all having n > 1;
-from birds semi join (values ('smew')) v(species) using (species);
 with spring as (from birds where month(day) = 3) select max(seen) from spring;
+select distinct on (species) * exclude (id) from birds order by species, day desc;
+select max(columns(* exclude (species))) from birds;
+from birds union all by name select 'coot' as species, 5 as id order by all limit 50%;
 ```
+
+## Joins
+
+`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI` and `ANTI`, with `ON`, `USING` or `NATURAL`. `ASOF` takes the
+nearest row instead of an equal one, here the last weather before each sighting:
+
+```sql
+create table weather (day date, wind bigint);
+insert into weather values (date '2024-02-28', 3), (date '2024-03-04', 7);
+from birds semi join (values ('smew')) v(species) using (species);
+select id, birds.day, wind from birds asof join weather on birds.day >= weather.day order by id;
+```
+
+An `ASOF` join has one condition with `>=`, `>`, `<=` or `<`, and any number of equalities. It also comes as
+`ASOF LEFT`, `RIGHT` and `FULL`, and the last column in `USING` is the one compared with `>=`.
+
+## Subqueries and recursion
+
+Subqueries can be anywhere a value can, also with `IN`, `EXISTS`, `ANY` and `ALL`, and can read the columns of the query
+around them. In `FROM` they can read the tables before them, with or without the word `LATERAL`.
+
+```sql
+select id, (select count(*) from birds b where b.day < a.day) as earlier from birds a order by id;
+select id from birds where seen >= all (select seen from birds where seen is not null);
+select a.id, best.id as best from birds a, lateral (select id from birds b where b.species = a.species order by seen desc limit 1) best order by all;
+```
+
+A recursive query repeats its second half on the rows it found last, until there are no new ones:
+
+```sql
+with recursive days(day) as (
+  select min(day) from birds
+  union all
+  select day + 1 from days where day < date '2024-03-05'
+)
+select day, count(id) as birds from days left join birds using (day) group by all order by all;
+```
+
+## Totals and pivots
+
+```sql
+select species, month(day) as month, sum(seen) as total, grouping(species, month(day)) as level
+from birds group by rollup (species, month(day)) order by all;
+pivot birds on month(day) using sum(seen) group by species order by species;
+unpivot (select id, seen, id * 2 as twice from birds) on seen, twice into name what value n;
+```
+
+`ROLLUP`, `CUBE` and `GROUPING SETS` can be combined and nested. `GROUPING()` tells a total from a group that is
+NULL. `PIVOT` finds the columns by itself, or takes them from `IN (...)`. Both `PIVOT` and `UNPIVOT` also work inside
+`FROM`.
 
 ## Types
 
@@ -93,7 +187,7 @@ need a cast.
 | | |
 |---|---|
 | Arithmetic | `+ - * / // % **` |
-| Comparison | `= <> < <= > >=`, `BETWEEN`, `IN`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM` |
+| Comparison | `= <> < <= > >=`, `BETWEEN`, `IN`, `= ANY`, `> ALL`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM` |
 | Logic | `AND OR NOT`, `CASE WHEN`, `IF(a, b, c)` |
 | Text | `\|\|`, `LIKE`, `ILIKE`, `^@` (starts with) |
 | Bits | `& \| ~ << >>`, `xor()` |
@@ -190,7 +284,9 @@ digits and `-_.~` become `%2F` and the like. If anything goes wrong, the new fil
 | NULL and choice | `coalesce` (`ifnull`) `nullif` `if` `typeof` |
 | Parts of a date | `date_part` (`datepart`) `extract(year from x)` `year` `quarter` `month` `week` `day` `hour` `minute` `second` `dayname` `monthname` `epoch` and the like |
 | Date arithmetic | `date_trunc` (`datetrunc`) `date_diff` (`datediff`) `date_sub` (`datesub`) `date_add` `last_day` `time_bucket` |
+| Now | `now` (`current_timestamp`) `current_date` (`today`), the same in the whole statement |
 | Making and showing dates | `make_date` `make_timestamp` `make_timestamp_ms` `epoch_ms` `epoch_us` `epoch_ns` `strftime` `strptime` (`try_strptime`) |
+| Chance | `random` |
 | Rows from nothing | `range(n)` `range(from, to, step)` `generate_series(from, to)`, in `FROM` |
 
 ```sql
@@ -204,13 +300,16 @@ from birds order by id limit 2;
 
 | Group | Functions |
 |---|---|
-| Totals | `count` `count_if` (`countif`) `sum` `avg` (`mean`) `min` `max` `product` `bool_and` `bool_or` |
-| Spread | `stddev` (`stddev_samp`) `stddev_pop` `variance` (`var_samp`) `var_pop` |
-| Middle | `median` `quantile` (`quantile_disc`) `quantile_cont` `mode` |
+| Totals | `count` `count_if` (`countif`) `sum` `avg` (`mean`) `min` `max` `product` `bool_and` `bool_or` `fsum` (`kahan_sum`, `sumkahan`) `favg` `geomean` (`geometric_mean`) |
+| Spread | `stddev` (`stddev_samp`) `stddev_pop` `variance` (`var_samp`) `var_pop` `sem` `mad` `skewness` `kurtosis` `kurtosis_pop` `entropy` |
+| Middle | `median` `quantile` (`quantile_disc`) `quantile_cont` `approx_quantile` `mode` |
+| Two columns | `corr` `covar_pop` `covar_samp` `regr_slope` `regr_intercept` `regr_r2` `regr_count` `regr_avgx` `regr_avgy` `regr_sxx` `regr_syy` `regr_sxy` |
+| Bits and counting | `bit_and` `bit_or` `bit_xor` `approx_count_distinct` |
 | Picking a row | `first` (`arbitrary`) `last` `any_value` `arg_min` (`argmin`, `min_by`) `arg_max` (`argmax`, `max_by`) |
 | Text | `string_agg` (`group_concat`, `listagg`) |
 
-All of them take `DISTINCT`, `ORDER BY` inside the parentheses, and `FILTER (WHERE ...)`:
+They take `DISTINCT`, `ORDER BY` inside the parentheses, and `FILTER (WHERE ...)`. Only `covar_pop` and those made
+from it have no `DISTINCT`.
 
 ```sql
 select count(distinct species) as kinds, string_agg(species, ', ' order by species) as names,
@@ -223,7 +322,7 @@ Without an `ORDER BY`, `string_agg` and `first` go by the order of the input, wh
 ## Window functions
 
 `row_number` `rank` `dense_rank` `percent_rank` `cume_dist` `ntile` `lag` `lead` `first_value` `last_value`
-`nth_value`, and every aggregate.
+`nth_value`, and the aggregates except `approx_count_distinct`, `entropy` and `mad`.
 
 ```sql
 select day, seen,
@@ -244,6 +343,11 @@ which may be columns. `QUALIFY` filters by the result.
   `bit_count(-1)` or `typeof(1)`, or needs 128 bits, as in `factorial(21)`, ours differs or is an error.
 - **DECIMAL has about 18 digits**, not 38. More can be declared, but a result that does not fit is an error,
   never rounded. A written number that does not fit is read as DOUBLE.
+- **`now()`** is a TIMESTAMP in local time. DuckDB's has a time zone.
+- **`approx_quantile`** gives the exact value, and `approx_count_distinct` another estimate than DuckDB's, usually
+  within 5%.
+- **A temporary table** cannot have the name of one in the file. In DuckDB it hides that one.
+- **A view with `PIVOT` and no `IN`** finds its columns each time it is used. DuckDB refuses it.
 - **CSV files with their columns in different orders** get types by name. DuckDB goes by place, and may end up
   with text.
 - **`union_by_name` over a number and a date** gives text. DuckDB refuses.
@@ -260,23 +364,24 @@ which may be columns. `QUALIFY` filters by the result.
 `arg_min(x, y, n)`. No BLOB, TIME, UUID or INTERVAL values: an interval can only be written directly after `+` or
 `-`, or in `date_add()`, `time_bucket()` and window frames. No time zones.
 
-**Statements.** No views, indexes, `ALTER TABLE`, temporary tables, `SUMMARIZE`, `PIVOT`, `TRUNCATE`,
-savepoints, or constraints other than `NOT NULL`.
+**Statements.** No indexes, constraints other than `NOT NULL`, sequences, macros, schemas, `ATTACH`, prepared statements,
+`MERGE`, `ON CONFLICT` or savepoints.
 
 **Queries.**
-- Correlated subqueries that are not linked by an equality, or sit inside an `OR` or `CASE`.
-- Recursive CTEs, `ROLLUP`, `CUBE`, `GROUPING SETS`, `ORDER BY ALL`, `UNION BY NAME`, `* EXCLUDE` and `COLUMNS()`.
-- `EXCLUDE` in window frames, `DISTINCT` and `IGNORE NULLS` in window functions, and windows inside correlated
-  subqueries.
+- A subquery in the `ON` of a join cannot read the query around it. Neither can a recursive query, a `LIMIT` with a
+  percentage or a `FULL JOIN` whose parts would need it.
+- `ASOF SEMI` and `ASOF ANTI` joins, `POSITIONAL JOIN`, and samples.
+- Several columns at once, as in `(a, b) IN (...)`.
+- `COLUMNS()` with a pattern or a function. It takes `*`, with `EXCLUDE` and the like.
+- `EXCLUDE` in window frames, and `DISTINCT` and `IGNORE NULLS` in window functions.
 
 **Functions.** No regular expressions or `SIMILAR TO`, as Blood's library has none. No `format()`, `printf()`,
-`now()`, `current_date` or `random()`. No `covar_*`, `corr`, `regr_*`, `skewness`, `bit_and` and its kin, or
-`approx_*`. `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
+`hash()`, `uuid()` or `s[1]`. `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
 
 **Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No JSON or Excel, and no files from the web.
 
-**Size.** These have to fit in memory, whatever the limit says: an import, a result, a window without
-`PARTITION BY`, all values of one group for a median, `string_agg` or `mode`, and the hashed side of an outer,
+**Size.** These have to fit in memory, whatever the limit says: an import, a result, the rows a recursive query finds,
+the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg` or `mode`, and the hashed side of an outer,
 `SEMI` or `ANTI` join without an equality or with one key in most of its rows. `string_agg` can return 4 GB at
 most.
 

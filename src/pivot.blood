@@ -1,0 +1,254 @@
+namespace bloodyduck
+
+// PIVOT and UNPIVOT. Both are rewritten into ordinary queries once the columns, and for PIVOT also
+// the values that become columns, are known.
+
+/// One thing after ON or FOR.
+pub struct PivotOn {
+    /// PIVOT: whose values become columns. UNPIVOT: the columns that become one row.
+    pub exprs: Vec<Expr>
+    pub alias: str = ""
+    /// PIVOT: IN, as constants with an optional name, or as a query. Without either, all values.
+    pub wanted: Vec<Item> = []
+    pub query: Vec<Select> = []
+}
+
+pub struct Pivot {
+    pub on: Vec<PivotOn> = []
+    pub using_aggs: Vec<Item> = []
+    pub group: Vec<Expr> = []
+    /// UNPIVOT: the name of the column with the names, and those of the columns with the values.
+    pub back: bool = false
+    pub name: str = "name"
+    pub values: Vec<str> = []
+    pub nulls: bool = false
+}
+
+const PIVOTED: str = "the rows to pivot"
+const MOST_COLUMNS: u64 = 10000
+
+// ---------------------------------------------------------------- parsing
+
+/// `PIVOT t ON a USING sum(b) GROUP BY c`
+pub fn Parser.pivot(mut p: Parser) -> Select fails { Error } {
+    let from = p.table()?
+    let x = Pivot {}
+    if p.eat("on") {
+        loop {
+            let e = p.comparison()?
+            x.on.push(if e.op == .InList { PivotOn { exprs: [e.args[0].clone()], wanted: [Item { expr: v.clone() } for v in e.args[1..e.args.len()]] } }
+                else if e.op == .InQuery { PivotOn { exprs: [e.args[0].clone()], query: e.sub.clone() } }
+                else { PivotOn { exprs: [move e] } })
+            if !p.eat(",") { break }
+        }
+    }
+    if p.eat("using") { x.using_aggs = p.named_list()? }
+    if p.eat2("group", "by") { x.group = p.expr_list()? }
+    if x.on.len() + x.using_aggs.len() == 0 { fail p.unexpected("ON or USING") }
+    pivot_query(move from, move x)
+}
+
+/// `UNPIVOT t ON a, b INTO NAME n VALUE v`
+pub fn Parser.unpivot(mut p: Parser) -> Select fails { Error } {
+    let from = p.table()?
+    let x = Pivot { back: true }
+    p.need("on")?
+    x.on = p.unpivot_list()?
+    if p.eat("into") {
+        p.need("name")?
+        x.name = p.ident()?
+        p.need("value")?
+        loop { x.values.push(p.ident()?); if !p.eat(",") { break } }
+    }
+    pivot_query(move from, move x)
+}
+
+/// What comes after a table in FROM: `PIVOT (sum(b) FOR a IN (1, 2) GROUP BY c)` or
+/// `UNPIVOT (v FOR n IN (a, b))`.
+pub fn Parser.pivot_tail(mut p: Parser, move from: From) -> From fails { Error } {
+    let back = p.is("unpivot")
+    p.i += 1
+    let x = Pivot { back }
+    if back && p.eat2("include", "nulls") { x.nulls = true } else if back { let _ = p.eat2("exclude", "nulls") }
+    p.need("(")?
+    if back {
+        x.values = if p.is("(") { p.names()? } else { [p.ident()?] }
+        p.need("for")?
+        x.name = p.ident()?
+        p.need("in")?
+        p.need("(")?
+        x.on = p.unpivot_list()?
+        p.need(")")?
+    } else {
+        x.using_aggs = p.named_list()?
+        p.need("for")?
+        while !p.is(")") && !p.is("group") {
+            let one = PivotOn { exprs: [p.additive()?] }
+            p.need("in")?
+            p.need("(")?
+            if p.is_query() { one.query.push(p.select()?) } else { one.wanted = p.named_list()? }
+            p.need(")")?
+            x.on.push(move one)
+        }
+        if p.eat2("group", "by") { x.group = p.expr_list()? }
+    }
+    p.need(")")?
+    pivot_query(move from, move x).from[0].clone()
+}
+
+priv fn pivot_query(move from: From, move x: Pivot) -> Select {
+    let all = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [move from] }
+    Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Func, name: if x.back { "unpivot" } else { "pivot" }, sub: [move all], pivot: [move x] }] }
+}
+
+/// Expressions that can have a name after AS.
+priv fn Parser.named_list(mut p: Parser) -> Vec<Item> fails { Error } {
+    let out: Vec<Item> = []
+    loop {
+        let expr = p.expr()?
+        let named = p.eat("as") || p.toks[p.i].kind == .Quoted || (p.toks[p.i].kind == .Word && !is_reserved(p.toks[p.i].text) && !p.is("for"))
+        out.push(Item { expr, alias: if named { p.ident()? } else { "" } })
+        if !p.eat(",") { break }
+    }
+    out
+}
+
+priv fn Parser.unpivot_list(mut p: Parser) -> Vec<PivotOn> fails { Error } {
+    let out: Vec<PivotOn> = []
+    loop {
+        let exprs = p.tuple_or_expr()?
+        out.push(PivotOn { exprs, alias: if p.eat("as") { if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? } } else { "" } })
+        if !p.eat(",") { break }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- planning
+
+priv fn names_in(e: Expr, mut out: Vec<str>) {
+    if e.op == .Name { out.push(e.text.clone()) }
+    for a in e.args { names_in(a, mut out) }
+    for a in e.part { names_in(a, mut out) }
+    for o in e.order { names_in(o.expr, mut out) }
+}
+
+/// Adds a condition to every aggregate of `e`.
+priv fn only_where(mut e: Expr, cond: Expr) -> bool {
+    if e.op == .Call && (match_agg(e.text).is_some() || one_of(e.text, ["count_if", "countif"])) {
+        for i in 0..e.args.len() {
+            if e.args[i].op == .Call && e.args[i].text == FILTER_MARK { e.args[i].args[0] = Expr.bin(.And, e.args[i].args[0].clone(), cond.clone()); return true }
+        }
+        e.args.push(Expr { op: .Call, text: FILTER_MARK.clone(), args: [cond.clone()] })
+        return true
+    }
+    let found = false
+    for i in 0..e.args.len() { if only_where(mut e.args[i], cond) { found = true } }
+    found
+}
+
+priv fn as_text(e: Expr) -> str fails { Error } { if is_null_const(e) { "NULL" } else { coerce(e.clone(), .Str)?.text.clone() } }
+
+/// The values of one ON and what their columns are called.
+priv fn pivot_values(mut c: Ctx, db: Db, on: PivotOn, from: From) -> Vec<Item> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let out: Vec<Item> = []
+    for w in on.wanted {
+        let e = bind_alone(mut c, db, w.expr)?
+        if e.op != .Const { fail bad("the values after IN must be constants") }
+        out.push(Item { alias: if w.alias.len() > 0 { w.alias.clone() } else { as_text(e)? }, expr: move e })
+    }
+    if on.wanted.len() > 0 { return out }
+    let ask = if on.query.len() > 0 { on.query[0].clone() } else {
+        Select { distinct: true, items: [Item { expr: on.exprs[0].clone(), alias: "v" }], from: [from.clone()], filter: [Expr.un(.IsNotNull, on.exprs[0].clone())], order: [OrderBy { expr: Expr.int_const(1) }], limit: .Some(MOST_COLUMNS + 1) }
+    }
+    let r = execute(plan_select(mut c, db, ask)?, db)?
+    if r.fields.len() != 1 { fail bad("the query after IN must return one column") }
+    if r.rows() > MOST_COLUMNS { fail bad("PIVOT would make more than $MOST_COLUMNS columns; list the values you want with IN") }
+    for x in r.chunks { for i in 0..x.len { let e = const_of(x.cols[0].window(i, i + 1)); out.push(Item { alias: as_text(e)?, expr: move e }) } }
+    out
+}
+
+pub fn plan_pivot(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let x = f.pivot[0]
+    let q = f.sub[0]
+    let fields = [g.clone() for g in plan_select(mut c, db, q)?.fields if !g.virt]
+    let base = c.ctes.len()
+    // A table is read again for the values, and any other query runs once.
+    c.ctes.push(Cte { name: PIVOTED.clone(), cols: [], sel: q.clone(), uses: if plain_table(q).is_some() { 1 } else { 2 }, level: c.outer.len() })
+    let from = From { kind: .Table, name: PIVOTED.clone(), alias: if q.from[0].alias.len() > 0 { q.from[0].alias.clone() } else { q.from[0].name.clone() } }
+    let ask = if x.back { unpivoted(x, fields, move from)? } else { pivoted(mut c, db, x, fields, move from)? }
+    let p = plan_select(mut c, db, ask)?
+    c.ctes.truncate(base)
+    p
+}
+
+priv fn pivoted(mut c: Ctx, db: Db, x: Pivot, fields: Vec<Field>, move from: From) -> Select needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let out = Select { group: x.group.clone() }
+    let count = Item { expr: Expr { op: .Call, text: "count", args: [Expr.leaf(.Star)] } }
+    let aggs: Vec<Item> = if x.using_aggs.len() > 0 { x.using_aggs.clone() } else { [count] }
+    if x.group.len() == 0 {
+        // All columns that nothing else is done with.
+        let used: Vec<str> = []
+        for o in x.on { names_in(o.exprs[0], mut used) }
+        for a in x.using_aggs { names_in(a.expr, mut used) }
+        for g in fields { if !used.any({ u => same(u, g.name) }) { out.group.push(Expr.name("", g.name.clone())) } }
+    }
+    for g in out.group { out.items.push(Item { expr: g.clone() }) }
+    // Every combination of one value of each ON: a condition and the first part of a name.
+    let combos: Vec<(Option<Expr>, str)> = [(.None, "")]
+    for o in x.on {
+        let values = pivot_values(mut c, db, o, from)?
+        let next: Vec<(Option<Expr>, str)> = []
+        if combos.len() * values.len() * aggs.len() > MOST_COLUMNS { fail bad("PIVOT would make more than $MOST_COLUMNS columns; list the values you want with IN") }
+        for k in combos { for v in values {
+            let cond = Expr.bin(.NotDistinct, o.exprs[0].clone(), v.expr.clone())
+            next.push((.Some(if k.0 is .Some(e) { Expr.bin(.And, e.clone(), move cond) } else { move cond }), if k.1.len() > 0 { "${k.1}_${v.alias}" } else { v.alias.clone() }))
+        } }
+        combos = move next
+    }
+    for k in combos { for a in aggs {
+        let e = a.expr.clone()
+        if k.0 is .Some(cond) { if !only_where(mut e, cond) { fail bad("USING needs aggregates such as sum(x), not ${show_expr(a.expr)}") } }
+        let own = item_name(a)
+        out.items.push(Item { expr: move e, alias: if x.on.len() == 0 { own } else if aggs.len() == 1 && a.alias.len() == 0 { k.1.clone() } else { "${k.1}_$own" } })
+    } }
+    out.from.push(move from)
+    if out.items.len() == 0 { fail bad("PIVOT found no values, so there are no columns") }
+    out
+}
+
+/// A row for each entry of ON and each row of the input: `CASE i WHEN 0 THEN a WHEN 1 THEN b END`.
+priv fn unpivoted(x: Pivot, fields: Vec<Field>, move from: From) -> Select fails { Error } {
+    let entries: Vec<PivotOn> = []
+    for o in x.on {
+        if o.exprs.len() != 1 || o.exprs[0].op != .Star { entries.push(o.clone()); continue }
+        for it in star_items(o.exprs[0], fields)? { entries.push(PivotOn { exprs: [if it.expr.op == .Col { Expr.name("", it.expr.text.clone()) } else { it.expr.clone() }], alias: it.alias.clone() }) }
+    }
+    let width = entries[0].exprs.len()
+    if entries.any({ o => o.exprs.len() != width }) || width == 0 { fail bad("the groups of columns of UNPIVOT must all have the same size") }
+    let values: Vec<str> = if x.values.len() > 0 { x.values.clone() } else if width == 1 { ["value"] } else { fail bad("UNPIVOT needs a name for each of the $width values") }
+    if values.len() != width { fail bad("UNPIVOT makes $width values but there are ${values.len()} names") }
+    let used: Vec<str> = []
+    for o in entries { for e in o.exprs { names_in(e, mut used) } }
+    let out = Select {}
+    for g in fields { if !used.any({ u => same(u, g.name) }) { out.items.push(Item { expr: Expr.name("", g.name.clone()), alias: g.name.clone() }) } }
+    let turn = Expr.name("unpivot", "the turn")
+    let pick = Expr.leaf(.Case)
+    let cases: Vec<Expr> = [Expr.leaf(.Case) for _ in values]
+    for i in 0..entries.len() {
+        let here = Expr.bin(.Eq, turn.clone(), Expr.int_const(i.to_i64()))
+        let names = [show_expr(e) for e in entries[i].exprs]
+        pick.args.push(here.clone())
+        pick.args.push(Expr.str_const(if entries[i].alias.len() > 0 { entries[i].alias.clone() } else { std.text.join(names, "_") }))
+        for k in 0..width { cases[k].args.push(here.clone()); cases[k].args.push(entries[i].exprs[k].clone()) }
+    }
+    out.items.push(Item { expr: move pick, alias: x.name.clone() })
+    let any: Option<Expr> = .None
+    for k in 0..width {
+        let there = Expr.un(.IsNotNull, cases[k].clone())
+        any = .Some(if any is .Some(e) { Expr.bin(.Or, e.clone(), move there) } else { move there })
+        out.items.push(Item { expr: cases[k].clone(), alias: values[k].clone() })
+    }
+    if !x.nulls { if any is .Some(e) { out.filter.push(e.clone()) } }
+    out.from = [move from, From { kind: .Func, name: "range", alias: "unpivot", cols: ["the turn"], args: [Expr.int_const(entries.len().to_i64())] }]
+    out
+}

@@ -1,0 +1,100 @@
+namespace bloodyduck
+
+// Views. Before a statement runs, the name of each view in it is replaced by the view's query. So
+// everything that looks at a statement, such as the search for the files it reads, sees through views.
+
+priv struct Opening {
+    /// Names that mean something in WITH rather than a table.
+    ctes: Vec<str> = []
+    /// The views whose queries this is inside of, and all that were opened.
+    within: Vec<str> = []
+    seen: Vec<str> = []
+    /// Keeps the numbers of function calls apart, see `From.at`.
+    shift: u64 = 0
+    next: u64 = 0
+}
+
+pub fn Db.has_views(db: Db) -> bool { db.tables.any({ t => t.view.len() > 0 }) }
+
+/// Puts the queries of views in the place of their names.
+pub fn open_views(mut s: Stmt, db: Db) fails { Error } {
+    let o = Opening {}
+    for q in mut s.query { open_select(mut q, db, mut o)? }
+    for e in mut s.filter { open_expr(mut e, db, mut o)? }
+    for e in mut s.exprs { open_expr(mut e, db, mut o)? }
+    if s.kind == .CreateView && o.seen.any({ v => same(v, s.name) }) { fail bad("the view \"${s.name}\" would read itself") }
+}
+
+priv fn open_select(mut q: Select, db: Db, mut o: Opening) fails { Error } {
+    let base = o.ctes.len()
+    for c in mut q.ctes {
+        // Only a recursive query knows its own name.
+        if c.recursive { o.ctes.push(c.name.clone()) }
+        open_select(mut c.sel, db, mut o)?
+        if !c.recursive { o.ctes.push(c.name.clone()) }
+    }
+    for f in mut q.from { open_from(mut f, db, mut o)? }
+    for i in mut q.items { open_expr(mut i.expr, db, mut o)? }
+    for e in mut q.filter { open_expr(mut e, db, mut o)? }
+    for e in mut q.on { open_expr(mut e, db, mut o)? }
+    for e in mut q.group { open_expr(mut e, db, mut o)? }
+    for e in mut q.having { open_expr(mut e, db, mut o)? }
+    for e in mut q.qualify { open_expr(mut e, db, mut o)? }
+    for e in mut q.limit_by { open_expr(mut e, db, mut o)? }
+    for e in mut q.offset_by { open_expr(mut e, db, mut o)? }
+    for r in mut q.rows { for e in mut r { open_expr(mut e, db, mut o)? } }
+    for a in mut q.arms { open_select(mut a.sel, db, mut o)? }
+    for x in mut q.order { open_expr(mut x.expr, db, mut o)? }
+    o.ctes.truncate(base)
+}
+
+priv fn open_expr(mut e: Expr, db: Db, mut o: Opening) fails { Error } {
+    for s in mut e.sub { open_select(mut s, db, mut o)? }
+    for a in mut e.args { open_expr(mut a, db, mut o)? }
+    for a in mut e.part { open_expr(mut a, db, mut o)? }
+    for x in mut e.order { open_expr(mut x.expr, db, mut o)? }
+}
+
+priv fn open_from(mut f: From, db: Db, mut o: Opening) fails { Error } {
+    if f.at > 0 { f.at += o.shift }
+    for s in mut f.sub { open_select(mut s, db, mut o)? }
+    for k in mut f.kids { open_from(mut k, db, mut o)? }
+    for e in mut f.on { open_expr(mut e, db, mut o)? }
+    for x in mut f.pivot { for y in mut x.on { for q in mut y.query { open_select(mut q, db, mut o)? } } }
+    if f.kind != .Table || f.schema.len() > 0 || o.ctes.any({ n => same(n, f.name) }) { return }
+    let .Some(at) = db.find(f.name) else { return }
+    if db.tables[at].view.len() == 0 { return }
+    if o.within.any({ v => same(v, f.name) }) { fail bad("the view \"${f.name}\" reads itself") }
+    let q = parse(db.tables[at].view)?[0].query[0].clone()
+    o.next += 1
+    let shift = std.mem.replace(mut o.shift, o.next << 32)
+    let ctes = std.mem.take(mut o.ctes)
+    o.within.push(f.name.clone())
+    o.seen.push(f.name.clone())
+    open_select(mut q, db, mut o)?
+    let _ = o.within.try_pop()
+    o.ctes = move ctes
+    o.shift = shift
+    f.kind = .Sub
+    f.sub = [move q]
+    f.closed = true
+}
+
+/// A new view. `fields` are what its query returns.
+pub fn view_of(s: Stmt, fields: Vec<Field>) -> Table fails { Error } {
+    let shown = [f.clone() for f in fields if !f.virt]
+    if s.names.len() > shown.len() { fail bad("the view \"${s.name}\" has ${shown.len()} columns but ${s.names.len()} names were given") }
+    let t = Table { name: s.name.clone(), cols: columns_of(shown), view: s.text.clone(), temp: s.temp }
+    if s.names.len() > 0 {
+        t.view = "SELECT * FROM (${s.text}) AS ${quoted(s.name)}(${std.text.join([quoted(n) for n in s.names], ", ")})"
+        for i in 0..s.names.len() { t.cols[i].name = s.names[i].clone() }
+    }
+    t
+}
+
+/// The columns of a table made from a query.
+pub fn columns_of(fields: Vec<Field>) -> Vec<ColDef> {
+    let cols: Vec<ColDef> = [ColDef { name: f.name.clone(), ty: if f.ty == .Null { .Int } else { f.ty } } for f in fields]
+    for i in 0..cols.len() { for k in 0..i { if same(cols[i].name, cols[k].name) { cols[i].name = "${cols[i].name}_$i" } } }
+    cols
+}

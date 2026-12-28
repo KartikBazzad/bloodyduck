@@ -1,0 +1,194 @@
+namespace bloodyduck
+
+// ASOF joins: every row of the left side gets the one row of the right side that comes closest to it.
+//
+// The right side is sorted by its keys and then by how close a row can be, the closest first. A left
+// row finds its keys in a hash table, and with a binary search the first row there that is not beyond
+// it. If the join has more conditions, it goes on from there until a row meets them.
+
+/// The sorted right side.
+priv struct Nearby {
+    rows: Chunk
+    /// Row numbers in sorted order, and the order key of each.
+    order: Vec<u32>
+    times: Column
+    /// The rows with the same keys: group `g` is `starts[g]..starts[g + 1]`.
+    groups: Groups
+    starts: Vec<u32>
+    /// Whether a right row was used. Empty unless the others come out too.
+    seen: Vec<std.sync.Atomic<u32>>
+}
+
+/// An ASOF JOIN of `l` and `r`. `on` must compare them once with an inequality.
+pub fn make_asof(kind: JoinKind, move l: Plan, move r: Plan, on: Vec<Expr>) -> Plan fails { Error } {
+    let p = Plan { kind: .AsOf, join: kind, est: std.num.max(l.est, 1.0) }
+    let last: Option<(Expr, Expr)> = .None
+    for e in on {
+        if as_key(e, l.fields, r.fields) is .Some(k) { p.lkeys.push(k.0.clone()); p.rkeys.push(k.1.clone()); continue }
+        if e.op is .Lt | .Le | .Gt | .Ge {
+            let same_way = covered(e.args[0], l.fields) && covered(e.args[1], r.fields)
+            let turned = covered(e.args[0], r.fields) && covered(e.args[1], l.fields)
+            if (same_way || turned) && reads_any(e, l.fields) && reads_any(e, r.fields) {
+                if last.is_some() { fail bad("an ASOF JOIN takes only one condition with <, <=, > or >= between its two sides") }
+                p.near = if same_way { e.op } else { match e.op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, _ => .Le } }
+                last = .Some(if same_way { (e.args[0].clone(), e.args[1].clone()) } else { (e.args[1].clone(), e.args[0].clone()) })
+                continue
+            }
+        }
+        // Rows that cannot match may go before the join, on a side whose rows need not all come out.
+        if kind is .Inner | .Left && covered(e, r.fields) && !is_random(e) { r = push_filter(move r, e.clone()) }
+        else if kind is .Inner | .Right && covered(e, l.fields) && !is_random(e) { l = push_filter(move l, e.clone()) }
+        else { p.exprs.push(e.clone()) }
+    }
+    let .Some(k) = move last else { fail bad("an ASOF JOIN needs a condition with <, <=, > or >= between its two sides, as in a.time >= b.time") }
+    p.lkeys.push(k.0.clone())
+    p.rkeys.push(k.1.clone())
+    p.fields = l.fields.clone()
+    p.fields.append_cloned(r.fields)
+    if kind is .Right | .Full { p.est = std.num.max(l.est, r.est) }
+    p.kids = [move l, move r]
+    p
+}
+
+pub fn asof_join(p: Plan, db: Db, room: u64, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let near = sort_nearby(p, all_from_temp(run(p.kids[1], db, [], room, share(room))?, p.kids[1].fields)?)?
+    let left = run(p.kids[0], db, [], room, share(room))?
+    // What does not fit goes to the temporary file as soon as it is made.
+    let tight = keep != NONE && any_in_temp(left)
+    let got: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(left, 1, { c => try match_nearby(p, near, c, tight) })
+    let out: Vec<Chunk> = []
+    for r in move got { match move r { .Ok(c) => { if c.len > 0 { out.push(move c) } }, .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
+    if near.seen.len() > 0 {
+        let rows: Vec<u32> = [i.to_u32() for i in 0..near.rows.len if near.seen[i].load(.Relaxed) == 0]
+        if rows.len() > 0 {
+            let width = p.kids[0].fields.len()
+            let cols: Vec<Column> = []
+            for c in p.cols { cols.push(if c < width { Column.nulls(p.kids[0].fields[c].ty, rows.len()) } else { gather(near.rows.cols[c - width].arg(), rows) }) }
+            out.push(Chunk { len: rows.len(), cols })
+        }
+    }
+    settle_chunks(move out, keep)?
+}
+
+priv fn sort_nearby(p: Plan, move chunks: Vec<Chunk>) -> Nearby needs { std.tasks.Tasks, Spill } fails { Error } {
+    let rows = concat_wide(move chunks, p.kids[1].fields)
+    if rows.len >= 4294967295 { fail Error.new("Out of Range Error: the right side of an ASOF JOIN has too many rows") }
+    let keys = eval_all(p.rkeys, rows)?
+    let last = keys.len() - 1
+    let spec: Vec<OrderBy> = [OrderBy { expr: e.clone() } for e in p.rkeys]
+    // With `a.t >= b.t` the closest row is the latest.
+    spec[last].desc = p.near is .Ge | .Gt
+    let sorted = sort_or_stop(args_of(keys), spec, rows.len)
+    Spill.check()?
+    let order: Vec<u32> = if any_nulls(keys) { [r for r in sorted.rows if !any_null(keys, r.to_u64())] } else { sorted.rows.clone() }
+    let cols: Vec<Column> = [gather(k.arg(), order) for k in keys]
+    let args = args_of(cols)
+    let starts: Vec<u32> = []
+    let heads: Vec<u32> = []
+    for i in 0..order.len() {
+        let same_keys = i > 0
+        for k in 0..last { if same_keys && !row_eq(args[k], i - 1, args[k], i) { same_keys = false } }
+        if same_keys { continue }
+        starts.push(i.to_u32())
+        heads.push(i.to_u32())
+    }
+    starts.push(order.len().to_u32())
+    let groups = Groups.new([p.rkeys[k].ty for k in 0..last], [])
+    if last > 0 && heads.len() > 0 {
+        let few: Vec<Column> = [gather(args[k], heads) for k in 0..last]
+        let ids = Vec.filled<u32>(heads.len(), 0)
+        let hashes = hash_keys(args_of(few), heads.len())
+        groups.find(args_of(few), hashes, mut ids)
+    }
+    let seen: Vec<std.sync.Atomic<u32>> = if p.join is .Right | .Full { Vec.zeroed_atomic_u32(rows.len) } else { [] }
+    let times = gather(args[last], Vec.from_fn(order.len(), { i => i.to_u32() }))
+    Nearby { rows, order, times, groups, starts, seen }
+}
+
+priv fn any_nulls(keys: Vec<Column>) -> bool { keys.any({ k => k.valid.any({ v => v == 0 }) }) }
+
+/// The joined rows for one chunk of the left side.
+priv fn match_nearby(p: Plan, near: Nearby, kept: Chunk, tight: bool) -> Chunk needs { Spill } fails { Error } {
+    Spill.check()?
+    let own = if kept.in_temp() { kept.clone().from_temp(p.kids[0].fields)? } else { Chunk { len: 0, cols: [] } }
+    let c: view Chunk = if kept.in_temp() { own } else { kept }
+    let keys = eval_all(p.lkeys, c)?
+    let last = keys.len() - 1
+    let gid = Vec.filled<u32>(c.len, 0)
+    if last > 0 {
+        let args = args_of(keys)
+        near.groups.look_up(args[0..last], hash_keys(args[0..last], c.len), mut gid)
+    }
+    let empty = near.order.len() == 0
+    // Where in the sorted rows each left row stands, and where its group ends.
+    let at = Vec.filled<u32>(c.len, NO_ROW)
+    let end = Vec.filled<u32>(c.len, 0)
+    let time = keys[last].arg()
+    let there = near.times.arg()
+    let nulls = any_nulls(keys)
+    let ints = time.ty.is_int_like() && there.ty.is_int_like()
+    let later = p.near is .Ge | .Gt
+    let strict = p.near is .Gt | .Lt
+    for i in 0..c.len {
+        if empty || gid[i] == NO_ROW || (nulls && any_null(keys, i)) { continue }
+        let lo = near.starts[gid[i].to_u64()].to_u64()
+        let hi = near.starts[gid[i].to_u64() + 1].to_u64()
+        end[i] = hi.to_u32()
+        // The first row that is not beyond the left one.
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let o = if ints { there.ints[mid].cmp(time.ints[i]) } else { row_cmp(there, mid, time, i) }
+            let beyond = if o == .Equal { strict } else { (o == .Greater) == later }
+            if beyond { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < end[i].to_u64() { at[i] = lo.to_u32() }
+    }
+    if p.exprs.len() > 0 { step_on(p, near, c, mut at, end)? }
+
+    let sel: Vec<u32> = []
+    let right: Vec<u32> = []
+    for i in 0..c.len {
+        if at[i] == NO_ROW {
+            if p.join is .Left | .Full { sel.push(i.to_u32()); right.push(NO_ROW) }
+            continue
+        }
+        sel.push(i.to_u32())
+        right.push(near.order[at[i].to_u64()])
+    }
+    if near.seen.len() > 0 { for r in right { if r != NO_ROW { near.seen[r.to_u64()].store(1, .Relaxed) } } }
+    let width = c.cols.len()
+    let cols: Vec<Column> = []
+    for k in p.cols { cols.push(if k < width { gather(c.cols[k].arg(), sel) } else { gather_or_null(near.rows.cols[k - width].arg(), right) }) }
+    let out = Chunk { len: sel.len(), cols }
+    if tight && out.len > 0 { (move out).to_temp()? } else { out }
+}
+
+/// Moves every left row on to the first right row that meets the other conditions.
+priv fn step_on(p: Plan, near: Nearby, c: Chunk, mut at: Vec<u32>, end: Vec<u32>) needs { Spill } fails { Error } {
+    let ids: Vec<u64> = []
+    for e in p.exprs { col_ids(e, mut ids) }
+    let width = c.cols.len()
+    let open: Vec<u32> = [i.to_u32() for i in 0..c.len if at[i] != NO_ROW]
+    while open.len() > 0 {
+        Spill.check()?
+        let right: Vec<u32> = [near.order[at[i.to_u64()].to_u64()] for i in open]
+        let own: Vec<Column> = []
+        for k in 0..width + near.rows.cols.len() {
+            own.push(if !ids.contains(k) { Column.new(.Int) } else if k < width { gather(c.cols[k].arg(), open) } else { gather(near.rows.cols[k - width].arg(), right) })
+        }
+        let pairs = Batch { cols: args_of(own), len: open.len(), seed: Spill.ticket() }
+        let bad = Vec.filled<u8>(open.len(), 0)
+        for e in p.exprs {
+            let x = eval(e, pairs)?
+            for i in 0..bad.len() { if x.bools[i] == 0 || (x.valid.len() > 0 && x.valid[i] == 0) { bad[i] = 1 } }
+        }
+        let still: Vec<u32> = []
+        for i in 0..open.len() {
+            if bad[i] == 0 { continue }
+            let k = open[i].to_u64()
+            at[k] += 1
+            if at[k] < end[k] { still.push(open[i]) } else { at[k] = NO_ROW }
+        }
+        open = move still
+    }
+}

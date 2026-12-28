@@ -1,0 +1,96 @@
+namespace bloodyduck
+
+// WITH RECURSIVE: a query that reads its own rows.
+//
+// The first part of the UNION runs once. The last part then runs again and again, each time over only
+// the rows that the round before it made, until a round makes none. It is planned anew for every round,
+// so each join knows how many rows there are this time.
+
+/// Many rounds make only a row or two, so their rows are put together into chunks of this many.
+priv const ROUND_ROWS: u64 = 65536
+
+/// Rows gathered from many small chunks. Beyond `room` bytes they go to the temporary file.
+priv struct Pile { cols: Vec<Column>, done: Vec<Chunk> = [], rows: u64 = 0, held: u64 = 0, room: u64 }
+
+priv fn Pile.add(mut p: Pile, chunks: Vec<Chunk>) needs { Spill } fails { Error } {
+    for ch in chunks {
+        for i in 0..p.cols.len() { p.cols[i].append(ch.cols[i].arg()) }
+        p.rows += ch.len
+        if p.cols[0].len >= ROUND_ROWS { p.close()? }
+    }
+}
+
+priv fn Pile.close(mut p: Pile) needs { Spill } fails { Error } {
+    let n = p.cols[0].len
+    if n == 0 { return }
+    let fresh: Vec<Column> = [Column.new(c.ty) for c in p.cols]
+    let ch = Chunk { len: n, cols: std.mem.replace(mut p.cols, move fresh) }.with_stats()
+    let cost = ch.cost()
+    if p.room != NONE && p.held + cost > p.room { p.done.push(move ch.to_temp()?) } else { p.held += cost; p.done.push(move ch) }
+}
+
+priv fn circular(name: str) -> Error { bad("\"$name\" reads itself, which only works as WITH RECURSIVE $name AS (... UNION [ALL] ...), where just the last part reads it") }
+
+/// Whether `s` reads itself, as only a recursive CTE may.
+priv fn reads_itself(s: Cte) -> bool { s.recursive && uses(s.sel, s.name) > 0 }
+
+/// The rows of a recursive CTE. The CTEs before it are in `c`.
+priv fn run_rounds(mut c: Ctx, db: Db, s: Cte) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let first = s.sel.clone()
+    let arm = first.arms.try_pop() ?? fail circular(s.name)
+    if !(arm.op is .Union | .UnionAll) || arm.by_name || uses(first, s.name) > 0 { fail circular(s.name) }
+    if s.sel.order.len() > 0 || s.sel.is_cut() { fail bad("ORDER BY and LIMIT belong outside a recursive query") }
+    let next = arm.sel.clone()
+    // `WITH RECURSIVE t AS (WITH u AS (...) ... UNION ALL ...)`: both parts can read u.
+    let shared = s.sel.ctes.clone()
+    shared.append_cloned(next.ctes)
+    next.ctes = move shared
+
+    let p = plan_select(mut c, db, first)?
+    if reads_out(p, c.around()) { fail Error.new("Not implemented: a recursive query cannot read the enclosing query") }
+    if s.cols.len() > p.fields.len() { fail bad("\"${s.name}\" has ${p.fields.len()} columns but ${s.cols.len()} names were given") }
+    let fields = p.fields.clone()
+    for f in mut fields { if f.ty == .Null { f.ty = .Int }; f.ndv = 1000.0 }
+    let types: Vec<Type> = [f.ty for f in fields]
+    p = retype(mut c, move p, types)?
+    let seen = Groups.new(types, [])
+    let distinct = arm.op == .Union
+    let all = Pile { cols: [Column.new(t) for t in types], room: if Spill.room() == NONE { NONE } else { share(Spill.room()) / 2 } }
+    let new = execute(move p, db)?.chunks.clone()
+    loop {
+        Spill.check()?
+        if distinct { new = unseen(mut seen, new) }
+        let rows: u64 = 0
+        for x in new { rows += x.len }
+        if rows == 0 { break }
+        all.add(new)?
+        let work = Plan { kind: .Rows, fields: fields.clone(), est: rows.to_f64(), rows: move new }
+        for f in mut work.fields { f.ndv = std.num.min(f.ndv, rows.to_f64()) }
+        c.ctes.push(Cte { name: s.name.clone(), cols: s.cols.clone(), sel: Select {}, uses: 2, done: [move work] })
+        let q = plan_select(mut c, db, next)?
+        let _ = c.ctes.try_pop()
+        if q.fields.len() != types.len() { fail bad("both parts of the recursive query \"${s.name}\" need the same number of columns (${types.len()} and ${q.fields.len()})") }
+        new = execute(retype(mut c, move q, types)?, db)?.chunks.clone()
+    }
+    all.close()?
+    Spill.hold(all.held)
+    for f in mut fields { f.ndv = std.num.min(f.ndv, all.rows.to_f64()) }
+    Plan { kind: .Rows, fields, est: all.rows.to_f64(), rows: all.done.clone() }
+}
+
+/// The rows that are not in `seen` yet, each once. They are there afterwards.
+priv fn unseen(mut seen: Groups, chunks: Vec<Chunk>) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    for ch in chunks {
+        let keys: Vec<Arg> = []
+        for x in ch.cols { keys.push(x.arg()) }
+        let ids = Vec.filled<u32>(ch.len, 0)
+        // Groups are numbered as they are found, so a new row has the next number.
+        let next = seen.n
+        seen.find(keys, hash_keys(keys, ch.len), mut ids)
+        let rows: Vec<u32> = []
+        for i in 0..ch.len { if ids[i].to_u64() == next { rows.push(i.to_u32()); next += 1 } }
+        if rows.len() > 0 { out.push(Chunk { len: rows.len(), cols: [gather(k, rows) for k in keys] }) }
+    }
+    out
+}

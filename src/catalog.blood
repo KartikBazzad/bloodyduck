@@ -16,7 +16,15 @@ pub struct Chunk {
     pub size: u64 = 0
 }
 
-pub struct Table { pub name: str, pub cols: Vec<ColDef>, pub groups: Vec<Chunk> = [] }
+pub struct Table {
+    pub name: str
+    pub cols: Vec<ColDef>
+    pub groups: Vec<Chunk> = []
+    /// Not empty for a view, which has no rows: its query. `cols` are what that returned at first.
+    pub view: str = ""
+    /// Gone when the database is closed.
+    pub temp: bool = false
+}
 
 /// All tables, and the mapped database file their saved row groups are read from.
 pub linear struct Db {
@@ -34,6 +42,17 @@ pub linear struct Db {
     pub named: bool = false
     /// The open transaction. See `txn.blood`.
     pub txn: Option<Txn> = .None
+    /// What now() says, in microseconds since 1970 by the local clock, and what random() starts from.
+    pub now: i64 = 0
+    pub seed: u64 = 0
+    /// For EXPLAIN ANALYZE.
+    pub trace: Trace = Trace {}
+}
+
+/// Sets the time for the next statement. In a transaction it stays the time when that began.
+pub fn Db.set_clock(mut db: Db, now: i64) {
+    db.seed = mix_bits(db.seed ^ (now.to_u64()))
+    if db.txn.is_none() || db.now == 0 { db.now = now }
 }
 
 pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty(), links: Vec.new_linear() } }
@@ -180,7 +199,9 @@ pub fn Db.find(db: Db, name: str) -> Option<u64> {
     .None
 }
 
+/// The place of a table that can be changed, so not of a view.
 pub fn Db.need(db: Db, name: str) -> u64 fails { Error } {
+    if db.find(name) is .Some(i) && db.tables[i].view.len() > 0 { fail Error.new("Catalog Error: \"$name\" is a view, not a table") }
     db.find(name) ?? fail Error.new("Catalog Error: table \"$name\" does not exist")
 }
 

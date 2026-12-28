@@ -127,8 +127,15 @@ priv fn Shell.time(s: Shell, since: u64) needs { std.sys.Stdio } {
     if s.timer { std.sys.Stdio.eprintln("Run Time: ${((std.perf.now_ns() - since).to_f64() / 1000.0).round() / 1000.0} ms") }
 }
 
+/// Microseconds since 1970 by the clock on the wall.
+priv fn local_time() -> i64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let zone = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => 0 }
+    t.ns.div_floor(1000) + zone * 1000000
+}
+
 /// Runs every statement in `sql`, stopping at the first error.
-priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
+priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
     let problem = ""
     let parsed = false
     try {
@@ -150,6 +157,7 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Fs, std.sys.St
                 s.time(t0)
                 continue
             }
+            s.db.set_clock(local_time())
             let o = run_stmt(mut s.db, q)?
             if o.file is .Some(f) { std.sys.Fs.write(f.0, f.1) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot write \"${f.0}\"") } }
             if o.dirty { s.dirty = true }
@@ -168,7 +176,7 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Fs, std.sys.St
 }
 
 /// Runs a line that starts with a dot.
-priv fn Shell.command(mut s: Shell, line: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
+priv fn Shell.command(mut s: Shell, line: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
     let words: Vec<str> = [w.clone() for w in line.trim().split(" ") if w.len() > 0]
     let arg = if words.len() > 1 { words[1].clone() } else { "" }
     match words[0] {
@@ -187,8 +195,7 @@ priv fn Shell.command(mut s: Shell, line: str) needs { std.sys.Fs, std.sys.Stdio
             let out = ""
             for t in s.db.tables {
                 if arg.len() > 0 && !same(arg, t.name) { continue }
-                let cols: Vec<str> = ["${c.name} ${c.ty.name()}${if c.not_null { " NOT NULL" } else { "" }}" for c in t.cols]
-                out.push("CREATE TABLE ${t.name} (${std.text.join(cols, ", ")});\n")
+                out.push("${create_text(t)}\n")
             }
             s.print(out)
         }
@@ -202,7 +209,7 @@ priv fn Shell.command(mut s: Shell, line: str) needs { std.sys.Fs, std.sys.Stdio
 
 /// Runs text in which lines that start with a dot, between statements, are commands. Stops at the
 /// first failure.
-priv fn Shell.lines(mut s: Shell, text: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
+priv fn Shell.lines(mut s: Shell, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
     let sql = ""
     for line in text.split("\n") {
         if line.starts_with(".") && sql.trim().len() == 0 {
@@ -221,7 +228,7 @@ priv fn Shell.lines(mut s: Shell, text: str) needs { std.sys.Fs, std.sys.Stdio, 
 }
 
 /// Runs what is typed into the line editor. False if the terminal cannot be used for that.
-priv fn Shell.converse(mut s: Shell, mut c: Console) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
+priv fn Shell.converse(mut s: Shell, mut c: Console) -> bool needs { std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
     while !s.done {
         let typed = c.read(s.db)
         // From `leave` on, Ctrl-C is meant for what was just typed.
@@ -235,7 +242,7 @@ priv fn Shell.converse(mut s: Shell, mut c: Console) -> bool needs { std.os.Libc
     true
 }
 
-priv fn Shell.stdin(mut s: Shell, move console: Option<Console>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
+priv fn Shell.stdin(mut s: Shell, move console: Option<Console>) needs { std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
     if !s.interactive {
         let all: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
         s.lines(if all is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" })
@@ -291,7 +298,7 @@ priv fn memory_size() -> u64 needs { Machine, std.sys.Fs } {
     all
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     provide { std.sys.Signals.Live, std.tasks.PoolTasks, Files.Disk, Spill.Disk, Machine, std.os.Libc } {
         let args = std.os.args()
         let most = memory_size()

@@ -6,7 +6,7 @@ pub enum Func {
     None
     Abs, Round, Floor, Ceil, Sqrt, Ln, Log10, Log2, Exp, Pow, Sign, Greatest, Least
     Lower, Upper, Length, Trim, LTrim, RTrim, Substr, Replace, StartsWith, EndsWith, Contains, StrPos, Left, Right, Reverse, SplitPart, LPad, RPad, Repeat
-    Coalesce, NullIf
+    Coalesce, NullIf, Random, OnlyRow
     DatePart, DateTrunc, AddMonths, MakeDate, DateDiff
     // math_funcs.blood
     Sin, Cos, Tan, Cot, Asin, Acos, Atan, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Degrees, Radians, Cbrt, Gamma, LnGamma, Even, Trunc
@@ -192,14 +192,39 @@ priv fn map_int(a: Arg, ty: Type, f: i64 -> i64) -> Column {
     c
 }
 
+/// A number from 0 up to 1 that depends on nothing but these three, so that no worker has to wait
+/// for another one to get the next.
+@overflow(wrap)
+priv fn random_at(call: u64, batch: u64, row: u64) -> f64 {
+    let x = mix_bits(mix_bits(call ^ mix_bits(batch)) + row)
+    (x >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Spreads any change over all bits (splitmix64).
+@overflow(wrap)
+pub fn mix_bits(n: u64) -> u64 {
+    let x = n + 0x9e3779b97f4a7c15
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+    x ^ (x >> 31)
+}
+
 pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
     if e.func == .Coalesce { return coalesce(e, b)? }
+    if e.func == .Random { return Column { ty: .Float, len: b.len, floats: Vec.from_fn(b.len, { i => random_at(e.int.to_u64(), b.seed, i) }) } }
     let own: Vec<Column> = []
     for x in e.args { own.push(eval_own(x, b)?) }
     let v: Vec<Arg> = []
     for i in 0..own.len() { v.push(pick(e.args[i], b, own[i])) }
     let a = v[0]
     let n = b.len
+    if e.func == .OnlyRow {
+        // The value of a subquery, and how many rows it had.
+        for i in 0..n { if v[1].is_valid(i) && v[1].ints[i] > 1 { fail Error.new("Invalid Input Error: a scalar subquery returned more than one row") } }
+        let c = Column.new(e.ty)
+        c.append(a)
+        return c
+    }
     match e.func {
         .Abs => {
             if a.ty == .Float { return map_float(a, { x => x.abs() }) }
@@ -504,7 +529,7 @@ priv fn coalesce(e: Expr, b: Batch) -> Column fails { Error } {
         for i in 0..b.len { if first.valid[i] == 0 { miss.push(i.to_u32()) } }
         if miss.len() == 0 { break }
         let sub = gather_batch(b, miss)
-        let alt = eval(e.args[k], Batch { cols: args_of(sub), len: miss.len() })?
+        let alt = eval(e.args[k], Batch { cols: args_of(sub), len: miss.len(), seed: b.seed })?
         let c = Column { ty: e.ty }
         let at: u64 = 0
         for i in 0..b.len {

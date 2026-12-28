@@ -5,6 +5,8 @@ namespace bloodyduck
 @derive(Copy, Eq)
 pub enum Op {
     Name, Star, Call, Subquery, Exists, InQuery
+    /// `x > ANY (SELECT ...)`, with the operator in `text`.
+    AnyQuery
     Col, Const
     Add, Sub, Mul, Div, IntDiv, Mod, Neg, Concat
     Eq, Ne, Lt, Le, Gt, Ge, And, Or, Not
@@ -13,7 +15,7 @@ pub enum Op {
 }
 
 @derive(Copy, Eq)
-pub enum AggKind { CountStar, Count, Sum, Avg, Min, Max, VarSamp, VarPop, StdSamp, StdPop, Product, First, FirstRow, LastRow, ArgMin, ArgMax, StrAgg, QuantCont, QuantDisc, Mode, RowNumber, Rank, DenseRank, Lag, Lead, FirstValue, LastValue, NthValue, PercentRank, CumeDist, Ntile }
+pub enum AggKind { CountStar, Count, Sum, Avg, Min, Max, VarSamp, VarPop, StdSamp, StdPop, Product, First, FirstRow, LastRow, ArgMin, ArgMax, StrAgg, QuantCont, QuantDisc, Mode, CovPop, BitAnd, BitOr, BitXor, ApproxCount, Entropy, Mad, RowNumber, Rank, DenseRank, Lag, Lead, FirstValue, LastValue, NthValue, PercentRank, CumeDist, Ntile, Grouping }
 
 @derive(Copy, Eq)
 pub enum FrameUnit { Rows, Range, Groups }
@@ -52,7 +54,7 @@ pub struct Expr {
     pub float: f64 = 0.0
     /// Column id, then column position once a plan is resolved.
     pub index: u64 = 0
-    /// NOT for IN/EXISTS, DISTINCT for aggregates, ELSE present for CASE.
+    /// NOT for IN/EXISTS, DISTINCT for aggregates, ELSE present for CASE, COLUMNS(*) for a star.
     pub flag: bool = false
     pub func: Func = .None
     pub agg: AggKind = .CountStar
@@ -79,6 +81,8 @@ pub enum FromKind { Table, Sub, Func, Join }
 
 pub struct From {
     pub kind: FromKind
+    /// `information_schema`, or nothing.
+    pub schema: str = ""
     pub name: str = ""
     pub alias: str = ""
     pub cols: Vec<str> = []
@@ -90,8 +94,12 @@ pub struct From {
     /// Arguments with a name, as in `read_parquet('a', filename=true)`.
     pub opts: Vec<(str, Expr)> = []
     pub sub: Vec<Select> = []
+    /// `sub` is the query of a view, which cannot see the names around it.
+    pub closed: bool = false
     pub kids: Vec<From> = []
+    pub pivot: Vec<Pivot> = []
     pub join: JoinKind = .Inner
+    pub asof: bool = false
     pub on: Vec<Expr> = []
     pub using_cols: Vec<str> = []
     /// NATURAL: USING with every name both sides have.
@@ -101,7 +109,8 @@ pub struct From {
 @derive(Copy, Eq)
 pub enum SetOp { Union, UnionAll, Except, Intersect }
 
-pub struct Arm { pub op: SetOp, pub sel: Select }
+/// `by_name` matches columns by what they are called rather than by their order.
+pub struct Arm { pub op: SetOp, pub sel: Select, pub by_name: bool = false }
 
 pub struct Cte {
     pub name: str
@@ -109,19 +118,24 @@ pub struct Cte {
     pub sel: Select
     /// Set while planning: how often the query reads it, and its rows once it has run.
     pub uses: u64 = 0
-    /// Defined outside any correlated subquery, so it can run on its own.
-    pub free: bool = false
+    pub recursive: bool = false
+    /// How many queries are around the one that defines it.
+    pub level: u64 = 0
     pub done: Vec<Plan> = []
 }
 
 pub struct Select {
     pub ctes: Vec<Cte> = []
     pub distinct: bool = false
+    /// DISTINCT ON: of the rows with equal keys, only the first stays.
+    pub on: Vec<Expr> = []
     pub items: Vec<Item> = []
     pub from: Vec<From> = []
     pub filter: Vec<Expr> = []
     pub group: Vec<Expr> = []
     pub group_all: bool = false
+    /// ROLLUP, CUBE and GROUPING SETS: which of `group` each set has. Empty for a plain GROUP BY.
+    pub sets: Vec<Vec<u64>> = []
     pub having: Vec<Expr> = []
     pub qualify: Vec<Expr> = []
     /// The WINDOW clause, each as a call that has only a window.
@@ -131,16 +145,30 @@ pub struct Select {
     pub order: Vec<OrderBy> = []
     pub limit: Option<u64> = .None
     pub offset: u64 = 0
+    /// LIMIT and OFFSET that are more than a number, to be worked out before planning.
+    pub limit_by: Vec<Expr> = []
+    pub offset_by: Vec<Expr> = []
+    /// LIMIT 10%.
+    pub percent: Option<f64> = .None
 }
 
-@derive(Copy, Eq)
-pub enum StmtKind { Query, Explain, CreateTable, Insert, Drop, CopyFrom, CopyTo, Delete, Update, ShowTables, Describe, Checkpoint, Begin, Commit, Rollback, Set }
+/// Whether some rows may be left out by LIMIT or OFFSET.
+pub fn Select.is_cut(s: Select) -> bool { s.limit.is_some() || s.percent.is_some() || s.offset > 0 || s.limit_by.len() > 0 || s.offset_by.len() > 0 }
 
-pub struct ColDef { pub name: str, pub ty: Type, pub not_null: bool = false }
+@derive(Copy, Eq)
+pub enum StmtKind { Query, Explain, CreateTable, CreateView, Alter, Insert, Drop, CopyFrom, CopyTo, Delete, Update, ShowTables, Checkpoint, Begin, Commit, Rollback, Set }
+
+/// `default` is what follows DEFAULT, as text.
+pub struct ColDef { pub name: str, pub ty: Type, pub not_null: bool = false, pub default: str = "" }
+
+@derive(Copy, Eq)
+pub enum AlterKind { AddColumn, DropColumn, RenameColumn, Rename, Retype, SetDefault, DropDefault, SetNotNull, DropNotNull }
 
 pub struct Stmt {
     pub kind: StmtKind
     pub name: str = ""
+    /// UPDATE t AS x.
+    pub alias: str = ""
     pub path: str = ""
     /// COPY: what FORMAT says, if anything.
     pub format: str = ""
@@ -151,7 +179,24 @@ pub struct Stmt {
     pub query: Vec<Select> = []
     pub exprs: Vec<Expr> = []
     pub filter: Vec<Expr> = []
+    /// RETURNING, after INSERT, UPDATE and DELETE.
+    pub returning: Vec<Item> = []
+    /// ALTER TABLE: what to do. The column is `names[0]`, a new name or column follows it.
+    pub alter: AlterKind = .AddColumn
+    /// INSERT INTO t BY NAME.
+    pub by_name: bool = false
+    pub temp: bool = false
+    /// It is about a view: DROP VIEW and ALTER VIEW.
+    pub view: bool = false
+    /// CREATE TABLE ... WITH NO DATA.
+    pub empty: bool = false
+    /// CREATE VIEW: the query as it was written.
+    pub text: str = ""
+    /// EXPLAIN ANALYZE.
+    pub analyze: bool = false
     pub if_exists: bool = false
+    /// ALTER TABLE: IF EXISTS for the column rather than the table.
+    pub if_column: bool = false
     pub replace: bool = false
     pub header: Option<bool> = .None
     pub delim: Option<u8> = .None

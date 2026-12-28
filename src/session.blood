@@ -12,13 +12,13 @@ pub struct Outcome {
     pub file: Option<(str, Vec<u8>)> = .None
 }
 
-priv fn text_column(rows: Vec<str>) -> Column {
+pub fn text_column(rows: Vec<str>) -> Column {
     let c = Column { ty: .Str, offs: [0] }
     for r in rows { c.push_text(r); c.len += 1 }
     c
 }
 
-priv fn table_of(names: [str], move cols: Vec<Column>) -> Rel {
+pub fn table_of(names: [str], move cols: Vec<Column>) -> Rel {
     let r = Rel {}
     for i in 0..names.len() { r.fields.push(Field { id: i, name: names[i].clone(), ty: cols[i].ty }) }
     let n = if cols.len() > 0 { cols[0].len } else { 0 }
@@ -29,7 +29,6 @@ priv fn table_of(names: [str], move cols: Vec<Column>) -> Rel {
 pub fn query(db: Db, q: Select) -> Rel needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let c = Ctx {}
     let p = plan_select(mut c, db, q)?
-    if c.corr.len() > 0 { fail bad("column not found") }
     execute(move p, db)?
 }
 
@@ -45,7 +44,9 @@ pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, 
     try {
         db.allow(s)?
         if s.kind == .Begin { db.begin(s.readonly)?; return Outcome { note: "transaction started" } }
-        let o = run_linking(mut db, s)?
+        let own: Vec<Stmt> = if db.has_views() { [s.clone()] } else { [] }
+        for x in mut own { open_views(mut x, db)? }
+        let o = run_linking(mut db, if own.len() > 0 { own[0] } else { s })?
         Spill.clear()
         if db.txn.is_some() { o.dirty = false }
         o
@@ -100,6 +101,7 @@ priv fn conjuncts(e: Expr, mut out: Vec<Expr>) {
     if e.op == .And { for a in e.args { conjuncts(a, mut out) } } else { out.push(e.clone()) }
 }
 
+/// Runs a statement in which the views are already open.
 priv fn run_linking(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let found: Vec<FileUse> = []
     db.named = false
@@ -131,6 +133,9 @@ priv fn files_of(q: Select, mut out: Vec<FileUse>, mut named: bool) {
     for f in q.from { files_from(f, conds, q.from.len() == 1, mut out, mut named) }
     for i in q.items { files_in(i.expr, mut out, mut named) }
     for e in q.filter { files_in(e, mut out, mut named) }
+    for e in q.on { files_in(e, mut out, mut named) }
+    for e in q.limit_by { files_in(e, mut out, mut named) }
+    for e in q.offset_by { files_in(e, mut out, mut named) }
     for e in q.group { files_in(e, mut out, mut named) }
     for e in q.having { files_in(e, mut out, mut named) }
     for e in q.qualify { files_in(e, mut out, mut named) }
@@ -142,6 +147,13 @@ priv fn files_of(q: Select, mut out: Vec<FileUse>, mut named: bool) {
 priv fn files_from(f: From, conds: Vec<Expr>, alone: bool, mut out: Vec<FileUse>, mut named: bool) {
     if f.kind == .Func && (reads_parquet(f.name) || reads_csv(f.name)) { out.push(FileUse { from: f.clone(), conds: conds.clone(), alone }) }
     for c in f.using_cols { if same(c, "filename") { named = true } }
+    // Conditions on `(select * from f)`, which is what most views of files are, are conditions on f.
+    if f.kind == .Sub && f.cols.len() == 0 && plain_table(f.sub[0]) is .Some(x) && x.kind == .Func && x.pivot.len() == 0 {
+        x.alias = f.alias.clone()
+        if x.alias.len() == 0 { x.alias = f.name.clone() }
+        files_from(x, conds, alone, mut out, mut named)
+        return
+    }
     for s in f.sub { files_of(s, mut out, mut named) }
     if f.kids.len() == 2 {
         let on: Vec<Expr> = []
@@ -174,6 +186,7 @@ priv fn Stmt.is_parquet(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format
 priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     match s.kind {
         .Query => Outcome { rel: .Some(query(db, s.query[0])?) }
+        .Explain if s.analyze => Outcome { rel: .Some(table_of(["plan"], [text_column(analyze(mut db, s.query[0])?)])) }
         .Explain => {
             let c = Ctx {}
             let p = plan_select(mut c, db, s.query[0])?
@@ -181,60 +194,67 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
             for f in p.fields { need.push(f.id) }
             resolve(mut p, need)?
             let lines: Vec<str> = []
-            describe_plan(p, db, 0, mut lines)
+            describe_plan(p, db, 0, Trace {}, mut lines)
             Outcome { rel: .Some(table_of(["plan"], [text_column(lines)])) }
         }
-        .CreateTable => {
+        .CreateTable | .CreateView => {
+            let what = if s.kind == .CreateView { "view" } else { "table" }
             let at = db.find(s.name)
             if at is .Some(i) {
-                if s.if_exists { return Outcome { note: "table \"${s.name}\" already exists" } }
-                if !s.replace { fail Error.new("Catalog Error: table \"${s.name}\" already exists") }
+                let old = db.tables[i]
+                if s.if_exists { return Outcome { note: "\"${s.name}\" already exists" } }
+                if !s.replace { fail Error.new("Catalog Error: \"${s.name}\" already exists") }
+                if (old.view.len() > 0) != (s.kind == .CreateView) { fail Error.new("Catalog Error: \"${s.name}\" is a ${if old.view.len() > 0 { "view" } else { "table" }}, so it cannot be replaced by a $what") }
+                if old.temp != s.temp { fail Error.new("Catalog Error: \"${s.name}\" is ${if old.temp { "temporary, and the new one would not be" } else { "not temporary, but the new one would be" }}; drop it first") }
             }
-            let t = Table { name: s.name.clone(), cols: s.cols.clone() }
-            if s.query.len() > 0 {
-                let r = query(db, s.query[0])?
-                t.cols = [ColDef { name: f.name.clone(), ty: if f.ty == .Null { .Int } else { f.ty } } for f in r.fields]
-                for i in 0..t.cols.len() { for k in 0..i { if same(t.cols[i].name, t.cols[k].name) { t.cols[i].name = "${t.cols[i].name}_$i" } } }
+            let t = Table { name: s.name.clone(), cols: s.cols.clone(), temp: s.temp }
+            if s.kind == .CreateView {
+                let c = Ctx {}
+                t = view_of(s, plan_select(mut c, db, s.query[0])?.fields)?
+            } else if s.query.len() > 0 {
+                let q = s.query[0].clone()
+                if s.empty { q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Sub, sub: [move q] }], limit: .Some(0) } }
+                let r = query(db, q)?
+                t.cols = columns_of(r.fields)
+                if s.names.len() > t.cols.len() { fail bad("the query has ${t.cols.len()} columns but ${s.names.len()} names were given") }
+                for i in 0..s.names.len() { t.cols[i].name = s.names[i].clone() }
                 let Rel { chunks, .. } = move r
                 load_chunks(mut t, move chunks)
             }
             for i in 0..t.cols.len() { for k in 0..i { if same(t.cols[i].name, t.cols[k].name) { fail Error.new("Catalog Error: column \"${t.cols[i].name}\" is listed twice") } } }
+            for d in t.cols { check_default(db, d)? }
             if at is .Some(i) { db.put_table(i, move t) } else { db.add_table(move t) }
-            Outcome { note: "created \"${s.name}\"", dirty: true }
+            Outcome { note: "created \"${s.name}\"", dirty: !s.temp }
         }
+        .Alter => alter(mut db, s)?
         .Drop => {
             let .Some(i) = db.find(s.name) else {
                 if s.if_exists { return Outcome {} }
-                fail Error.new("Catalog Error: table \"${s.name}\" does not exist")
+                fail Error.new("Catalog Error: ${if s.view { "view" } else { "table" }} \"${s.name}\" does not exist")
             }
+            if s.view != (db.tables[i].view.len() > 0) { fail Error.new("Catalog Error: \"${s.name}\" is a ${if s.view { "table, not a view" } else { "view, not a table; use DROP VIEW" }}") }
+            let dirty = !db.tables[i].temp
             db.drop_table(i)
-            Outcome { note: "dropped \"${s.name}\"", dirty: true }
+            Outcome { note: "dropped \"${s.name}\"", dirty }
         }
-        .Insert => {
-            let at = db.need(s.name)?
-            let r = query(db, s.query[0])?
-            db.will_add(at)
-            let n = insert(mut db.tables[at], s.names, r)?
-            Outcome { changed: .Some(n), dirty: n > 0 }
-        }
+        .Insert => insert(mut db, s)?
         .CopyFrom => {
             let at = db.need(s.name)?
             if s.is_parquet() {
                 let q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [copy_source(s)] }
                 let r = query(db, q)?
-                db.will_add(at)
-                let n = insert(mut db.tables[at], s.names, r)?
-                return Outcome { changed: .Some(n), dirty: n > 0 }
+                return add_rows(mut db, at, s, pick_columns(db.tables[at], s.names)?, r)?
             }
             let defs = pick_columns(db.tables[at], s.names)?
             let key = FileArgs { paths: [s.path.clone()], header: s.header, delim: s.delim }
             let (files, keep) = read_all(db, key, .None)?
             let (cols, groups) = read_csvs(files, keep, key, [db.tables[at].cols[i].clone() for i in defs], false)?
             let r = Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty } for d in cols], chunks: groups }
+            if s.names.len() > 0 { return add_rows(mut db, at, s, defs, r)? }
             let n = r.rows()
             db.will_add(at)
-            if s.names.len() == 0 { load_chunks(mut db.tables[at], move r.chunks) } else { let _ = insert(mut db.tables[at], s.names, r)? }
-            Outcome { changed: .Some(n), dirty: n > 0 }
+            load_chunks(mut db.tables[at], move r.chunks)
+            Outcome { changed: .Some(n), dirty: n > 0 && !db.tables[at].temp }
         }
         .CopyTo => {
             let q = if s.query.len() > 0 { s.query[0].clone() } else { all_of(s.name) }
@@ -251,22 +271,12 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
             }
             Outcome { changed: .Some(r.rows()), file: .Some((s.path.clone(), write_csv(r, s.header ?? true, s.delim ?? ',')?)) }
         }
-        .Delete | .Update => {
-            let at = db.need(s.name)?
-            let n = rewrite(mut db, at, s)?
-            Outcome { changed: .Some(n), dirty: n > 0 }
-        }
+        .Delete | .Update => rewrite(mut db, s)?
         .ShowTables => {
             let names: Vec<str> = [t.name.clone() for t in db.tables]
-            let rows = Column { ty: .Int, len: names.len(), ints: [t.rows().to_i64() for t in db.tables] }
+            let rows = Column.new(.Int)
+            for t in db.tables { rows.append(if t.view.len() > 0 { Column.nulls(.Int, 1).arg() } else { splat(Expr.int_const(t.rows().to_i64()), 1).arg() }) }
             Outcome { rel: .Some(table_of(["name", "rows"], [text_column(names), move rows])) }
-        }
-        .Describe => {
-            let t = db.tables[db.need(s.name)?]
-            let names: Vec<str> = [c.name.clone() for c in t.cols]
-            let types: Vec<str> = [c.ty.name() for c in t.cols]
-            let nulls: Vec<str> = [if c.not_null { "NO" } else { "YES" } for c in t.cols]
-            Outcome { rel: .Some(table_of(["column_name", "column_type", "null"], [text_column(names), text_column(types), text_column(nulls)])) }
         }
         .Checkpoint => Outcome { note: "checkpoint", dirty: true }
         .Set => Outcome { note: change_setting(s.name, s.value)? }
@@ -274,84 +284,7 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
     }
 }
 
-priv fn all_of(name: str) -> Select { Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Table, name: name.clone() }] } }
-
-/// Adds whole chunks, reusing full ones as row groups.
-priv fn load_chunks(mut t: Table, move chunks: Vec<Chunk>) {
-    for c in move chunks {
-        let tidy = c.len <= GROUP_ROWS && c.len * 2 >= GROUP_ROWS
-        if tidy { t.groups.push(if c.stats.len() > 0 { move c } else { c.with_stats() }) } else { t.append(c) }
-    }
-}
-
-priv fn pick_columns(t: Table, names: Vec<str>) -> Vec<u64> fails { Error } {
-    if names.len() == 0 { return Vec.from_fn(t.cols.len(), { i => i }) }
-    let out: Vec<u64> = []
-    for n in names {
-        let at = t.cols.find_index({ c => same(c.name, n) }) ?? fail bad("table \"${t.name}\" has no column \"$n\"")
-        if out.contains(at) { fail bad("column \"$n\" is listed twice") }
-        out.push(at)
-    }
-    out
-}
-
-priv fn insert(mut t: Table, names: Vec<str>, r: Rel) -> u64 fails { Error } {
-    let to = pick_columns(t, names)?
-    if r.fields.len() != to.len() { fail bad("table \"${t.name}\" needs ${to.len()} values but ${r.fields.len()} were given") }
-    // Convert and check everything first, so a bad row leaves the table untouched.
-    let ready: Vec<Chunk> = []
-    for c in r.chunks {
-        let cols: Vec<Column> = []
-        for d in t.cols { cols.push(Column.nulls(d.ty, c.len)) }
-        for i in 0..to.len() {
-            let ty = t.cols[to[i]].ty
-            if !can_store(r.fields[i].ty, ty) { fail bad("column \"${t.cols[to[i]].name}\" is ${ty.name()} but the value is ${r.fields[i].ty.name()}; add an explicit CAST") }
-            cols[to[i]] = cast(c.cols[i].arg(), ty, false)?
-        }
-        for i in 0..cols.len() { check_nulls(t.cols[i], cols[i])? }
-        ready.push(Chunk { len: c.len, cols })
-    }
-    load_chunks(mut t, move ready)
-    r.rows()
-}
-
-priv fn can_store(from: Type, to: Type) -> bool {
-    from == to || from is .Null | .Str || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time && to is .Date | .Time) || to == .Str
-}
-
-priv fn check_nulls(d: ColDef, c: Column) fails { Error } {
-    if !d.not_null || c.valid.len() == 0 { return }
-    for v in c.valid { if v == 0 { fail Error.new("Constraint Error: column \"${d.name}\" cannot be null") } }
-}
-
-/// UPDATE and DELETE rebuild the table from a query over it.
-priv fn rewrite(mut db: Db, at: u64, s: Stmt) -> u64 needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let name = db.tables[at].name.clone()
-    let hit: Expr = if s.filter.len() > 0 { Expr.bin(.NotDistinct, Expr { op: .Cast, ty: .Bool, args: [s.filter[0].clone()] }, Expr.bool_const(true)) } else { Expr.bool_const(true) }
-    let count = Select { items: [Item { expr: Expr { op: .Call, text: "count" } }], from: [From { kind: .Table, name: name.clone() }], filter: [hit.clone()] }
-    let found = query(db, count)?
-    let n = found.chunks[0].cols[0].ints[0].to_u64()
-    if n == 0 { return 0 }
-    let q = all_of(name)
-    if s.kind == .Delete { q.filter.push(Expr.un(.Not, move hit)) }
-    else {
-        let targets = pick_columns(db.tables[at], s.names)?
-        q.items = []
-        for i in 0..db.tables[at].cols.len() {
-            let col = db.tables[at].cols[i]
-            let e = Expr.name("", col.name.clone())
-            for k in 0..targets.len() {
-                if targets[k] == i { e = Expr { op: .Case, ty: col.ty, flag: true, args: [hit.clone(), Expr { op: .Cast, ty: col.ty, args: [s.exprs[k].clone()] }, move e] }; break }
-            }
-            q.items.push(Item { expr: move e, alias: col.name.clone() })
-        }
-    }
-    let r = query(db, q)?
-    let fresh = Table { name, cols: db.tables[at].cols.clone() }
-    let _ = insert(mut fresh, [], r)?
-    db.put_table(at, move fresh)
-    n
-}
+pub fn all_of(name: str) -> Select { Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Table, name: name.clone() }] } }
 
 priv fn show_files(s: FileSet) -> str {
     let named = std.text.join(s.key.paths, ", ")
@@ -360,7 +293,7 @@ priv fn show_files(s: FileSet) -> str {
     "$short (${if s.parts.len() < s.total { "${s.parts.len()} of " } else { "" }}${s.total} file${if s.total == 1 { "" } else { "s" }})"
 }
 
-priv fn describe_plan(p: Plan, db: Db, depth: u64, mut out: Vec<str>) {
+pub fn describe_plan(p: Plan, db: Db, depth: u64, trace: Trace, mut out: Vec<str>) {
     let pad = ""
     for _ in 0..depth { pad.push("  ") }
     let input: Vec<Field> = []
@@ -378,16 +311,26 @@ priv fn describe_plan(p: Plan, db: Db, depth: u64, mut out: Vec<str>) {
             keys.append_cloned(exprs)
             "HASH JOIN $kind ${std.text.join(keys, " AND ")}"
         }
+        .AsOf => {
+            let keys = [ "${show_expr(p.lkeys[i])} = ${show_expr(p.rkeys[i])}" for i in 0..p.lkeys.len() - 1]
+            let last = p.lkeys.len() - 1
+            keys.push("${show_expr(p.lkeys[last])} ${op_text(p.near)} ${show_expr(p.rkeys[last])}")
+            keys.append_cloned(exprs)
+            "ASOF JOIN ${match p.join { .Left => "LEFT ", .Right => "RIGHT ", .Full => "FULL ", _ => "" }}${std.text.join(keys, " AND ")}"
+        }
         .Agg => {
             let k = std.text.join([show_expr(p.exprs[i]) for i in 0..p.nkeys], ", ")
             "AGGREGATE ${p.aggs.len()} functions${if k.len() > 0 { " BY $k" } else { "" }}"
         }
         .Sort => "SORT ${std.text.join([ "${show_expr(o.expr)}${if o.desc { " DESC" } else { "" }}" for o in p.sort], ", ")}"
-        .Limit => "LIMIT ${p.limit ?? 0} OFFSET ${p.offset}"
+        .Limit => {
+            let most = if p.percent is .Some(x) { "$x%" } else if p.limit is .Some(n) { "$n" } else { "ALL" }
+            "LIMIT $most${if p.offset > 0 { " OFFSET ${p.offset}" } else { "" }}"
+        }
         .UnionAll => "UNION ALL"
         .Window => "WINDOW ${p.exprs.len()} functions"
     }
-    out.push("$pad$what  (~${p.est.to_u64()} rows)")
-    for k in p.kids { describe_plan(k, db, depth + 1, mut out) }
+    out.push("$pad$what  ${trace.note(p)}")
+    for k in p.kids { describe_plan(k, db, depth + 1, trace, mut out) }
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts]"""
+"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider]"""
 import pathlib, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 sys.argv, args = [sys.argv[0], "none"], sys.argv[1:]
@@ -115,8 +115,68 @@ def shared():
     if R.random() < .4: return f"select {cols[0]}, count(*), sum(aj), max(ss) from {src}{where} group by {cols[0]}"
     if R.random() < .5: return f"select count(*), {', '.join(f'count({c}), min({c}), max({c}), count(a.{c}), count(c.{c})' for c in cols)}, sum(aj), sum(jj) from {src}{where}"
     return f"select * from {src}{where} order by {', '.join(cols)}, aj, jj, am, ss, ff limit 200"
+def link(u, a, plain=False):
+    """What ties the rows of `u` in a subquery to a row of `a` around it."""
+    same = lambda: R.choice([f"{u}.i = {a}.i", f"{u}.s = {a}.s", f"{u}.id = {a}.i", f"{u}.b = {a}.b", f"{u}.i = {a}.id % 9", f"{u}.i + 1 = {a}.i", f"{u}.i is not distinct from {a}.i", f"{u}.d = {a}.d"])
+    if plain or R.random() < .5: return same()
+    return f"{same()} and {R.choice([f'{u}.j < {a}.j', f'{u}.id <> {a}.id', f'{u}.f > {a}.f', f'{u}.j + {a}.j > 0', cond(u, 3), cond(a, 3)])}" if R.random() < .8 else R.choice([f"{u}.j < {a}.j", f"{u}.f > {a}.f - 50", f"({u}.i = {a}.i or {u}.s = {a}.s)"])
+def inner(a, depth=0):
+    """A subquery with one value for each row of `a`."""
+    u, x = f"u{depth}", R.choice(["small", "small", "mid"])
+    where = f"where {link(u, a)}{R.choice(['', f' and {cond(u, 3)}'])}"
+    if depth < 1 and R.random() < .2: where += f" and {u}.j {R.choice('<>')} {inner(u, depth + 1)}"
+    if depth < 1 and R.random() < .1: where += f" and {u}.j {R.choice('<>')} (select avg(v.j) from small v where v.i = {u}.i and v.j <> {a}.j)"
+    col, by = f"{u}.{R.choice('ijfm')}", f"{u}.{R.choice(['id', 'j, ' + u + '.id', 'f desc nulls last, ' + u + '.id'])}"
+    return R.choice([
+        lambda: f"(select {R.choice(['count(*)', f'count({col})', f'sum({col})', f'max({col})', f'coalesce(sum({col}), -1)', f'count(distinct {col}) + 1', f'min({col}) + {a}.id', f'sum({u}.j * {a}.j)', f'median({u}.f)', f'arg_max({u}.i, {u}.id)'])} from {x} {u} {where})",
+        lambda: f"(select {col} from {x} {u} {where} order by {by} limit 1{R.choice(['', ' offset 1'])})",
+        lambda: f"(select count(*) from {x} {u} {where} having count(*) > {R.randint(0, 5)})",
+        lambda: f"(select sum(n) from (select {u}.{R.choice(['b', 'i'])}, count(*) n from {x} {u} {where} group by 1) q)",
+        lambda: f"(select max(n) from (select row_number() over (order by {by}) * {u}.j n from {x} {u} {where}) q)",
+        lambda: f"(select count(*) from (select distinct {u}.i, {u}.b from {x} {u} {where}) q)",
+        lambda: f"(select sum(y) from (select {u}.i y from {x} {u} {where} {R.choice(['union all', 'union', 'except', 'intersect'])} select w.j % 9 from small w where {link('w', a, True)}) q)",
+        lambda: f"(select count(w.id) from {x} {u} {R.choice(['join', 'left join'])} small w on {u}.i = w.i{R.choice(['', f' and w.j < {a}.j'])} {where})"])()
+def member(a):
+    """IN, EXISTS, ANY and ALL, as a condition or as a value."""
+    u, x = "u", R.choice(["small", "mid"])
+    where = f"where {R.choice([link(u, a), link(u, a), cond(u, 3)])}"
+    return R.choice([lambda: f"{a}.{R.choice(['i', 'j', 'id'])} {R.choice(['', 'not '])}in (select {u}.{R.choice(['i', 'j', 'id'])} from {x} {u} {where}{R.choice(['', f' order by {u}.id limit 5'])})", lambda: f"{R.choice(['', 'not '])}exists (select 1 from {x} {u} {where})",
+        lambda: f"{a}.{R.choice('ijf')} {R.choice(['=', '<>', '<', '<=', '>', '>='])} {R.choice(['any', 'all'])} (select {u}.{R.choice('ijf')} from {x} {u} {where})"])()
+def wider():
+    t = R.choice(["small", "small", "mid"])
+    k = R.random()
+    if k < .3: return f"select a.id, {inner('a')} x{R.choice(['', ', ' + inner('a') + ' y', ', ' + member('a') + ' y'])} from {t} a{R.choice(['', f' where {cond(chr(97))}', f' where {member(chr(97))}'])}"
+    if k < .42: return f"select {R.choice(['count(*), sum(a.j)', 'a.id'])} from {t} a where {member('a')} {R.choice(['and', 'or'])} {R.choice([member, lambda a: cond(a, 2)])('a')}"
+    if k < .5: return f"select a.i, count(*), sum({inner('a')}) from {t} a group by a.i having count(*) > (select count(*) from small u where u.i = a.i)"
+    if k < .6:
+        kind = R.choice([", lateral", "cross join lateral", "left join lateral"])
+        lateral = R.choice([f"select u.id uid, u.j uj from small u where {link('u', 'a')} order by u.id limit {R.randint(1, 3)}", f"select count(*) uid, sum(u.j) uj from small u where {link('u', 'a')}", f"select u.id uid, u.j + a.j uj from small u where {link('u', 'a')}"])
+        return f"select a.id, uid, uj from {t} a {kind} ({lateral}) q{chr(32) + 'on true' if kind.startswith('left') else ''}"
+    if k < .75:
+        u, by = R.choice(["small", "mid", "wide"]), R.choice(["j", "f", "id", "d", "m"])
+        keys = R.choice(["", "a.i = c.i and ", "a.s = c.s and ", "a.b = c.b and a.i = c.i and "])
+        more = R.choice(["", "", f" and {cond('c', 3)}", " and (a.id + c.id) % 3 = 0"]) if u != "wide" else ""
+        # Only one row on the right may be the closest.
+        right = f"(select *, row_number() over (partition by i, {by} order by id) one, row_number() over (partition by {by} order by id) sole from {u}) c"
+        kind = R.choice(["", "left ", "", "left ", "right ", "full "]) if not more else R.choice(["", "left "])
+        right = f"(select * from {right} where {'one' if 'a.i' in keys else 'sole'} = 1) c"
+        return f"select a.id, c.id from {t} a asof {kind}join {right} on {keys}a.{by} {R.choice(['>=', '>', '<', '<='])} c.{by}{more}"
+    if k < .83:
+        n, step = R.randint(2, 9), R.choice(["(x * 3 + 1) % 97", "(x * x + 7) % 211", "x + 5"])
+        return R.choice([f"with recursive r(x) as (select id from small where {cond('small', 3)} union select {step} from r where x < 500) select count(*), sum(x), max(x) from r",
+            f"with recursive r(x, n) as (select id, 0 from small a where {cond('a', 3)} union all select c.id, n + 1 from r join small c on c.i = r.x % 8 where n < {n % 4} and c.id % 3 = 0) select n, count(*), sum(x) from r group by n",
+            f"with recursive r(x) as (select i from small union select c.i from r join mid c on c.id = r.x * {n}) select x from r"])
+    if k < .93:
+        keys = R.sample(["a.i", "a.s", "a.b", "a.j % 3", "year(a.d)"], 3)
+        sets = R.choice([f"rollup ({', '.join(keys)})", f"cube ({', '.join(keys)})", f"grouping sets (({keys[0]}, {keys[1]}), ({keys[2]}), ())", f"{keys[0]}, rollup ({keys[1]}, {keys[2]})"])
+        return f"select {', '.join(keys)}, grouping({', '.join(keys)}), {agg('a')}, {agg('a')} from {t} a where {cond('a', 2)} group by {sets}"
+    if k < .97:
+        call = lambda: R.choice([lambda: f"{R.choice(['corr', 'covar_pop', 'covar_samp', 'regr_slope', 'regr_intercept', 'regr_r2', 'regr_count', 'regr_sxy'])}(a.{R.choice('fjm')}, a.{R.choice('ij')})", lambda: f"{R.choice(['skewness', 'kurtosis', 'sem', 'mad', 'entropy', 'geomean'])}(abs(a.{R.choice('fj')}) + 1)", lambda: f"bit_{R.choice(['and', 'or', 'xor'])}(a.{R.choice(INTS)})"])()
+        return f"select a.b, a.i, {call()}, {call()}, {call()} from {t} a group by 1, 2"
+    return f"pivot (select i, b, j, s from {t} where i < 6) on {R.choice(['b', 'i'])} using {R.choice(['sum(j)', 'count(*)', 'max(s)', 'sum(j) as x, count(*) as n'])} group by {R.choice(['s', 's, b'])}"
 def query():
     if PART == "sorts": return sort()
+    if PART == "wider": return wider()
     if not WINDOWS and R.random() < .08: return shared()
     t = R.choice(["small", "mid", "mid", "wide"])
     src, a = f"{t} a", "a"
