@@ -28,6 +28,8 @@ pub struct Plan {
     /// Filter: conjuncts. Project: outputs. Agg: group keys, then arguments. Join: extra conditions.
     pub exprs: Vec<Expr> = []
     pub table: u64 = 0
+    /// Scan: read this Parquet file, a position in `Db.links`, instead of a table.
+    pub link: u64 = NONE
     /// Input positions this node passes on. Scan: table columns.
     pub cols: Vec<u64> = []
     pub rows: Vec<Chunk> = []

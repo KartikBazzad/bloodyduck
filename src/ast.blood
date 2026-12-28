@@ -107,6 +107,8 @@ pub struct Stmt {
     pub kind: StmtKind
     pub name: str = ""
     pub path: str = ""
+    /// COPY: what FORMAT says, if anything.
+    pub format: str = ""
     pub cols: Vec<ColDef> = []
     pub names: Vec<str> = []
     pub query: Vec<Select> = []

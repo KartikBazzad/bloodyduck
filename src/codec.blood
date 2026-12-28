@@ -1,0 +1,200 @@
+namespace bloodyduck
+
+// Snappy and LZ4 blocks. Decoders return None for damaged input. Their output has PAD spare bytes
+// at the end, so that they, and the readers of the output, may work eight bytes at a time.
+
+pub const PAD: u64 = 16
+
+/// Copies `n` bytes from `dist` bytes back. May write up to 7 bytes past the end.
+@inline
+priv fn copy_back(mut out: [u8], at: u64, dist: u64, n: u64) {
+    let i: u64 = 0
+    if dist >= 8 {
+        while i < n { std.bytes.store_u64_le_slice(mut out, at + i, std.bytes.load_u64_le(out, at + i - dist)); i += 8 }
+    } else { while i < n { out[at + i] = out[at + i - dist]; i += 1 } }
+}
+
+@inline
+priv fn copy_in(mut out: [u8], at: u64, d: [u8], from: u64, n: u64) {
+    if n <= 16 && from + 16 <= d.len() && at + 16 <= out.len() {
+        std.bytes.store_u64_le_slice(mut out, at, std.bytes.load_u64_le(d, from))
+        std.bytes.store_u64_le_slice(mut out, at + 8, std.bytes.load_u64_le(d, from + 8))
+        return
+    }
+    let _ = std.slice.copy_bytes(mut out[at..at + n], d[from..from + n])
+}
+
+/// Unpacks a Snappy block that should hold `size` bytes.
+pub fn unsnap(d: [u8], size: u64) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    let want: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if i >= d.len() || shift > 28 { return .None }
+        want = want | ((d[i] & 127).to_u64() << shift)
+        i += 1
+        if d[i - 1] < 128 { break }
+        shift += 7
+    }
+    // The densest Snappy element makes 64 bytes out of 3.
+    if want != size || size / 22 > d.len() { return .None }
+    let out = Vec.filled<u8>(size + PAD, 0)
+    let at: u64 = 0
+    while i < d.len() {
+        let tag = d[i].to_u64()
+        i += 1
+        if tag & 3 == 0 {
+            let n = (tag >> 2) + 1
+            if n > 60 {
+                let more = n - 60
+                if i + more > d.len() { return .None }
+                n = 0
+                for k in 0..more { n = n | (d[i + k].to_u64() << (k * 8)) }
+                n += 1
+                i += more
+            }
+            if n > d.len() - i || n > size - at { return .None }
+            copy_in(mut out, at, d, i, n)
+            i += n
+            at += n
+            continue
+        }
+        let n = (tag >> 2) + 1
+        let dist: u64 = 0
+        if tag & 3 == 1 {
+            if i >= d.len() { return .None }
+            n = ((tag >> 2) & 7) + 4
+            dist = ((tag >> 5) << 8) | d[i].to_u64()
+            i += 1
+        } else if tag & 3 == 2 {
+            if i + 2 > d.len() { return .None }
+            dist = std.bytes.load_u16_le(d, i).to_u64()
+            i += 2
+        } else {
+            if i + 4 > d.len() { return .None }
+            dist = std.bytes.load_u32_le(d, i).to_u64()
+            i += 4
+        }
+        if dist == 0 || dist > at || n > size - at { return .None }
+        copy_back(mut out, at, dist, n)
+        at += n
+    }
+    if at != size { return .None }
+    .Some(out)
+}
+
+/// Unpacks an LZ4 block that should hold `size` bytes.
+pub fn unlz4(d: [u8], size: u64) -> Option<Vec<u8>> {
+    if size / 256 > d.len() { return .None }
+    let out = Vec.filled<u8>(size + PAD, 0)
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let tag = d[i].to_u64()
+        i += 1
+        let n = tag >> 4
+        if n == 15 { n += lz4_more(d, mut i) ?? return .None }
+        if n > d.len() - i || n > size - at { return .None }
+        copy_in(mut out, at, d, i, n)
+        i += n
+        at += n
+        // The last sequence is only literals.
+        if i == d.len() { break }
+        if i + 2 > d.len() { return .None }
+        let dist = std.bytes.load_u16_le(d, i).to_u64()
+        i += 2
+        let m = tag & 15
+        if m == 15 { m += lz4_more(d, mut i) ?? return .None }
+        m += 4
+        if dist == 0 || dist > at || m > size - at { return .None }
+        copy_back(mut out, at, dist, m)
+        at += m
+    }
+    if at != size { return .None }
+    .Some(out)
+}
+
+priv fn lz4_more(d: [u8], mut i: u64) -> Option<u64> {
+    let n: u64 = 0
+    loop {
+        if i >= d.len() { return .None }
+        i += 1
+        n += d[i - 1].to_u64()
+        if d[i - 1] != 255 { return .Some(n) }
+    }
+}
+
+priv fn put_literal(mut out: Vec<u8>, s: [u8]) {
+    if s.len() == 0 { return }
+    let n = s.len() - 1
+    if n < 60 { out.push((n << 2).to_u8()) }
+    else if n < 256 { out.push(240); out.push(n.to_u8()) }
+    else if n < 65536 { out.push(244); out.push((n & 255).to_u8()); out.push((n >> 8).to_u8()) }
+    else { out.push(252); out.push_u32_le(n.to_u32()) }
+    out.push_bytes(s)
+}
+
+pub fn put_varint(mut out: Vec<u8>, x: u64) {
+    let v = x
+    while v > 127 { out.push(((v & 127) | 128).to_u8()); v = v >> 7 }
+    out.push(v.to_u8())
+}
+
+/// Packs bytes as a Snappy block.
+@overflow(wrap)
+pub fn snap(d: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(d.len() / 2 + 64)
+    put_varint(mut out, d.len())
+    // Where each hash of four bytes was seen last, plus one.
+    let table = Vec.filled<u32>(16384, 0)
+    let at: u64 = 0
+    let done: u64 = 0
+    while at + 4 <= d.len() {
+        let word = std.bytes.load_u32_le(d, at)
+        let h = ((word.to_u64() * 506832829) & 0xffffffff) >> 18
+        let seen = table[h].to_u64()
+        table[h] = at.to_u32() + 1
+        if seen == 0 || at + 1 - seen > 65535 || std.bytes.load_u32_le(d, seen - 1) != word {
+            // Data that has not matched for a while is probed less often.
+            at += 1 + ((at - done) >> 6)
+            continue
+        }
+        put_literal(mut out, d[done..at])
+        let dist = at + 1 - seen
+        let n: u64 = 4
+        while at + n < d.len() && d[at + n] == d[at + n - dist] { n += 1 }
+        at += n
+        done = at
+        while n > 0 {
+            let k = std.num.min(n, 64)
+            if k >= 4 && k < 12 && dist < 2048 { out.push((((dist >> 8) << 5) | ((k - 4) << 2) | 1).to_u8()); out.push((dist & 255).to_u8()) }
+            else { out.push((((k - 1) << 2) | 2).to_u8()); out.push((dist & 255).to_u8()); out.push((dist >> 8).to_u8()) }
+            n -= k
+        }
+    }
+    put_literal(mut out, d[done..])
+    out
+}
+
+test "Snappy round trips and refuses damage" {
+    let x: Vec<u8> = []
+    for i in 0..70000u64 { x.push(if i % 1000 < 700 { (i % 7).to_u8() } else { ((i * i * 2654435761) >> 13).to_u8() }) }
+    for n in [0u64, 1, 3, 4, 5, 60, 61, 256, 257, 4000, 70000] {
+        let p = snap(x[0..n])
+        let y = unsnap(p, n) ?? fail Error.new("lost at $n")
+        assert std.bytes.eq(y[0..n], x[0..n])
+        assert unsnap(p, n + 1).is_none()
+        // Cutting it anywhere is noticed.
+        if p.len() > 1 && n < 5000 { for k in 0..p.len() { assert unsnap(p[0..k], n).is_none() } }
+    }
+    assert snap(x).len() < 30000
+    assert unsnap([4, 5, 9], 4).is_none()
+}
+
+test "LZ4 blocks unpack" {
+    // "ab" then ten bytes from two back, then "xyzzy" as the final literals.
+    let y = unlz4([38, 97, 98, 2, 0, 80, 120, 121, 122, 122, 121], 17) ?? fail Error.new("refused")
+    assert std.bytes.eq(y[0..17], b"ababababababxyzzy")
+    assert unlz4([38, 97, 98, 3, 0, 80, 120, 121, 122, 122, 121], 17).is_none()
+    assert unlz4([38, 97, 98, 2, 0, 80, 120], 17).is_none()
+}

@@ -17,13 +17,47 @@ pub linear struct Db {
     pub file: std.ReadMap
     /// One flag per stored block: 1 once its checksum has been verified.
     pub checked: Vec<std.sync.Atomic<u32>> = []
+    /// Parquet files the running statement reads.
+    pub links: Vec<Link>
 }
 
-pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty() } }
+pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty(), links: Vec.new_linear() } }
 
 pub fn Db.close(move db: Db) {
-    let Db { file, .. } = move db
+    let Db { file, links, .. } = move db
+    links.drain_with({ move k => k.close() })
     file.close() catch { std.os.Errno { .. } => {} }
+}
+
+/// Opens the Parquet files that `s` names. They stay open until `unlink`.
+pub fn Db.link(mut db: Db, paths: Vec<str>) needs { Files } fails { Error } {
+    for path in paths {
+        if db.linked(path).is_some() { continue }
+        let map = Files.map(path)?
+        try {
+            let pq = read_footer(map.view_of(), path)?
+            db.links.push_linear(Link { path: path.clone(), map, pq })
+        } catch { Error { msg } => {
+            map.close() catch { std.os.Errno { .. } => {} }
+            fail Error { msg }
+        } }
+    }
+}
+
+pub fn Db.linked(db: Db, path: str) -> Option<u64> {
+    let all = db.links.view_linear()
+    for i in 0..all.len() { if all[i].path == path { return .Some(i) } }
+    .None
+}
+
+pub fn Db.unlink(mut db: Db) {
+    let old = std.mem.replace(mut db.links, Vec.new_linear())
+    old.drain_with({ move k => k.close() })
+}
+
+priv fn Link.close(move k: Link) {
+    let Link { map, .. } = move k
+    map.close() catch { std.os.Errno { .. } => {} }
 }
 
 pub fn Db.set_file(mut db: Db, move file: std.ReadMap) {
@@ -34,16 +68,22 @@ pub fn Db.set_file(mut db: Db, move file: std.ReadMap) {
 /// Where files come from. Native programs use the disk; the browser build has none.
 pub service Files {
     fn read(path: str) -> Vec<u8> fails { Error }
+    /// The same, but only the parts that are looked at are loaded.
+    fn map(path: str) -> std.ReadMap from {} fails { Error }
 }
 
 pub layer Files.Disk: Files needs { std.sys.Fs } {
     fn read(path: str) -> Vec<u8> fails { Error } {
         std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot read file \"$path\"") }
     }
+    fn map(path: str) -> std.ReadMap fails { Error } {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot read file \"$path\"") }
+    }
 }
 
 pub layer Files.None: Files {
     fn read(path: str) -> Vec<u8> fails { Error } { fail Error.new("IO Error: \"$path\" cannot be opened: files are not available here") }
+    fn map(path: str) -> std.ReadMap fails { Error } { fail Error.new("IO Error: \"$path\" cannot be opened: files are not available here") }
 }
 
 pub fn Table.rows(t: Table) -> u64 {

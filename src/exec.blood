@@ -40,6 +40,8 @@ priv struct Pipe {
     /// The mapped database file, for chunks that are only on disk, and the types of `cols`.
     file: [u8]
     checked: [std.sync.Atomic<u32>]
+    /// Set when the chunks are the row groups of a Parquet file, which `file` then is.
+    parquet: Option<view Parquet> = .None
     types: Vec<Type>
     /// Source columns to read. Empty with `all` set means every column, in order.
     cols: Vec<u64>
@@ -145,10 +147,12 @@ priv fn drive(p: Plan, db: Db, stop: u64, top: Option<view Plan>, top_rows: u64,
     stages.reverse()
     joins.reverse()
     let own: Vec<Chunk> = if cur.kind is .Scan | .Rows { [] } else { run(cur, db, known)? }
-    let chunks: [Chunk] = if cur.kind == .Scan { db.tables[cur.table].groups } else if cur.kind == .Rows { cur.rows } else { own }
+    let linked = cur.kind == .Scan && cur.link != NONE
+    let links = db.links.view_linear()
+    let chunks: [Chunk] = if linked { links[cur.link].pq.groups } else if cur.kind == .Scan { db.tables[cur.table].groups } else if cur.kind == .Rows { cur.rows } else { own }
     let cols: Vec<u64> = if cur.kind is .Scan | .Rows { cur.cols.clone() } else { Vec.from_fn(cur.fields.len(), { i => i }) }
-    let types: Vec<Type> = if cur.kind == .Scan { [db.tables[cur.table].cols[c].ty for c in cols] } else { [] }
-    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, types, cols, stages, joins, stop, top, top_rows, agg }
+    let types: Vec<Type> = if cur.kind == .Scan && !linked { [db.tables[cur.table].cols[c].ty for c in cols] } else { [] }
+    let pipe = Pipe { chunks, hints: known, file: if linked { links[cur.link].map.view_of() } else { db.file.view_of() }, checked: db.checked, parquet: if linked { .Some(links[cur.link].pq) } else { .None }, types, cols, stages, joins, stop, top, top_rows, agg }
     let next = std.sync.Atomic.new(0u64)
     let got = std.sync.Atomic.new(0u64)
     let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
@@ -174,7 +178,8 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             if p.hints.len() > 0 && c.stats.len() > 0 && hints_skip(p, c) { continue }
             let held: Vec<Column> = []
             let stored = c.cols.len() == 0
-            if stored { for i in 0..p.cols.len() { held.push(c.load(p.file, p.checked, p.cols[i], p.types[i])?) } }
+            if p.parquet is .Some(q) { for k in p.cols { held.push(q.load(p.file, at, k)?) } }
+            else if stored { for i in 0..p.cols.len() { held.push(c.load(p.file, p.checked, p.cols[i], p.types[i])?) } }
             let from: u64 = 0
             while from < c.len {
                 let to = std.num.min(from + VEC, c.len)

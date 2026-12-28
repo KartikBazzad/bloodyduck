@@ -35,6 +35,50 @@ pub fn query(db: Db, q: Select) -> Rel needs { std.tasks.Tasks, Files } fails { 
 
 /// Runs one statement against `db`.
 pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files } fails { Error } {
+    let paths: Vec<str> = []
+    for q in s.query { files_of(q, mut paths) }
+    for e in s.filter { files_in(e, mut paths) }
+    for e in s.exprs { files_in(e, mut paths) }
+    if s.kind == .CopyFrom && s.is_parquet() { paths.push(s.path.clone()) }
+    try {
+        db.link(paths)?
+        let o = run_linked(mut db, s)?
+        db.unlink()
+        o
+    } catch { Error { msg } => { db.unlink(); fail Error { msg } } }
+}
+
+/// Parquet files that a query names, in any part of it.
+priv fn files_of(q: Select, mut out: Vec<str>) {
+    for c in q.ctes { files_of(c.sel, mut out) }
+    for f in q.from { files_from(f, mut out) }
+    for i in q.items { files_in(i.expr, mut out) }
+    for e in q.filter { files_in(e, mut out) }
+    for e in q.group { files_in(e, mut out) }
+    for e in q.having { files_in(e, mut out) }
+    for r in q.rows { for e in r { files_in(e, mut out) } }
+    for a in q.arms { files_of(a.sel, mut out) }
+    for o in q.order { files_in(o.expr, mut out) }
+}
+
+priv fn files_from(f: From, mut out: Vec<str>) {
+    if f.kind == .Func && (same(f.name, "read_parquet") || same(f.name, "parquet_scan")) && f.args.len() == 1 && f.args[0].op == .Const { out.push(f.args[0].text.clone()) }
+    for s in f.sub { files_of(s, mut out) }
+    for k in f.kids { files_from(k, mut out) }
+    for e in f.on { files_in(e, mut out) }
+}
+
+priv fn files_in(e: Expr, mut out: Vec<str>) {
+    for s in e.sub { files_of(s, mut out) }
+    for a in e.args { files_in(a, mut out) }
+    for a in e.part { files_in(a, mut out) }
+    for o in e.order { files_in(o.expr, mut out) }
+}
+
+/// COPY goes by the format it names, or else by the file name.
+priv fn Stmt.is_parquet(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format, "parquet") } else { s.path.lower().ends_with(".parquet") } }
+
+priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files } fails { Error } {
     match s.kind {
         .Query => Outcome { rel: .Some(query(db, s.query[0])?) }
         .Explain => {
@@ -81,6 +125,12 @@ pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files }
         }
         .CopyFrom => {
             let at = db.need(s.name)?
+            if s.is_parquet() {
+                let q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Func, name: "read_parquet", args: [Expr.str_const(s.path.clone())] }] }
+                let r = query(db, q)?
+                let n = insert(mut db.tables[at], s.names, r)?
+                return Outcome { changed: .Some(n), dirty: n > 0 }
+            }
             let defs = pick_columns(db.tables[at], s.names)?
             let got = read_csv(Files.read(s.path)?, CsvOptions { header: s.header, delim: s.delim }, [db.tables[at].cols[i].clone() for i in defs])?
             let r = Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty } for d in got.cols] }
@@ -93,6 +143,12 @@ pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files }
         .CopyTo => {
             let q = if s.query.len() > 0 { s.query[0].clone() } else { all_of(s.name) }
             let r = query(db, q)?
+            if s.is_parquet() {
+                let n = r.rows()
+                let t = Table { name: "", cols: [ColDef { name: f.name.clone(), ty: if f.ty == .Null { .Int } else { f.ty } } for f in r.fields] }
+                load_chunks(mut t, move r.chunks)
+                return Outcome { changed: .Some(n), file: .Some((s.path.clone(), write_parquet(t))) }
+            }
             Outcome { changed: .Some(r.rows()), file: .Some((s.path.clone(), write_csv(r, s.header ?? true, s.delim ?? ','))) }
         }
         .Delete | .Update => {
@@ -203,7 +259,7 @@ priv fn describe_plan(p: Plan, db: Db, depth: u64, mut out: Vec<str>) {
     let named = [p.fields[i].name.clone() for i in 0..p.fields.len()]
     let exprs = [show_expr(e) for e in p.exprs]
     let what = match p.kind {
-        .Scan => "SCAN ${db.tables[p.table].name} [${std.text.join(named, ", ")}]"
+        .Scan => "SCAN ${if p.link == NONE { db.tables[p.table].name.clone() } else { db.links.view_linear()[p.link].path.clone() }} [${std.text.join(named, ", ")}]"
         .Rows => "ROWS"
         .Filter => "FILTER ${std.text.join(exprs, " AND ")}"
         .Project => "PROJECT ${std.text.join(exprs, ", ")}"

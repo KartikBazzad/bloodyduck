@@ -178,8 +178,8 @@ priv fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
                 if d.len() != 1 { fail Error.new("Parser Error: a delimiter must be one byte") }
                 s.delim = .Some(d.byte(0))
             } else if p.eat("format") {
-                let f = p.ident()?
-                if !same(f, "csv") { fail Error.new("Not implemented: only CSV files are supported, not $f") }
+                s.format = if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? }
+                if !same(s.format, "csv") && !same(s.format, "parquet") { fail Error.new("Not implemented: files can be CSV or Parquet, not ${s.format}") }
             } else { fail p.unexpected("HEADER, DELIMITER or FORMAT") }
             if !p.eat(",") { break }
         }
@@ -372,6 +372,7 @@ priv fn Parser.joined(mut p: Parser) -> From fails { Error } {
 
 priv fn Parser.table(mut p: Parser) -> From fails { Error } {
     let f = From { kind: .Table }
+    let file = ""
     if p.eat("(") {
         if p.is_query() || p.is("(") {
             f.kind = .Sub
@@ -384,8 +385,10 @@ priv fn Parser.table(mut p: Parser) -> From fails { Error } {
         }
     } else if p.toks[p.i].kind == .Text {
         f.kind = .Func
-        f.name = "read_csv"
-        f.args.push(Expr.str_const(p.text()?))
+        let path = p.text()?
+        f.name = if path.lower().ends_with(".parquet") { "read_parquet" } else { "read_csv" }
+        file = stem(path)
+        f.args.push(Expr.str_const(path))
     } else {
         f.name = p.ident()?
         if p.eat("(") {
@@ -397,7 +400,17 @@ priv fn Parser.table(mut p: Parser) -> From fails { Error } {
     if p.eat("as") { f.alias = p.ident()? }
     else if p.toks[p.i].kind == .Quoted || (p.toks[p.i].kind == .Word && !reserved(p.toks[p.i].text) && !p.is("semi") && !p.is("anti")) { f.alias = p.ident()? }
     if f.alias.len() > 0 && p.is("(") { f.cols = p.names()? }
+    if f.alias.len() == 0 { f.alias = move file }
     f
+}
+
+/// The name of a file up to its first dot, which stands for the table read from it.
+priv fn stem(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47 { from = i + 1 } }
+    let to = from
+    while to < path.len() && path.byte(to) != 46 { to += 1 }
+    path[from..to].clone()
 }
 
 pub fn Parser.expr(mut p: Parser) -> Expr fails { Error } {

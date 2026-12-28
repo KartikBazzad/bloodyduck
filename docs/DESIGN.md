@@ -79,6 +79,22 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
 
+## Parquet
+
+`FROM 'x.parquet'` and `COPY ... FROM` map the file and read its footer. The rest is the ordinary
+scan: a Parquet row group is a row group, its min/max statistics skip it, and only the columns a
+query needs are decoded. Dictionary-coded text keeps its codes. The number of entries in a
+dictionary tells the optimizer how many distinct texts there are.
+
+- **Reads** all page versions and encodings of flat columns, with no compression, Snappy, Gzip,
+  Zstandard or LZ4_RAW. Snappy and LZ4 are written here; the other two come from Blood's library.
+- **Refuses** nested columns, binary, UUID, TIME, INTERVAL and half floats, but only when a query
+  uses them. Timestamps finer than a microsecond, decimals over 64 bits, Brotli and encrypted
+  files are errors too.
+- **Changes** FLOAT to DOUBLE, and gives timestamps with a time zone in UTC.
+- **Writes** version 1 pages with Snappy, a dictionary where it is smaller, and min/max for
+  integers, dates, timestamps and decimals. The result is built in memory first.
+
 ## How it is tested
 
 | Check | What it covers |
@@ -88,6 +104,7 @@ The browser build uses the same format in memory, so a database made there opens
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries, compared with DuckDB. |
 | `tests/durability.py` | Kills the real program mid-write, damages a block on purpose, and opens a file written before DECIMAL existed. |
+| `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 
 ## Limits of this version
 
@@ -97,7 +114,8 @@ The browser build uses the same format in memory, so a database made there opens
 - A DECIMAL can be declared with up to 38 digits, but its digits must fit in 64 bits, about 18 of
   them. DuckDB has 128. A result that does not fit is an error, never rounded. A written number
   that does not fit is read as DOUBLE.
-- No nested types, Parquet, window frames, `string_agg` or `FULL JOIN USING`.
+- One Parquet file at a time: no `*.parquet`, and no list of files.
+- No nested types, window frames, `string_agg` or `FULL JOIN USING`.
 - Files are about twice the size of DuckDB's on TPC-H.
 - Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
 - The shell has no line editing or history.

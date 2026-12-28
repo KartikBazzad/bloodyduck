@@ -611,6 +611,14 @@ priv fn bind_membership(mut c: Ctx, db: Db, e: Expr, negated: bool, s: Scope) ne
 
 priv fn est_rows(t: Table) -> f64 { std.num.max(t.rows().to_f64(), 1.0) }
 
+/// No more distinct values than whole numbers between the smallest and the largest.
+priv fn range_ndv(groups: Vec<Chunk>, col: u64, most: f64) -> f64 {
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    for g in groups { if g.stats.len() > col && g.stats[col].known { lo = std.num.min(lo, g.stats[col].lo); hi = std.num.max(hi, g.stats[col].hi) } }
+    if lo <= hi { std.num.min(most, hi.to_f64() - lo.to_f64() + 1.0) } else { most }
+}
+
 priv fn scan(mut c: Ctx, t: Table, at: u64, alias: str) -> Plan {
     let p = Plan { kind: .Scan, table: at, est: est_rows(t) }
     for i in 0..t.cols.len() {
@@ -622,10 +630,7 @@ priv fn scan(mut c: Ctx, t: Table, at: u64, alias: str) -> Plan {
             for g in t.groups { if g.stats.len() > i && g.stats[i].ndv > 0 { most = std.num.max(most, g.stats[i].ndv) } else { all = false } }
             if all && most > 0 { ndv = std.num.min(ndv, most.to_f64()) }
         }
-        let lo = std.i64.MAX
-        let hi = std.i64.MIN
-        for g in t.groups { if g.stats.len() > i && g.stats[i].known { lo = std.num.min(lo, g.stats[i].lo); hi = std.num.max(hi, g.stats[i].hi) } }
-        if lo <= hi { ndv = std.num.min(ndv, hi.to_f64() - lo.to_f64() + 1.0) }
+        ndv = range_ndv(t.groups, i, ndv)
         p.fields.push(Field { id: c.id(), name: t.cols[i].name.clone(), qual: alias.clone(), ty: t.cols[i].ty, ndv })
         p.cols.push(i)
     }
@@ -667,7 +672,7 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
             let empty = Scope { fields: [] }
             let args = bind_all(mut c, db, f.args, empty)?
             for a in args { if a.op != .Const { fail bad("arguments of ${f.name}() must be constants") } }
-            let p = table_function(mut c, f.name, args)?
+            let p = table_function(mut c, db, f.name, args)?
             requalify(mut p, alias, f.cols)?
             p
         }
@@ -695,7 +700,7 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
     }
 }
 
-priv fn table_function(mut c: Ctx, name: str, args: Vec<Expr>) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
+priv fn table_function(mut c: Ctx, db: Db, name: str, args: Vec<Expr>) -> Plan needs { std.tasks.Tasks, Files } fails { Error } {
     if same(name, "range") || same(name, "generate_series") {
         let nums: Vec<i64> = []
         for a in args { if a.ty != .Int || a.flag { fail bad("$name() takes whole numbers") }; nums.push(a.int) }
@@ -729,6 +734,32 @@ priv fn table_function(mut c: Ctx, name: str, args: Vec<Expr>) -> Plan needs { s
         let p = Plan { kind: .Rows, est: est_rows(t) }
         for d in t.cols { p.fields.push(Field { id: c.id(), name: d.name.clone(), ty: d.ty }) }
         p.rows = move t.groups
+        return p
+    }
+    if same(name, "read_parquet") || same(name, "parquet_scan") {
+        if args.len() != 1 || args[0].ty != .Str { fail bad("read_parquet() takes one file name") }
+        let at = db.linked(args[0].text) ?? fail bad("the file name of read_parquet() must be written out")
+        let q = db.links.view_linear()[at].pq
+        let p = Plan { kind: .Scan, link: at }
+        let rows: u64 = 0
+        for g in q.groups { rows += g.len }
+        p.est = std.num.max(rows, 1).to_f64()
+        let file = db.links.view_linear()[at].map.view_of()
+        for i in 0..q.cols.len() {
+            let ndv = range_ndv(q.groups, i, if q.cols[i].ty == .Bool { 2.0 } else { p.est })
+            // Texts and doubles have no usable range, but a dictionary tells how many there are.
+            if q.cols[i].ty is .Str | .Float {
+                let most: u64 = 0
+                for g in 0..std.num.min(q.groups.len(), 4) {
+                    let n = q.dict_len(file, g * q.groups.len() / std.num.min(q.groups.len(), 4), i)
+                    if n == 0 { most = 0; break }
+                    most = std.num.max(most, n)
+                }
+                if most > 0 { ndv = std.num.min(ndv, most.to_f64()) }
+            }
+            p.fields.push(Field { id: c.id(), name: q.cols[i].name.clone(), ty: q.cols[i].ty, ndv })
+            p.cols.push(i)
+        }
         return p
     }
     fail Error.new("Catalog Error: table function \"$name\" does not exist")

@@ -42,10 +42,17 @@ def types(sql):
     b = [r[1] for r in rows(theirs(None, setup.replace(".mode", "--") + "DESCRIBE " + query)[0])]
     return [[t if t.startswith("DECIMAL") else "" for t in x] for x in (a, b)]
 
+def rounded(row):
+    """Sort key: the last digits of a number must not decide which rows are compared."""
+    def cell(x):
+        try: return f"{float(x):.9g}"
+        except ValueError: return x
+    return [cell(x) for x in row], row
+
 def differ(a, b, ordered, exact=False):
     a, b = ([r or [''] for r in t] for t in (a, b))
     if len(a) != len(b): return f"{len(a)} rows, DuckDB has {len(b)}"
-    if not ordered: a, b = sorted(a), sorted(b)
+    if not ordered: a, b = sorted(a, key=rounded), sorted(b, key=rounded)
     for i, (x, y) in enumerate(zip(a, b)):
         if len(x) != len(y) or not (x == y if exact else all(map(same_cell, x, y))): return f"row {i}: {x}\n      DuckDB: {y}"
     return None

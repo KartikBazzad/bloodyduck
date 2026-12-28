@@ -1,7 +1,7 @@
 # BloodyDuck
 
 An analytical SQL database in the style of DuckDB, written in
-[Blood](https://github.com/anomalyco/blood). One 1.3 MB program, one file per database.
+[Blood](https://github.com/anomalyco/blood). One 1.6 MB program, one file per database.
 
 [Try it in your browser](https://kartikbazzad.github.io/bloodyduck/).
 
@@ -27,6 +27,16 @@ The last one opens a shell; `.help` lists its commands. Without a file name, the
 memory. `-csv` and `-json` change the output, `-timer` times each query, and `-readonly` lets
 several processes read one file.
 
+Parquet files can be queried where they are, and written:
+
+```bash
+bin/bloodyduck -c "select species, count(*) from 'sightings.parquet' group by species"
+```
+
+```bash
+bin/bloodyduck birds.bdb -c "copy t to 'sightings.parquet'"
+```
+
 ## Speed
 
 TPC-H at scale 1 on an Apple M4, best of 10 warm runs, against DuckDB 2.0.0: BloodyDuck takes
@@ -34,6 +44,10 @@ as long on average (geometric mean 1.00), and 267 ms against 241 ms for all 22 q
 It is clearly faster on 9 queries and furthest behind on Q18, at 1.6 times. Money columns are
 DECIMAL(15,2) in both, and all 22 answers are the same to the last digit.
 Its files are about twice as large.
+
+Straight from Parquet files, the same 22 queries take 1.21 times as long as in DuckDB. Loading the
+205 MB `lineitem.parquet` into a new database takes 0.41 s against 0.62 s, and rewriting it as
+Parquet 0.58 s against 0.41 s.
 
 ## Website
 
@@ -65,9 +79,13 @@ python3 tests/fuzz.py 1500 1
 python3 tests/durability.py
 ```
 
+```bash
+python3 tests/parquet.py
+```
+
 The Python checks compare against the `duckdb` command, so it must be installed.
-`bench/tpch_data.sh` makes the TPC-H data (about 2 GB) for `tests/compare.py tpch` and
-`bench/run.py`.
+`bench/tpch_data.sh` makes the TPC-H data (about 2 GB) for `tests/compare.py tpch`,
+`bench/run.py` and `bench/parquet.py`.
 
 [docs/DESIGN.md](docs/DESIGN.md) explains how it works, and lists what is missing.
 
