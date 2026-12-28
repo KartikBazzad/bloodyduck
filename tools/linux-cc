@@ -11,7 +11,7 @@ for a in "$@"; do
     --target=aarch64*) args+=(-target aarch64-linux-musl) ;;
     --target=x86_64*) args+=(-target x86_64-linux-musl) ;;
     # Options that zig does not know, and that a static program does not need.
-    *push-state* | *pop-state* | *nopack-relative-relocs* | *build-id*) ;;
+    *push-state* | *pop-state* | *pack-relative-relocs* | *build-id*) ;;
     *) args+=("$a") ;;
     esac
 done
