@@ -1,0 +1,614 @@
+namespace bloodyduck
+
+// The editing half of the shell: keys, the text being typed, and how it is laid out on screen.
+// Nothing here touches a terminal; `shell.blood` does that.
+
+const ESC: u8 = 27
+const DEL: u8 = 127
+/// Both prompts take 6 cells, so the lines of a statement stand under each other.
+const PROMPT: str = "duck> "
+const PROMPT_MORE: str = "  ..> "
+const PASTE_END: [u8; 6] = b"\x1b[201~"
+/// Statements that can be recalled.
+pub const HISTORY_ENTRIES: u64 = 1000
+
+@derive(Eq)
+pub enum Key {
+    /// Typed text without control characters.
+    Text(str)
+    /// Text the terminal marked as pasted. It never runs by itself.
+    Paste(str)
+    Enter, Tab, Backspace, Delete
+    Left, Right, Up, Down, Home, End, WordLeft, WordRight
+    CutLeft, CutRight, CutWord, CutWordLeft, CutWordRight
+    Clear, Cancel, Leave, Suspend, Unknown
+}
+
+/// Turns bytes from the terminal into keys. Whatever is incomplete waits for the next bytes.
+pub struct KeyReader {
+    input: Vec<u8> = []
+    at: u64 = 0
+    pasting: bool = false
+    paste: Vec<u8> = []
+}
+
+pub fn KeyReader.feed(mut r: KeyReader, bytes: [u8]) {
+    r.input.drop_front(r.at)
+    r.at = 0
+    r.input.push_bytes(bytes)
+}
+
+pub fn KeyReader.next(mut r: KeyReader) -> Option<Key> {
+    loop {
+        if r.pasting { return r.next_pasted() }
+        let left = r.input.len() - r.at
+        if left == 0 { return .None }
+        let c = r.input[r.at]
+        if c != ESC {
+            if c < 32 || c == DEL { r.at += 1; return .Some(control_key(c)) }
+            return r.next_text()
+        }
+        if left < 2 { return .None }
+        let kind = r.input[r.at + 1]
+        if kind == ESC { r.at += 1; continue }
+        if kind == 'O' {
+            if left < 3 { return .None }
+            let last = r.input[r.at + 2]
+            r.at += 3
+            return .Some(escape_key("", last))
+        }
+        if kind != '[' {
+            r.at += 2
+            return .Some(match kind { 'b' => .WordLeft, 'f' => .WordRight, 'd' => .CutWordRight, 127 | 8 => .CutWordLeft, _ => .Unknown })
+        }
+        let end = r.at + 2
+        while end < r.input.len() && r.input[end] >= 32 && r.input[end] < 64 { end += 1 }
+        if end == r.input.len() { return .None }
+        let args = std.text.from_utf8_lossy(r.input.view_of()[r.at + 2..end])
+        let last = r.input[end]
+        // A control character cannot be part of a sequence: drop what came before it.
+        if last < 32 { r.at = end; continue }
+        r.at = end + 1
+        if last == '~' && args == "200" { r.pasting = true; continue }
+        return .Some(escape_key(args, last))
+    }
+}
+
+/// Text up to the next control character, holding back a character whose last bytes are missing.
+priv fn KeyReader.next_text(mut r: KeyReader) -> Option<Key> {
+    let from = r.at
+    let end = from
+    let n = r.input.len()
+    while end < n && r.input[end] >= 32 && r.input[end] != DEL { end += 1 }
+    if end == n {
+        let back = end
+        while back > from && end - back < 3 && r.input[back - 1] >= 128 && r.input[back - 1] < 192 { back -= 1 }
+        if back > from {
+            let lead = r.input[back - 1]
+            let size: u64 = if lead >= 240 { 4 } else if lead >= 224 { 3 } else if lead >= 192 { 2 } else { 1 }
+            if lead >= 192 && end - (back - 1) < size { end = back - 1 }
+        }
+        if end == from { return .None }
+    }
+    r.at = end
+    .Some(.Text(std.text.from_utf8_lossy(r.input.view_of()[from..end])))
+}
+
+priv fn KeyReader.next_pasted(mut r: KeyReader) -> Option<Key> {
+    while r.at < r.input.len() {
+        let c = r.input[r.at]
+        r.at += 1
+        // A way out, should the end of the paste never arrive.
+        if c == 3 { r.pasting = false; r.paste.clear(); return .Some(.Cancel) }
+        r.paste.push(c)
+        if c == '~' && std.bytes.ends_with(r.paste, PASTE_END) {
+            let text = std.text.from_utf8_lossy(r.paste.view_of()[..r.paste.len() - PASTE_END.len()])
+            r.pasting = false
+            r.paste.clear()
+            return .Some(.Paste(text))
+        }
+    }
+    .None
+}
+
+priv fn control_key(c: u8) -> Key {
+    match c {
+        1 => .Home, 2 => .Left, 3 => .Cancel, 4 => .Leave, 5 => .End, 6 => .Right, 8 => .Backspace, 9 => .Tab
+        10 | 13 => .Enter
+        11 => .CutRight, 12 => .Clear, 14 => .Down, 16 => .Up, 21 => .CutLeft, 23 => .CutWord, 26 => .Suspend
+        127 => .Backspace
+        _ => .Unknown
+    }
+}
+
+/// The key of a sequence such as `ESC [ 1 ; 5 D`: its arguments and last byte.
+priv fn escape_key(args: str, last: u8) -> Key {
+    let word = args == "5" || args == "3" || args.ends_with(";5") || args.ends_with(";3")
+    match last {
+        'A' => .Up
+        'B' => .Down
+        'C' => if word { .WordRight } else { .Right }
+        'D' => if word { .WordLeft } else { .Left }
+        'H' => .Home
+        'F' => .End
+        '~' => match args {
+            "1" | "7" => .Home
+            "4" | "8" => .End
+            "3" => .Delete
+            "3;5" | "3;3" => .CutWordRight
+            _ => .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+/// What the shell has to do after a key.
+@derive(Copy, Eq)
+pub enum Pressed { Draw, Submit, Cancel, Leave, Clear, Suspend, Complete }
+
+/// The statement being typed, all its lines in one text, and the ones before it.
+pub struct LineEditor {
+    pub text: str = ""
+    /// Cursor, as a byte offset into `text`.
+    pub at: u64 = 0
+    pub past: Vec<str> = []
+    /// Which entry of `past` is shown; `past.len()` is the new statement, kept in `draft`.
+    place: u64 = 0
+    draft: str = ""
+}
+
+/// Starts a new statement.
+pub fn LineEditor.reset(mut e: LineEditor) {
+    e.text = ""
+    e.draft = ""
+    e.at = 0
+    e.place = e.past.len()
+}
+
+/// Adds a statement to the history. False if it is blank or repeats the last one.
+pub fn LineEditor.remember(mut e: LineEditor, text: str) -> bool {
+    let t = clean_input(text).trim()
+    if t.len() == 0 || (e.past.len() > 0 && e.past[e.past.len() - 1] == t) { return false }
+    e.past.push(t)
+    if e.past.len() > HISTORY_ENTRIES { e.past.drop_front(e.past.len() - HISTORY_ENTRIES) }
+    true
+}
+
+pub fn LineEditor.press(mut e: LineEditor, k: Key) -> Pressed {
+    let n = e.text.len()
+    match k {
+        .Text(t) => e.insert(t)
+        .Paste(t) => e.insert(t)
+        .Enter => { if is_complete(e.text) { return .Submit }; e.insert("\n") }
+        .Tab => return .Complete
+        .Backspace => e.cut(e.before(), e.at)
+        .Delete => e.cut(e.at, e.after())
+        .Left => e.at = e.before()
+        .Right => e.at = e.after()
+        .Home => e.at = e.line_start(e.at)
+        .End => e.at = e.line_end(e.at)
+        .WordLeft => e.at = e.word_left()
+        .WordRight => e.at = e.word_right()
+        // At the edge of a line, these two join it with its neighbour.
+        .CutLeft => { let from = e.line_start(e.at); e.cut(if from == e.at { e.before() } else { from }, e.at) }
+        .CutRight => { let to = e.line_end(e.at); e.cut(e.at, if to == e.at { e.after() } else { to }) }
+        .CutWord => {
+            let from = e.at
+            while from > 0 && is_blank_byte(e.text.byte(from - 1)) { from -= 1 }
+            while from > 0 && !is_blank_byte(e.text.byte(from - 1)) { from -= 1 }
+            e.cut(from, e.at)
+        }
+        .CutWordLeft => e.cut(e.word_left(), e.at)
+        .CutWordRight => e.cut(e.at, e.word_right())
+        .Up => {
+            let start = e.line_start(e.at)
+            if start > 0 { e.to_line(e.line_start(start - 1)) } else if e.place > 0 { e.recall(e.place - 1) }
+        }
+        .Down => {
+            let end = e.line_end(e.at)
+            if end < n { e.to_line(end + 1) } else if e.place < e.past.len() { e.recall(e.place + 1) }
+        }
+        .Clear => return .Clear
+        .Cancel => return .Cancel
+        .Leave => { if n == 0 { return .Leave }; e.cut(e.at, e.after()) }
+        .Suspend => return .Suspend
+        .Unknown => {}
+    }
+    .Draw
+}
+
+priv fn LineEditor.insert(mut e: LineEditor, t: str) { e.replace(e.at, e.at, clean_input(t)) }
+priv fn LineEditor.cut(mut e: LineEditor, from: u64, to: u64) { e.replace(from, to, "") }
+
+/// Puts `with` in place of the text between two offsets, and the cursor behind it.
+pub fn LineEditor.replace(mut e: LineEditor, from: u64, to: u64, with: str) {
+    if from == e.text.len() { e.text.push(with) } else {
+        let t = e.text[..from].clone()
+        t.push(with)
+        t.push(e.text[to..])
+        e.text = t
+    }
+    e.at = from + with.len()
+}
+
+priv fn LineEditor.before(e: LineEditor) -> u64 { if e.at == 0 { 0 } else { std.text.prev_grapheme(e.text, e.at) } }
+priv fn LineEditor.after(e: LineEditor) -> u64 { if e.at == e.text.len() { e.at } else { std.text.next_grapheme(e.text, e.at) } }
+
+priv fn LineEditor.line_start(e: LineEditor, at: u64) -> u64 {
+    let i = at
+    while i > 0 && e.text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn LineEditor.line_end(e: LineEditor, at: u64) -> u64 {
+    let i = at
+    while i < e.text.len() && e.text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// Moves to the line that starts at `start`, keeping the column.
+priv fn LineEditor.to_line(mut e: LineEditor, start: u64) {
+    let steps = std.text.grapheme_count(e.text[e.line_start(e.at)..e.at])
+    let end = e.line_end(start)
+    e.at = start
+    while steps > 0 && e.at < end { e.at = e.after(); steps -= 1 }
+}
+
+priv fn LineEditor.recall(mut e: LineEditor, place: u64) {
+    if e.place == e.past.len() { e.draft = e.text.clone() }
+    e.place = place
+    e.text = if place == e.past.len() { e.draft.clone() } else { e.past[place].clone() }
+    e.at = e.text.len()
+}
+
+priv fn LineEditor.word_left(e: LineEditor) -> u64 {
+    let i = e.at
+    while i > 0 && !is_word_byte(e.text.byte(i - 1)) { i -= 1 }
+    while i > 0 && is_word_byte(e.text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn LineEditor.word_right(e: LineEditor) -> u64 {
+    let i = e.at
+    while i < e.text.len() && !is_word_byte(e.text.byte(i)) { i += 1 }
+    while i < e.text.len() && is_word_byte(e.text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn is_blank_byte(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+/// Everything beyond ASCII counts as part of a word, which also keeps characters whole.
+priv fn is_word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
+
+/// Drops control characters, which would act on the terminal when drawn, and makes every line
+/// end a newline.
+pub fn clean_input(t: str) -> str {
+    let odd = for i in 0..t.len() {
+        let c = t.byte(i)
+        if (c < 32 && c != '\n' && c != '\t') || c == DEL || c == 194 { break true }
+    } else { false }
+    if !odd { return t.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n = t.len()
+    while i < n {
+        let c = t.byte(i)
+        if c == '\r' { out.push('\n'); i += if i + 1 < n && t.byte(i + 1) == '\n' { 2 } else { 1 }; continue }
+        // U+0080 to U+009F: the bytes 194, 128 to 159.
+        if c == 194 && t.byte(i + 1) < 160 { i += 2; continue }
+        if (c >= 32 && c != DEL) || c == '\n' || c == '\t' { out.push(c) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether Enter should run the text: every statement in it ends with `;`, and what is left is
+/// blank, a comment or a dot command. A `;` inside quotes or a comment ends nothing.
+pub fn is_complete(text: str) -> bool {
+    let s: [u8] = text
+    let n = s.len()
+    let i: u64 = 0
+    let open = false
+    while i < n {
+        let c = s[i]
+        if c == '\'' || c == '"' {
+            i += 1
+            while i < n && s[i] != c { i += 1 }
+            if i == n { return false }
+            open = true
+        } else if c == '/' && i + 1 < n && s[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }
+            if i + 1 >= n { return false }
+            i += 1
+        } else if (c == '-' && i + 1 < n && s[i + 1] == '-') || (c == '.' && !open && (i == 0 || s[i - 1] == '\n')) {
+            while i < n && s[i] != '\n' { i += 1 }
+            continue
+        } else if c == ';' { open = false } else if !is_blank_byte(c) { open = true }
+        i += 1
+    }
+    !open
+}
+
+/// One line of the screen. `full` lines reach the edge, so the next one follows without a newline.
+struct ScreenRow { text: str, full: bool }
+
+/// The prompt and text, cut into lines of the screen, and where the cursor stands.
+pub struct ScreenText { rows: Vec<ScreenRow>, pub row: u64, pub col: u64 }
+
+pub fn lay_out(text: str, at: u64, width: u64) -> ScreenText {
+    let cols = std.num.max(width, 8)
+    let n = text.len()
+    let rows: Vec<ScreenRow> = []
+    let line = PROMPT.clone()
+    let col = PROMPT.len()
+    let row: u64 = 0
+    let cur: u64 = 0
+    let placed = false
+    let i: u64 = 0
+    loop {
+        let c: u8 = if i < n { text.byte(i) } else { '\n' }
+        let next = i + 1
+        let cells: u64 = 1
+        if c == '\n' { cells = 0 }
+        else if c == '\t' { cells = 4 }
+        else if c >= 128 || (next < n && text.byte(next) >= 128) {
+            next = std.text.next_grapheme(text, i)
+            cells = std.text.grapheme_width(text[i..next])
+        }
+        let here = !placed && i >= at
+        // The cursor needs a cell of its own, also behind the last character of a full line.
+        if col + cells > cols || (here && col == cols) {
+            rows.push(ScreenRow { text: std.mem.replace(mut line, ""), full: col == cols })
+            col = 0
+        }
+        if here { placed = true; row = rows.len(); cur = col }
+        if i >= n { break }
+        if c == '\n' {
+            rows.push(ScreenRow { text: std.mem.replace(mut line, PROMPT_MORE.clone()), full: false })
+            col = PROMPT_MORE.len()
+        } else {
+            line.push(if c == '\t' { "    " } else { text[i..next] })
+            col += cells
+        }
+        i = next
+    }
+    rows.push(ScreenRow { text: line, full: false })
+    ScreenText { rows, row, col: cur }
+}
+
+/// What to send to the terminal to draw `t`, on at most `height` lines around the cursor, over a
+/// drawing whose cursor is `up` lines below its top. Also says how far below the top it is now.
+pub fn ScreenText.draw(t: ScreenText, height: u64, up: u64) -> (str, u64) {
+    let shown = std.num.min(std.num.max(height, 1), t.rows.len())
+    let top = std.num.min(if t.row > shown / 2 { t.row - shown / 2 } else { 0 }, t.rows.len() - shown)
+    let out = "\r"
+    if up > 0 { out.push("\x1b[${up}A") }
+    out.push("\x1b[J")
+    for i in top..top + shown {
+        if i > top {
+            // The next character wraps by itself; without one, a blank does it.
+            if !t.rows[i - 1].full { out.push("\r\n") } else if t.rows[i].text.len() == 0 { out.push(" \r") }
+        }
+        out.push(t.rows[i].text)
+    }
+    let below = top + shown - 1 - t.row
+    if below > 0 { out.push("\x1b[${below}A") }
+    out.push("\r")
+    if t.col > 0 { out.push("\x1b[${t.col}C") }
+    (out, t.row - top)
+}
+
+/// Words offered by Tab, apart from the names of tables and columns.
+const COMPLETIONS: str = "abs all and anti as asc avg between bigint boolean by case cast ceil checkpoint coalesce concat contains copy count create cross date date_diff date_part date_trunc decimal delete dense_rank desc describe distinct double drop else end ends_with except exists explain extract false filter first_value floor following from full generate_series greatest group groups having ilike in inner insert interval into is join lag last_value lead least left length like limit lower ltrim make_date max min not null nullif nulls offset on or order outer over partition power preceding qualify range read_csv read_parquet replace right round row_number rows select semi set show split_part starts_with stddev substring sum table tables then timestamp trim true unbounded union unique update upper using values varchar when where window with"
+const DOT_COMPLETIONS: str = ".exit .help .mode .quit .read .rows .schema .tables .timer"
+
+/// Completes the word before the cursor as far as the choices agree. When that adds nothing,
+/// returns the choices.
+pub fn LineEditor.complete(mut e: LineEditor, names: Vec<str>) -> Vec<str> {
+    let from = e.at
+    while from > 0 && is_word_byte(e.text.byte(from - 1)) { from -= 1 }
+    let dot = from == 1 && e.text.byte(0) == '.'
+    if dot { from = 0 }
+    if from == e.at { return [] }
+    let typed = e.text[from..e.at].clone()
+    let fits: Vec<str> = []
+    if dot { for w in DOT_COMPLETIONS.split(" ") { if w.starts_with(typed) { fits.push(w.clone()) } } } else {
+        let loud = typed.byte(0) >= 'A' && typed.byte(0) <= 'Z'
+        for w in COMPLETIONS.split(" ") { if begins_like(w, typed) { fits.push(if loud { w.upper() } else { w.clone() }) } }
+        for w in names { if begins_like(w, typed) && !fits.contains(w) { fits.push(w.clone()) } }
+        fits.sort()
+    }
+    if fits.len() == 0 { return [] }
+    let common = fits[0].len()
+    for w in fits { while !begins_like(w, fits[0][..common]) { common = fits[0].floor_char_boundary(common - 1) } }
+    if fits.len() == 1 { e.replace(from, e.at, "${fits[0]} "); return [] }
+    if common > typed.len() { e.replace(from, e.at, fits[0][..common]); return [] }
+    fits
+}
+
+priv fn begins_like(word: str, start: str) -> bool {
+    word.len() >= start.len() && word.is_char_boundary(start.len()) && same(word[..start.len()], start)
+}
+
+/// A history entry as one line of the file.
+pub fn pack_entry(t: str) -> str { t.replace("\\", "\\\\").replace("\n", "\\n") }
+
+pub fn unpack_entry(line: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '\\' && i + 1 < line.len() { i += 1; out.push(if line.byte(i) == 'n' { '\n' } else { line.byte(i) }) } else { out.push(c) }
+        i += 1
+    }
+    clean_input(std.text.from_utf8_lossy(out))
+}
+
+/// Presses the keys that `bytes` stand for, in an editor that remembers `past`.
+priv fn after_keys(past: Vec<str>, bytes: str) -> LineEditor {
+    let e = LineEditor { past: past.clone() }
+    e.reset()
+    let r = KeyReader {}
+    r.feed(bytes)
+    while r.next() is .Some(k) { let _ = e.press(k) }
+    e
+}
+
+/// The text with `|` where the cursor is.
+priv fn marked(e: LineEditor) -> str { "${e.text[..e.at]}|${e.text[e.at..]}" }
+
+test "keys arrive whole, however the bytes are split" {
+    let bytes = "aé日👍\x1b[D\x1b[1;5C\x1bOH\x1b[3~\x1bb\x01\x1b[200~x\r\ny\x1b[201~\x7f\r"
+    let whole: Vec<Key> = []
+    let r = KeyReader {}
+    r.feed(bytes)
+    while r.next() is .Some(k) { whole.push(k) }
+    assert whole.len() == 10
+    assert whole[0] == .Text("aé日👍") && whole[1] == .Left && whole[2] == .WordRight && whole[3] == .Home
+    assert whole[4] == .Delete && whole[5] == .WordLeft && whole[6] == .Home
+    assert whole[7] == .Paste("x\r\ny") && whole[8] == .Backspace && whole[9] == .Enter
+    // One byte at a time: the same keys, and no broken character.
+    let text = ""
+    let count: u64 = 0
+    let one = KeyReader {}
+    for i in 0..bytes.len() {
+        one.feed(std.bytes.of_str(bytes).view_of()[i..i + 1])
+        while one.next() is .Some(k) { if k is .Text(t) { text.push(t) } else { count += 1 } }
+    }
+    assert text == "aé日👍" && count == 9
+}
+
+test "unknown and broken sequences leave nothing behind" {
+    assert marked(after_keys([], "a\x1b[15~\x1b[?1;2c\x1bOP\x1b[1;2Pb\x00\x1c")) == "ab|"
+    assert marked(after_keys([], "a\x1b[1\x01b")) == "b|a"
+    let r = KeyReader {}
+    r.feed(b"\xff\x80a")
+    assert r.next() == .Some(.Text("\u{fffd}\u{fffd}a"))
+}
+
+test "a paste without an end can be cancelled" {
+    let r = KeyReader {}
+    r.feed(b"\x1b[200~abc")
+    assert r.next().is_none()
+    r.feed(b"\x03x")
+    assert r.next() == .Some(.Cancel) && r.next() == .Some(.Text("x"))
+}
+
+test "moves and deletes by whole characters" {
+    assert marked(after_keys([], "日本\x1b[D")) == "日|本"
+    assert marked(after_keys([], "日本\x7f")) == "日|"
+    // A letter with a combining accent, and a family joined from three people.
+    assert marked(after_keys([], "xe\u{301}\x7f")) == "x|"
+    assert marked(after_keys([], "x👨\u{200d}👩\u{200d}👧\x1b[D")) == "x|👨\u{200d}👩\u{200d}👧"
+    assert marked(after_keys([], "\x7f\x1b[D\x1b[3~")) == "|"
+    assert marked(after_keys([], "abc\x1b[D\x1b[D\x04")) == "a|c"
+}
+
+test "moves and cuts by word" {
+    assert marked(after_keys([], "select naïve_x, b2\x1bb\x1bb")) == "select |naïve_x, b2"
+    assert marked(after_keys([], "a bc  d\x01\x1bf\x1bf")) == "a bc|  d"
+    assert marked(after_keys([], "from t.col \x17")) == "from |"
+    assert marked(after_keys([], "from t.col\x1b\x7f")) == "from t.|"
+    assert marked(after_keys([], "from t.col\x01\x1bd")) == "| t.col"
+}
+
+test "cuts to the ends of the line, then joins lines" {
+    let two = "\x1b[200~ab\ncd\x1b[201~"
+    assert marked(after_keys([], "$two\x15")) == "ab\n|"
+    assert marked(after_keys([], "$two\x15\x15")) == "ab|"
+    assert marked(after_keys([], "$two\x15\x15\x15")) == "|"
+    assert marked(after_keys([], "$two\x1b[A\x1b[D\x0b")) == "a|\ncd"
+    assert marked(after_keys([], "$two\x1b[A\x1b[D\x0b\x0b")) == "a|cd"
+}
+
+test "Enter runs complete statements and continues others" {
+    for t in ["", "  \n", "select 1;", "select 1;\n", "select 1; -- done", "select ';';", "select 1; select 2;", ".tables", ".mode csv\nselect 1;", "-- note", "select 1;\n.tables", "a /* ; */ b;"] {
+        assert is_complete(t)
+    }
+    for t in ["select 1", "select 1; select 2", "select ';", "select 1 -- ;", "select 1 /* ;", "select \"a;", "select 1\n.5", ".mode csv\nselect 1", " .tables"] {
+        assert !is_complete(t)
+    }
+    let e = after_keys([], "select 1")
+    assert e.press(.Enter) == .Draw && marked(e) == "select 1\n|"
+    let _ = e.press(.Text(";"))
+    let _ = e.press(.Up)
+    assert e.press(.Enter) == .Submit && e.text == "select 1\n;"
+}
+
+test "up and down move inside a statement first, then through the history" {
+    let past: Vec<str> = ["one;", "two\nlines;"]
+    assert marked(after_keys(past, "draft\x1b[A")) == "two\nlines;|"
+    assert marked(after_keys(past, "draft\x1b[A\x1b[A")) == "two|\nlines;"
+    assert marked(after_keys(past, "draft\x1b[A\x1b[A\x1b[A")) == "one;|"
+    assert marked(after_keys(past, "draft\x1b[A\x1b[A\x1b[A\x1b[A\x1b[B")) == "two\nlines;|"
+    assert marked(after_keys(past, "draft\x1b[A\x1b[B")) == "draft|"
+    assert marked(after_keys(past, "draft\x1b[B")) == "draft|"
+    assert marked(after_keys([], "\x1b[200~日本語\nab\nxyz\x1b[201~\x1b[A\x1b[A")) == "日本|語\nab\nxyz"
+}
+
+test "the history skips blanks and repeats, and has a limit" {
+    let e = LineEditor {}
+    assert e.remember("a;\n") && !e.remember("a;") && !e.remember(" \n") && e.remember("b;") && e.remember("a;")
+    assert e.past.len() == 3 && e.past[0] == "a;"
+    for i in 0..HISTORY_ENTRIES { assert e.remember("$i;") }
+    assert e.past.len() == HISTORY_ENTRIES && e.past[0] == "0;"
+}
+
+test "pasted control characters never reach the terminal" {
+    assert clean_input("a\x1b[31mb\u{85}c\x07\r\nd\re\tf é") == "a[31mbc\nd\ne\tf é"
+}
+
+test "a statement survives the history file" {
+    for t in ["select 1;", "a\nb\\n;", "\\", "\\\\n\n\n", "é\t'日本'"] {
+        assert unpack_entry(pack_entry(t)) == t && !pack_entry(t).contains("\n")
+    }
+    assert unpack_entry("cut\\") == "cut\\"
+}
+
+/// The lines of the screen, and the cursor.
+priv fn laid_out(text: str, at: u64, width: u64) -> str {
+    let t = lay_out(text, at, width)
+    "${std.text.join([r.text.clone() for r in t.rows], "/")} ${t.row},${t.col}"
+}
+
+test "lays out long lines, wide characters and continuation lines" {
+    assert laid_out("", 0, 80) == "duck>  0,6"
+    assert laid_out("ab\nc", 4, 80) == "duck> ab/  ..> c 1,7"
+    assert laid_out("abcdef", 2, 10) == "duck> abcd/ef 0,8"
+    assert laid_out("abcdef", 5, 10) == "duck> abcd/ef 1,1"
+    // Behind a full line the cursor stands on the next one.
+    assert laid_out("abcd", 4, 10) == "duck> abcd/ 1,0"
+    assert laid_out("abcd", 3, 10) == "duck> abcd 0,9"
+    assert laid_out("abcd\ne", 4, 10) == "duck> abcd//  ..> e 1,0"
+    assert laid_out("abcd\ne", 6, 10) == "duck> abcd/  ..> e 1,7"
+    // é takes one cell, 日 two, and a wide character is never split.
+    assert laid_out("é日", 5, 10) == "duck> é日 0,9"
+    assert laid_out("abc日", 6, 10) == "duck> abc/日 1,2"
+    assert laid_out("👨\u{200d}👩\u{200d}👧", 18, 20) == "duck> 👨\u{200d}👩\u{200d}👧 0,8"
+    assert laid_out("e\u{301}x", 3, 20) == "duck> e\u{301}x 0,7"
+    assert laid_out("\tx", 1, 20) == "duck>     x 0,10"
+}
+
+test "draws over the previous drawing and keeps to the height of the terminal" {
+    let (a, up) = lay_out("ab\nc", 1, 80).draw(24, 0)
+    assert a == "\r\x1b[Jduck> ab\r\n  ..> c\x1b[1A\r\x1b[7C" && up == 0
+    let (b, up2) = lay_out("ab\nc", 4, 80).draw(24, 3)
+    assert b == "\r\x1b[3A\x1b[Jduck> ab\r\n  ..> c\r\x1b[7C" && up2 == 1
+    // Full lines wrap by themselves, so that copied text has no extra line breaks.
+    assert lay_out("abcdef", 6, 10).draw(24, 0).0 == "\r\x1b[Jduck> abcdef\r\x1b[2C"
+    assert lay_out("abcd", 4, 10).draw(24, 0).0 == "\r\x1b[Jduck> abcd \r\r"
+    let (c, up3) = lay_out("1\n2\n3\n4\n5\n6", 6, 80).draw(3, 0)
+    assert c == "\r\x1b[J  ..> 3\r\n  ..> 4\r\n  ..> 5\x1b[1A\r\x1b[6C" && up3 == 1
+}
+
+test "completes keywords, names and dot commands" {
+    let names: Vec<str> = ["sightings", "species", "Weight", "größe"]
+    for c in [("sel", "select |"), ("SEL", "SELECT |"), ("select we", "select Weight |"), ("select t.spe", "select t.species |"), ("grö", "größe |"), (".mo", ".mode |"), ("xyz", "xyz|"), ("sig", "sightings |"), ("cou", "count |"), ("a ", "a |")] {
+        let e = after_keys([], c.0)
+        let _ = e.complete(names)
+        assert marked(e) == c.1
+    }
+    let two = after_keys([], "da")
+    assert two.complete(names).len() == 0 && marked(two) == "date|"
+    assert std.text.join(two.complete(names), " ") == "date date_diff date_part date_trunc"
+}

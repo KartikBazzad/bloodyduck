@@ -137,28 +137,46 @@ priv fn Shell.command(mut s: Shell, line: str) needs { std.sys.Fs, std.sys.Stdio
     }
 }
 
-priv fn Shell.stdin(mut s: Shell) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files } {
+/// Runs text in which lines that start with a dot, between statements, are commands. Stops at the
+/// first failure.
+priv fn Shell.lines(mut s: Shell, text: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files } {
+    let sql = ""
+    for line in text.split("\n") {
+        if line.starts_with(".") && sql.trim().len() == 0 {
+            s.command(line)
+            if s.failed || s.done { return }
+            continue
+        }
+        sql.push(line)
+        sql.push("\n")
+        if line.trim_end().ends_with(";") {
+            if !s.run(sql) || s.done { return }
+            sql = ""
+        }
+    }
+    if sql.trim().len() > 0 { let _ = s.run(sql) }
+}
+
+/// Runs what is typed into the line editor. False if the terminal cannot be used for that.
+priv fn Shell.converse(mut s: Shell, mut c: Console) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Files } {
+    while !s.done {
+        match c.read(s.db) {
+            .Text(t) => { s.failed = false; if t.starts_with(".") || t.contains("\n.") { s.lines(t) } else { let _ = s.run(t) } }
+            .End => break
+            .Unusable => return false
+        }
+    }
+    true
+}
+
+priv fn Shell.stdin(mut s: Shell) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Files } {
     if !s.interactive {
         let all: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
-        let text = if all is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
-        let sql = ""
-        for line in text.split("\n") {
-            if line.starts_with(".") && sql.trim().len() == 0 {
-                s.command(line)
-                if s.failed || s.done { return }
-                continue
-            }
-            sql.push(line)
-            sql.push("\n")
-            if line.trim_end().ends_with(";") {
-                if !s.run(sql) || s.done { return }
-                sql = ""
-            }
-        }
-        if sql.trim().len() > 0 { let _ = s.run(sql) }
+        s.lines(if all is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" })
         return
     }
     s.print("BloodyDuck $VERSION. End statements with ;  Type .help for help.\n")
+    if Console.open() is .Some(c) { if s.converse(mut c) { s.failed = false; return } }
     let pending = ""
     let input = std.bytes.Bytes.new()
     s.print(b"duck> ")
@@ -176,8 +194,8 @@ priv fn Shell.stdin(mut s: Shell) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
     s.failed = false
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    provide { std.tasks.PoolTasks, Files.Disk } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    provide { std.tasks.PoolTasks, Files.Disk, std.os.Libc } {
         let args = std.os.args()
         let s = Shell { db: Db.new(), disk: .None }
         let sql: Vec<str> = []

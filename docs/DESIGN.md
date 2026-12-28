@@ -102,6 +102,21 @@ dictionary tells the optimizer how many distinct texts there are.
 - **Writes** version 1 pages with Snappy, a dictionary where it is smaller, and min/max for
   integers, dates, timestamps and decimals. The result is built in memory first.
 
+## Shell
+
+`src/editor.blood` turns keys into edits and lays the statement out for the width of the terminal;
+it does no input or output. `src/shell.blood` does the rest.
+
+- **Raw mode** is on only while a statement is typed. A query runs with the user's own settings, so
+  Ctrl-C ends the program, and saved data is safe. The exit hooks of Blood's library restore the
+  terminal after a signal or a crash.
+- **Enter** runs the text once every statement in it ends with `;` outside quotes and comments, and
+  otherwise starts a new line. Pasted text never runs by itself if the terminal marks it as pasted.
+- **History** is appended to `~/.bloodyduck_history` before a statement runs. The file is cut back
+  to 1,000 statements or 1 MB when it reaches twice that. If it cannot be used, history lasts for
+  the session.
+- **Plain lines** are read, as before, when input or output is not a terminal or `TERM` is `dumb`.
+
 ## How it is tested
 
 | Check | What it covers |
@@ -112,6 +127,7 @@ dictionary tells the optimizer how many distinct texts there are.
 | `tests/fuzz.py` | Random queries, compared with DuckDB. `windows` and `sorts` at the end of the command run only random window frames, or full sorts compared row by row. |
 | `tests/durability.py` | Kills the real program mid-write, damages a block on purpose, and opens a file written before DECIMAL existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
+| `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 
 ## Limits of this version
 
@@ -127,4 +143,5 @@ dictionary tells the optimizer how many distinct texts there are.
 - No nested types, `string_agg` or `FULL JOIN USING`.
 - Files are about twice the size of DuckDB's on TPC-H.
 - Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
-- The shell has no line editing or history.
+- Ctrl-C during a query ends the shell; there is no way to stop only the query. The shell cannot
+  search its history.

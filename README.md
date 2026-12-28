@@ -23,9 +23,11 @@ bin/bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
 bin/bloodyduck birds.bdb
 ```
 
-The last one opens a shell; `.help` lists its commands. Without a file name, the database lives in
-memory. `-csv` and `-json` change the output, `-timer` times each query, and `-readonly` lets
-several processes read one file.
+The last one opens a shell; `.help` lists its commands. The arrow keys move through the statement
+and the ones before it, which are kept in `~/.bloodyduck_history`, readable only by you. Tab
+completes keywords and names, Ctrl-C drops what you typed, and Ctrl-D leaves. Without a file name,
+the database lives in memory. `-csv` and `-json` change the output, `-timer` times each query, and
+`-readonly` lets several processes read one file.
 
 Parquet files can be queried where they are, and written:
 
@@ -86,7 +88,12 @@ python3 tests/durability.py
 python3 tests/parquet.py
 ```
 
-The Python checks compare against the `duckdb` command, so it must be installed.
+```bash
+python3 tests/shell.py
+```
+
+`tests/compare.py`, `tests/fuzz.py` and `tests/parquet.py` compare against the `duckdb` command, so
+it must be installed. `tests/shell.py` types into the shell through a pseudo-terminal.
 `bench/tpch_data.sh` makes the TPC-H data (about 2 GB) for `tests/compare.py tpch`,
 `bench/run.py` and `bench/parquet.py`.
 
