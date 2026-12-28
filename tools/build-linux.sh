@@ -5,5 +5,7 @@ set -e
 cd "$(dirname "$0")/.."
 mkdir -p bin
 for arch in ${@:-x64 arm64}; do
-    BLOOD_CC="$PWD/tools/linux-cc" blood build bloodyduck.main --target "linux-$arch" -o "bin/bloodyduck-linux-$arch"
+    out="bin/bloodyduck-linux-$arch"
+    LINUX_ARCH="$arch" BLOOD_CC="$PWD/tools/linux-cc" blood build bloodyduck.main --target "linux-$arch" -o "$out"
+    file "$out" | grep -q "static" || { echo "$out needs libraries from the system it runs on:"; file "$out"; exit 1; }
 done
