@@ -43,7 +43,7 @@ TPC-H at scale 1 on an Apple M4, best of 10 warm runs, against DuckDB 2.0.0: Blo
 as long on average (geometric mean 1.00), and 267 ms against 241 ms for all 22 queries together.
 It is clearly faster on 9 queries and furthest behind on Q18, at 1.6 times. Money columns are
 DECIMAL(15,2) in both, and all 22 answers are the same to the last digit.
-Its files are about twice as large.
+The file takes 197 MB, against 292 MB for DuckDB's.
 
 `bench/windows.py` times 12 window queries over the same data. Seven of them, among them moving
 averages, moving maximums and 30-day totals, finish well ahead of DuckDB.

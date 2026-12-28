@@ -1,0 +1,386 @@
+namespace bloodyduck
+
+// Packed whole numbers. A list starts with its smallest value (8 bytes) and a step that divides
+// every distance from it (varint). What is packed is the number of steps. Then come frames of 1,024
+// values, each with a shape, a bit width and its smallest value (varint), in one of three shapes:
+//
+//   plain   distances from the smallest value
+//   delta   the smallest difference between neighbours (zigzag varint), then what each adds to it
+//   runs    the number of runs (varint), then the values, then the lengths less one in 10 bits
+//
+// Up to 32 bits wide, 256 values at a time are packed in 16 lanes of 16 bits or 8 lanes of 32 bits,
+// so that whole vectors are unpacked at once. Everything else is one stream of bits. Readers load
+// eight bytes at a time, so SPARE bytes must follow.
+
+const FRAME: u64 = 1024
+const LOT: u64 = 256
+const SPARE: u64 = 8
+
+const S_PLAIN: u8 = 0
+const S_DELTA: u8 = 1
+const S_RUNS: u8 = 2
+
+/// Bits for numbers up to `top`. Past 57 a number can straddle nine bytes, so it gets all 64.
+pub fn bits_for(top: u64) -> u64 {
+    let n = 64 - top.leading_zeros()
+    if n > 57 { 64 } else { n }
+}
+
+@overflow(wrap)
+priv fn mask_of(w: u64) -> u64 { if w >= 64 { std.u64.MAX } else { (1u64 << w) - 1 } }
+
+/// Bytes that `n` numbers of `w` bits take.
+pub fn bits_size(n: u64, w: u64) -> u64 { if w <= 32 { (n / LOT) * w * 32 + ((n % LOT) * w + 7) / 8 } else { stream_size(n, w) } }
+
+priv fn stream_size(n: u64, w: u64) -> u64 { (n * w + 7) / 8 }
+
+@overflow(wrap)
+priv fn put_stream(mut out: Vec<u8>, v: [u64], w: u64) {
+    if w == 0 { return }
+    if w == 64 { for x in v { out.push_u64_le(x) }; return }
+    let held: u64 = 0
+    let bits: u64 = 0
+    for x in v {
+        held = held | (x << bits)
+        bits += w
+        while bits >= 8 { out.push(held.to_u8()); held = held >> 8; bits -= 8 }
+    }
+    if bits > 0 { out.push(held.to_u8()) }
+}
+
+/// Packs numbers that all fit in `w` bits.
+@overflow(wrap)
+pub fn pack_bits(mut out: Vec<u8>, v: [u64], w: u64) {
+    let i: u64 = 0
+    if w > 0 && w <= 16 {
+        while i + LOT <= v.len() {
+            let t: [u16; 256] = [0; 256]
+            for r in 0..16u64 {
+                let k = r * w / 16 * 16
+                let s = r * w % 16
+                for l in 0..16u64 { t[k + l] = t[k + l] | (v[i + r * 16 + l] << s).to_u16() }
+                if s + w > 16 { for l in 0..16u64 { t[k + 16 + l] = (v[i + r * 16 + l] >> (16 - s)).to_u16() } }
+            }
+            for k in 0..w * 16 { out.push_u16_le(t[k]) }
+            i += LOT
+        }
+    } else if w > 0 && w <= 32 {
+        while i + LOT <= v.len() {
+            let t: [u32; 256] = [0; 256]
+            for r in 0..32u64 {
+                let k = r * w / 32 * 8
+                let s = r * w % 32
+                for l in 0..8u64 { t[k + l] = t[k + l] | (v[i + r * 8 + l] << s).to_u32() }
+                if s + w > 32 { for l in 0..8u64 { t[k + 8 + l] = (v[i + r * 8 + l] >> (32 - s)).to_u32() } }
+            }
+            for k in 0..w * 8 { out.push_u32_le(t[k]) }
+            i += LOT
+        }
+    }
+    put_stream(mut out, v[i..], w)
+}
+
+/// Unpacks 256 numbers of 1 to 16 bits.
+@overflow(wrap)
+pub fn lot16(d: [u8], w: u64, mut out: [u16]) {
+    let mask = std.simd.u16x16.splat(mask_of(w).to_u16())
+    let word = std.simd.u16x16.load(d, 0)
+    let at: u64 = 0
+    let shift: u64 = 0
+    for r in 0..16u64 {
+        let v = word >> std.simd.u16x16.splat(shift.to_u16())
+        shift += w
+        if shift >= 16 {
+            shift -= 16
+            at += 32
+            if at < w * 32 {
+                word = std.simd.u16x16.load(d, at)
+                if shift > 0 { v = v | (word << std.simd.u16x16.splat((w - shift).to_u16())) }
+            }
+        }
+        std.simd.u16x16.store_slice(v & mask, mut out, r * 16)
+    }
+}
+
+/// Unpacks 256 numbers of 17 to 32 bits.
+@overflow(wrap)
+priv fn lot32(d: [u8], w: u64, mut out: [u32]) {
+    let mask = std.simd.u32x8.splat(mask_of(w).to_u32())
+    let word = std.simd.u32x8.load(d, 0)
+    let at: u64 = 0
+    let shift: u64 = 0
+    for r in 0..32u64 {
+        let v = word >> std.simd.u32x8.splat(shift.to_u32())
+        shift += w
+        if shift >= 32 {
+            shift -= 32
+            at += 32
+            if at < w * 32 {
+                word = std.simd.u32x8.load(d, at)
+                if shift > 0 { v = v | (word << std.simd.u32x8.splat((w - shift).to_u32())) }
+            }
+        }
+        std.simd.u32x8.store_slice(v & mask, mut out, r * 8)
+    }
+}
+
+/// Number `i` of a stream that starts at `at`.
+@inline
+@overflow(wrap)
+pub fn stream_at(d: [u8], at: u64, w: u64, i: u64) -> u64 { (std.bytes.load_u64_le(d, at + (i * w >> 3)) >> (i * w & 7)) & mask_of(w) }
+
+/// `t` times `step`, plus `base`. Vectors have no 64-bit multiplication, but one of two numbers
+/// under 2^32 will do for most steps.
+@overflow(wrap)
+priv fn scale16(t: [u16; 256], base: i64, step: u64, mut out: [i64]) {
+    // Told the length once, the compiler drops the checks inside the loops and uses vectors.
+    if out.len() != LOT { return }
+    let small = step.to_u32()
+    if step == 1 { for k in 0..LOT { out[k] = base + t[k].to_i64() } }
+    else if small.to_u64() == step { for k in 0..LOT { out[k] = base + (t[k].to_u64() * small.to_u64()).to_i64() } }
+    else { for k in 0..LOT { out[k] = base + (t[k].to_u64() * step).to_i64() } }
+}
+
+@overflow(wrap)
+priv fn scale32(t: [u32; 256], base: i64, step: u64, mut out: [i64]) {
+    // Told the length once, the compiler drops the checks inside the loops and uses vectors.
+    if out.len() != LOT { return }
+    let small = step.to_u32()
+    if step == 1 { for k in 0..LOT { out[k] = base + t[k].to_i64() } }
+    else if small.to_u64() == step { for k in 0..LOT { out[k] = base + (t[k].to_u64() * small.to_u64()).to_i64() } }
+    else { for k in 0..LOT { out[k] = base + (t[k].to_u64() * step).to_i64() } }
+}
+
+/// Unpacks as many numbers as `out` holds, times `step` and plus `base`.
+/// The caller has checked that they and SPARE more bytes are there.
+@overflow(wrap)
+priv fn unpack_bits(d: [u8], from: u64, w: u64, base: i64, step: u64, mut out: [i64]) {
+    let n = out.len()
+    let at = from
+    let i: u64 = 0
+    if w == 0 { while i < n { out[i] = base; i += 1 }; return }
+    if w <= 16 {
+        let t: [u16; 256] = [0; 256]
+        while i + LOT <= n {
+            lot16(d[at..at + w * 32], w, mut t)
+            scale16(t, base, step, mut out[i..i + LOT])
+            at += w * 32
+            i += LOT
+        }
+    } else if w <= 32 {
+        let t: [u32; 256] = [0; 256]
+        while i + LOT <= n {
+            lot32(d[at..at + w * 32], w, mut t)
+            scale32(t, base, step, mut out[i..i + LOT])
+            at += w * 32
+            i += LOT
+        }
+    }
+    let k: u64 = 0
+    while i < n { out[i] = base + (stream_at(d, at, w, k) * step).to_i64(); i += 1; k += 1 }
+}
+
+@overflow(wrap)
+priv fn to_zigzag(x: i64) -> u64 { ((x << 1) ^ (x >> 63)).to_u64() }
+
+/// Reads what `put_varint` wrote.
+@overflow(wrap)
+pub fn get_varint(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let x: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= d.len() || shift > 63 { fail broken() }
+        let b = d[at]
+        at += 1
+        x = x | ((b & 127).to_u64() << shift)
+        if b < 128 { return x }
+        shift += 7
+    }
+}
+
+/// The largest number that divides every distance from `lo`.
+@overflow(wrap)
+priv fn step_of(v: [i64], lo: i64) -> u64 {
+    let g: u64 = 0
+    for x in v {
+        let d = (x - lo).to_u64()
+        if d == 0 || (g > 0 && d % g == 0) { continue }
+        while d > 0 { let r = g % d; g = d; d = r }
+        if g == 1 { return 1 }
+    }
+    std.num.max(g, 1)
+}
+
+/// Packs whole numbers, each frame in the shape that is smallest there.
+@overflow(wrap)
+pub fn put_nums(mut out: Vec<u8>, v: [i64]) {
+    let (lo, hi) = bounds(v)
+    let step = step_of(v, lo)
+    out.push_u64_le(lo.to_u64())
+    put_varint(mut out, step)
+    // Differences of steps must fit an i64.
+    let near = (hi - lo).to_u64() / step < (1u64 << 62)
+    let from: u64 = 0
+    let q: Vec<u64> = []
+    while from < v.len() {
+        let part = v[from..std.num.min(from + FRAME, v.len())]
+        let n = part.len()
+        q.clear()
+        if step == 1 { for x in part { q.push((x - lo).to_u64()) } } else { for x in part { q.push((x - lo).to_u64() / step) } }
+        let first = q[0]
+        let low = first
+        let top = first
+        let dlow = std.i64.MAX
+        let dtop = std.i64.MIN
+        let runs: u64 = 1
+        for i in 1..n {
+            let d = (q[i] - q[i - 1]).to_i64()
+            low = std.num.min(low, q[i])
+            top = std.num.max(top, q[i])
+            dlow = std.num.min(dlow, d)
+            dtop = std.num.max(dtop, d)
+            runs += if d != 0 { 1 } else { 0 }
+        }
+        let w = bits_for(top - low)
+        let dw = if near && n > 1 { bits_for((dtop - dlow).to_u64()) } else { 64 }
+        // Runs shorter than this would take longer to read.
+        if runs * 8 <= n && runs * (w + 10) + 16 < std.num.min(n * w, n * (dw + 1)) {
+            out.push(S_RUNS)
+            out.push(w.to_u8())
+            put_varint(mut out, low)
+            put_varint(mut out, runs)
+            let values: Vec<u64> = []
+            let lens: Vec<u64> = []
+            let start: u64 = 0
+            for i in 1..n + 1 { if i == n || q[i] != q[i - 1] { values.push(q[start] - low); lens.push(i - start - 1); start = i } }
+            put_stream(mut out, values, w)
+            put_stream(mut out, lens, 10)
+        } else if dw < w {
+            out.push(S_DELTA)
+            out.push(dw.to_u8())
+            put_varint(mut out, first)
+            put_varint(mut out, to_zigzag(dlow))
+            let last = first - dlow.to_u64()
+            for i in 0..n { let x = q[i]; q[i] = x - last - dlow.to_u64(); last = x }
+            pack_bits(mut out, q, dw)
+        } else {
+            out.push(S_PLAIN)
+            out.push(w.to_u8())
+            put_varint(mut out, low)
+            for i in 0..n { q[i] -= low }
+            pack_bits(mut out, q, w)
+        }
+        from += n
+    }
+}
+
+/// Reads as many numbers as `out` holds and moves `at` past them.
+pub fn get_nums(d: [u8], mut at: u64, mut out: [i64]) fails { Error } {
+    let (lo, step) = get_start(d, mut at)?
+    let from: u64 = 0
+    while from < out.len() {
+        let to = std.num.min(from + FRAME, out.len())
+        get_frame(d, mut at, lo, step, mut out[from..to])?
+        from = to
+    }
+}
+
+/// The same for other types, with `f` of each number.
+@inline(always)
+pub fn get_nums_as<T>(d: [u8], mut at: u64, mut out: [T], f: |i64| -> T) fails { Error } {
+    let (lo, step) = get_start(d, mut at)?
+    let t: [i64; 1024] = [0; 1024]
+    let from: u64 = 0
+    while from < out.len() {
+        let to = std.num.min(from + FRAME, out.len())
+        get_frame(d, mut at, lo, step, mut t[0..to - from])?
+        convert(t, mut out[from..to], f)
+        from = to
+    }
+}
+
+@inline(always)
+priv fn convert<T>(t: [i64; 1024], mut out: [T], f: |i64| -> T) {
+    // Told that the numbers are enough, the compiler drops the checks inside the loop and uses vectors.
+    let n = out.len()
+    if n > FRAME { return }
+    for k in 0..n { out[k] = f(t[k]) }
+}
+
+/// Makes `v` hold `len` values, to be overwritten. A vector that is used again for the next block
+/// costs nothing: it is not cleared, and its memory is mapped and often still in the cache.
+///
+/// `any` should not be zero. Large vectors of zeros come from the system as cleared pages, and asking
+/// for those from ten threads at once took longer than unpacking.
+pub fn make_room<T: Copy>(mut v: Vec<T>, len: u64, any: T) {
+    if v.len() > len { v.truncate(len) } else if v.len() < len { v = Vec.filled(len, any.clone()) }
+}
+
+/// Whether a block could hold `n` numbers, as every frame takes at least three bytes. Checked before
+/// memory is set aside for them.
+pub fn could_hold(d: [u8], n: u64) -> bool { n / FRAME <= d.len() }
+
+priv fn get_start(d: [u8], mut at: u64) -> (i64, u64) fails { Error } {
+    if at + 8 > d.len() { fail broken() }
+    at += 8
+    (std.bytes.load_i64_le(d, at - 8), get_varint(d, mut at)?)
+}
+
+@inline
+priv fn fill8(mut out: [i64], x: i64) {
+    if out.len() != 8 { return }
+    for k in 0..8u64 { out[k] = x }
+}
+
+@overflow(wrap)
+priv fn get_frame(d: [u8], mut at: u64, lo: i64, step: u64, mut out: [i64]) fails { Error } {
+    let n = out.len()
+    if at + 2 > d.len() { fail broken() }
+    let shape = d[at]
+    let w = d[at + 1].to_u64()
+    at += 2
+    if w > 57 && w != 64 { fail broken() }
+    let base = lo + (get_varint(d, mut at)? * step).to_i64()
+    match shape {
+        S_PLAIN => {
+            let end = at + bits_size(n, w)
+            if end + SPARE > d.len() { fail broken() }
+            unpack_bits(d, at, w, base, step, mut out)
+            at = end
+        }
+        S_DELTA => {
+            let add = zigzag(get_varint(d, mut at)?) * step.to_i64()
+            let end = at + bits_size(n, w)
+            if end + SPARE > d.len() { fail broken() }
+            unpack_bits(d, at, w, add, step, mut out)
+            let last = base - add
+            for i in 0..n { last += out[i]; out[i] = last }
+            at = end
+        }
+        S_RUNS => {
+            let runs = get_varint(d, mut at)?
+            if runs > n { fail broken() }
+            let lens = at + stream_size(runs, w)
+            let end = lens + stream_size(runs, 10)
+            if end + SPARE > d.len() { fail broken() }
+            // Eight places are filled whether the run is that long or not, because a loop that ends
+            // at a surprising place costs more. There is room for the last one to run over.
+            let t: [i64; 1032] = [0; 1032]
+            let i: u64 = 0
+            for r in 0..runs {
+                let x = base + (stream_at(d, at, w, r) * step).to_i64()
+                let to = i + stream_at(d, lens, 10, r) + 1
+                if to > n { fail broken() }
+                while i < to {
+                    fill8(mut t[i..i + 8], x)
+                    i += 8
+                }
+                i = to
+            }
+            if i != n { fail broken() }
+            let _ = std.slice.copy_from(mut out, t[0..n])
+            at = end
+        }
+        _ => fail broken()
+    }
+}

@@ -66,7 +66,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 
 ## Storage
 
-A database is one file, at format version `BDUCK001`:
+A database is one file, at format version `BDUCK002`:
 
 ```text
 header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | catalog
@@ -78,10 +78,29 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
 - **The first save** and **compaction** write a temporary file and rename it when it is complete.
   Compaction runs on `CHECKPOINT`, and by itself once a file over 32 MB is more than half
   unused.
-- **Blocks:** integers are packed to 1, 2, 4 or 8 bytes above their minimum. Doubles are stored
-  as scaled integers when that is exact. Text uses a dictionary when that is smaller.
-- **Reading** maps the file into memory and decodes the columns a query needs. Each block's
-  checksum is verified the first time a session reads it.
+- **Blocks:** one column of one row group each, encoded in whichever way is smallest unless that
+  would cost speed for little. Nothing needs a general-purpose compressor.
+  - **Whole numbers**, which are also what dates, decimals, dictionary codes and text lengths come
+    down to, lose what they have in common: their minimum and their greatest common divisor. Then
+    every 1,024 values pick one of three shapes: plain values, differences from the value before,
+    or runs, each at the exact number of bits its values need. Runs are used only when they are 8
+    long on average, because short ones decode slowly. Values up to 32 bits wide are laid out in
+    lanes, so that one instruction unpacks several.
+  - **Doubles** are stored as whole numbers over a power of ten when that gives back the same
+    bits, with a list of the exceptions, and otherwise as their bits.
+  - **Text** uses a dictionary of whole texts when that is smaller. What is left, long and mostly
+    unique, is written as codes for up to 4,096 words of 1 to 16 bytes, learned from a sample of
+    the block. That takes a quarter of the space of `l_comment` and decodes by copying 16 bytes
+    per word. Text that would not shrink by a quarter stays as it is.
+  - **Nulls** repeat the value before them, so they cost next to nothing.
+- **Reading** maps the file into memory and decodes the columns a query needs, into the memory of
+  the row group before. A table with few row groups has its columns decoded in parallel. Each
+  block's checksum is verified the first time a session reads it, and decoding checks its input
+  too, so even a block with a matching checksum cannot lead it outside its memory.
+- **Files of format `BDUCK001`** open as before, and reading leaves them alone. The first save
+  rewrites the whole file, through a temporary one like compaction, because blocks of both formats
+  behind an old header would be misread by an older program. Older programs refuse the new format,
+  and this one refuses later formats by name.
 - **Locking:** one process can write, or several can read with `-readonly`.
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
@@ -106,11 +125,11 @@ dictionary tells the optimizer how many distinct texts there are.
 
 | Check | What it covers |
 |---|---|
-| `blood test` | Units, and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save and a compaction, 16 ways each. Failed writes too. |
+| `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a compaction and the upgrade of an old file, 16 ways each. Failed writes too. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries, compared with DuckDB. `windows` and `sorts` at the end of the command run only random window frames, or full sorts compared row by row. |
-| `tests/durability.py` | Kills the real program mid-write, damages a block on purpose, and opens a file written before DECIMAL existed. |
+| `tests/durability.py` | Kills the real program mid-write, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 
 ## Limits of this version
@@ -125,6 +144,6 @@ dictionary tells the optimizer how many distinct texts there are.
 - Window frames have no `EXCLUDE`, window functions no `DISTINCT` or `IGNORE NULLS`, and a
   correlated subquery cannot contain one.
 - No nested types, `string_agg` or `FULL JOIN USING`.
-- Files are about twice the size of DuckDB's on TPC-H.
+- The first change to a file of an older version rewrites all of it, and needs the space for both.
 - Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
 - The shell has no line editing or history.

@@ -40,6 +40,8 @@ priv struct Pipe {
     /// The mapped database file, for chunks that are only on disk, and the types of `cols`.
     file: [u8]
     checked: [std.sync.Atomic<u32>]
+    /// By chunk: its columns, when they were unpacked before the workers started.
+    ready: Vec<Vec<Column>>
     /// Set when the chunks are the row groups of a Parquet file, which `file` then is.
     parquet: Option<view Parquet> = .None
     types: Vec<Type>
@@ -152,7 +154,8 @@ priv fn drive(p: Plan, db: Db, stop: u64, top: Option<view Plan>, top_rows: u64,
     let chunks: [Chunk] = if linked { links[cur.link].pq.groups } else if cur.kind == .Scan { db.tables[cur.table].groups } else if cur.kind == .Rows { cur.rows } else { own }
     let cols: Vec<u64> = if cur.kind is .Scan | .Rows { cur.cols.clone() } else { Vec.from_fn(cur.fields.len(), { i => i }) }
     let types: Vec<Type> = if cur.kind == .Scan && !linked { [db.tables[cur.table].cols[c].ty for c in cols] } else { [] }
-    let pipe = Pipe { chunks, hints: known, file: if linked { links[cur.link].map.view_of() } else { db.file.view_of() }, checked: db.checked, parquet: if linked { .Some(links[cur.link].pq) } else { .None }, types, cols, stages, joins, stop, top, top_rows, agg }
+    let pipe = Pipe { chunks, hints: known, file: if linked { links[cur.link].map.view_of() } else { db.file.view_of() }, checked: db.checked, ready: [], parquet: if linked { .Some(links[cur.link].pq) } else { .None }, types, cols, stages, joins, stop, top, top_rows, agg }
+    pipe.ready = unpack_early(pipe)
     let next = std.sync.Atomic.new(0u64)
     let got = std.sync.Atomic.new(0u64)
     let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
@@ -163,11 +166,40 @@ priv fn drive(p: Plan, db: Db, stop: u64, top: Option<view Plan>, top_rows: u64,
     (sinks, joins)
 }
 
+/// With fewer chunks than half the workers, unpacks the columns of each side by side instead of
+/// leaving the other workers idle. A column that cannot be read is left for the worker to report.
+priv fn unpack_early(p: Pipe) -> Vec<Vec<Column>> needs { std.tasks.Tasks } {
+    let out: Vec<Vec<Column>> = []
+    if p.parquet.is_some() || p.stop != NONE || p.cols.len() < 2 || p.chunks.len() * 2 > std.tasks.Tasks.width() { return out }
+    let jobs: Vec<(u64, u64)> = []
+    for at in 0..p.chunks.len() {
+        let c = p.chunks[at]
+        // Smaller ones are done before another thread wakes up.
+        if c.cols.len() > 0 || c.len < 16384 || can_skip(p, c) || (p.hints.len() > 0 && c.stats.len() > 0 && hints_skip(p, c)) { continue }
+        for i in 0..p.cols.len() { jobs.push((at, i)) }
+    }
+    if jobs.len() == 0 { return out }
+    let done = std.tasks.par_map_dynamic(jobs, 1, { j =>
+        let r: Result<Column, Error> = try p.chunks[j.0].load(p.file, p.checked, p.cols[j.1], p.types[j.1])
+        r.ok()
+    })
+    for _ in p.chunks { out.push([]) }
+    let k: u64 = 0
+    for r in move done {
+        match move r { .Some(c) => out[jobs[k].0].push(move c), .None => {} }
+        k += 1
+    }
+    for cols in mut out { if cols.len() < p.cols.len() { cols.clear() } }
+    out
+}
+
 /// One worker: takes chunks from a shared counter until none are left.
 priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> Sink {
     let s = Sink {}
     if p.agg is .Some(a) { s.groups.push(new_groups(a)) }
     let trials = Vec.filled<(u64, u64)>(p.hints.len(), (0, 0))
+    // The columns of a stored chunk. The next one is unpacked in the same memory.
+    let held: Vec<Column> = []
     try {
         loop {
             if p.stop != NONE && got.load(.Relaxed) >= p.stop { break }
@@ -176,15 +208,19 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             let c = p.chunks[at]
             if can_skip(p, c) { continue }
             if p.hints.len() > 0 && c.stats.len() > 0 && hints_skip(p, c) { continue }
-            let held: Vec<Column> = []
+            let early = at < p.ready.len() && p.ready[at].len() > 0
             let stored = c.cols.len() == 0
-            if p.parquet is .Some(q) { for k in p.cols { held.push(q.load(p.file, at, k)?) } }
-            else if stored { for i in 0..p.cols.len() { held.push(c.load(p.file, p.checked, p.cols[i], p.types[i])?) } }
+            if early {}
+            else if p.parquet is .Some(q) { held.clear(); for k in p.cols { held.push(q.load(p.file, at, k)?) } }
+            else if stored {
+                while held.len() < p.cols.len() { held.push(Column.new(p.types[held.len()])) }
+                for i in 0..p.cols.len() { c.load_into(mut held[i], p.file, p.checked, p.cols[i], p.types[i])? }
+            }
             let from: u64 = 0
             while from < c.len {
                 let to = std.num.min(from + VEC, c.len)
                 let cols: Vec<Arg> = []
-                for i in 0..p.cols.len() { if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) } }
+                for i in 0..p.cols.len() { if early { cols.push(p.ready[at][i].window(from, to)) } else if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) } }
                 screen(p, Batch { cols, len: to - from }, mut trials, mut s)?
                 from = to
                 if p.stop != NONE && s.len >= p.stop { break }

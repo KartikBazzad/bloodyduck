@@ -1,12 +1,43 @@
 #!/usr/bin/env python3
 """Changes survive reopening, and a process killed at any moment leaves a readable database."""
-import pathlib, random, shutil, subprocess, sys, tempfile, time
+import pathlib, random, shutil, struct, subprocess, sys, tempfile, time
 DUCK = str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
 def sql(db, *qs, ok=True):
     p = subprocess.run([DUCK, db, "-csv", *(x for q in qs for x in ("-c", q))], capture_output=True, text=True)
     assert (p.returncode == 0) == ok, p.stderr
     return [l.split(",") for l in p.stdout.splitlines()][1:]
+def blocks(raw):
+    """Where the newest version of a database file keeps its blocks: (table, column, start, size)."""
+    _, at = max(struct.unpack_from("<QQ", raw, slot + 8) for slot in (0, 4096))
+    def take(form):
+        nonlocal at
+        at += struct.calcsize(form)
+        return struct.unpack_from(form, raw, at - struct.calcsize(form))
+    def name():
+        nonlocal at
+        n, = take("<Q")
+        at += n
+        return raw[at - n : at].decode()
+    out = []
+    for _ in range(*take("<Q")):
+        table, cols = name(), []
+        for _ in range(*take("<Q")):
+            cols.append(name())
+            if take("<B")[0] == 7: take("<BB")
+            take("<B")
+        for _ in range(*take("<Q")):
+            take("<Q")
+            for c in cols: out.append((table, c, *take("<QQIBqqI")[:2]))
+    return out
 def expect(got, want): assert got == want, f"got {got}, want {want}"
+
+def formats(raw): return {bytes(raw[slot : slot + 8]) for slot in (0, 4096) if raw[slot]}
+
+# What wrote before-packing.bdb.
+EVERY_KIND = [
+    """create table t as select range as id, 7 as same, range * 1000 as wide, range * 5000000000 as huge, case when range % 2 = 0 then -9223372036854775807 else 9223372036854775807 end as ends, case when range % 9 = 0 then null else range % 200 end as some, range / 100.0::double as cents, (range * 3)::double as whole, sqrt(range::double) as root, range % 3 = 0 as flag, 'row ' || range || ' of the old format, ünï' as line, 'only one' as one, case when range % 5 = 0 then null else 'kind ' || (range % 4) end as kind, 'code ' || (range % 300) as code, (range * 1.25)::decimal(12,2) as price, date '1970-01-01' + (range * 40)::bigint as day, timestamp '2001-02-03 04:05:06' as at_time from range(700)""",
+    "create table c as select 5 as five, null::bigint as gone from range(130000)",
+]
 
 with tempfile.TemporaryDirectory() as t:
     db = f"{t}/a.bdb"
@@ -38,15 +69,43 @@ with tempfile.TemporaryDirectory() as t:
     expect(sql(f"{t}/old.bdb", "select * from n"), [["1", "1.50"], ["-2", "0.10"], ["", ""]])
     expect(sql(f"{t}/old.bdb", "select * from t"), want)
 
+    # So do files from before the packed blocks, which hold every kind of block of that format.
+    old, new = f"{t}/packing.bdb", f"{t}/fresh.bdb"
+    shutil.copy(pathlib.Path(__file__).with_name("before-packing.bdb"), old)
+    sql(new, *EVERY_KIND)
+    same = ["select * from t order by id", "select count(*), sum(five), count(gone) from c"]
+    was = pathlib.Path(old).read_bytes()
+    assert formats(was) == {b"BDUCK001"} and formats(pathlib.Path(new).read_bytes()) == {b"BDUCK002"}
+    for q in same: expect(sql(old, q), sql(new, q))
+    assert pathlib.Path(old).read_bytes() == was, "reading changed the file"
+    # The first save rewrites such a file, so that older programs refuse it instead of misreading it.
+    sql(old, "insert into c values (6, 7)", "update t set code = 'x' where id = 3")
+    sql(new, "insert into c values (6, 7)", "update t set code = 'x' where id = 3")
+    assert formats(pathlib.Path(old).read_bytes()) == {b"BDUCK002"}
+    for q in same: expect(sql(old, q), sql(new, q))
+    # Files from a later version are refused with a reason.
+    later = bytearray(pathlib.Path(new).read_bytes())
+    for slot in (0, 4096):
+        if later[slot]: later[slot : slot + 8] = b"BDUCK003"
+    pathlib.Path(f"{t}/later.bdb").write_bytes(later)
+    p = subprocess.run([DUCK, f"{t}/later.bdb", "-c", "select 1"], capture_output=True, text=True)
+    assert p.returncode == 1 and "newer version" in p.stderr, p
+
     # A damaged block is reported, never returned as data.
-    sql(db, "insert into u select range from range(200000)")
-    raw = bytearray(pathlib.Path(db).read_bytes())
-    at = raw.rfind(b"\x10\x27\x00\x00\x11\x27\x00\x00")
-    assert at > 0
-    raw[at] ^= 1
-    pathlib.Path(f"{t}/bad.bdb").write_bytes(raw)
-    p = subprocess.run([DUCK, f"{t}/bad.bdb", "-c", "select sum(x) from u"], capture_output=True, text=True)
-    assert p.returncode == 1 and "damaged" in p.stderr, p
+    rnd, flips = random.Random(5), 0
+    sql(new, "insert into t select t.* from t, range(20)")
+    for file, table in ((new, "t"), (new, "c"), (f"{t}/before.bdb", "t")):
+        if not pathlib.Path(file).exists(): shutil.copy(pathlib.Path(__file__).with_name("before-packing.bdb"), file)
+        raw = pathlib.Path(file).read_bytes()
+        for name, col, at, size in blocks(raw):
+            if name != table: continue
+            for _ in range(3):
+                bad = bytearray(raw)
+                bad[at + rnd.randrange(size)] ^= 1 << rnd.randrange(8)
+                pathlib.Path(f"{t}/bad.bdb").write_bytes(bad)
+                p = subprocess.run([DUCK, f"{t}/bad.bdb", "-c", f"select min({col}) from {table}"], capture_output=True, text=True)
+                assert p.returncode == 1 and "damaged" in p.stderr, (table, col, p)
+                flips += 1
 
     # Kill writers at random moments. Each save adds one table-wide step, so the sum tells which one we see.
     db = f"{t}/k.bdb"
@@ -59,4 +118,4 @@ with tempfile.TemporaryDirectory() as t:
         n, lo, hi, s = map(int, sql(db, "select count(*), min(step), max(step), sum(r) from k")[0])
         assert n == 150000 and lo == hi and s == 11249925000 and seen <= lo <= seen + 1, (i, n, lo, hi, s, seen)
         seen = lo
-    print(f"durability ok: {killed} of 60 writers killed mid-run, {seen} updates landed")
+    print(f"durability ok: {killed} of 60 writers killed mid-run, {seen} updates landed, {flips} damaged blocks found")
