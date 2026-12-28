@@ -30,11 +30,15 @@ pub struct SetPart { pub link: u64 = NONE, pub cols: Vec<u64> = [], pub fixed: V
 
 pub const FIXED: u64 = 0x100000000
 
-/// Files that are read as one table.
-pub struct FileSet { pub key: FileArgs, pub cols: Vec<SetCol>, pub parts: Vec<SetPart> }
+/// Files that are read as one table. `at` is the function call that reads them, and `total` how many
+/// files there are with the ones that were ruled out by their names.
+pub struct FileSet { pub key: FileArgs, pub cols: Vec<SetCol>, pub parts: Vec<SetPart>, pub at: u64 = 0, pub total: u64 = 0 }
 
-/// The columns of one file.
-pub struct Head { pub path: str, pub cols: Vec<ColDef> }
+/// The columns of one file. `at` is its place among all files.
+pub struct Head { pub path: str, pub cols: Vec<ColDef>, pub at: u64 = 0 }
+
+/// What the `key=value` folders say: for each key its type, and the value for each file.
+pub struct Folders { pub keys: Vec<str> = [], pub types: Vec<Type> = [], pub values: Vec<Vec<Expr>> = [] }
 
 // ---------------------------------------------------------------- patterns
 
@@ -192,7 +196,7 @@ pub fn wider(a: Type, b: Type) -> Type { common(Expr { op: .Col, ty: a }, Expr {
 
 /// Lines up the columns of files. The first file says which columns there are; the types are its
 /// own too, unless `widen` is set. `virt` adds the column `filename` for queries that name it.
-pub fn unite(key: FileArgs, heads: Vec<Head>, widen: bool, virt: bool) -> FileSet fails { Error } {
+pub fn unite(key: FileArgs, heads: Vec<Head>, folders: Folders, widen: bool, virt: bool) -> FileSet fails { Error } {
     let cols: Vec<SetCol> = [SetCol { name: c.name.clone(), ty: c.ty } for c in heads[0].cols]
     let own = cols.len()
     let parts: Vec<SetPart> = []
@@ -227,13 +231,20 @@ pub fn unite(key: FileArgs, heads: Vec<Head>, widen: bool, virt: bool) -> FileSe
         cols.push(SetCol { name, ty: .Str, virt: key.filename.len() == 0 })
         for k in 0..parts.len() { parts[k].fix(cols.len() - 1, Expr.str_const(heads[k].path.clone())) }
     }
-    if key.hive != .Some(false) { add_folders(key, heads, mut cols, mut parts)? }
+    for i in 0..folders.keys.len() {
+        let name = folders.keys[i]
+        let at = cols.find_index({ c => same(c.name, name) }) ?? cols.len()
+        if at == cols.len() { cols.push(SetCol { name: name.clone(), ty: folders.types[i] }) }
+        else if key.filename.len() > 0 && same(cols[at].name, key.filename) { fail bad("the folders already have a column \"$name\"; choose another name with filename='...'") }
+        else { cols[at].ty = folders.types[i]; cols[at].virt = false }
+        for k in 0..parts.len() { parts[k].fix(at, folders.values[i][heads[k].at].clone()) }
+    }
     // The column that is only there by name goes last.
     if key.filename.len() == 0 && cols.len() > own && cols[own].virt {
         let last = cols.len()
         for i in own + 1..last { cols.swap(i - 1, i); for p in mut parts { p.cols.swap(i - 1, i) } }
     }
-    FileSet { key: key.clone(), cols, parts }
+    FileSet { key: key.clone(), cols, parts, total: parts.len() }
 }
 
 priv fn SetPart.fix(mut p: SetPart, col: u64, move value: Expr) {
@@ -242,17 +253,19 @@ priv fn SetPart.fix(mut p: SetPart, col: u64, move value: Expr) {
     if col < p.cols.len() { p.cols[col] = at } else { p.cols.push(at) }
 }
 
-priv fn add_folders(key: FileArgs, heads: Vec<Head>, mut cols: Vec<SetCol>, mut parts: Vec<SetPart>) fails { Error } {
-    let found: Vec<Vec<(str, str)>> = [folder_values(h.path) for h in heads]
+/// Reads the folders of `paths` as columns, if all have the same keys.
+pub fn folders_of(key: FileArgs, paths: Vec<str>) -> Folders fails { Error } {
+    let out = Folders {}
+    if key.hive == .Some(false) || paths.len() == 0 { return out }
+    let found: Vec<Vec<(str, str)>> = [folder_values(p) for p in paths]
     let n = found[0].len()
     for k in 1..found.len() {
         let fits = found[k].len() == n && for i in 0..n { if found[k][i].0 != found[0][i].0 { break false } } else { true }
         if fits { continue }
-        if key.hive == .Some(true) { fail bad("the folders of \"${heads[0].path}\" and \"${heads[k].path}\" do not have the same keys") }
-        return
+        if key.hive == .Some(true) { fail bad("the folders of \"${paths[0]}\" and \"${paths[k]}\" do not have the same keys") }
+        return out
     }
     for i in 0..n {
-        let name = found[0][i].0
         let texts: Vec<Option<str>> = []
         for f in found {
             let s = ""
@@ -260,13 +273,11 @@ priv fn add_folders(key: FileArgs, heads: Vec<Head>, mut cols: Vec<SetCol>, mut 
             texts.push(if s == "__HIVE_DEFAULT_PARTITION__" { .None } else { .Some(s) })
         }
         let (ty, values) = typed_values(texts)
-        let at = cols.find_index({ c => same(c.name, name) }) ?? cols.len()
-        if at == cols.len() { cols.push(SetCol { name: name.clone(), ty }) }
-        else if key.filename.len() > 0 && same(cols[at].name, key.filename) { fail bad("the folders already have a column \"$name\"; choose another name with filename='...'") }
-        else { cols[at].ty = ty; cols[at].virt = false }
-        let k: u64 = 0
-        for v in move values { parts[k].fix(at, move v); k += 1 }
+        out.keys.push(found[0][i].0.clone())
+        out.types.push(ty)
+        out.values.push(move values)
     }
+    out
 }
 
 /// A column with the same value in all of its `n` rows. Text is stored once.
@@ -366,11 +377,11 @@ test "folders give typed values" {
 test "columns are lined up by name" {
     let a = Head { path: "a", cols: [ColDef { name: "x", ty: .Int }, ColDef { name: "y", ty: .Str }] }
     let b = Head { path: "b", cols: [ColDef { name: "Y", ty: .Str }, ColDef { name: "z", ty: .Bool }, ColDef { name: "X", ty: .Float }] }
-    let s = unite(FileArgs {}, [Head { path: "a", cols: a.cols.clone() }, Head { path: "b", cols: b.cols.clone() }], false, true)?
+    let s = unite(FileArgs {}, [Head { path: "a", cols: a.cols.clone() }, Head { path: "b", cols: b.cols.clone() }], Folders {}, false, true)?
     assert s.cols.len() == 3 && s.cols[0].ty == .Int && s.cols[2].virt
     assert s.parts[1].cols[0] == 2 && s.parts[1].cols[1] == 0 && s.parts[1].cols[2] == FIXED
-    let r = try unite(FileArgs {}, [Head { path: "b", cols: b.cols.clone() }, Head { path: "a", cols: a.cols.clone() }], false, false)
+    let r = try unite(FileArgs {}, [Head { path: "b", cols: b.cols.clone() }, Head { path: "a", cols: a.cols.clone() }], Folders {}, false, false)
     assert r.is_err()
-    let u = unite(FileArgs { union: true }, [move a, move b], false, false)?
+    let u = unite(FileArgs { union: true }, [move a, move b], Folders {}, false, false)?
     assert u.cols.len() == 3 && u.cols[0].ty == .Float && u.parts[0].cols[2] == NONE && u.parts[1].cols[2] == 1
 }

@@ -91,15 +91,30 @@ test "sizes" {
     assert show_size(1234567890) == "1.2 GB" && show_size(16000000) == "16.0 MB"
 }
 
+/// A function call that reads Parquet files, and conditions that all rows it adds to the result pass.
+priv struct FileUse { from: From, conds: Vec<Expr> = [], alone: bool = false }
+
+/// The conditions that all have to hold for `e` to hold.
+priv fn conjuncts(e: Expr, mut out: Vec<Expr>) {
+    if e.op == .And { for a in e.args { conjuncts(a, mut out) } } else { out.push(e.clone()) }
+}
+
 priv fn run_linking(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let found: Vec<From> = []
+    let found: Vec<FileUse> = []
     db.named = false
     for q in s.query { files_of(q, mut found, mut db.named) }
     for e in s.filter { files_in(e, mut found, mut db.named) }
     for e in s.exprs { files_in(e, mut found, mut db.named) }
-    if s.kind == .CopyFrom && s.is_parquet() { found.push(copy_source(s)) }
+    if s.kind == .CopyFrom && s.is_parquet() { found.push(FileUse { from: copy_source(s) }) }
     try {
-        for f in found { let key = file_args(db, f)?; db.link(key)? }
+        for f in found {
+            let key = file_args(db, f.from)?
+            let paths = all_files(key.paths)?
+            let folders = folders_of(key, paths)?
+            let first = db.open_files([paths[0].clone()], paths.len() > 1)?
+            let keep = wanted_files(db, f.from, f.conds, f.alone, key, paths, folders, db.links.view_linear()[first[0]].pq.cols)
+            db.link(key, f.from.at, paths, folders, keep)?
+        }
         let o = run_linked(mut db, s)?
         db.unlink()
         o
@@ -107,9 +122,11 @@ priv fn run_linking(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Fil
 }
 
 /// The Parquet files that a query reads, in any part of it, and whether it names a column `filename`.
-priv fn files_of(q: Select, mut out: Vec<From>, mut named: bool) {
+priv fn files_of(q: Select, mut out: Vec<FileUse>, mut named: bool) {
     for c in q.ctes { files_of(c.sel, mut out, mut named) }
-    for f in q.from { files_from(f, mut out, mut named) }
+    let conds: Vec<Expr> = []
+    for e in q.filter { conjuncts(e, mut conds) }
+    for f in q.from { files_from(f, conds, q.from.len() == 1, mut out, mut named) }
     for i in q.items { files_in(i.expr, mut out, mut named) }
     for e in q.filter { files_in(e, mut out, mut named) }
     for e in q.group { files_in(e, mut out, mut named) }
@@ -120,15 +137,25 @@ priv fn files_of(q: Select, mut out: Vec<From>, mut named: bool) {
     for o in q.order { files_in(o.expr, mut out, mut named) }
 }
 
-priv fn files_from(f: From, mut out: Vec<From>, mut named: bool) {
-    if f.kind == .Func && reads_parquet(f.name) { out.push(f.clone()) }
+priv fn files_from(f: From, conds: Vec<Expr>, alone: bool, mut out: Vec<FileUse>, mut named: bool) {
+    if f.kind == .Func && reads_parquet(f.name) { out.push(FileUse { from: f.clone(), conds: conds.clone(), alone }) }
     for c in f.using_cols { if same(c, "filename") { named = true } }
     for s in f.sub { files_of(s, mut out, mut named) }
-    for k in f.kids { files_from(k, mut out, mut named) }
+    if f.kids.len() == 2 {
+        let on: Vec<Expr> = []
+        for e in f.on { conjuncts(e, mut on) }
+        // WHERE sees a row of NULL where an outer join found no partner, so it says nothing about the
+        // files on that side. ON does.
+        let all = conds.clone()
+        all.append_cloned(on)
+        let none: Vec<Expr> = []
+        files_from(f.kids[0], match f.join { .Inner | .Cross => all, .Left | .Semi | .Anti => conds, .Right => on, _ => none }, false, mut out, mut named)
+        files_from(f.kids[1], match f.join { .Inner | .Cross => all, .Right => conds, .Left | .Semi | .Anti => on, _ => none }, false, mut out, mut named)
+    }
     for e in f.on { files_in(e, mut out, mut named) }
 }
 
-priv fn files_in(e: Expr, mut out: Vec<From>, mut named: bool) {
+priv fn files_in(e: Expr, mut out: Vec<FileUse>, mut named: bool) {
     if e.op == .Name && same(e.text, "filename") { named = true }
     for s in e.sub { files_of(s, mut out, mut named) }
     for a in e.args { files_in(a, mut out, mut named) }
@@ -321,9 +348,9 @@ priv fn rewrite(mut db: Db, at: u64, s: Stmt) -> u64 needs { std.tasks.Tasks, Fi
 
 priv fn show_files(s: FileSet) -> str {
     let named = std.text.join(s.key.paths, ", ")
-    if s.key.paths.len() == s.parts.len() && s.parts.len() < 4 { return named }
+    if s.key.paths.len() == s.total && s.parts.len() == s.total && s.total < 4 { return named }
     let short = if s.key.paths.len() < 4 { named } else { "${s.key.paths[0]}, ..." }
-    "$short (${s.parts.len()} file${if s.parts.len() == 1 { "" } else { "s" }})"
+    "$short (${if s.parts.len() < s.total { "${s.parts.len()} of " } else { "" }}${s.total} file${if s.total == 1 { "" } else { "s" }})"
 }
 
 priv fn describe_plan(p: Plan, db: Db, depth: u64, mut out: Vec<str>) {

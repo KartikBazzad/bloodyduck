@@ -42,15 +42,16 @@ pub fn Db.close(move db: Db) {
     file.close() catch { std.os.Errno { .. } => {} }
 }
 
-/// Opens the Parquet files that a query reads as one table. They stay open until `unlink`.
-pub fn Db.link(mut db: Db, key: FileArgs) needs { Files } fails { Error } {
-    if db.file_set(key).is_some() { return }
-    let paths = all_files(key.paths)?
+/// Opens Parquet files, unless they are open already, and says where they are in `links`. They stay
+/// open until `unlink`.
+pub fn Db.open_files(mut db: Db, paths: Vec<str>, many: bool) -> Vec<u64> needs { Files } fails { Error } {
     let seen: Map<str, u64> = Map.new()
     let k: u64 = 0
     for l in db.links.view_linear() { let _ = seen.insert(l.path.clone(), k); k += 1 }
+    let out: Vec<u64> = []
     for path in paths {
-        if seen.contains(path) { continue }
+        if seen.get_cloned(path) is .Some(i) { out.push(i); continue }
+        out.push(db.links.len())
         let _ = seen.insert(path.clone(), db.links.len())
         let map = Files.map(path)?
         try {
@@ -58,18 +59,28 @@ pub fn Db.link(mut db: Db, key: FileArgs) needs { Files } fails { Error } {
             db.links.push_linear(Link { path: path.clone(), map, pq })
         } catch { Error { msg } => {
             map.close() catch { std.os.Errno { .. } => {} }
-            fail Error.new(if paths.len() == 1 || msg.contains(path) { msg } else { "$msg (\"$path\")" })
+            fail Error.new(if !many || msg.contains(path) { msg } else { "$msg (\"$path\")" })
         } }
     }
+    out
+}
+
+/// Opens the files of a function call as one table, but only those that `keep` says. The first file
+/// is opened in any case, because it says what the columns are.
+pub fn Db.link(mut db: Db, key: FileArgs, at: u64, paths: Vec<str>, folders: Folders, keep: Vec<bool>) needs { Files } fails { Error } {
+    let used: Vec<u64> = [i for i in 0..paths.len() if i == 0 || keep[i]]
+    let from = db.open_files([paths[i].clone() for i in used], paths.len() > 1)?
     let all = db.links.view_linear()
-    let from: Vec<u64> = [seen.get_cloned(p) ?? 0 for p in paths]
-    let heads: Vec<Head> = [Head { path: all[i].path.clone(), cols: [ColDef { name: c.name.clone(), ty: c.ty } for c in all[i].pq.cols] } for i in from]
-    let set = unite(key, heads, false, db.named)?
+    let heads: Vec<Head> = [Head { path: paths[used[i]].clone(), cols: [ColDef { name: c.name.clone(), ty: c.ty } for c in all[from[i]].pq.cols], at: used[i] } for i in 0..used.len()]
+    let set = unite(key, heads, folders, false, db.named)?
     for i in 0..from.len() { set.parts[i].link = from[i] }
+    if !keep[0] { set.parts = [set.parts[i].clone() for i in 1..set.parts.len()] }
+    set.at = at
+    set.total = paths.len()
     db.sets.push(move set)
 }
 
-pub fn Db.file_set(db: Db, key: FileArgs) -> Option<u64> { db.sets.find_index({ s => s.key == key }) }
+pub fn Db.file_set(db: Db, at: u64) -> Option<u64> { db.sets.find_index({ s => s.at == at }) }
 
 pub fn Db.unlink(mut db: Db) {
     db.sets.clear()

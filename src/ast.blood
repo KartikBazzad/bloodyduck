@@ -85,6 +85,8 @@ pub struct From {
     pub args: Vec<Expr> = []
     /// A function was called with `[a, b]`, and `args` are what is in the list.
     pub list: bool = false
+    /// Which function call of the statement this is, counted from 1.
+    pub at: u64 = 0
     /// Arguments with a name, as in `read_parquet('a', filename=true)`.
     pub opts: Vec<(str, Expr)> = []
     pub sub: Vec<Select> = []

@@ -425,11 +425,13 @@ priv fn Parser.table(mut p: Parser) -> From fails { Error } {
         }
     } else if p.toks[p.i].kind == .Text {
         f.kind = .Func
+        f.at = p.i + 1
         let path = p.text()?
         f.name = if path.lower().ends_with(".parquet") { "read_parquet" } else { "read_csv" }
         file = stem(path)
         f.args.push(Expr.str_const(path))
     } else {
+        f.at = p.i + 1
         f.name = p.ident()?
         if p.eat("(") {
             f.kind = .Func

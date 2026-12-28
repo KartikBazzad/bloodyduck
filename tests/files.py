@@ -61,6 +61,43 @@ select z.v from 'z/m=*/*.parquet' z join range(5) r(n) on z.m = r.n
 from 'z/m=*/*.parquet' where m < 5
 select case m when 1 then 'jan' else 'dec' end c from 'z/m=*/*.parquet'
 from 'z/m=01/*.parquet'
+select r.n, h.v, h.year from range(5) r(n) left join 'h/**/*.parquet' h on h.v = r.n where h.year is null or h.year = 2023
+select r.n, h.v from range(5) r(n) left join 'h/**/*.parquet' h on h.v = r.n and h.year = 2024
+select h.v, r.n from 'h/**/*.parquet' h left join range(3) r(n) on h.v = r.n and h.year = 2024
+select h.v, r.n from 'h/**/*.parquet' h left join range(3) r(n) on h.v = r.n where h.year = 2024
+select h.v, r.n from 'h/**/*.parquet' h right join range(6) r(n) on h.v = r.n where year is null
+select h.v, r.n from 'h/**/*.parquet' h right join range(6) r(n) on h.v = r.n and year = 2024
+select h.v, r.n from 'h/**/*.parquet' h full join range(6) r(n) on h.v = r.n and h.year = 2024
+select h.v, r.n from 'h/**/*.parquet' h full join range(6) r(n) on h.v = r.n where h.year = 2024
+select a.v, b.v w from 'h/**/*.parquet' a, 'h/**/*.parquet' b where a.year = 2023 and b.year = 2024
+select a.v, b.v w from 'h/**/*.parquet' a join 'h/**/*.parquet' b on a.year < b.year and b.region = 'us'
+select n from range(5) where n not in (select v from 'h/**/*.parquet' where year = 2024)
+select n, (select max(v) from 'h/**/*.parquet' h where h.year = 2020 + r.n) m from range(6) r(n)
+select n from range(6) r(n) where exists (select 1 from 'h/**/*.parquet' h where h.v = r.n and h.year = 2024)
+with x as (select * from 'h/**/*.parquet' where year = 2024) select a.v from x a join x b using (v)
+select v from 'h/**/*.parquet' where year = 2023 union all select v from 'h/**/*.parquet' where region = 'us'
+select year, region from 'h/**/*.parquet' where year = 1900
+select count(*) c, sum(v) s from 'h/**/*.parquet' where year = 1900
+select v from 'h/**/*.parquet' where year in (2023, 2025) or region is null
+select v from 'h/**/*.parquet' where not (year = 2023) and length(region) = 3
+select v from 'h/**/*.parquet' where year between 2024 and 2030 and v > 2
+select v from 'h/**/*.parquet' where filename like '%region=u%'
+select h.v from 'h/**/*.parquet' h where h.filename = 'h/year=2023/region=eu/x.parquet' and year > 2000
+select v from read_parquet('h/**/*.parquet', filename='src') where src not like '%2024%'
+select * from 'h/**/*.parquet' t(a, year, b) where year = 2023
+select year from 'h/**/*.parquet' h, range(2024, 2026) r(year) where h.year = 2024
+select v as year from 'h/**/*.parquet' where year = 2024
+from 'h/**/*.parquet' semi join 'k/*/*.parquet' k on v = k.v where year = 2023
+from 'own/*/a.parquet' where s = 9
+from 'own/*/a.parquet' where s = 8
+from read_parquet(['ord/b.parquet','x/x.parquet','fn.parquet']) where filename = 'fn.parquet'
+from read_parquet(['fn.parquet','z/m=12/k=9.parquet'], hive_partitioning=false) where filename = 'x'
+from read_parquet(['ord/b.parquet','d/a/1.parquet']) where filename like 'ord%'
+select v, p from 'n/*/*.parquet' where p is null
+select v, p from 'n/*/*.parquet' where p is not null
+select v from 'k/*/*.parquet' where "when" >= date '2024-01-03'
+from 'two/*/*/x.parquet' t(v, b, a) where b = 1
+from 'two/*/*/x.parquet' where b = 1
 from 'mix/*/a.parquet'
 from read_parquet('mix/*/a.parquet', hive_partitioning=true)
 from 'own/*/a.parquet'
@@ -143,8 +180,9 @@ from read_csv(['c1/i.csv','c1/b.csv'])
 from read_csv(['c1/f.csv','c1/i.csv'])
 from read_csv('c1/*.csv', filename=true)""".split("\n")
 # Answered here and refused by DuckDB: a header without any text below it, and a real column called filename.
-OURS = [("from read_csv(['csv/x1.csv','csv/x2.csv'])", "id,2024\n1,x\n2,y\n"), ("select filename from 'fn.parquet', 'x/x.parquet'", "filename\nx\n")]
-TREE |= {"csv/x1.csv": "id,2024\n1,x\n2,y\n", "csv/x2.csv": "id,2024\n"}
+OURS = [("from read_csv(['csv/x1.csv','csv/x2.csv'])", "id,2024\n1,x\n2,y\n"), ("select filename from 'fn.parquet', 'x/x.parquet'", "filename\nx\n"),
+  ("select filename from 'fn.parquet', read_parquet(['x/x.parquet','x-y/x.parquet']) where filename = 'x'", "filename\nx\nx\n")]
+TREE |= {"two/a=1/b=2/x.parquet": "select 1 v", "two/a=2/b=1/x.parquet": "select 2 v", "csv/x1.csv": "id,2024\n1,x\n2,y\n", "csv/x2.csv": "id,2024\n"}
 KINDS = "bool int str dec dbl big".split()
 CASES += [f"from read_parquet(['t/{a}.parquet','t/{b}.parquet']{u})" for a in KINDS + ["date", "ts"] for b in KINDS + ["date", "ts"] for u in ("", ", union_by_name=true") if not u or (a in KINDS) == (b in KINDS) or "str" in (a, b)]
 
@@ -159,9 +197,10 @@ def grow(tree, root):
 
 COLS = {"i": ["(range * 7 + {k})::int", "(range * 7 + {k})::bigint", "case when range % 5 = {k} % 5 then null else range + {k} end::bigint"], "f": ["(range % 9) / 4.0::double", "((range + {k}) % 11)::decimal(8,2)", "((range + {k}) % 11)::int"],
         "s": ["'s' || ((range + {k}) % 4)", "case when range % 3 = 0 then null else 'x' || range end"], "d": ["date '2024-01-01' + ((range + {k}) % 40)::int"], "b": ["(range + {k}) % 3 = 0"]}
-WHERE = ["", "where i > {n}", "where s < 's2'", "where d >= date '2024-01-20'", "where i % 3 = 1 or f > 1", "where filename like '%{k}%'", "where p = {k}", "where p > 0 and i < {n}", "where q = 'v{k}'", "where p is null or b"]
+WHERE = ["", "where i > {n}", "where s < 's2'", "where d >= date '2024-01-20'", "where i % 3 = 1 or f > 1", "where filename like '%{k}%'", "where p = {k}", "where p > 0 and i < {n}", "where q = 'v{k}'", "where p is null or b", "where p = {k} and q <> 'v{k}'", "where p in (0, 2) and i > {n}", "where p is not null and filename not like '%{k}.%'", "where p < {k} and s is null"]
 WHAT = ["select *", "select count(*) c, sum(i) i, min(s) s, max(d) d, sum(f) f", "select s, count(*) c, min(i) i from {f} {w} group by s order by s nulls last", "select filename, count(*) c, max(i) i from {f} {w} group by filename order by filename",
         "select i, s from {f} {w} order by i desc nulls last, s nulls first, filename limit 20", "select p, count(distinct s) c, sum(f) f from {f} {w} group by p order by p nulls first",
+        "select a.p, count(*) c, count(b.i) n, sum(b.i) s from {f} a {join} join {f} b on a.i = b.i and a.p <> b.p and {side}.p > {k} where {side2}.p is null or {side2}.p <> 1 group by a.p order by a.p nulls first",
         "select count(*) c, sum(a.i) s from {f} a join {f} b on a.i = b.i and a.s = b.s", "select q, i, row_number() over (partition by q order by i, s, f, d, b) r from {f} {w} order by q nulls first, i nulls first, r"]
 
 def random_set(seed):
@@ -187,7 +226,7 @@ def random_set(seed):
         for _ in range(6):
             n = R.randint(0, 200)
             what, w = R.choice(WHAT), R.choice(WHERE).format(n=n, k=R.randint(0, 5))
-            q = what.format(f=f, w=w) if "{f}" in what else f"{what} from {f} {w}"
+            q = what.format(f=f, w=w, k=R.randint(0, 2), join=R.choice(["inner", "left", "right", "full"]), side=R.choice("ab"), side2=R.choice("ab")) if "{f}" in what else f"{what} from {f} {w}"
             d = check(q, root)
             if d: bad.append((f"seed {seed}: {q}", d))
         return bad

@@ -141,7 +141,7 @@ pub fn read_csvs(files: Vec<(str, Vec<u8>)>, key: FileArgs, want: Vec<ColDef>, v
     }
     let set = if want.len() > 0 {
         FileSet { key: key.clone(), cols: [SetCol { name: c.name.clone(), ty: c.ty } for c in want], parts: [SetPart { cols: Vec.from_fn(want.len(), { i => i }) } for _ in from] }
-    } else { unite(key, [Head { path: files[k].0.clone(), cols: looks[k].cols.clone() } for k in from], true, virt)? }
+    } else { unite(key, [Head { path: files[from[i]].0.clone(), cols: looks[from[i]].cols.clone(), at: from[i] } for i in 0..from.len()], folders_of(key, [f.0.clone() for f in files])?, true, virt)? }
     for c in mut set.cols { if c.ty == .Null { c.ty = .Str } }
 
     let pieces: Vec<(u64, u64, u64)> = []

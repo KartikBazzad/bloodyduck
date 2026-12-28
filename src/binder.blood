@@ -978,6 +978,53 @@ pub fn file_args(db: Db, f: From) -> FileArgs needs { std.tasks.Tasks, Files, Sp
     out
 }
 
+/// Names in an expression that has no subquery.
+priv fn plain_names(e: Expr, mut out: Vec<(str, str)>) -> bool {
+    if e.sub.len() > 0 || e.op == .Star { return false }
+    if e.op == .Name { out.push((e.qual.clone(), e.text.clone())) }
+    for a in e.args { if !plain_names(a, mut out) { return false } }
+    e.part.len() == 0 && e.order.len() == 0
+}
+
+/// Which files can have rows that pass `conds`, going by their folders and names alone. `alone` says
+/// that no other table is in the same FROM, `cols` are the columns of the first file.
+pub fn wanted_files(db: Db, f: From, conds: Vec<Expr>, alone: bool, key: FileArgs, paths: Vec<str>, folders: Folders, cols: Vec<PqCol>) -> Vec<bool> needs { std.tasks.Tasks, Files, Spill } {
+    let keep = Vec.filled<bool>(paths.len(), true)
+    // With union_by_name every file can add columns.
+    if key.union || f.cols.len() > 0 || paths.len() == 1 { return keep }
+    let alias = if f.alias.len() > 0 { f.alias.clone() } else { f.name.clone() }
+    let fields: Vec<Field> = []
+    let row: Vec<Column> = []
+    for i in 0..folders.keys.len() {
+        fields.push(Field { id: i, name: folders.keys[i].clone(), qual: alias.clone(), ty: folders.types[i] })
+        let c = Column.new(folders.types[i])
+        for v in folders.values[i] { c.push_from(fixed_column(v, 1).arg(), 0) }
+        row.push(move c)
+    }
+    let own = fields.len()
+    let name = if key.filename.len() > 0 { key.filename.clone() } else { "filename" }
+    if !fields.any({ x => same(x.name, name) }) && !cols.any({ c => same(c.name, name) }) {
+        fields.push(Field { id: own, name: name.clone(), qual: alias.clone(), ty: .Str })
+        let c = Column { ty: .Str }
+        for p in paths { c.push_text(std.bytes.of_str(p)); c.len += 1 }
+        row.push(move c)
+    }
+    for e in conds {
+        let names: Vec<(str, str)> = []
+        if !plain_names(e, mut names) || names.len() == 0 { continue }
+        // A real column called filename in another table goes before ours.
+        let known = names.all({ n => (n.0.len() == 0 || same(n.0, alias)) && fields.any({ x => same(x.name, n.1) && (x.id < own || alone || n.0.len() > 0 || key.filename.len() > 0) }) })
+        if !known { continue }
+        let c = Ctx {}
+        let b = bind(mut c, db, e, Scope { fields: fields.clone(), subqueries: false }) catch { Error { .. } => continue }
+        if b.ty != .Bool || contains_op(b, .Agg) || contains_op(b, .Window) { continue }
+        let r = eval(b, Batch { cols: [x.arg() for x in row], len: paths.len() }) catch { Error { .. } => continue }
+        if r.len != paths.len() { continue }
+        for i in 0..keep.len() { if !r.arg().is_valid(i) || r.bools[i] == 0 { keep[i] = false } }
+    }
+    keep
+}
+
 /// Contents of the files that `key` names.
 pub fn read_all(key: FileArgs) -> Vec<(str, Vec<u8>)> needs { Files } fails { Error } {
     let out: Vec<(str, Vec<u8>)> = []
@@ -1036,7 +1083,7 @@ priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Ta
         return p
     }
     if reads_parquet(name) {
-        let at = db.file_set(file_args(db, f)?) ?? fail bad("$name() cannot be used here")
+        let at = db.file_set(f.at) ?? fail bad("$name() cannot be used here")
         let s = db.sets[at]
         let p = Plan { kind: .Scan, link: at }
         let rows: u64 = 0
