@@ -81,6 +81,10 @@ python3 tests/fuzz.py 1500 1
 ```
 
 ```bash
+python3 tests/transactions.py 100 1
+```
+
+```bash
 python3 tests/durability.py
 ```
 
@@ -92,8 +96,8 @@ python3 tests/parquet.py
 python3 tests/shell.py
 ```
 
-`tests/compare.py`, `tests/fuzz.py` and `tests/parquet.py` compare against the `duckdb` command, so
-it must be installed. `tests/shell.py` types into the shell through a pseudo-terminal.
+`tests/compare.py`, `tests/fuzz.py`, `tests/transactions.py` and `tests/parquet.py` compare against
+the `duckdb` command, so it must be installed. `tests/shell.py` types into the shell through a pseudo-terminal.
 `bench/tpch_data.sh` makes the TPC-H data (about 2 GB) for `tests/compare.py tpch`,
 `bench/run.py` and `bench/parquet.py`.
 

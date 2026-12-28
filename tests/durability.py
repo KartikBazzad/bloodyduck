@@ -118,4 +118,26 @@ with tempfile.TemporaryDirectory() as t:
         n, lo, hi, s = map(int, sql(db, "select count(*), min(step), max(step), sum(r) from k")[0])
         assert n == 150000 and lo == hi and s == 11249925000 and seen <= lo <= seen + 1, (i, n, lo, hi, s, seen)
         seen = lo
+
+    # The same with transactions: one key moves from table a to table b, and both must agree on it.
+    db = f"{t}/m.bdb"
+    sql(db, "create table a as select range k from range(130000)", "create table b as select k from a where k < 0")
+    moved, cut = 0, 0
+    for i in range(60):
+        p = subprocess.Popen([DUCK, db, *(x for k in range(moved, moved + 3) for x in ("-c", "begin", "-c", f"insert into b values ({k})", "-c", f"delete from a where k = {k}", "-c", "commit"))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(rnd.uniform(0, 0.06))
+        p.kill(); cut += p.wait() != 0
+        (n, lo), (m, hi) = [(int(x), int(y or -1)) for x, y in sql(db, "select count(*), min(k) from a union all select count(*), max(k) from b")]
+        assert n + m == 130000 and lo == m == hi + 1 and moved <= m <= moved + 3, (i, n, lo, m, hi, moved)
+        moved = m
+    # Without COMMIT nothing is kept, however the program ends.
+    assert "not committed" in subprocess.run([DUCK, db, "-c", "begin", "-c", "delete from a"], capture_output=True, text=True).stderr
+    sql(db, "begin; delete from b; select nosuch", ok=False)
+    expect(sql(db, "select count(*) from a union all select count(*) from b"), [[str(130000 - moved)], [str(moved)]])
+    # What came before the transaction is.
+    sql(db, "create table c as select 1 x", "begin", "insert into c values (2)", "select nosuch", ok=False)
+    expect(sql(db, "select * from c"), [["1"]])
+    p = subprocess.run([DUCK, db, "-readonly", "-c", "begin; insert into c values (2); commit"], capture_output=True, text=True)
+    assert p.returncode == 1 and "read-only" in p.stderr and "rolled back" in p.stderr, p
+    print(f"transactions ok: {cut} of 60 writers killed mid-run, {moved} commits landed")
     print(f"durability ok: {killed} of 60 writers killed mid-run, {seen} updates landed, {flips} damaged blocks found")

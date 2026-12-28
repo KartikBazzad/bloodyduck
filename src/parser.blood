@@ -127,8 +127,19 @@ priv fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
     if p.eat2("show", "tables") { return Stmt { kind: .ShowTables } }
     if p.eat("describe") || p.eat("desc") { return Stmt { kind: .Describe, name: p.ident()? } }
     if p.eat("checkpoint") || p.eat("vacuum") { return Stmt { kind: .Checkpoint } }
+    if p.eat("begin") || p.eat2("start", "transaction") {
+        p.txn_word()
+        let readonly = p.eat2("read", "only")
+        if !readonly { let _ = p.eat2("read", "write") }
+        return Stmt { kind: .Begin, readonly }
+    }
+    if p.eat("commit") || p.eat("end") { p.txn_word(); return Stmt { kind: .Commit } }
+    if p.eat("rollback") || p.eat("abort") { p.txn_word(); return Stmt { kind: .Rollback } }
     fail p.unexpected("a statement such as SELECT, CREATE, INSERT or COPY")
 }
+
+/// The word that may follow BEGIN, COMMIT and ROLLBACK, and means nothing.
+priv fn Parser.txn_word(mut p: Parser) { if !p.eat("transaction") { let _ = p.eat("work") } }
 
 priv fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
     let replace = p.eat2("or", "replace")

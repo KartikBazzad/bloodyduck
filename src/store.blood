@@ -17,6 +17,8 @@ pub linear struct Disk {
     /// In the format of an earlier version of this program. The first save rewrites the whole file:
     /// two formats in one would let an older program open the version before the last.
     old: bool = false
+    /// Counts the saves that took effect, even if something failed after that.
+    saves: u64 = 0
 }
 
 priv fn io_error(path: str, what: str) -> Error { Error.new("IO Error: cannot $what \"$path\"") }
@@ -139,6 +141,18 @@ pub fn Disk.save(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } 
     if !d.readonly && d.end > 33554432 && live * 2 < d.end { d.compact(mut db)?; return }
     if d.version == 0 { d.create(mut db)?; return }
     d.write_all(mut db)?
+    d.saves += 1
+}
+
+/// Saves the open transaction, and ends it. If that fails, its changes are taken back.
+pub fn Disk.commit_txn(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let before = d.saves
+    try { d.save(mut db)? } catch { Error { msg } => {
+        if d.saves == before { db.take_back(); fail Error.new("$msg; the transaction was rolled back") }
+        let _ = db.keep()
+        fail Error.new("$msg; the transaction is committed, but a power cut now could undo it")
+    } }
+    let _ = db.keep()
 }
 
 /// The first save goes to a temporary file that takes the real name once it is complete, so an
@@ -162,6 +176,7 @@ priv fn Disk.create(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
         fail Error { msg }
     } }
     close_fd(move empty)
+    d.saves += 1
     d.sync_name()?
 }
 
@@ -175,8 +190,15 @@ priv fn Disk.write_all(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Ta
     if d.readonly { fail Error.new("IO Error: \"${d.path}\" was opened read-only, so the change was not saved") }
     let todo: Vec<(u64, u64)> = []
     for t in 0..db.tables.len() { for g in 0..db.tables[t].groups.len() { if db.tables[t].groups[g].places.len() == 0 { todo.push((t, g)) } } }
-    d.put_groups(mut db, todo)?
-    d.commit(db)?
+    try {
+        d.put_groups(mut db, todo)?
+        d.commit(db)?
+    } catch { Error { msg } => {
+        // After a failed sync, what was written may be gone even if the next sync works. The rows
+        // are still in memory, so the next save writes them again.
+        for at in todo { db.tables[at.0].groups[at.1].places = [] }
+        fail Error { msg }
+    } }
 }
 
 /// Appends the blocks of the given row groups (table, group), and notes their places.
@@ -246,12 +268,15 @@ priv fn Disk.put(d: Disk, at: u64, b: [u8]) needs { std.sys.Fs } fails { Error }
 /// The data and catalog reach the disk before the header that points at them does.
 priv fn Disk.commit(mut d: Disk, db: Db) needs { std.sys.Fs } fails { Error } {
     let cat = write_catalog(db)
-    d.put(d.end, cat)?
+    let at = d.end
+    // A header may reach the disk even if its write or sync fails, so later saves must leave the
+    // catalog it points at alone.
+    d.end += cat.len()
+    d.put(at, cat)?
     d.sync()?
-    d.put(((d.version + 1) % 2) * SLOT, header(d.version + 1, d.end, cat))?
+    d.put(((d.version + 1) % 2) * SLOT, header(d.version + 1, at, cat))?
     d.sync()?
     d.version += 1
-    d.end += cat.len()
 }
 
 /// One header slot, pointing at a catalog.
@@ -309,6 +334,7 @@ pub fn Disk.compact(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
     d.version = version
     d.end = end
     d.old = false
+    d.saves += 1
     db.set_file(d.map()?)
     d.sync_name()?
 }

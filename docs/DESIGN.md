@@ -82,6 +82,9 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
 - **Saving** appends new blocks, then a new catalog, syncs, and only then writes the older of the
   two header slots and syncs again. A header is valid only if its checksum matches, so an
   interrupted save leaves the previous version in place.
+- **A failed save** is forgotten: the next one writes all its blocks again, because a disk that
+  reports an error may have dropped them. It also never reuses the space of a catalog that a header
+  on disk might already point at.
 - **The first save** and **compaction** write a temporary file and rename it when it is complete.
   Compaction runs on `CHECKPOINT`, and by itself once a file over 32 MB is more than half
   unused.
@@ -111,6 +114,23 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
 - **Locking:** one process can write, or several can read with `-readonly`.
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
+
+## Transactions
+
+`BEGIN`, `COMMIT` and `ROLLBACK` group statements, including `CREATE` and `DROP`. Outside of them,
+every statement stands alone. The code is in `src/txn.blood`.
+
+- **Changes happen in place**, and each one notes how to undo it: the number of row groups before
+  an insert, or the old table for an `UPDATE`, `DELETE`, `DROP` or `CREATE OR REPLACE`. `ROLLBACK`
+  goes through the notes from the last to the first. At most two old versions of a table are kept,
+  however many statements change it, unless a `DROP` comes between them.
+- **Isolation** needs no work, as only one process can have the file open for writing.
+- **`COMMIT`** is one save, so a crash leaves all of the transaction or none of it. If the save
+  fails, the transaction is rolled back in memory too. The exception is a disk error in the very
+  last step, the sync of the header: then nobody can know which version the next start will find.
+- **Errors** work as in DuckDB. A statement that fails leaves nothing to do but to end the
+  transaction, and then `COMMIT` rolls back as well. A syntax error does no harm. `CHECKPOINT` is
+  refused after a change. A transaction still open when the program ends is rolled back.
 
 ## Parquet
 
@@ -147,18 +167,20 @@ it does no input or output. `src/shell.blood` does the rest.
 
 | Check | What it covers |
 |---|---|
-| `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a compaction and the upgrade of an old file, 16 ways each. Failed writes too. |
+| `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a commit, a compaction and the upgrade of an old file, 16 ways each. Failed writes and syncs too, two in a row, followed by a power cut. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. `windows` and `sorts` at the end of the command run only random window frames, or full sorts compared row by row. |
-| `tests/durability.py` | Kills the real program mid-write, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
+| `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
+| `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 
 ## Limits of this version
 
 - Imports, join tables, sorts and results must fit in memory.
-- One writing process, one statement at a time. No multi-statement transactions.
+- One writing process, one statement at a time. No savepoints. On the web page, a transaction has
+  to begin and commit in one run.
 - Correlated subqueries must be linked by equality, and cannot sit inside an OR or CASE.
 - A DECIMAL can be declared with up to 38 digits, but its digits must fit in 64 bits, about 18 of
   them. DuckDB has 128. A result that does not fit is an error, never rounded. A written number

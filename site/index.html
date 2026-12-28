@@ -69,7 +69,7 @@
     </figure>
     <div class="notes">
       <p>Money columns are DECIMAL(15,2) in both databases. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
-      <p>All 22 answers match DuckDB’s to the last digit. So do 1,103 edge-case queries, and more than 10,000 random ones, apart from three things BloodyDuck refuses to do: one correlated subquery form, DECIMAL results too long for 64 bits, and comparing text with numbers without a CAST.</p>
+      <p>All 22 answers match DuckDB’s to the last digit. So do 1,130 edge-case queries, and more than 10,000 random ones, apart from three things BloodyDuck refuses to do: one correlated subquery form, DECIMAL results too long for 64 bits, and comparing text with numbers without a CAST.</p>
       <p>Importing the 174 MB orders CSV into a new file takes 0.35 s, against 0.57 s for DuckDB. All of TPC-H takes 197 MB on disk, against 292 MB.</p>
       <p>The same 22 queries run straight from Parquet files take 1.20 times as long as in DuckDB. Importing the 205 MB lineitem file from Parquet takes 0.49 s, against 0.66 s.</p>
     </div>
@@ -119,6 +119,7 @@
           <li>Common table expressions, UNION, EXCEPT and INTERSECT</li>
           <li>IN, EXISTS and scalar subqueries, including correlated ones linked by equality</li>
           <li>CREATE, INSERT, UPDATE, DELETE, and COPY to and from CSV and Parquet</li>
+          <li>Transactions with BEGIN, COMMIT and ROLLBACK</li>
           <li>Queries straight from a file: FROM 'sightings.parquet'</li>
           <li>A shell with line editing, saved history and Tab completion</li>
           <li>BIGINT, DOUBLE, DECIMAL, VARCHAR, BOOLEAN, DATE and TIMESTAMP</li>
@@ -128,7 +129,6 @@
         <h3>Not yet</h3>
         <ul>
           <li>DECIMAL values of more than about 18 digits. They are refused, never rounded behind your back</li>
-          <li>Transactions that span several statements</li>
           <li>Correlated subqueries inside an OR</li>
           <li>Regular expressions, now() and time zones</li>
           <li>Lists, structs, indexes and extensions</li>

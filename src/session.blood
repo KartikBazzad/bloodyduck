@@ -33,8 +33,25 @@ pub fn query(db: Db, q: Select) -> Rel needs { std.tasks.Tasks, Files } fails { 
     execute(move p, db)?
 }
 
-/// Runs one statement against `db`.
+/// Runs one statement against `db`. In a transaction, only COMMIT makes the outcome `dirty`, and an
+/// error leaves nothing to do but to end it.
 pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files } fails { Error } {
+    if s.kind == .Commit || s.kind == .Rollback {
+        if db.txn.is_none() { fail txn_error("cannot ${if s.kind == .Commit { "commit" } else { "roll back" }}: no transaction is active") }
+        if s.kind == .Commit && db.can_commit() { return Outcome { note: "committed", dirty: db.keep() } }
+        db.take_back()
+        return Outcome { note: if s.kind == .Commit { "rolled back, because a statement in the transaction failed" } else { "rolled back" } }
+    }
+    try {
+        db.allow(s)?
+        if s.kind == .Begin { db.begin(s.readonly)?; return Outcome { note: "transaction started" } }
+        let o = run_linking(mut db, s)?
+        if db.txn.is_some() { o.dirty = false }
+        o
+    } catch { Error { msg } => { db.break_txn(); fail Error { msg } } }
+}
+
+priv fn run_linking(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files } fails { Error } {
     let paths: Vec<str> = []
     for q in s.query { files_of(q, mut paths) }
     for e in s.filter { files_in(e, mut paths) }
@@ -107,7 +124,7 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
                 load_chunks(mut t, move chunks)
             }
             for i in 0..t.cols.len() { for k in 0..i { if same(t.cols[i].name, t.cols[k].name) { fail Error.new("Catalog Error: column \"${t.cols[i].name}\" is listed twice") } } }
-            if at is .Some(i) { db.tables[i] = move t } else { db.tables.push(move t) }
+            if at is .Some(i) { db.put_table(i, move t) } else { db.add_table(move t) }
             Outcome { note: "created \"${s.name}\"", dirty: true }
         }
         .Drop => {
@@ -115,12 +132,13 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
                 if s.if_exists { return Outcome {} }
                 fail Error.new("Catalog Error: table \"${s.name}\" does not exist")
             }
-            let _ = db.tables.try_remove(i)
+            db.drop_table(i)
             Outcome { note: "dropped \"${s.name}\"", dirty: true }
         }
         .Insert => {
             let at = db.need(s.name)?
             let r = query(db, s.query[0])?
+            db.will_add(at)
             let n = insert(mut db.tables[at], s.names, r)?
             Outcome { changed: .Some(n), dirty: n > 0 }
         }
@@ -129,6 +147,7 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
             if s.is_parquet() {
                 let q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Func, name: "read_parquet", args: [Expr.str_const(s.path.clone())] }] }
                 let r = query(db, q)?
+                db.will_add(at)
                 let n = insert(mut db.tables[at], s.names, r)?
                 return Outcome { changed: .Some(n), dirty: n > 0 }
             }
@@ -138,6 +157,7 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
             let Table { groups, .. } = move got
             r.chunks = move groups
             let n = r.rows()
+            db.will_add(at)
             if s.names.len() == 0 { load_chunks(mut db.tables[at], move r.chunks) } else { let _ = insert(mut db.tables[at], s.names, r)? }
             Outcome { changed: .Some(n), dirty: n > 0 }
         }
@@ -170,6 +190,7 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
             Outcome { rel: .Some(table_of(["column_name", "column_type", "null"], [text_column(names), text_column(types), text_column(nulls)])) }
         }
         .Checkpoint => Outcome { note: "checkpoint", dirty: true }
+        .Begin | .Commit | .Rollback => Outcome {}
     }
 }
 
@@ -248,7 +269,7 @@ priv fn rewrite(mut db: Db, at: u64, s: Stmt) -> u64 needs { std.tasks.Tasks, Fi
     let r = query(db, q)?
     let fresh = Table { name, cols: db.tables[at].cols.clone() }
     let _ = insert(mut fresh, [], r)?
-    db.tables[at] = move fresh
+    db.put_table(at, move fresh)
     n
 }
 

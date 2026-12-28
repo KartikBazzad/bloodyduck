@@ -1,0 +1,54 @@
+namespace bloodyduck
+
+/// Rolls `sql` back over three small tables, and returns what is left of them.
+priv fn after_rollback(sql: str) -> str needs { std.tasks.Tasks, Files } {
+    let db = Db.new()
+    let out = ""
+    try {
+        let _ = run_all(mut db, "create table a as select 1 x; create table b as select 2 x; create table c as select 3 x; begin; $sql; rollback")?
+        let names = run_all(mut db, "show tables")?
+        let rows = run_all(mut db, "select a.x, b.x, c.x from a, b, c")?
+        out = "$names $rows"
+    } catch { Error { msg } => out = msg }
+    db.close()
+    out
+}
+
+test "ROLLBACK undoes changes in any order, also when tables move" {
+    provide { std.tasks.Tasks.Deterministic, Files.None } {
+        let whole = after_rollback("select 1")
+        assert whole.contains("[\"1\",\"2\",\"3\"]")
+        for sql in [
+            "insert into b values (9); drop table a; insert into c values (9)"
+            "drop table a; insert into b values (9); drop table b; update c set x = 9"
+            "update b set x = 9; drop table a; delete from c; drop table b; drop table c"
+            "drop table b; create table b as select 'other' y; insert into b values ('z'); drop table a; create table d as select 1 x; insert into c values (9)"
+            "insert into a values (8); update a set x = 9; insert into a values (7); create or replace table a as select 'x' z; insert into a values ('y')"
+            "create table d as select 5 x; insert into d values (6); drop table d; insert into c values (9); create table d as select 7 x; update d set x = 8; drop table b"
+        ] { assert after_rollback(sql) == whole }
+    }
+}
+
+/// How much a transaction of many statements has noted, and the table after ROLLBACK.
+priv fn long_transaction() -> (u64, str) needs { std.tasks.Tasks, Files } {
+    let db = Db.new()
+    let notes: u64 = 0
+    let out = ""
+    try {
+        let _ = run_all(mut db, "create table t as select range x from range(1000); begin")?
+        for _ in 0..50 { let _ = run_all(mut db, "insert into t values (1)")? }
+        for _ in 0..50 { let _ = run_all(mut db, "update t set x = x + 1; insert into t values (1)")? }
+        if db.txn is .Some(t) { notes = t.undo.len() }
+        out = run_all(mut db, "rollback; select count(*), sum(x) from t")?
+    } catch { Error { msg } => out = msg }
+    db.close()
+    (notes, out)
+}
+
+test "a long transaction keeps no more than two old versions of a table" {
+    provide { std.tasks.Tasks.Deterministic, Files.None } {
+        let (notes, left) = long_transaction()
+        assert notes == 2
+        assert left == "[\"1000\",\"499500\"]"
+    }
+}

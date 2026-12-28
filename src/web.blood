@@ -27,6 +27,7 @@ pub fn bduck_run(image: [u8], sql: [u8]) -> i32 needs { Page } {
                 if o.file.is_some() { fail Error.new("IO Error: COPY TO writes files, which a web page cannot do") }
                 Page.emit(EMIT_RESULT, outcome_json(o))
             }
+            if db.has_changes() { fail txn_error("on this page, a transaction must be committed in the run that starts it, so nothing was changed") }
             if dirty { Page.emit(EMIT_IMAGE, db.to_image()) }
         } catch { Error { msg } => { Page.emit(EMIT_ERROR, msg); code = 1 } }
         db.close()

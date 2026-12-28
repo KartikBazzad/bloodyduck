@@ -7,20 +7,35 @@ priv const FILE: str = "data/t.bdb"
 
 /// Which operation a sweep interrupts.
 @derive(Copy, Eq)
-enum Step { Create, Change, Compact, Upgrade }
+enum Step { Create, Change, Compact, Upgrade, Commit }
 
 /// Opens the file, runs SQL and saves, like the shell does.
 priv fn session(sql: str, compact: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let db = Db.new()
+    let committed = false
     try {
         let d = open_disk(FILE, false, mut db)?
         try {
-            provide { Files.None } { for s in parse(sql)? { let _ = run_stmt(mut db, s)? } }
-            if compact { d.compact(mut db)? } else { d.save(mut db)? }
+            provide { Files.None } { for s in parse(sql)? { if s.kind == .Commit { d.commit_txn(mut db)?; committed = true } else { let _ = run_stmt(mut db, s)? } } }
+            if committed {} else if compact { d.compact(mut db)? } else { d.save(mut db)? }
         } catch { Error { msg } => { d.close(); fail Error { msg } } }
         d.close()
     } catch { Error { msg } => { db.close(); fail Error { msg } } }
     db.close()
+}
+
+/// Runs statements, and returns the rows of the last query.
+priv fn run_all(mut db: Db, sql: str) -> str needs { std.tasks.Tasks, Files } fails { Error } {
+    let out = ""
+    for s in parse(sql)? {
+        let o = run_stmt(mut db, s)?
+        if o.rel is .Some(r) {
+            let b: Vec<u8> = []
+            json_rows(mut b, r, 10)
+            out = std.text.from_utf8_lossy(b)
+        }
+    }
+    out
 }
 
 /// The answer to a query as text, or the error that prevented it.
@@ -29,16 +44,7 @@ priv fn answer(sql: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let out = ""
     try {
         let d = open_disk(FILE, false, mut db)?
-        try {
-            provide { Files.None } { for s in parse(sql)? { 
-                let o = run_stmt(mut db, s)?
-                if o.rel is .Some(r) {
-                    let b: Vec<u8> = []
-                    json_rows(mut b, r, 10)
-                    out = std.text.from_utf8_lossy(b)
-                }
-            } }
-        } catch { Error { msg } => out = msg }
+        try { provide { Files.None } { out = run_all(mut db, sql)? } } catch { Error { msg } => out = msg }
         d.close()
     } catch { Error { msg } => out = msg }
     db.close()
@@ -88,6 +94,7 @@ priv fn during(step: Step) needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
         .Create => session(SEED_SQL, false)?
         .Change | .Upgrade => session(CHANGE_SQL, false)?
         .Compact => session(CHANGE_SQL, true)?
+        .Commit => session("begin; $CHANGE_SQL; commit", false)?
     }
 }
 
@@ -162,6 +169,113 @@ test "the first save leaves nothing an older version would open" {
         assert a != OLD_MAGIC && b != OLD_MAGIC && (a == MAGIC || b == MAGIC)
         assert answer(COUNT_SQL) == NEW
     }
+}
+
+test "a power cut during COMMIT leaves all of the transaction or none of it" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        provide { Target(.Commit) } {
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.passed() && s.edges() > 3
+        }
+    }
+}
+
+/// What COMMIT reported, and what the same session saw after it.
+struct Tried { error: str = "", seen: str = "" }
+
+/// Commits a transaction while write or sync number `at` fails, or with `meta` a rename or the like. If it was taken back, does it all again.
+priv fn commit_twice(step: Step, at: u64, meta: bool) -> Tried needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, Files } fails { Error } {
+    let work = "begin; insert into t values (-1, 'a'); update t set id = id + 1; $CHANGE_SQL; delete from t where id = 0; update t set id = id - 1 where id <= 3000 and name <> 'new'"
+    let got = Tried {}
+    let db = Db.new()
+    try {
+        let d = open_disk(FILE, false, mut db)?
+        try {
+            if step == .Create { let _ = run_all(mut db, SEED_SQL)? }
+            let _ = run_all(mut db, work)?
+            std.sim.Disk.faults(if meta { std.sim.SimFsFaults { eio_at: 0, meta_eio_at: at, space: std.u64.MAX } } else { std.sim.SimFsFaults { eio_at: at, space: std.u64.MAX, drop_dirty_on_sync_eio: true } })
+            d.commit_txn(mut db) catch { Error { msg } => got.error = msg }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX })
+            assert db.txn.is_none()
+            got.seen = run_all(mut db, COUNT_SQL)?
+            if got.seen == OLD {
+                let _ = run_all(mut db, work)?
+                d.commit_txn(mut db)?
+                assert run_all(mut db, COUNT_SQL)? == NEW
+            }
+        } catch { Error { msg } => { d.close(); fail Error { msg } } }
+        d.close()
+    } catch { Error { msg } => { db.close(); fail Error { msg } } }
+    db.close()
+    got
+}
+
+test "a COMMIT that cannot be written takes the transaction back, and the next one works" {
+    // From nothing, from a saved file, and from an old file, which is rewritten as a whole.
+    for step in [Step.Create, Step.Change, Step.Upgrade] {
+        let failures: u64 = 0
+        let kept: u64 = 0
+        for k in 0..80u64 {
+            provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic, Files.None } {
+                std.sys.Fs.make_dir_all("data")?
+                before(step)?
+                let got = commit_twice(step, k / 2 + 1, k % 2 == 1)?
+                if got.error.len() > 0 { failures += 1 }
+                if got.error.contains("is committed") { kept += 1 }
+                if got.error.ends_with("the transaction was rolled back") { assert got.seen == OLD }
+                else { assert got.seen == NEW && (got.error.len() == 0 || got.error.contains("is committed")) }
+                assert answer(COUNT_SQL) == NEW && answer("select * from u") == "[\"1\"]"
+            }
+        }
+        assert failures > 3
+        // Only a file that takes the place of another can arrive and still report an error.
+        assert (kept > 0) == (step != .Change)
+    }
+}
+
+/// Changes the table and saves twice, while write or sync number `first` of the disk's life fails,
+/// and then number `second`. With `lossy`, a failed sync drops what was not written yet. Returns how many of the saves failed.
+priv fn save_twice(first: u64, second: u64, lossy: bool) -> u64 needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, Files } fails { Error } {
+    let db = Db.new()
+    let failures: u64 = 0
+    try {
+        let d = open_disk(FILE, false, mut db)?
+        try {
+            let _ = run_all(mut db, CHANGE_SQL)?
+            for at in [first, second] {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: std.u64.MAX, drop_dirty_on_sync_eio: lossy })
+                d.save(mut db) catch { Error { .. } => failures += 1 }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX })
+        } catch { Error { msg } => { d.close(); fail Error { msg } } }
+        d.close()
+    } catch { Error { msg } => { db.close(); fail Error { msg } } }
+    db.close()
+    failures
+}
+
+test "after a failed save, the next one stores everything again, and power cuts still do no harm" {
+    let once: u64 = 0
+    let twice: u64 = 0
+    // The first save makes about ten writes and syncs, and what comes before it as many.
+    for first in 8..24u64 {
+        for more in 0..12u64 {
+            for seed in 0..12u64 {
+                provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic, Files.None } {
+                    std.sys.Fs.make_dir_all("data")?
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(""))?
+                    before(.Change)?
+                    let failures = save_twice(first, if more == 0 { 0 } else { first + more }, seed < 4)?
+                    std.sim.Disk.crash(seed)
+                    let got = answer(COUNT_SQL)
+                    if failures == 1 { once += 1 }
+                    if failures == 2 { twice += 1 }
+                    assert got == NEW || (failures == 2 && got == OLD)
+                }
+            }
+        }
+    }
+    assert once > 100 && twice > 100
 }
 
 test "a finished save survives a power cut" {

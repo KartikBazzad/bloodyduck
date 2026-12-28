@@ -1,0 +1,121 @@
+namespace bloodyduck
+
+// Transactions. Statements change the tables in place, and each change notes how to take it back.
+// Only one process can write, so nobody else ever sees what is not committed.
+
+/// How to take back one change. Positions are into `Db.tables` as it was right after the change,
+/// so a list of these must be undone from its end.
+priv enum Undo {
+    /// Rows were added to a table that had this many row groups. A part-filled last group is kept
+    /// as it was, because appending fills it up.
+    Added { at: u64, groups: u64, last: Vec<Chunk> }
+    Replaced { at: u64, was: Table }
+    Created { at: u64 }
+    Dropped { at: u64, was: Table }
+}
+
+pub struct Txn {
+    undo: Vec<Undo> = []
+    readonly: bool = false
+    /// A statement failed, so all that is left to do is end the transaction.
+    broken: bool = false
+}
+
+priv fn txn_error(what: str) -> Error { Error.new("TransactionContext Error: $what") }
+
+/// Whether a transaction is open that has changed something.
+pub fn Db.has_changes(db: Db) -> bool { db.txn is .Some(t) && t.undo.len() > 0 }
+
+/// Whether COMMIT would keep what the open transaction did.
+pub fn Db.can_commit(db: Db) -> bool { db.txn is .Some(t) && !t.broken }
+
+pub fn Db.begin(mut db: Db, readonly: bool) fails { Error } {
+    if db.txn.is_some() { fail txn_error("cannot start a transaction within a transaction") }
+    db.txn = .Some(Txn { readonly })
+}
+
+/// Ends the transaction and keeps its changes. True if there were any.
+pub fn Db.keep(mut db: Db) -> bool {
+    let .Some(t) = std.mem.replace(mut db.txn, .None) else { return false }
+    t.undo.len() > 0
+}
+
+/// Ends the transaction and takes its changes back.
+pub fn Db.take_back(mut db: Db) {
+    let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
+    let Txn { undo, .. } = move t
+    while undo.try_pop() is .Some(u) {
+        match move u {
+            .Added { at, groups, last } => {
+                db.tables[at].groups.truncate(groups - last.len())
+                for g in move last { db.tables[at].groups.push(move g) }
+            }
+            .Replaced { at, was } => db.tables[at] = move was
+            .Created { at } => { let _ = db.tables.try_remove(at) }
+            .Dropped { at, was } => db.tables.insert(at, move was) catch { std.NotFound { .. } => {} }
+        }
+    }
+}
+
+/// After an error, an open transaction accepts nothing but its end.
+pub fn Db.break_txn(mut db: Db) {
+    if db.txn is .Some(_) {
+        let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
+        t.broken = true
+        db.txn = .Some(move t)
+    }
+}
+
+/// Refuses statements the open transaction, if there is one, does not allow.
+pub fn Db.allow(db: Db, s: Stmt) fails { Error } {
+    let .Some(t) = db.txn else { return }
+    if t.broken { fail txn_error("the current transaction is aborted because a statement in it failed; use ROLLBACK") }
+    // Dropping a table that is not there changes nothing.
+    if t.readonly && (s.kind is .CreateTable | .Insert | .CopyFrom | .Delete | .Update || (s.kind == .Drop && db.find(s.name).is_some())) { fail txn_error("cannot change data in a transaction that is READ ONLY") }
+    if s.kind == .Checkpoint && t.undo.len() > 0 { fail txn_error("cannot CHECKPOINT: the current transaction has made changes") }
+}
+
+/// Whether taking back what is noted already restores table `at` as a whole, or with `rows` its
+/// rows, so that another note would add nothing. This bounds what a long transaction keeps.
+priv fn Txn.covers(t: Txn, at: u64, rows: bool) -> bool {
+    let k = t.undo.len()
+    while k > 0 {
+        k -= 1
+        match t.undo[k] {
+            .Created { at: a } | .Replaced { at: a, .. } => if a == at { return true }
+            .Added { at: a, .. } => if rows && a == at { return true }
+            // Positions before this one are different.
+            .Dropped { .. } => return false
+        }
+    }
+    false
+}
+
+priv fn Db.note(mut db: Db, move u: Undo) {
+    let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
+    t.undo.push(move u)
+    db.txn = .Some(move t)
+}
+
+/// Must come before rows are added to table `at`.
+pub fn Db.will_add(mut db: Db, at: u64) {
+    if db.txn is .Some(t) && !t.covers(at, true) {
+        let groups = db.tables[at].groups.len()
+        let last: Vec<Chunk> = if groups > 0 && db.tables[at].groups[groups - 1].len < GROUP_ROWS { [db.tables[at].groups[groups - 1].clone()] } else { [] }
+        db.note(.Added { at, groups, last })
+    }
+}
+
+pub fn Db.put_table(mut db: Db, at: u64, move t: Table) {
+    let was = std.mem.replace(mut db.tables[at], move t)
+    if db.txn is .Some(x) && !x.covers(at, false) { db.note(.Replaced { at, was }) }
+}
+
+pub fn Db.add_table(mut db: Db, move t: Table) {
+    db.tables.push(move t)
+    db.note(.Created { at: db.tables.len() - 1 })
+}
+
+pub fn Db.drop_table(mut db: Db, at: u64) {
+    if db.tables.try_remove(at) is .Some(was) { db.note(.Dropped { at, was }) }
+}

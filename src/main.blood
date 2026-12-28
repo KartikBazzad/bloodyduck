@@ -24,6 +24,10 @@ Inside the shell: .tables  .schema [TABLE]  .timer on|off  .mode box|csv|json  .
 @derive(Copy)
 enum Mode { Box, Csv, Json }
 
+/// `Compact` rewrites the whole file, and `Commit` ends the open transaction.
+@derive(Copy)
+enum Write { Changes, Compact, Commit }
+
 linear struct Shell {
     db: Db
     disk: Option<Disk>
@@ -51,16 +55,16 @@ priv fn Shell.fail_with(mut s: Shell, msg: str) needs { std.sys.Stdio } {
 priv fn Shell.save(mut s: Shell) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } {
     if !s.dirty { return }
     s.dirty = false
-    try { s.write(false)? } catch { Error { msg } => s.fail_with(msg) }
+    try { s.write(.Changes)? } catch { Error { msg } => s.fail_with(msg) }
 }
 
-/// Saves changes to the database file, or rewrites the whole file when `compact` is set.
-priv fn Shell.write(mut s: Shell, compact: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+/// Saves changes to the database file, if there is one.
+priv fn Shell.write(mut s: Shell, how: Write) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let problem = ""
     match move std.mem.replace(mut s.disk, .None) {
         .None => {}
         .Some(d) => {
-            try { if compact { d.compact(mut s.db)? } else { d.save(mut s.db)? } } catch { Error { msg } => { problem = msg } }
+            try { match how { .Changes => d.save(mut s.db)?, .Compact => d.compact(mut s.db)?, .Commit => d.commit_txn(mut s.db)? } } catch { Error { msg } => { problem = msg } }
             match move std.mem.replace(mut s.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
         }
     }
@@ -75,15 +79,30 @@ priv fn Shell.show(mut s: Shell, r: Rel) needs { std.sys.Stdio } {
     }
 }
 
+priv fn Shell.time(s: Shell, since: u64) needs { std.sys.Stdio } {
+    if s.timer { std.sys.Stdio.eprintln("Run Time: ${((std.perf.now_ns() - since).to_f64() / 1000.0).round() / 1000.0} ms") }
+}
+
 /// Runs every statement in `sql`, stopping at the first error.
 priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Files } {
     let problem = ""
+    let parsed = false
     try {
-        for q in parse(sql)? {
+        let all = parse(sql)?
+        parsed = true
+        for q in all {
             let t0 = std.perf.now_ns()
             if q.kind == .Checkpoint {
-                s.write(true)?
+                s.db.allow(q)?
+                s.write(.Compact)?
                 s.dirty = false
+                continue
+            }
+            if q.kind == .Commit && s.db.can_commit() && s.db.has_changes() {
+                // The changes are safe before anyone is told so.
+                if s.disk.is_some() { s.write(.Commit)?; s.dirty = false } else { let _ = s.db.keep() }
+                if s.interactive { s.print("committed\n") }
+                s.time(t0)
                 continue
             }
             let o = run_stmt(mut s.db, q)?
@@ -95,11 +114,10 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Fs, std.sys.St
                 else if o.note.len() > 0 { s.print("${o.note}\n") }
             }
             if s.interactive { s.save() }
-            let t1 = std.perf.now_ns()
-            if s.timer { std.sys.Stdio.eprintln("Run Time: ${((t1 - t0).to_f64() / 1000.0).round() / 1000.0} ms") }
+            s.time(t0)
             if s.done { break }
         }
-    } catch { Error { msg } => { problem = msg } }
+    } catch { Error { msg } => { problem = msg; if parsed { s.db.break_txn() } } }
     if problem.len() > 0 { s.fail_with(problem); return false }
     true
 }
@@ -228,6 +246,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         if !s.done {
             if sql.len() > 0 { for q in sql { if q.starts_with(".") { s.command(q) } else { let _ = s.run(q) }; if s.failed || s.done { break } } }
             else { s.interactive = std.sys.Stdio.is_tty(0); s.stdin() }
+            if s.db.has_changes() { std.sys.Stdio.eprintln("The open transaction was rolled back, because it was not committed.") }
+            s.db.take_back()
             s.save()
         }
         let Shell { db, disk, failed, .. } = move s

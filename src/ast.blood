@@ -128,7 +128,7 @@ pub struct Select {
 }
 
 @derive(Copy, Eq)
-pub enum StmtKind { Query, Explain, CreateTable, Insert, Drop, CopyFrom, CopyTo, Delete, Update, ShowTables, Describe, Checkpoint }
+pub enum StmtKind { Query, Explain, CreateTable, Insert, Drop, CopyFrom, CopyTo, Delete, Update, ShowTables, Describe, Checkpoint, Begin, Commit, Rollback }
 
 pub struct ColDef { pub name: str, pub ty: Type, pub not_null: bool = false }
 
@@ -147,6 +147,8 @@ pub struct Stmt {
     pub replace: bool = false
     pub header: Option<bool> = .None
     pub delim: Option<u8> = .None
+    /// BEGIN READ ONLY.
+    pub readonly: bool = false
 }
 
 pub fn Expr.leaf(op: Op) -> Expr { Expr { op } }

@@ -19,6 +19,8 @@ pub linear struct Db {
     pub checked: Vec<std.sync.Atomic<u32>> = []
     /// Parquet files the running statement reads.
     pub links: Vec<Link>
+    /// The open transaction. See `txn.blood`.
+    pub txn: Option<Txn> = .None
 }
 
 pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty(), links: Vec.new_linear() } }
