@@ -145,5 +145,5 @@ dictionary tells the optimizer how many distinct texts there are.
   correlated subquery cannot contain one.
 - No nested types, `string_agg` or `FULL JOIN USING`.
 - The first change to a file of an older version rewrites all of it, and needs the space for both.
-- Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
+- Q18 and Q1 of TPC-H take 1.6 and 1.4 times as long as in DuckDB. Both are heavy aggregations.
 - The shell has no line editing or history.

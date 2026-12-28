@@ -40,8 +40,8 @@ bin/bloodyduck birds.bdb -c "copy t to 'sightings.parquet'"
 ## Speed
 
 TPC-H at scale 1 on an Apple M4, best of 10 warm runs, against DuckDB 2.0.0: BloodyDuck takes
-as long on average (geometric mean 1.00), and 267 ms against 241 ms for all 22 queries together.
-It is clearly faster on 9 queries and furthest behind on Q18, at 1.6 times. Money columns are
+as long on average (geometric mean 0.99), and 299 ms against 275 ms for all 22 queries together.
+It is clearly faster on 7 queries and furthest behind on Q18, at 1.6 times. Money columns are
 DECIMAL(15,2) in both, and all 22 answers are the same to the last digit.
 The file takes 197 MB, against 292 MB for DuckDB's.
 
@@ -49,7 +49,7 @@ The file takes 197 MB, against 292 MB for DuckDB's.
 averages, moving maximums and 30-day totals, finish well ahead of DuckDB.
 
 Straight from Parquet files, the same 22 queries take 1.21 times as long as in DuckDB. Loading the
-205 MB `lineitem.parquet` into a new database takes 0.41 s against 0.62 s, and rewriting it as
+205 MB `lineitem.parquet` into a new database takes 0.47 s against 0.56 s, and rewriting it as
 Parquet 0.58 s against 0.41 s.
 
 ## Website
