@@ -451,18 +451,18 @@ priv fn Parser.not_expr(mut p: Parser) -> Expr fails { Error } {
 }
 
 priv fn Parser.comparison(mut p: Parser) -> Expr fails { Error } {
-    let a = p.additive()?
+    let a = p.other()?
     loop {
         let op: Op = if p.eat("=") || p.eat("==") { .Eq } else if p.eat("<>") || p.eat("!=") { .Ne }
             else if p.eat("<=") { .Le } else if p.eat(">=") { .Ge } else if p.eat("<") { .Lt } else if p.eat(">") { .Gt }
             else { .Name }
-        if op != .Name { a = Expr.bin(op, move a, p.additive()?); continue }
+        if op != .Name { a = Expr.bin(op, move a, p.other()?); continue }
         if p.eat("is") {
             let neg = p.eat("not")
             if p.eat("null") { a = Expr.un(if neg { .IsNotNull } else { .IsNull }, move a); continue }
             if p.eat("distinct") {
                 p.need("from")?
-                a = Expr.bin(if neg { .NotDistinct } else { .Distinct }, move a, p.additive()?)
+                a = Expr.bin(if neg { .NotDistinct } else { .Distinct }, move a, p.other()?)
                 continue
             }
             let want = if p.eat("true") { true } else if p.eat("false") { false } else { fail p.unexpected("NULL, TRUE, FALSE or DISTINCT FROM") }
@@ -473,13 +473,13 @@ priv fn Parser.comparison(mut p: Parser) -> Expr fails { Error } {
         if neg { p.i += 1 }
         let made: Option<Expr> = .None
         if p.eat("between") {
-            let lo = p.additive()?
+            let lo = p.other()?
             p.need("and")?
-            let hi = p.additive()?
+            let hi = p.other()?
             let first = Expr.bin(.Ge, a.clone(), move lo)
             made = .Some(Expr.bin(.And, move first, Expr.bin(.Le, a.clone(), move hi)))
-        } else if p.eat("like") { made = .Some(Expr.bin(.Like, a.clone(), p.additive()?)) }
-        else if p.eat("ilike") { made = .Some(Expr.bin(.ILike, a.clone(), p.additive()?)) }
+        } else if p.eat("like") { made = .Some(Expr.bin(.Like, a.clone(), p.other()?)) }
+        else if p.eat("ilike") { made = .Some(Expr.bin(.ILike, a.clone(), p.other()?)) }
         else if p.eat("in") {
             p.need("(")?
             if p.is_query() { made = .Some(Expr { op: .InQuery, args: [a.clone()], sub: [p.select()?] }) }
@@ -496,28 +496,53 @@ priv fn Parser.comparison(mut p: Parser) -> Expr fails { Error } {
     a
 }
 
+/// Bit operators and `||`, which all bind alike: looser than `+`, tighter than `=`.
+priv fn Parser.other(mut p: Parser) -> Expr fails { Error } {
+    let a = p.other_side()?
+    loop {
+        if p.eat("||") { a = Expr.bin(.Concat, move a, p.other_side()?); continue }
+        let name = if p.eat("&") { "&" } else if p.eat("|") { "|" } else if p.eat("<<") { "<<" } else if p.eat(">>") { ">>" } else if p.eat("^@") { "^@" } else { break }
+        a = Expr { op: .Call, text: name, args: [move a, p.other_side()?] }
+    }
+    a
+}
+
+priv fn Parser.other_side(mut p: Parser) -> Expr fails { Error } {
+    // `~1 + 1` is `~(1 + 1)`.
+    if p.eat("~") { return Expr { op: .Call, text: "~", args: [p.other_side()?] } }
+    p.additive()?
+}
+
 priv fn Parser.additive(mut p: Parser) -> Expr fails { Error } {
     let a = p.term()?
     loop {
-        let op: Op = if p.eat("+") { .Add } else if p.eat("-") { .Sub } else if p.eat("||") { .Concat } else { break }
+        let op: Op = if p.eat("+") { .Add } else if p.eat("-") { .Sub } else { break }
         a = Expr.bin(op, move a, p.term()?)
     }
     a
 }
 
 priv fn Parser.term(mut p: Parser) -> Expr fails { Error } {
-    let a = p.unary()?
+    let a = p.power()?
     loop {
         let op: Op = if p.eat("*") { .Mul } else if p.eat("/") { .Div } else if p.eat("//") { .IntDiv } else if p.eat("%") { .Mod } else { break }
-        a = Expr.bin(op, move a, p.unary()?)
+        a = Expr.bin(op, move a, p.power()?)
     }
+    a
+}
+
+/// `^` and `**` start from the left, and a sign binds tighter: `-2 ^ 2` is 4.
+priv fn Parser.power(mut p: Parser) -> Expr fails { Error } {
+    let a = p.unary()?
+    while p.eat("^") || p.eat("**") { a = Expr { op: .Call, text: "pow", args: [move a, p.unary()?] } }
     a
 }
 
 priv fn Parser.unary(mut p: Parser) -> Expr fails { Error } {
     if p.eat("-") {
-        // Folded here so that the smallest BIGINT can be written.
-        if p.toks[p.i].kind == .Number {
+        // Folded here so that the smallest BIGINT can be written. Zero is
+        // not, as a DOUBLE keeps its sign.
+        if p.toks[p.i].kind == .Number && has_digit(p.toks[p.i].text) {
             let n = p.toks[p.i].text.clone()
             p.i += 1
             return p.casts(number("-$n")?)?
@@ -525,6 +550,7 @@ priv fn Parser.unary(mut p: Parser) -> Expr fails { Error } {
         return Expr.un(.Neg, p.unary()?)
     }
     if p.eat("+") { return p.unary()? }
+    if p.eat("~") { return Expr { op: .Call, text: "~", args: [p.unary()?] } }
     let a = p.primary()?
     p.casts(move a)?
 }
@@ -537,6 +563,12 @@ priv fn Parser.casts(mut p: Parser, move a: Expr) -> Expr fails { Error } {
 
 /// Whole numbers that fit are BIGINT and numbers with a point are DECIMAL, as wide as written.
 /// Anything too long for those, or with an exponent, is DOUBLE.
+/// Whether a number has a digit other than 0.
+priv fn has_digit(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= '1' && s.byte(i) <= '9' { return true } }
+    false
+}
+
 priv fn number(s: str) -> Expr fails { Error } {
     if !s.contains(".") && !s.contains("e") && !s.contains("E") {
         let n: Option<i64> = try std.num.parse_i64(s)
@@ -672,13 +704,27 @@ pub fn call_parts(args: [Expr]) -> CallParts {
 priv fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
     p.need("(")?
     let e = Expr { op: .Call, text: name.lower() }
+    if e.text == "position" {
+        // POSITION(a IN b) is strpos(b, a).
+        let what = p.other()?
+        p.need("in")?
+        let whole = p.expr()?
+        p.need(")")?
+        return Expr { op: .Call, text: "strpos", args: [move whole, move what] }
+    }
+    if e.text == "trim" {
+        if p.eat("both") {} else if p.eat("leading") { e.text = "ltrim" } else if p.eat("trailing") { e.text = "rtrim" }
+        if p.eat("from") { e.args = [p.expr()?]; p.need(")")?; return e }
+    }
     if p.eat("distinct") { e.flag = true }
     if !p.is(")") { e.args = p.expr_list()? }
+    // TRIM(LEADING a FROM b)
+    if one_of(e.text, ["trim", "ltrim", "rtrim"]) && e.args.len() == 1 && p.eat("from") { e.args = [p.expr()?, e.args[0].clone()] }
     // SUBSTRING(x FROM a FOR b)
     if (e.text == "substring" || e.text == "substr") && e.args.len() == 1 && p.eat("from") {
         e.args.push(p.expr()?)
         if p.eat("for") { e.args.push(p.expr()?) }
-    }
+    } else if (e.text == "substring" || e.text == "substr") && e.args.len() == 1 && p.eat("for") { e.args = [e.args[0].clone(), Expr.int_const(1), p.expr()?] }
     if p.eat2("order", "by") { let order = p.order_list()?; e.args.push(Expr { op: .Call, text: ORDER_MARK, order }) }
     p.need(")")?
     if p.eat2("within", "group") {

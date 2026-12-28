@@ -1,0 +1,210 @@
+namespace bloodyduck
+
+// Scalar functions over numbers. `call_func` hands over what it does not know itself.
+
+/// Rows where every argument has a value; empty when that is all of them.
+pub fn all_valid(v: Vec<Arg>) -> Vec<u8> {
+    let ok: Vec<u8> = []
+    for a in v {
+        if a.valid.len() == 0 { continue }
+        if ok.len() == 0 { ok = a.valid.to_vec() } else { for i in 0..ok.len() { ok[i] = ok[i] & a.valid[i] } }
+    }
+    ok
+}
+
+priv fn range_error(what: str) -> Error { Error.new("Out of Range Error: $what") }
+
+pub fn math_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
+    let c = Column { ty: e.ty, len: n, valid: all_valid(v) }
+    let a = v[0]
+    let two = v.len() > 1
+    match e.ty {
+        .Float => {
+            c.floats = Vec.filled<f64>(n, 0.0)
+            for i in 0..n {
+                let x = a.floats[i]
+                c.floats[i] = match e.func {
+                    .Sin => std.f64.sin(x)
+                    .Cos => std.f64.cos(x)
+                    .Tan => std.f64.tan(x)
+                    .Cot => 1.0 / std.f64.tan(x)
+                    .Asin => std.f64.asin(x)
+                    .Acos => std.f64.acos(x)
+                    .Atan => std.f64.atan(x)
+                    .Sinh => std.f64.sinh(x)
+                    .Cosh => std.f64.cosh(x)
+                    .Tanh => std.f64.tanh(x)
+                    .Asinh => asinh(x)
+                    .Acosh => acosh(x)
+                    .Atanh => 0.5 * std.f64.log1p(2.0 * x / (1.0 - x))
+                    .Degrees => x * (180.0 / std.f64.PI)
+                    .Radians => x * (std.f64.PI / 180.0)
+                    .Cbrt => std.f64.cbrt(x)
+                    .Gamma => gamma(x)
+                    .LnGamma => ln_gamma(x)
+                    .Even => { let up = x.abs().ceil(); (if up % 2.0 != 0.0 { up + 1.0 } else { up }).copysign(x) }
+                    .Atan2 => std.f64.atan2(x, v[1].floats[i])
+                    .FMod => x - v[1].floats[i] * (x / v[1].floats[i]).floor()
+                    .FDiv => (x / v[1].floats[i]).floor()
+                    .LogBase => std.f64.log10(v[1].floats[i]) / std.f64.log10(x)
+                    .NextAfter => next_after(x, v[1].floats[i])
+                    _ => trunc_to(x, if two { v[1].ints[i] } else { 0 })
+                }
+            }
+        }
+        .Bool => {
+            // Whole numbers and dates are always finite.
+            let floats = a.ty == .Float
+            c.bools = Vec.filled<u8>(n, 0)
+            for i in 0..n {
+                let yes = match e.func {
+                    .IsNan => floats && a.floats[i].is_nan()
+                    .IsInf => floats && a.floats[i].is_infinite()
+                    .IsFinite => !floats || a.floats[i].is_finite()
+                    _ => a.floats[i].to_bits() >> 63 == 1
+                }
+                c.bools[i] = if yes { 1 } else { 0 }
+            }
+        }
+        _ => {
+            c.ints = Vec.filled<i64>(n, 0)
+            for i in 0..n {
+                if c.valid.len() > 0 && c.valid[i] == 0 { continue }
+                let x = a.ints[i]
+                let y: i64 = if two { v[1].ints[i] } else { 0 }
+                c.ints[i] = match e.func {
+                    .BitAnd => x & y
+                    .BitOr => x | y
+                    .BitXor => x ^ y
+                    .BitNot => ~x
+                    .BitCount => x.to_u64().popcount().to_i64()
+                    .ShiftLeft => shift_left(x, y)?
+                    .ShiftRight => if y < 0 || y > 63 { 0 } else { x >> y }
+                    .Gcd => gcd(x, y)?
+                    .Lcm => lcm(x, y)?
+                    .Factorial => factorial(x)?
+                    _ => trunc_int(x, a.ty.scale().to_i64(), e.ty.scale().to_i64(), if two { y } else { 0 })
+                }
+            }
+        }
+    }
+    c
+}
+
+priv fn shift_left(x: i64, by: i64) -> i64 fails { Error } {
+    if x < 0 { fail range_error("cannot shift the negative number $x to the left") }
+    if by < 0 { fail range_error("cannot shift to the left by the negative number $by") }
+    if x == 0 { return 0 }
+    if by > 62 || x > std.i64.MAX >> by { fail range_error("overflow in $x << $by") }
+    x << by
+}
+
+priv fn gcd(x: i64, y: i64) -> i64 fails { Error } {
+    let a = magnitude(x)
+    let b = magnitude(y)
+    while b != 0 { let t = a % b; a = b; b = t }
+    if a > std.i64.MAX.to_u64() { fail range_error("overflow in gcd") }
+    a.to_i64()
+}
+
+priv fn lcm(x: i64, y: i64) -> i64 fails { Error } {
+    if x == 0 || y == 0 { return 0 }
+    let a = magnitude(x)
+    let b = magnitude(y) / gcd(x, y)?.to_u64()
+    if a > std.i64.MAX.to_u64() / b { fail range_error("overflow in lcm") }
+    (a * b).to_i64()
+}
+
+priv fn magnitude(x: i64) -> u64 { if x < 0 { 0u64.wrapping_sub(x.to_u64()) } else { x.to_u64() } }
+
+priv fn factorial(x: i64) -> i64 fails { Error } {
+    if x < 0 { fail range_error("factorial of a negative number is undefined") }
+    if x > 20 { fail range_error("the factorial of $x does not fit in BIGINT; use gamma($x + 1)") }
+    let f: i64 = 1
+    for k in 2..x + 1 { f = f * k }
+    f
+}
+
+/// Drops digits: `x` has `from` of them after the point, the result `to`, and at most `places` stay.
+priv fn trunc_int(x: i64, from: i64, to: i64, places: i64) -> i64 {
+    let drop = from - std.num.max(places, -20)
+    if drop <= 0 { return x }
+    let kept = if drop > 18 { 0 } else { x / pow10_or_max(drop.to_u64()) }
+    // With places below zero the digits before the point come back as zeros.
+    if drop > 18 || drop == from - to { kept } else { kept * pow10_or_max((drop - from + to).to_u64()) }
+}
+
+priv fn trunc_to(x: f64, places: i64) -> f64 {
+    if places == 0 { return x.trunc() }
+    let m = std.f64.pow(10.0, places.abs().to_f64())
+    if places < 0 { let r = (x / m).trunc() * m; return if r.is_finite() { r } else { 0.0 } }
+    let r = (x * m).trunc() / m
+    if r.is_finite() { r } else { x }
+}
+
+@overflow(wrap)
+priv fn next_after(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() { return std.f64.NAN }
+    if x == y { return y }
+    if x == 0.0 { return std.f64.from_bits(1).copysign(y) }
+    let b = x.to_bits()
+    std.f64.from_bits(if (y > x) == (x > 0.0) { b + 1 } else { b - 1 })
+}
+
+priv fn asinh(x: f64) -> f64 {
+    let a = x.abs()
+    let r = if a > 1.0e150 { std.f64.ln(a) + 0.6931471805599453 } else { std.f64.log1p(a + a * a / (1.0 + (a * a + 1.0).sqrt())) }
+    if x.is_nan() { x } else { r.copysign(x) }
+}
+
+priv fn acosh(x: f64) -> f64 {
+    if x < 1.0 { return std.f64.NAN }
+    if x > 1.0e150 { return std.f64.ln(x) + 0.6931471805599453 }
+    let t = x - 1.0
+    std.f64.log1p(t + (2.0 * t + t * t).sqrt())
+}
+
+/// Lanczos's approximation of the gamma function, with g = 7 and nine terms.
+priv fn lanczos(x: f64) -> f64 {
+    let terms: [f64; 8] = [676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
+    let s = 0.99999999999980993
+    for k in 0..8u64 { s += terms[k] / (x + k.to_f64()) }
+    s
+}
+
+/// sin(pi x), exact where it is zero.
+priv fn sin_pi(x: f64) -> f64 { let r = x - 2.0 * (x / 2.0).floor(); if r == 0.0 || r == 1.0 { 0.0 } else { std.f64.sin(std.f64.PI * r) } }
+
+pub fn gamma(x: f64) -> f64 {
+    if x == 0.0 { return std.f64.INFINITY.copysign(x) }
+    if x == x.floor() {
+        if x < 0.0 { return std.f64.NAN }
+        if x < 172.0 {
+            let f = 1.0
+            for k in 2..x.to_u64() { f = f * k.to_f64() }
+            return f
+        }
+    }
+    if x < 0.5 { return std.f64.PI / (sin_pi(x) * gamma(1.0 - x)) }
+    if x > 171.7 || x.is_nan() { return if x.is_nan() { x } else { std.f64.INFINITY } }
+    let t = x + 6.5
+    // In two halves, because the whole power can overflow when the result does not.
+    let half = std.f64.pow(t, (x - 0.5) / 2.0)
+    2.5066282746310005 * half * std.f64.exp(-t) * half * lanczos(x)
+}
+
+pub fn ln_gamma(x: f64) -> f64 {
+    if x.is_nan() { return x }
+    if x.is_infinite() || (x <= 0.0 && x == x.floor()) { return std.f64.INFINITY }
+    if x < 0.5 { return std.f64.ln(std.f64.PI / sin_pi(x).abs()) - ln_gamma(1.0 - x) }
+    if x < 20.0 { return std.f64.ln(gamma(x)) }
+    let t = x + 6.5
+    0.9189385332046727 + (x - 0.5) * std.f64.ln(t) - t + std.f64.ln(lanczos(x))
+}
+
+test "gamma of whole and broken numbers" {
+    assert gamma(5.0) == 24.0 && gamma(1.0) == 1.0
+    assert (gamma(0.5) - 1.772453850905516).abs() < 1.0e-14
+    assert (ln_gamma(100.0) - 359.1342053695754).abs() < 1.0e-10
+    assert (gamma(-1.5) - 2.363271801207355).abs() < 1.0e-13
+}

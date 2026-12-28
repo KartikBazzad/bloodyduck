@@ -56,7 +56,10 @@ priv fn digits(s: [u8], mut at: u64, most: u64) -> Option<i64> {
 }
 
 priv fn date_at(s: [u8], mut at: u64) -> Option<i64> {
-    let .Some(y) = digits(s, mut at, 4) else { return .None }
+    let minus = at < s.len() && s[at] == '-'
+    if minus { at += 1 }
+    let .Some(y) = digits(s, mut at, 6) else { return .None }
+    if minus { y = -y }
     if at >= s.len() || (s[at] != '-' && s[at] != '/') { return .None }
     let sep = s[at]
     at += 1
@@ -64,11 +67,17 @@ priv fn date_at(s: [u8], mut at: u64) -> Option<i64> {
     if at >= s.len() || s[at] != sep { return .None }
     at += 1
     let .Some(d) = digits(s, mut at, 2) else { return .None }
+    if at + 5 <= s.len() && s[at..at + 2] == b" (" && s[at + 4] == ')' && s[at + 2] | 32 == 'b' && s[at + 3] | 32 == 'c' {
+        if y < 1 { return .None }
+        y = 1 - y
+        at += 5
+    }
     if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) { return .None }
     .Some(days_from_civil(y, m, d))
 }
 
-/// `YYYY-MM-DD` as days since 1970.
+/// `YYYY-MM-DD` or `YYYY-MM-DD (BC)` as days since 1970. The year before 1 is
+/// 0, which is 1 BC.
 pub fn parse_date(s: [u8]) -> Option<i64> {
     let at: u64 = 0
     let .Some(d) = date_at(s, mut at) else { return .None }
@@ -115,12 +124,12 @@ priv fn pad(mut out: Vec<u8>, n: i64, width: u64) {
 
 pub fn write_date(mut out: Vec<u8>, days: i64) {
     let c = civil_from_days(days)
-    if c.y < 0 { out.push('-') }
-    pad(mut out, c.y.abs(), 4)
+    pad(mut out, if c.y > 0 { c.y } else { 1 - c.y }, 4)
     out.push('-')
     pad(mut out, c.m, 2)
     out.push('-')
     pad(mut out, c.d, 2)
+    if c.y < 1 { out.push_str(" (BC)") }
 }
 
 pub fn write_time(mut out: Vec<u8>, us: i64) {
@@ -143,15 +152,15 @@ pub fn write_time(mut out: Vec<u8>, us: i64) {
 }
 
 @derive(Copy, Eq)
-pub enum Part { Year, Quarter, Month, Week, Day, Hour, Minute, Second, DayOfWeek, DayOfYear, Epoch, IsoDow, Milli, Micro }
+pub enum Part { Year, Quarter, Month, Week, Day, Hour, Minute, Second, DayOfWeek, DayOfYear, Epoch, IsoDow, Milli, Micro, Nano, Decade, Century, Millennium, YearWeek, IsoYear, Era, Julian }
 
 pub fn match_part(s: str) -> Option<Part> {
     let w = s.lower()
     if one_of(w, ["year", "years", "y"]) { return .Some(.Year) }
     if one_of(w, ["quarter", "quarters"]) { return .Some(.Quarter) }
     if one_of(w, ["month", "months", "mon"]) { return .Some(.Month) }
-    if one_of(w, ["week", "weeks"]) { return .Some(.Week) }
-    if one_of(w, ["day", "days", "d"]) { return .Some(.Day) }
+    if one_of(w, ["week", "weeks", "weekofyear", "w"]) { return .Some(.Week) }
+    if one_of(w, ["day", "days", "d", "dayofmonth"]) { return .Some(.Day) }
     if one_of(w, ["hour", "hours", "h"]) { return .Some(.Hour) }
     if one_of(w, ["minute", "minutes", "min"]) { return .Some(.Minute) }
     if one_of(w, ["second", "seconds", "sec", "s"]) { return .Some(.Second) }
@@ -160,15 +169,28 @@ pub fn match_part(s: str) -> Option<Part> {
     if w == "isodow" { return .Some(.IsoDow) }
     if w == "epoch" { return .Some(.Epoch) }
     if one_of(w, ["millisecond", "milliseconds", "ms"]) { return .Some(.Milli) }
+    if one_of(w, ["nanosecond", "nanoseconds", "ns"]) { return .Some(.Nano) }
+    if one_of(w, ["decade", "decades", "dec"]) { return .Some(.Decade) }
+    if one_of(w, ["century", "centuries", "cent"]) { return .Some(.Century) }
+    if one_of(w, ["millennium", "millennia", "millenium", "mil"]) { return .Some(.Millennium) }
+    if w == "yearweek" { return .Some(.YearWeek) }
+    if w == "isoyear" { return .Some(.IsoYear) }
+    if w == "era" { return .Some(.Era) }
+    if w == "julian" { return .Some(.Julian) }
     if one_of(w, ["microsecond", "microseconds", "us"]) { return .Some(.Micro) }
     .None
 }
 
-/// ISO 8601 week number.
-priv fn iso_week(days: i64) -> i64 {
+/// ISO 8601 week number, and the year it belongs to.
+priv fn iso_week(days: i64) -> (i64, i64) {
     let thursday = days - (days + 3).rem_floor(7) + 3
     let y = civil_from_days(thursday).y
-    (thursday - days_from_civil(y, 1, 1)) / 7 + 1
+    ((thursday - days_from_civil(y, 1, 1)) / 7 + 1, y)
+}
+
+/// The parts that are not whole numbers.
+pub fn date_part_f(p: Part, us: i64) -> f64 {
+    if p == .Epoch { us.to_f64() / 1000000.0 } else { (us.div_floor(DAY_US) + 2440588).to_f64() + us.rem_floor(DAY_US).to_f64() / DAY_US.to_f64() }
 }
 
 pub fn date_part(p: Part, us: i64) -> i64 {
@@ -178,7 +200,15 @@ pub fn date_part(p: Part, us: i64) -> i64 {
         .Year => civil_from_days(days).y
         .Quarter => (civil_from_days(days).m - 1) / 3 + 1
         .Month => civil_from_days(days).m
-        .Week => iso_week(days)
+        .Week => iso_week(days).0
+        .IsoYear => iso_week(days).1
+        .YearWeek => { let w = iso_week(days); w.1 * 100 + (if w.1 < 0 { -w.0 } else { w.0 }) }
+        .Decade => civil_from_days(days).y / 10
+        .Century => { let y = civil_from_days(days).y; if y > 0 { (y - 1) / 100 + 1 } else { y / 100 - 1 } }
+        .Millennium => { let y = civil_from_days(days).y; if y > 0 { (y - 1) / 1000 + 1 } else { y / 1000 - 1 } }
+        .Era => if civil_from_days(days).y > 0 { 1 } else { 0 }
+        .Nano => r % 60000000 * 1000
+        .Julian => days + 2440588
         .Day => civil_from_days(days).d
         .Hour => r / 3600000000
         .Minute => r / 60000000 % 60
@@ -199,13 +229,17 @@ pub fn date_trunc(p: Part, us: i64) -> i64 {
         .Year => days_from_civil(c.y, 1, 1) * DAY_US
         .Quarter => days_from_civil(c.y, (c.m - 1) / 3 * 3 + 1, 1) * DAY_US
         .Month => days_from_civil(c.y, c.m, 1) * DAY_US
-        .Week => (days - (days + 3).rem_floor(7)) * DAY_US
-        .Day | .DayOfWeek | .DayOfYear | .IsoDow => days * DAY_US
+        .Decade => days_from_civil(c.y / 10 * 10, 1, 1) * DAY_US
+        .Century => days_from_civil(c.y / 100 * 100, 1, 1) * DAY_US
+        .Millennium => days_from_civil(c.y / 1000 * 1000, 1, 1) * DAY_US
+        .IsoYear => date_trunc(.Week, days_from_civil(iso_week(days).1, 1, 4) * DAY_US)
+        .Week | .YearWeek => (days - (days + 3).rem_floor(7)) * DAY_US
+        .Day | .Era | .Julian | .DayOfWeek | .DayOfYear | .IsoDow => days * DAY_US
         .Hour => us - us.rem_floor(3600000000)
         .Minute => us - us.rem_floor(60000000)
         .Second | .Epoch => us - us.rem_floor(1000000)
         .Milli => us - us.rem_floor(1000)
-        .Micro => us
+        .Micro | .Nano => us
     }
 }
 
