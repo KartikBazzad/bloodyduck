@@ -16,8 +16,10 @@
   <nav aria-label="Sections">
     <a href="#speed">Speed</a>
     <a href="#inside">How it works</a>
-    <a href="#sql-support">SQL support</a>
+    <a href="#files">Files</a>
+    <a href="#sql-support">SQL</a>
     <a href="#build">Build it</a>
+    <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">Docs</a>
     <button type="button" id="motion">Pause animations</button>
   </nav>
 </header>
@@ -69,9 +71,9 @@
     </figure>
     <div class="notes">
       <p>Money columns are DECIMAL(15,2) in both databases. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
-      <p>All 22 answers match DuckDB’s to the last digit. So do 1,130 edge-case queries, and more than 10,000 random ones, apart from three things BloodyDuck refuses to do: one correlated subquery form, DECIMAL results too long for 64 bits, and comparing text with numbers without a CAST.</p>
+      <p>All 22 answers match DuckDB’s to the last digit. So do 1,130 edge-case queries, and more than 10,000 random ones, apart from two things BloodyDuck refuses to do: one correlated subquery form, and DECIMAL results too long for 64 bits.</p>
       <p>Importing the 174 MB orders CSV into a new file takes 0.35 s, against 0.57 s for DuckDB. All of TPC-H takes 197 MB on disk, against 292 MB.</p>
-      <p>The same 22 queries run straight from Parquet files take 1.20 times as long as in DuckDB. Importing the 205 MB lineitem file from Parquet takes 0.49 s, against 0.66 s.</p>
+      <p>The same 22 queries run straight from Parquet files take 1.19 times as long as in DuckDB. Importing the 205 MB lineitem file from Parquet takes 0.50 s, against 0.60 s.</p>
     </div>
   </section>
 
@@ -105,35 +107,48 @@
     </div>
   </section>
 
+  <section class="page" id="files">
+    <h2>A folder is a table</h2>
+    <p class="lead">Name a file in quotes and query it, with nothing to import. A pattern reads as many files as it matches. This works in the program you build, as a web page cannot see your files.</p>
+    <pre><code>select year, species, sum(birds) as birds
+from 'sightings/*/*.parquet'
+where year = 2024
+group by all</code></pre>
+    <div class="notes">
+      <p>Folders named like <code>year=2024</code> are columns. A condition on them picks the files before any is opened: one month out of 2,406 files takes 29 ms, against 46 ms for DuckDB.</p>
+      <p>Columns go by name, so files may order them differently. With <code>union_by_name=true</code> they may also have different ones, and <code>filename</code> says where each row came from.</p>
+      <p>Parquet and CSV work alike, and <code>copy … to</code> writes both. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md#many-files-as-one-table">guide</a> has examples to follow.</p>
+    </div>
+  </section>
+
   <section class="page" id="sql-support">
     <h2>What SQL it speaks</h2>
+    <p class="lead">DuckDB’s dialect, as far as it goes. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/SQL.md">SQL reference</a> has every statement, type and function.</p>
     <div class="support">
       <div>
         <h3>Works today</h3>
         <ul>
-          <li>Inner, left, right, full, semi and anti joins, with ON, USING or NATURAL</li>
-          <li>GROUP BY, HAVING, DISTINCT and FILTER</li>
-          <li>string_agg, median, quantiles, mode, arg_min and other aggregates, with FILTER, DISTINCT and ORDER BY inside the call</li>
-          <li>Trigonometry, text, hash and date functions, including strftime, strptime and time_bucket</li>
-          <li>Window functions with ROWS, RANGE and GROUPS frames, named windows and QUALIFY</li>
-          <li>Common table expressions, UNION, EXCEPT and INTERSECT</li>
-          <li>IN, EXISTS and scalar subqueries, including correlated ones linked by equality</li>
-          <li>CREATE, INSERT, UPDATE, DELETE, and COPY to and from CSV and Parquet</li>
-          <li>Transactions with BEGIN, COMMIT and ROLLBACK</li>
-          <li>Sorts, joins and groups larger than memory, in the native program</li>
-          <li>Queries straight from files: FROM 'sightings.parquet', or a whole folder with FROM 'sightings/*.parquet'</li>
-          <li>A shell with line editing, saved history and Tab completion</li>
-          <li>BIGINT, DOUBLE, DECIMAL, VARCHAR, BOOLEAN, DATE and TIMESTAMP</li>
+          <li>Every kind of join, with ON, USING or NATURAL</li>
+          <li>GROUP BY ALL, HAVING, QUALIFY, and FROM first</li>
+          <li>Window functions with ROWS, RANGE and GROUPS frames</li>
+          <li>Common table expressions, UNION, EXCEPT, INTERSECT, and subqueries almost anywhere</li>
+          <li>Medians, quantiles, string_agg and arg_max, each with FILTER, DISTINCT and ORDER BY</li>
+          <li>Over 130 functions for numbers, text and dates</li>
+          <li>Exact DECIMAL, next to BIGINT, DOUBLE, VARCHAR, BOOLEAN, DATE and TIMESTAMP</li>
+          <li>Transactions, and COPY to and from CSV and Parquet</li>
+          <li>Sorts, joins, groups and windows larger than memory, outside the browser</li>
+          <li>A shell with line editing, history and Tab completion</li>
         </ul>
       </div>
       <div>
         <h3>Not yet</h3>
         <ul>
-          <li>DECIMAL values of more than about 18 digits. They are refused, never rounded behind your back</li>
-          <li>Correlated subqueries inside an OR</li>
+          <li>Lists, structs, views, indexes and ALTER TABLE</li>
           <li>Regular expressions, now() and time zones</li>
-          <li>Lists, structs, indexes and extensions</li>
-          <li>Results and imports larger than memory</li>
+          <li>Recursive queries, ROLLUP and PIVOT</li>
+          <li>Correlated subqueries inside an OR</li>
+          <li>DECIMAL values of more than about 18 digits. They are refused, never rounded behind your back</li>
+          <li>Imports and results larger than memory</li>
         </ul>
       </div>
     </div>
@@ -141,7 +156,7 @@
 
   <section class="page" id="build">
     <h2>Build it</h2>
-    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 2.2 MB program with nothing to install beside it.</p>
+    <p class="lead">Get the <a href="https://github.com/KartikBazzad/bloodyduck">source from GitHub</a> and Blood 0.0.25. The result is one 2.4 MB program with nothing to install beside it. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
     <pre><code>blood build bloodyduck.main -o bin/bloodyduck
 
 bin/bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"

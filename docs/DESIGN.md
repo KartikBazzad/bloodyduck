@@ -2,22 +2,14 @@
 
 BloodyDuck is an embedded analytical SQL database in the style of DuckDB, written in Blood.
 It runs in one process, stores tables by column, and executes queries in small vectors on
-every core.
+every core. This document explains how it works inside. To use it, read the [guide](GUIDE.md) and the
+[SQL reference](SQL.md), which also lists [what is missing](SQL.md#not-supported).
 
-## What the measurements decided
-
-Throwaway loops, 24.6M rows, Apple M4, Blood 0.0.25 against DuckDB 2.0.0, one run at a time.
-The Blood side has no SQL layer, so it is a ceiling for the engine, not a result.
-
-| Query | Blood loop | DuckDB | Decision |
-|---|---|---|---|
-| `sum(v)` | 1.9 ms | 3 ms | Plain wrapping loops vectorize. No hand-written `i64` SIMD is needed. |
-| filter + group, 100 groups | 6 ms | 10 ms | Find group ids first, then update aggregates in separate loops. |
-| filter + group, 1M groups | 235 ms | 68 ms | 86% was one serial merge. Merge must be partitioned and parallel. |
-
-Per 2,048 values: a checked sum took 507 ns, a wrapping sum 118 ns and a sum split into two
-halves 194 ns. `SUM` uses the split form, which detects overflow without slowing down.
-The standard `Map` took 2.5 times as long as a purpose-built group table.
+- [Layers](#layers) · [Where things are](#where-things-are)
+- [Storage](#storage) · [Transactions](#transactions) · [Larger than memory](#larger-than-memory)
+- [Parquet](#parquet) · [Many files as one table](#many-files-as-one-table)
+- [Shell](#shell) · [How it is tested](#how-it-is-tested) · [Known weak spots](#known-weak-spots)
+- [Measurements that started it](#measurements-that-started-it)
 
 ## Layers
 
@@ -70,6 +62,20 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
   tables; join order by estimated size; column pruning; row-group skipping; top-N; and
   subqueries turned into joins. A common table expression read more than once runs once, which
   is also needed for correctness: two runs can add floating-point numbers in different orders.
+
+## Where things are
+
+| Files in `src/` | What they do |
+|---|---|
+| `lexer` `parser` `ast` | Text to syntax tree |
+| `binder` `funcs` `plan` | Names, types and functions; the plan and its optimizer |
+| `types` `exec` `eval` `kernels` | Columns, pipelines, expressions, and the loops over vectors |
+| `agg` `lists` `sort` `window` `window_lists` | The operators that need all of their input |
+| `spill` `large` | The temporary file, and what to do when an operator does not fit |
+| `text_funcs` `date_funcs` `math_funcs` `dates` `decimal` | Functions and number formats |
+| `catalog` `store` `pack` `codec` `words` `txn` | Tables, the database file, its encodings, transactions |
+| `parquet` `parquet_write` `csv` `files` | Other files, one or many |
+| `session` `main` `shell` `editor` `render` `web` | Statements, the program, the shell, results, the browser |
 
 ## Storage
 
@@ -180,28 +186,26 @@ dictionary tells the optimizer how many distinct texts there are.
 
 ## Many files as one table
 
-`files.blood` finds the files and lines up their columns. A pattern knows `*`, `?`, `[a-z]`, `[!a-z]`
-and `**` for any depth of folders. Matches come in the order of their names, and a list keeps its own
-order. This works in FROM, `read_parquet`, `read_csv` and `COPY ... FROM`, and `glob('...')` lists
-the names.
+`files.blood` finds the files and lines up their columns. The [reference](SQL.md#reading-files) says what
+the rules are; this is how they are kept.
 
-- **Columns** go by name, not place. In Parquet the first file sets names and types, and later files
-  are cast to them. In CSV the type is the one that fits all files. A file without one of the columns
-  is an error, unless `union_by_name=true` asks for the columns of all files, with NULL where a file
-  has none.
-- **Folders** named `key=value` become columns if every file has the same keys. The values are BIGINT,
-  DATE or TIMESTAMP if all of them are written the way we would write them, else VARCHAR, so `01`
-  stays text. `hive_partitioning=false` turns this off.
-- **`filename`** can be named in any query over files, and `filename=true` puts it into `*`. It is only
-  built when a query mentions it.
-- **The scan** is one list of the row groups of all files, so workers share many small files as well as
-  one big one. A condition on folders or `filename` drops whole files before anything is read from
-  them. The footers of all files are read first, one after the other: 2,400 files take about 80 ms.
+- **A set of files is one scan.** Its input is the list of the row groups of all files, so workers share many
+  small files as well as one large one. For each file the set knows where each column comes from: a
+  column of the file, which is cast if its type differs, a value that is the same in the whole file, or
+  nowhere, which is NULL. Values from folder names count as minimum and maximum too, so
+  joins and filters skip row groups by them like by any column.
+- **Files are ruled out before they are opened.** The conditions of `WHERE` and `ON` that read only folder
+  values and `filename` are checked against the list of names, all files at once. Conditions count only if
+  every row of the file has to pass them: `WHERE` says nothing about the side of an outer join that is
+  filled with NULL, but `ON` does. The first file is always opened, as it says what the columns are. With
+  `union_by_name` all are, because each could add a column.
+- **Conditions from further out**, such as a `WHERE` around a subquery, arrive after the files are open. They
+  still skip a file before any of its data is read.
+- **CSV files** are all read. Their types depend on all of them, and a condition should not change a type.
+- **`filename`** is only built when a query mentions it, and stored once per file.
 
-An error in one file of many names the file. DuckDB differs in three places: it types CSV columns by
-place when files order them differently, it refuses to combine numbers with dates under
-`union_by_name` where we give text, and it calls `filename` ambiguous when a file has a real column
-of that name.
+On 2,406 files, a query for one month takes 29 ms, 26 of which go into listing the folders. Reading all of the
+files takes 79 ms. An error in one file of many names the file.
 
 ## Shell
 
@@ -231,34 +235,31 @@ it does no input or output. `src/shell.blood` does the rest.
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
+| `tests/docs.py` | Runs every example in the guide and the reference, compares the output that is shown, and checks that the reference names every function. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 
-## Limits of this version
+## Known weak spots
 
-- Imports and results must fit in memory. So must a window without PARTITION BY, all values of one
-  group for a median, `string_agg` or `mode`, and the hashed side of an outer, SEMI or ANTI join
-  without an equality or with one key in most of its rows. A memory limit does not stop these.
-- One writing process, one statement at a time. No savepoints. On the web page, a transaction has
-  to begin and commit in one run.
-- Correlated subqueries must be linked by equality, and cannot sit inside an OR or CASE.
-- A DECIMAL can be declared with up to 38 digits, but its digits must fit in 64 bits, about 18 of
-  them. DuckDB has 128. A result that does not fit is an error, never rounded. A written number
-  that does not fit is read as DOUBLE.
-- Many files can be read as one table, but `COPY ... TO` writes one file: no `PARTITION_BY`.
-- Window frames have no `EXCLUDE`, window functions no `DISTINCT` or `IGNORE NULLS`, and a
-  correlated subquery cannot contain one.
-- `string_agg` can return 4 GB of text at most.
-- No nested types, so no `list`, `array_agg` or `histogram`, no lists of quantiles, and no
-  `arg_min(x, y, n)`. No BLOB, TIME, UUID or INTERVAL values: an interval can only be written
-  directly after `+` or `-`, or in `date_add()` and `time_bucket()`.
-- No regular expressions or `SIMILAR TO`, as Blood's library has none, and no `format()` or `printf()`.
-- No `now()`, `current_date` or `random()`, and no time zones.
-- No `covar_*`, `corr`, `regr_*`, `skewness`, `bit_and` and its kin, or `approx_*` aggregates.
-- Every whole number is a BIGINT. Where DuckDB's answer depends on a smaller type, as in
-  `bit_count(-1)` or `typeof(1)`, or needs 128 bits, as in `factorial(21)`, ours differs or is
-  an error.
-- `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
-- The first change to a file of an older version rewrites all of it, and needs the space for both.
 - Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
-- Ctrl-C during a query ends the shell; there is no way to stop only the query. The shell cannot
-  search its history.
+- Queries on Parquet take 1.2 times as long, and writing it 1.6 times.
+- An import, a result and the hashed side of some joins have to fit in memory. The
+  [reference](SQL.md#not-supported) lists the cases.
+- The first change to a file of an older version rewrites all of it, and needs the space for both.
+- Ctrl-C during a query ends the shell; there is no way to stop only the query. The shell cannot search its
+  history.
+- Tested on macOS with Apple silicon, and in Chrome. Not on Linux, Safari or Firefox.
+
+## Measurements that started it
+
+Throwaway loops, 24.6M rows, Apple M4, Blood 0.0.25 against DuckDB 2.0.0, one run at a time.
+The Blood side has no SQL layer, so it is a ceiling for the engine, not a result.
+
+| Query | Blood loop | DuckDB | Decision |
+|---|---|---|---|
+| `sum(v)` | 1.9 ms | 3 ms | Plain wrapping loops vectorize. No hand-written `i64` SIMD is needed. |
+| filter + group, 100 groups | 6 ms | 10 ms | Find group ids first, then update aggregates in separate loops. |
+| filter + group, 1M groups | 235 ms | 68 ms | 86% was one serial merge. Merge must be partitioned and parallel. |
+
+Per 2,048 values: a checked sum took 507 ns, a wrapping sum 118 ns and a sum split into two
+halves 194 ns. `SUM` uses the split form, which detects overflow without slowing down.
+The standard `Map` took 2.5 times as long as a purpose-built group table.
