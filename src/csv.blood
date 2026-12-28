@@ -82,7 +82,7 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
 }
 
 /// Parses CSV into a table. With `want`, columns get those names and types; otherwise they are guessed.
-pub fn read_csv(move data: Vec<u8>, opts: CsvOptions, want: Vec<ColDef>) -> Table needs { std.tasks.Tasks } fails { Error } {
+pub fn read_csv(move data: Vec<u8>, opts: CsvOptions, want: Vec<ColDef>) -> Table needs { std.tasks.Tasks, Spill } fails { Error } {
     let (cols, groups) = read_csvs([("", move data)], [true], FileArgs { header: opts.header, delim: opts.delim, hive: .Some(false) }, want, false)?
     Table { name: "", cols: [ColDef { name: c.name.clone(), ty: c.ty } for c in cols], groups }
 }
@@ -136,7 +136,7 @@ pub fn csv_start(path: str, key: FileArgs) -> Vec<u8> needs { Files } fails { Er
 
 /// Reads CSV files, given as paths and contents, as one table. Those that are not in `keep` only have
 /// a say in its columns. `virt` is for `unite`.
-pub fn read_csvs(files: Vec<(str, Vec<u8>)>, keep: Vec<bool>, key: FileArgs, want: Vec<ColDef>, virt: bool) -> (Vec<SetCol>, Vec<Chunk>) needs { std.tasks.Tasks } fails { Error } {
+pub fn read_csvs(files: Vec<(str, Vec<u8>)>, keep: Vec<bool>, key: FileArgs, want: Vec<ColDef>, virt: bool) -> (Vec<SetCol>, Vec<Chunk>) needs { std.tasks.Tasks, Spill } fails { Error } {
     let looks: Vec<Look> = []
     let found = std.tasks.par_map_dynamic(files, 1, { f => let r: Result<Look, Error> = try look(f.1, key.header, key.delim, want); r })
     for r in move found { match move r { .Ok(l) => looks.push(move l), .Err(e) => fail in_file(e.msg, files, looks.len()) } }
@@ -177,12 +177,14 @@ pub fn read_csvs(files: Vec<(str, Vec<u8>)>, keep: Vec<bool>, key: FileArgs, wan
     }
     let parts = std.tasks.par_map_dynamic(pieces, 1, { p =>
         let l = looks[from[p.0]]
+        if is_stopping() { return Piece { chunks: [], error: .None } }
         let got = parse_piece(files[from[p.0]].1, p.1, p.2, l.delim, l.cols)
         let Piece { chunks, error } = move got
         let out = Piece { chunks: [], error }
         for c in move chunks { out.chunks.push(arrange(move c, set, p.0)) }
         out
     })
+    Spill.check()?
     let out: Vec<Chunk> = []
     let k: u64 = 0
     for p in move parts {
@@ -285,7 +287,7 @@ priv fn bad_cell(s: [u8], def: ColDef) -> Error {
 }
 
 /// Writes a result as CSV.
-pub fn write_csv(r: Rel, header: bool, delim: u8) -> Vec<u8> {
+pub fn write_csv(r: Rel, header: bool, delim: u8) -> Vec<u8> needs { Spill } fails { Error } {
     let out: Vec<u8> = []
     if header {
         for i in 0..r.fields.len() { if i > 0 { out.push(delim) }; quote(mut out, r.fields[i].name, delim, false) }
@@ -293,6 +295,7 @@ pub fn write_csv(r: Rel, header: bool, delim: u8) -> Vec<u8> {
     }
     let cell: Vec<u8> = []
     for c in r.chunks {
+        Spill.check()?
         for i in 0..c.len {
             for k in 0..c.cols.len() {
                 if k > 0 { out.push(delim) }
@@ -319,7 +322,7 @@ priv fn quote(mut out: Vec<u8>, s: [u8], delim: u8, mark_empty: bool) {
 test "CSV guesses names and types and handles quotes" {
     let text = "id,name,when,score\n1,\"Ann, \"\"A\"\"\",2024-01-02,1.5\n2,,2024-01-03,2\n"
     let data = std.bytes.of_str(text)
-    let t = provide { std.tasks.Tasks.Deterministic } { read_csv(move data, CsvOptions {}, [])? }
+    let t = provide { std.tasks.Tasks.Deterministic, Spill.None } { read_csv(move data, CsvOptions {}, [])? }
     assert t.cols.len() == 4 && t.cols[1].name == "name"
     assert t.cols[0].ty == .Int && t.cols[2].ty == .Date && t.cols[3].ty == .Float
     let a = t.groups[0].cols[1].arg()

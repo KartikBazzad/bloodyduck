@@ -125,6 +125,7 @@ pub fn share(room: u64) -> u64 { std.num.min(room / 4, 3500000000) }
 /// Runs `p` in about `room` bytes of memory. At most `keep` bytes of the result are in memory, and
 /// the rest is in the temporary file.
 pub fn run(p: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    Spill.check()?
     match p.kind {
         .Limit => {
             let want = (p.limit ?? NONE).saturating_add(p.offset)
@@ -318,6 +319,7 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
     try {
         loop {
             if stop != NONE && got.load(.Relaxed) >= stop { break }
+            Spill.check()?
             let at = next.fetch_add(1, .Relaxed)
             if at >= p.chunks.len() || s.full || p.full.load(.Relaxed) == 1 { break }
             let c = p.chunks[at]
@@ -338,6 +340,7 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             }
             let from: u64 = 0
             while from < c.len {
+                Spill.check()?
                 let to = std.num.min(from + VEC, c.len)
                 let cols: Vec<Arg> = []
                 for i in 0..p.cols.len() { if early { cols.push(p.ready[at][i].window(from, to)) } else if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) } }
@@ -611,9 +614,10 @@ priv fn concat_wide(move chunks: Vec<Chunk>, fields: Vec<Field>) -> Chunk needs 
 }
 
 @overflow(wrap)
-priv fn build(plan: Plan, move chunks: Vec<Chunk>) -> JoinTable needs { std.tasks.Tasks } fails { Error } {
+priv fn build(plan: Plan, move chunks: Vec<Chunk>) -> JoinTable needs { std.tasks.Tasks, Spill } fails { Error } {
     let c = concat_wide(move chunks, plan.kids[1].fields)
     if c.len >= 4294967295 { fail Error.new("Out of Range Error: the hashed side of a join has too many rows") }
+    Spill.check()?
     let keys = eval_all(plan.rkeys, c)?
     let cap: u64 = 1024
     while cap < c.len * 2 { cap = cap * 2 }
@@ -632,6 +636,7 @@ priv fn build(plan: Plan, move chunks: Vec<Chunk>) -> JoinTable needs { std.task
         // Each worker owns a range of slots and links only the rows that fall in it.
         let ranges: u64 = if c.len < BUILD_STEP { 1 } else { 16 }
         let width = cap / ranges
+        Spill.check()?
         std.tasks.par_for_chunks_mut(mut heads, width, { k, mut part =>
             // Backwards, so that each chain lists rows in their original order.
             for j in 0..c.len {
@@ -720,6 +725,8 @@ priv fn probe(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, mut s: Sink) 
 
 /// Checks extra conditions on candidate pairs, then passes the survivors on.
 priv fn emit(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, ls: Vec<u32>, rs: Vec<u32>, mut hit: Vec<u8>, mut s: Sink) needs { Spill } fails { Error } {
+    // A few rows on each side can make very many pairs.
+    Spill.check()?
     let t = p.joins[joined]
     let l = ls.clone()
     let r = rs.clone()
@@ -817,7 +824,7 @@ priv fn Sink.keep_top(mut s: Sink, plan: Plan, k: u64) fails { Error } {
     s.len = k
 }
 
-pub fn sorted(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
+pub fn sorted(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
     let c = concat_wide(move chunks, p.kids[0].fields)
     if c.len == 0 { return [] }
     let seen: Vec<Expr> = []
@@ -826,16 +833,20 @@ pub fn sorted(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.
     for o in p.sort { ids.push(place(mut c, mut seen, mut made, o.expr)?) }
     let keys: Vec<Arg> = []
     for i in ids { keys.push(c.cols[i].arg()) }
-    let order = sort_keys(keys, p.sort, c.len).rows
+    Spill.check()?
+    let order = sort_or_stop(keys, p.sort, c.len).rows
+    Spill.check()?
     let starts: Vec<u64> = []
     let at: u64 = 0
     while at < c.len { starts.push(at); at += GROUP_ROWS }
-    std.tasks.par_map_dynamic(starts, 1, { from =>
+    let out = std.tasks.par_map_dynamic(starts, 1, { from =>
         let sel = order.view_of()[from..std.num.min(from + GROUP_ROWS, order.len())]
         let cols: Vec<Column> = []
-        for i in p.cols { cols.push(gather(c.cols[i].arg(), sel)) }
+        if !is_stopping() { for i in p.cols { cols.push(gather(c.cols[i].arg(), sel)) } }
         Chunk { len: sel.len(), cols }
     })
+    Spill.check()?
+    out
 }
 
 priv fn new_groups(a: Plan) -> Groups {
@@ -891,13 +902,13 @@ pub fn aggregate(p: Plan, kid: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: 
 
 priv struct Merged { chunk: Chunk, error: Option<str> = .None }
 
-priv fn merge_partition(p: Plan, parts: Vec<Groups>, split: Vec<Split>, k: u64) -> Merged {
+priv fn merge_partition(p: Plan, parts: Vec<Groups>, split: Vec<Split>, k: u64) -> Merged needs { Spill } {
     let g = new_groups(p)
     let most: u64 = 0
     for s in split { most += s.ids[k].len() }
     g.expect(most)
     for i in 0..parts.len() { let s = split[i]; if s.ids[k].len() > 0 { g.merge(parts[i], s.ids[k], s.rank, if s.rows.len() > 0 { s.rows[k].clone() } else { [] }) } }
-    try { Merged { chunk: g.into_chunk()? } } catch { Error { msg } => Merged { chunk: Chunk { len: 0, cols: [] }, error: .Some(msg) } }
+    try { Spill.check()?; Merged { chunk: g.into_chunk()? } } catch { Error { msg } => Merged { chunk: Chunk { len: 0, cols: [] }, error: .Some(msg) } }
 }
 
 priv fn partition(g: Groups) -> Vec<Vec<u32>> {

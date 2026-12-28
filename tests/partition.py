@@ -5,7 +5,7 @@ partition.py [COUNT] [SEED]     fixed cases, then COUNT random tables (default 6
 """
 import csv, io, os, pathlib, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
-DUCK = str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
+DUCK = os.environ.get("BLOODYDUCK") or str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
 
 def ours(q, cwd, *more):
     p = subprocess.run([DUCK, *more, "-csv", "-c", q], capture_output=True, text=True, timeout=120, cwd=cwd)

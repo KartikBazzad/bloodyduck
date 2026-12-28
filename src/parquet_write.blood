@@ -211,13 +211,15 @@ priv fn put_schema(mut out: Vec<u8>, name: str, ty: Type) {
 }
 
 /// Writes rows as a Parquet file.
-pub fn write_parquet(t: Table) -> Vec<u8> needs { std.tasks.Tasks } {
+pub fn write_parquet(t: Table) -> Vec<u8> needs { std.tasks.Tasks, Spill } fails { Error } {
     let jobs: Vec<(u64, u64)> = []
     for g in 0..t.groups.len() { for c in 0..t.cols.len() { jobs.push((g, c)) } }
     let parts = std.tasks.par_map_dynamic(jobs, 1, { j =>
         let g = t.groups[j.0]
+        if is_stopping() { return write_part(Column.new(.Int).arg(), .Int, Stat {}) }
         write_part(g.cols[j.1].arg(), t.cols[j.1].ty, if g.stats.len() > 0 { g.stats[j.1] } else { Stat {} })
     })
+    Spill.check()?
     let out: Vec<u8> = b"PAR1".to_vec()
     let foot: Vec<u8> = []
     let last: i64 = 0

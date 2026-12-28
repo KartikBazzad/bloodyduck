@@ -215,6 +215,12 @@ const LONG: u64 = 8192
 
 /// Sorts `n` rows by `keys`.
 pub fn sort_keys(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> Sorted needs { std.tasks.Tasks } {
+    provide { Spill.None } { sort_or_stop(keys, spec, n) }
+}
+
+/// Sorts `n` rows by `keys`. If the statement is stopped, the order is nonsense, or too short: call
+/// `Spill.check` before using it.
+pub fn sort_or_stop(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> Sorted needs { std.tasks.Tasks, Spill } {
     let (codes, cuts) = codes_of(keys, spec, n)
     let from = cuts.len()
     let out = Sorted { rows: Vec.with_capacity<u32>(n), codes: Vec.with_capacity<u64>(n), cuts }
@@ -232,6 +238,7 @@ pub fn sort_keys(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> Sorted needs { s
     for i in 1..256u64 { if nb == 0 || bounds[nb - 1] != sample[i * 16] { bounds[nb] = sample[i * 16]; nb += 1 } }
     let blocks: Vec<u64> = Vec.from_fn((n + BLOCK - 1) / BLOCK, { i => i })
     let cut = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        if is_stopping() { return Vec.from_fn(257, { _ => [] }) }
         let to: Vec<Vec<SortRow>> = Vec.from_fn(257, { _ => Vec.with_capacity<SortRow>(BLOCK / 200) })
         for i in b * BLOCK..std.num.min((b + 1) * BLOCK, n) {
             let c = codes[i]
@@ -245,6 +252,8 @@ pub fn sort_keys(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> Sorted needs { s
     })
     let ids: Vec<u64> = Vec.from_fn(257, { i => i })
     let done = std.tasks.par_map_dynamic(ids, 1, { k =>
+        let nothing: (Vec<SortRow>, Vec<(u64, u64)>) = (Vec.new(), Vec.new())
+        if is_stopping() { return nothing }
         let all: u64 = 0
         for c in cut { all += c[k].len() }
         let rows = Vec.with_capacity<SortRow>(all)
@@ -252,6 +261,7 @@ pub fn sort_keys(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> Sorted needs { s
         let later = sort_part(mut rows, keys, spec, from, LONG)
         (rows, later)
     })
+    if is_stopping() { return out }
     let later: Vec<(u64, u64)> = []
     for d in done {
         for x in d.1 { later.push((x.0 + out.rows.len(), x.1 + out.rows.len())) }
@@ -259,6 +269,7 @@ pub fn sort_keys(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> Sorted needs { s
     }
     // A long run is a sort of its own, unless the codes told nothing at all.
     for x in later {
+        if is_stopping() { return out }
         let old = out.rows.slice(x.0, x.1)
         if old.len() == n {
             let rows: Vec<SortRow> = Vec.from_fn(n, { i => SortRow { code: 0, row: old[i] } })
@@ -269,7 +280,8 @@ pub fn sort_keys(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> Sorted needs { s
         let cols: Vec<Column> = []
         for k in from..keys.len() { cols.push(gather(keys[k], old)) }
         let more: Vec<OrderBy> = spec[from..].to_vec()
-        let s = sort_keys(args_of(cols), more, old.len())
+        let s = sort_or_stop(args_of(cols), more, old.len())
+        if is_stopping() { return out }
         for i in 0..old.len() { out.rows[x.0 + i] = old[s.rows[i]] }
     }
     out

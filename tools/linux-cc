@@ -1,0 +1,18 @@
+#!/bin/bash
+# The C compiler for tools/build-linux.sh. clang compiles; zig, which has the C library for Linux,
+# links everything into one file that needs nothing from the system it runs on.
+CLANG="${CLANG:-clang}"
+link=
+for a in "$@"; do case "$a" in @*) link=1 ;; -c | -v | --version) exec "$CLANG" "$@" ;; esac; done
+[ -n "$link" ] || exec "$CLANG" "$@"
+args=()
+for a in "$@"; do
+    case "$a" in
+    --target=aarch64*) args+=(-target aarch64-linux-musl) ;;
+    --target=x86_64*) args+=(-target x86_64-linux-musl) ;;
+    # Options that zig does not know, and that a static program does not need.
+    *push-state* | *pop-state* | *nopack-relative-relocs* | *build-id*) ;;
+    *) args+=("$a") ;;
+    esac
+done
+exec zig cc "${args[@]}"

@@ -11,7 +11,7 @@ import csv, io, math, os, pathlib, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DUCK = str(ROOT / "bin/bloodyduck")
+DUCK = os.environ.get("BLOODYDUCK") or str(ROOT / "bin/bloodyduck")
 LIMIT = ["-memory", os.environ["MEMORY"]] if "MEMORY" in os.environ else []
 
 def ours(db, sql, write=False):

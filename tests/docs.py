@@ -4,9 +4,9 @@
 docs.py           fails if an example does, or if its output is not the one in the document
 docs.py write     puts the output of today into the documents
 """
-import pathlib, re, subprocess, sys, tempfile
+import os, pathlib, re, subprocess, sys, tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DUCK = str(ROOT / "bin/bloodyduck")
+DUCK = os.environ.get("BLOODYDUCK") or str(ROOT / "bin/bloodyduck")
 bad = done = 0
 
 def run(cmd, cwd, sql=None):

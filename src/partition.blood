@@ -209,7 +209,7 @@ priv fn write_jobs(r: Rel, jobs: Vec<FileJob>, kept: Vec<u64>, s: Stmt, parquet:
                 held.push(std.mem.replace(mut old[k], Chunk { len: 0, cols: [] }))
             } else { missing.push(i) }
         }
-        let got: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(missing, 1, { i => try load_columns(r.chunks[i], kept, r.fields) })
+        let got: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(missing, 1, { i => try { Spill.check()?; load_columns(r.chunks[i], kept, r.fields)? } })
         let k: u64 = 0
         for g in move got {
             match move g {
@@ -226,11 +226,13 @@ priv fn write_jobs(r: Rel, jobs: Vec<FileJob>, kept: Vec<u64>, s: Stmt, parquet:
                 t.append_rows(c, kept, x.from, x.to)
             }
             t.finish()
-            let bytes = if parquet { write_parquet(t) } else {
+            try {
+            let bytes = if parquet { write_parquet(t)? } else {
                 let Table { cols, groups, .. } = move t
-                write_csv(Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty } for d in cols], chunks: groups }, s.header ?? true, s.delim ?? ',')
+                write_csv(Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty } for d in cols], chunks: groups }, s.header ?? true, s.delim ?? ',')?
             }
-            try Files.write(jobs[i].path, bytes)
+            Files.write(jobs[i].path, bytes)?
+            }
         })
         // Everything that was written has to be known before the first error is reported.
         let problem: Option<str> = .None

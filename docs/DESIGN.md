@@ -224,9 +224,14 @@ million rows into 1,000 folders take 0.15 s, against 0.27 s.
 `src/editor.blood` turns keys into edits and lays the statement out for the width of the terminal;
 it does no input or output. `src/shell.blood` does the rest.
 
-- **Raw mode** is on only while a statement is typed. A query runs with the user's own settings, so
-  Ctrl-C ends the program, and saved data is safe. The exit hooks of Blood's library restore the
-  terminal after a signal or a crash.
+- **Raw mode** is on only while a statement is typed. A query runs with the user's own settings. The
+  exit hooks of Blood's library restore the terminal after a signal or a crash.
+- **Ctrl-C** makes a file descriptor readable: a kqueue on macOS, a signalfd on Linux. The workers
+  call `Spill.check` for every batch of rows, and between the phases of a sort, join, window or file.
+  It looks at the descriptor at most every 10 ms, and then fails the statement like any other error,
+  so tables, files and transactions are left as after one. Most queries stop within 0.1 s. A phase
+  that is a single step, such as the median of one very large group, finishes first, and so does
+  saving. The signal is watched only in a session with the line editor. Scripts end at Ctrl-C.
 - **Enter** runs the text once every statement in it ends with `;` outside quotes and comments, and
   otherwise starts a new line. Pasted text never runs by itself if the terminal marks it as pasted.
 - **History** is appended to `~/.bloodyduck_history` before a statement runs. The file is cut back
@@ -234,7 +239,18 @@ it does no input or output. `src/shell.blood` does the rest.
   the session.
 - **Plain lines** are read, as before, when input or output is not a terminal or `TERM` is `dumb`.
 
+## Linux
+
+The program for Linux is one static file, linked with the musl C library, so it does not matter which
+distribution runs it, or how old it is. `tools/build-linux.sh` makes it on Linux and on macOS: Blood and
+clang compile, and `zig cc` links. The x86-64 build needs a processor with AVX2.
+
+The memory limit is 60% of the machine's memory. In a container it is 60% of what the container may use.
+
 ## How it is tested
+
+`python3 tests/all.py` runs everything below. GitHub runs it for every push, on macOS and on Linux with both
+kinds of processor.
 
 | Check | What it covers |
 |---|---|
@@ -258,9 +274,9 @@ it does no input or output. `src/shell.blood` does the rest.
 - An import, a result and the hashed side of some joins have to fit in memory. The
   [reference](SQL.md#not-supported) lists the cases.
 - The first change to a file of an older version rewrites all of it, and needs the space for both.
-- Ctrl-C during a query ends the shell; there is no way to stop only the query. The shell cannot search its
-  history.
-- Tested on macOS with Apple silicon, and in Chrome. Not on Linux, Safari or Firefox.
+- The shell cannot search its history.
+- In a container with less than about 400 MB, a large sort can still use more memory than there is.
+- The web page has been tested in Chrome, not in Safari or Firefox.
 
 ## Measurements that started it
 

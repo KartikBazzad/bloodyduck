@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Changes survive reopening, and a process killed at any moment leaves a readable database."""
-import pathlib, random, shutil, struct, subprocess, sys, tempfile, time
-DUCK = str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
+import os, pathlib, random, shutil, struct, subprocess, sys, tempfile, time
+DUCK = os.environ.get("BLOODYDUCK") or str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
 def sql(db, *qs, ok=True):
     p = subprocess.run([DUCK, db, "-csv", *(x for q in qs for x in ("-c", q))], capture_output=True, text=True)
     assert (p.returncode == 0) == ok, p.stderr

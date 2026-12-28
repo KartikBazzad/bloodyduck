@@ -6,7 +6,7 @@ transactions.py [SCRIPTS] [SEED]    each script runs 45 statements, then opens i
 Both must fail on the same statements and give the same answers after every step."""
 import os, pathlib, pty, random, subprocess, sys, tempfile, tty
 from concurrent.futures import ThreadPoolExecutor
-DUCK = str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
+DUCK = os.environ.get("BLOODYDUCK") or str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
 SCRIPTS, SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 100, int(sys.argv[2]) if len(sys.argv) > 2 else 1
 FAILED = "Error"
 

@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Generates TPC-H data with DuckDB and loads it into both databases.
 # Usage: bench/tpch_data.sh [SCALE]
 set -e
@@ -9,7 +9,7 @@ mkdir -p "$dir" bench/tpch
 rm -f "$dir"/*.csv "$dir/tpch.duckdb" "$dir/tpch.bdb"
 tables="region nation supplier customer part partsupp orders lineitem"
 {
-  echo "load tpch; call dbgen(sf=$sf);"
+  echo "install tpch; load tpch; call dbgen(sf=$sf);"
   for t in $tables; do echo "copy $t to '$dir/$t.csv';"; done
 } | duckdb -no-agent >/dev/null
 # Whole numbers are BIGINT in both, the one integer type BloodyDuck has.
@@ -26,6 +26,6 @@ create table lineitem (l_orderkey bigint, l_partkey bigint, l_suppkey bigint, l_
 S
 for t in $tables; do echo "copy $t from '$dir/$t.csv';"; done
 }
-echo "loading BloodyDuck"; schema | { time ./bin/bloodyduck "$dir/tpch.bdb"; }
+echo "loading BloodyDuck"; schema | { time "${BLOODYDUCK:-./bin/bloodyduck}" "$dir/tpch.bdb"; }
 echo "loading DuckDB"; schema | { time duckdb -no-agent "$dir/tpch.duckdb" >/dev/null; }
 ls -l "$dir"/tpch.*

@@ -33,6 +33,9 @@ enum Write { Changes, Compact, Commit }
 linear struct Shell {
     db: Db
     disk: Option<Disk>
+    /// Notices Ctrl-C while a statement runs, in the line editor's sessions. Elsewhere Ctrl-C ends
+    /// the program, as it does for any other.
+    watch: Option<std.sys.SignalWatcher> = .None
     mode: Mode = .Box
     timer: bool = false
     rows: u64 = 40
@@ -49,9 +52,48 @@ priv fn Shell.print(mut s: Shell, b: [u8]) needs { std.sys.Stdio } {
     if !ok { s.done = true }
 }
 
+/// Prints a result. Ctrl-C stops a long one.
+priv fn Shell.print_long(mut s: Shell, b: [u8]) needs { std.sys.Stdio, Spill } fails { Error } {
+    let at: u64 = 0
+    while at < b.len() && !s.done {
+        if at > 0 { Spill.check()? }
+        let to = std.num.min(at + PIECE, b.len())
+        s.print(b[at..to])
+        at = to
+    }
+}
+
+const PIECE: u64 = 65536
+
 priv fn Shell.fail_with(mut s: Shell, msg: str) needs { std.sys.Stdio } {
     s.failed = true
-    std.sys.Stdio.eprintln(msg)
+    // The terminal has just shown ^C.
+    std.sys.Stdio.eprintln(if msg == INTERRUPTED { "\n$msg" } else { msg })
+}
+
+/// Starts noticing Ctrl-C. This must come before any other thread starts, or on Linux the signal
+/// would go to that one and end the program.
+priv fn Shell.start_watching(mut s: Shell) needs { std.sys.Signals, Spill } {
+    let w = std.sys.Signals.open([.Int]) catch { std.sys.IoError { .. } => return }
+    let fd: i32 = if std.sys.Signals.poll_fd(w) is .Some(f) { f.raw_fd() } else { -1 }
+    Spill.watch(fd)
+    match move std.mem.replace(mut s.watch, .Some(move w)) { .Some(old) => old.close() catch { std.sys.IoError { .. } => {} }, .None => {} }
+}
+
+priv fn Shell.stop_watching(mut s: Shell) needs { std.sys.Signals, Spill } {
+    Spill.watch(-1)
+    match move std.mem.replace(mut s.watch, .None) { .Some(old) => old.close() catch { std.sys.IoError { .. } => {} }, .None => {} }
+}
+
+/// Forgets a Ctrl-C that came before what runs next.
+priv fn Shell.forget_signals(s: Shell) needs { std.sys.Signals, Spill } {
+    if s.watch is .Some(w) {
+        loop {
+            let got: Option<std.sys.Signal> = std.sys.Signals.try_recv(w) catch { std.sys.IoError { .. } => .None }
+            if got.is_none() { break }
+        }
+    }
+    Spill.clear()
 }
 
 priv fn Shell.save(mut s: Shell) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } {
@@ -73,11 +115,11 @@ priv fn Shell.write(mut s: Shell, how: Write) needs { std.sys.Fs, std.tasks.Task
     if problem.len() > 0 { fail Error.new(problem) }
 }
 
-priv fn Shell.show(mut s: Shell, r: Rel) needs { std.sys.Stdio } {
+priv fn Shell.show(mut s: Shell, r: Rel) needs { std.sys.Stdio, Spill } fails { Error } {
     match s.mode {
-        .Box => { let t = render(r, s.rows); s.print(t) }
-        .Csv => s.print(write_csv(r, true, ','))
-        .Json => s.print(to_json(r))
+        .Box => { let t = render(r, s.rows); s.print_long(t)? }
+        .Csv => s.print_long(write_csv(r, true, ',')?)?
+        .Json => s.print_long(to_json(r))?
     }
 }
 
@@ -93,6 +135,7 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Fs, std.sys.St
         let all = parse(sql)?
         parsed = true
         for q in all {
+            Spill.check()?
             let t0 = std.perf.now_ns()
             if q.kind == .Checkpoint {
                 s.db.allow(q)?
@@ -110,7 +153,7 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Fs, std.sys.St
             let o = run_stmt(mut s.db, q)?
             if o.file is .Some(f) { std.sys.Fs.write(f.0, f.1) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot write \"${f.0}\"") } }
             if o.dirty { s.dirty = true }
-            if o.rel is .Some(r) { s.show(r) }
+            if o.rel is .Some(r) { s.show(r)? }
             else if s.interactive {
                 if o.changed is .Some(n) { s.print("$n ${if n == 1 { "row" } else { "rows" }}\n") }
                 else if o.note.len() > 0 { s.print("${o.note}\n") }
@@ -178,9 +221,12 @@ priv fn Shell.lines(mut s: Shell, text: str) needs { std.sys.Fs, std.sys.Stdio, 
 }
 
 /// Runs what is typed into the line editor. False if the terminal cannot be used for that.
-priv fn Shell.converse(mut s: Shell, mut c: Console) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
+priv fn Shell.converse(mut s: Shell, mut c: Console) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
     while !s.done {
-        match c.read(s.db) {
+        let typed = c.read(s.db)
+        // From `leave` on, Ctrl-C is meant for what was just typed.
+        if !(typed is .Unusable) { s.forget_signals(); c.leave() }
+        match typed {
             .Text(t) => { s.failed = false; if t.starts_with(".") || t.contains("\n.") { s.lines(t) } else { let _ = s.run(t) } }
             .End => break
             .Unusable => return false
@@ -189,14 +235,17 @@ priv fn Shell.converse(mut s: Shell, mut c: Console) -> bool needs { std.os.Libc
     true
 }
 
-priv fn Shell.stdin(mut s: Shell) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
+priv fn Shell.stdin(mut s: Shell, move console: Option<Console>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, Files, Spill } {
     if !s.interactive {
         let all: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
         s.lines(if all is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" })
         return
     }
     s.print("BloodyDuck $VERSION. End statements with ;  Type .help for help.\n")
-    if Console.open() is .Some(c) { if s.converse(mut c) { s.failed = false; return } }
+    match move console {
+        .Some(c) => { if s.converse(mut c) { s.failed = false; return }; s.stop_watching() }
+        .None => {}
+    }
     let pending = ""
     let input = std.bytes.Bytes.new()
     s.print(b"duck> ")
@@ -224,14 +273,29 @@ priv fn keep_near(path: str) needs { Spill } {
     Spill.set_folder(dir ?? ".")
 }
 
+/// Bytes of memory that the program may use: the machine's, or fewer in a container.
+priv fn memory_size() -> u64 needs { Machine, std.sys.Fs } {
+    // The page count and page size have different numbers on Linux and macOS.
+    let linux = std.os.target() == .Linux
+    let pages = Machine.sysconf(if linux { 85 } else { 200 })
+    let page = Machine.sysconf(if linux { 30 } else { 29 })
+    let all = if pages > 0 && page > 0 { pages.to_u64() * page.to_u64() } else { NONE }
+    if linux {
+        for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+            // Without a limit this is "max", or more than any machine has.
+            let text = std.sys.Fs.read_text(path) catch { _ => continue }
+            let own: Option<u64> = try std.num.parse_u64(text.trim())
+            if own is .Some(n) { all = std.num.min(all, n) }
+        }
+    }
+    all
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    provide { std.tasks.PoolTasks, Files.Disk, Spill.Disk, Machine, std.os.Libc } {
+    provide { std.sys.Signals.Live, std.tasks.PoolTasks, Files.Disk, Spill.Disk, Machine, std.os.Libc } {
         let args = std.os.args()
-        // The page count and page size have different numbers on Linux and macOS.
-        let linux = std.os.target() == .Linux
-        let pages = Machine.sysconf(if linux { 85 } else { 200 })
-        let page = Machine.sysconf(if linux { 30 } else { 29 })
-        if pages > 0 && page > 0 { Spill.set_limit(pages.to_u64() * page.to_u64() / 10 * 6) }
+        let most = memory_size()
+        if most != NONE { Spill.set_limit(most / 10 * 6) }
         Spill.set_folder(std.sys.temp_dir())
         let s = Shell { db: Db.new(), disk: .None }
         let sql: Vec<str> = []
@@ -257,6 +321,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             }
             i += if takes { 2 } else { 1 }
         }
+        let console: Option<Console> = if s.done || sql.len() > 0 { .None } else { Console.open() }
+        if console.is_some() { s.start_watching() }
         if !s.done && path.len() > 0 {
             let problem = ""
             try { let d = open_disk(path, readonly, mut s.db)?; match move std.mem.replace(mut s.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
@@ -265,12 +331,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
         if !s.done {
             if sql.len() > 0 { for q in sql { if q.starts_with(".") { s.command(q) } else { let _ = s.run(q) }; if s.failed || s.done { break } } }
-            else { s.interactive = std.sys.Stdio.is_tty(0); s.stdin() }
+            else { s.interactive = std.sys.Stdio.is_tty(0); s.stdin(move console) }
             if s.db.has_changes() { std.sys.Stdio.eprintln("The open transaction was rolled back, because it was not committed.") }
             s.db.take_back()
             s.save()
         }
-        let Shell { db, disk, failed, .. } = move s
+        s.stop_watching()
+        let Shell { db, disk, watch, failed, .. } = move s
+        match move watch { .Some(w) => w.close() catch { std.sys.IoError { .. } => {} }, .None => {} }
         db.close()
         match move disk { .Some(d) => d.close(), .None => {} }
         if failed { 1 } else { 0 }

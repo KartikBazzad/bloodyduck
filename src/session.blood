@@ -247,9 +247,9 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
                 let n = r.rows()
                 let t = Table { name: "", cols: [ColDef { name: f.name.clone(), ty: if f.ty == .Null { .Int } else { f.ty } } for f in r.fields] }
                 load_chunks(mut t, move r.chunks)
-                return Outcome { changed: .Some(n), file: .Some((s.path.clone(), write_parquet(t))) }
+                return Outcome { changed: .Some(n), file: .Some((s.path.clone(), write_parquet(t)?)) }
             }
-            Outcome { changed: .Some(r.rows()), file: .Some((s.path.clone(), write_csv(r, s.header ?? true, s.delim ?? ','))) }
+            Outcome { changed: .Some(r.rows()), file: .Some((s.path.clone(), write_csv(r, s.header ?? true, s.delim ?? ',')?)) }
         }
         .Delete | .Update => {
             let at = db.need(s.name)?

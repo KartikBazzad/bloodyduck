@@ -1,0 +1,51 @@
+# Installs what building and testing need: Blood, zig and DuckDB, each in the one version that is
+# named here, checked against its hash.
+name: Install the tools
+description: Blood, and on request zig and DuckDB
+inputs:
+  zig: { description: "Install zig, which links the Linux builds", default: "false" }
+  duckdb: { description: "Install DuckDB, which the tests compare with", default: "false" }
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env: { ZIG: "${{ inputs.zig }}", DUCKDB: "${{ inputs.duckdb }}" }
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+        macOS-ARM64)
+          blood=macos-arm64 blood_sum=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+          zig=aarch64-macos zig_sum=b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a
+          duck=osx-arm64 duck_sum=188a36fe8883ef52e69165a0cbb6031ef679c8e6c448a1ce22951964149b7f96 ;;
+        Linux-X64)
+          blood=linux-x86_64 blood_sum=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          zig=x86_64-linux zig_sum=1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+          duck=linux-amd64 duck_sum=c6507206baf7793c6013dbd82368469a45f20dc0e17a6f92f204602f652ed2bc ;;
+        Linux-ARM64)
+          blood=linux-arm64 blood_sum=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+          zig=aarch64-linux zig_sum=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
+          duck=linux-arm64 duck_sum=859e1875d2a9515fbb4bf8871061437a14af82320da68c753f094c4b776348fe ;;
+        *) echo "no tools for $RUNNER_OS on $RUNNER_ARCH"; exit 1 ;;
+        esac
+        # get URL SUM DIR: unpacks the archive in $HOME/tools/DIR.
+        get() {
+          mkdir -p "$HOME/tools/$3"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$3.tar" "$1"
+          echo "$2  $RUNNER_TEMP/$3.tar" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/$3.tar" -C "$HOME/tools/$3"
+          rm "$RUNNER_TEMP/$3.tar"
+        }
+        # on_path NAME: the folder of the program goes on the path.
+        on_path() {
+          local found; found="$(find "$HOME/tools/$1" -type f -name "$1" -perm -u+x | head -1)"
+          test -n "$found" && dirname "$found" >> "$GITHUB_PATH"
+        }
+        get "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-$blood.tar.gz" "$blood_sum" blood
+        on_path blood
+        if [ "$ZIG" = true ]; then get "https://ziglang.org/download/0.17.0/zig-$zig-0.17.0.tar.xz" "$zig_sum" zig; on_path zig; fi
+        if [ "$DUCKDB" = true ]; then get "https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-$duck.tar.gz" "$duck_sum" duckdb; on_path duckdb; fi
+    - shell: bash
+      run: |
+        blood --version
+        if command -v zig; then zig version; fi
+        if command -v duckdb; then duckdb --version; fi

@@ -1,0 +1,47 @@
+# Publishes a release when a tag such as v0.1.0 is pushed: tests on every system, then the tested
+# programs with their hashes.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - name: Try the program where nothing is installed
+        run: |
+          tar -xzf out/bloodyduck-linux-x64.tar.gz
+          got="$(bloodyduck/bloodyduck -version)"
+          test "$got" = "bloodyduck ${GITHUB_REF_NAME#v}" || { echo "the tag is $GITHUB_REF_NAME, but this is $got"; exit 1; }
+          for image in alpine:3.20 debian:11-slim amazonlinux:2023; do
+            docker run --rm -v "$PWD/bloodyduck:/b:ro" "$image" /b/bloodyduck -csv -c "select sum(range) from range(1000)" | tee answer
+            grep -qx 499500 answer
+          done
+      - name: Publish
+        run: |
+          cd out
+          sha256sum bloodyduck-*.tar.gz | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" bloodyduck-*.tar.gz SHA256SUMS --verify-tag --title "BloodyDuck ${GITHUB_REF_NAME#v}" --notes-file ../docs/RELEASE.md
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - name: Install it as anyone would
+        run: |
+          for image in alpine:3.20 fedora:41; do
+            docker run --rm -v "$PWD/site/install.sh:/install.sh:ro" -e "BLOODYDUCK_VERSION=$GITHUB_REF_NAME" "$image" \
+              sh -c 'sh /install.sh && ~/.local/bin/bloodyduck -csv -c "select 40 + 2"'
+          done

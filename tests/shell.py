@@ -10,7 +10,7 @@ import concurrent.futures, fcntl, os, pty, random, re, select, shutil, signal, s
 import termios, time, unicodedata
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "bin", "bloodyduck")
+BIN = os.environ.get("BLOODYDUCK") or os.path.join(ROOT, "bin", "bloodyduck")
 UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
 WORD_LEFT, WORD_RIGHT, DELETE = "\x1b[1;5D", "\x1b[1;5C", "\x1b[3~"
 HISTORY = ".bloodyduck_history"
@@ -175,7 +175,7 @@ class Shell:
         end = time.time() + within
         while not test():
             self.pump(0.01)
-            if time.time() > end: raise AssertionError("not within %d s: %s\nscreen:\n%s\nraw: %r" % (within, what, self.screen.text(), self.raw[-600:]))
+            if time.time() > end: raise AssertionError("not within %d s: %s\nscreen:\n%s\nraw: %r" % (within, what, self.screen.text()[-4000:], self.raw[-600:]))
         return self
 
     def ready(self, text="", cursor=None):
@@ -440,12 +440,63 @@ def completing():
 SLOW = "select sum(a.range * b.range) from range(3000000) a, range(3000000) b;"
 
 
+# Statements that would take minutes, each in another part of the program.
+LONG = ["select count(*) from range(3000000) a join range(3000000) b on a.range < b.range;",
+        "select count(distinct md5((range % 1000)::varchar)) from range(10000000000);",
+        "create table t as select a.range from range(3000000) a, range(3000000) b where a.range + b.range < 0;",
+        "copy (select a.range from range(3000000) a, range(3000000) b where a.range + b.range < 0) to '%s';"]
+
+
+def stopped(s, sql, wait=0.2, keys="\x03"):
+    """Presses Ctrl-C while `sql` runs, and waits for the prompt."""
+    s.keys("\x0c", sql, "\r"); s.until(lambda: not s.is_raw()); s.pump(wait)
+    t = time.time()
+    s.keys(keys); s.until("Interrupted\nduck>"); s.ready()
+    assert time.time() - t < 2, "stopped only after %.1f s: %s" % (time.time() - t, sql)
+
+
+def interrupted():
+    """Ctrl-C stops the statement that is running, and the program goes on."""
+    s = Shell().ready()
+    stopped(s, SLOW); assert "^C\nInterrupted\nduck>" in s.screen.text()
+    never = os.path.join(s.home, "never.csv")
+    for sql in LONG: stopped(s, sql % never if "%s" in sql else sql)
+    assert not os.path.exists(never)
+    s.keys("\x0c"); s.run("show tables;", "0 rows")
+    # The rest of the line is not run either. What is typed next is, however often Ctrl-C was pressed.
+    stopped(s, SLOW + " select 77;", keys="\x03\x03\x03")
+    assert "│ 77 │" not in s.screen.text()
+    s.run("select 78;", "│ 78 │")
+    script = os.path.join(s.home, "slow.sql")
+    with open(script, "w") as f: f.write(SLOW + "\ncreate table after_it (a int);\n")
+    stopped(s, ".read " + script)
+    s.keys("\x0c"); s.run("show tables;", "0 rows")
+    # In a transaction it counts as a statement that failed.
+    s.run("create table k as select 5 x;", "created")
+    stopped(s, "begin; update k set x = 6; " + SLOW)
+    s.run("select x from k;", "Error"); s.run("rollback;", "rolled back"); s.run("select x + 50 from k;", "│ 55 │")
+    # A long result stops as well.
+    s.run(".mode csv"); s.keys("\x0cselect range + 1000000 from range(2000000);\r")
+    # Its many lines go past the picture of the screen, which would take minutes to draw them.
+    show = s.screen.feed
+    s.screen.feed = lambda text: None
+    s.until(lambda: b"1000050" in s.raw); s.keys("\x03"); s.until(lambda: b"Interrupted\r\n" in s.raw)
+    s.until(lambda: s.raw.endswith(b"duck> \r\x1b[6C")); assert b"2999999" not in s.raw
+    s.screen.feed = show
+    s.keys("\x04"); s.ended()
+    # Outside of the line editor, Ctrl-C ends the program.
+    for args, term in (("-c", SLOW), "xterm"), ((), "dumb"):
+        s = Shell(*args, term=term)
+        if not args: s.until("duck>"); s.keys(SLOW, "\n")
+        s.pump(0.4); s.keys("\x03"); s.ended(-signal.SIGINT)
+
+
 def during_a_query():
-    """The query runs with the user's settings, so Ctrl-C ends the program as it did before."""
+    """The query runs with the user's settings."""
     s = Shell().ready()
     s.keys(SLOW, "\r"); s.until(lambda: not s.is_raw()); s.pump(0.3)
     assert s.restored() and s.is_raw() is False
-    s.keys("\x03"); s.ended(-signal.SIGINT)
+    s.keys("\x07"); s.ended(-signal.SIGQUIT)
     # What is typed while a statement runs is there afterwards, also an unfinished line.
     s = Shell().ready()
     fifo = os.path.join(WORK, "slow.sql"); os.mkfifo(fifo)
@@ -457,11 +508,15 @@ def during_a_query():
 
 
 def killed():
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGSEGV, signal.SIGABRT):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGSEGV, signal.SIGABRT):
         s = Shell().ready()
         s.keys("select 1"); s.ready("select 1")
         assert s.is_raw()
         os.kill(s.pid, sig); s.ended(-sig)
+    # An interrupt that does not come from the keyboard changes nothing about what is typed.
+    s = Shell().ready()
+    s.keys("select 1"); s.ready("select 1"); os.kill(s.pid, signal.SIGINT); s.pump(0.05)
+    s.keys("2;\r"); s.until("│ 12 │"); s.ready(); s.keys("\x04"); s.ended()
     # Stopped with Ctrl-Z, and continued.
     s = Shell().ready()
     s.keys("select 5", "\x1a"); s.hear("stopped"); s.pump(0.05)
@@ -500,7 +555,7 @@ def without_an_editor():
 
 
 CHECKS = [editing, leaving, statements, history, broken_history, random_keys, wide_and_narrow, pasting, completing,
-          during_a_query, killed, resizing, without_an_editor]
+          interrupted, during_a_query, killed, resizing, without_an_editor]
 
 
 def attempt(name, seed):

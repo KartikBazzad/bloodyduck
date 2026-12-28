@@ -16,6 +16,9 @@ the order it is written. For the details of the language, see the [SQL reference
 
 ## Running SQL
 
+The examples start the program as `bin/bloodyduck`, which is where a build puts it. If you installed it,
+type `bloodyduck`.
+
 There are three ways:
 
 ```bash
@@ -36,7 +39,7 @@ A statement ends with `;` and may take several lines.
 |---|---|
 | Up, Down | Move through the statement, then through earlier ones |
 | Tab | Completes keywords, functions, tables and columns |
-| Ctrl-C | Drops what you typed. During a query it ends the program; saved data is safe |
+| Ctrl-C | Drops what you typed. While a statement runs, stops it |
 | Ctrl-D | Leaves |
 
 | Command | Does |

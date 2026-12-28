@@ -50,7 +50,7 @@ priv struct Ready {
 
 priv struct Made { col: Column, error: Option<str> = .None }
 
-pub fn windows(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
+pub fn windows(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
     let c = concat_wide(move chunks, p.kids[0].fields)
     if c.len == 0 { return [] }
     let n = c.len
@@ -87,7 +87,8 @@ pub fn windows(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks
         for x in calls[own].part { spec.push(OrderBy { expr: Expr.int_const(0) }); keys.push(c.cols[x].arg()) }
         for o in calls[own].order { spec.push(OrderBy { expr: Expr.int_const(0), desc: o.1, nulls_first: o.2 }); keys.push(c.cols[o.0].arg()) }
         let nparts = calls[own].part.len()
-        let sorted = if keys.len() == 0 { Sorted { rows: Vec.from_fn(n, { i => i.to_u32() }), codes: Vec.filled<u64>(n, 0), cuts: [] } } else { sort_keys(keys, spec, n) }
+        let sorted = if keys.len() == 0 { Sorted { rows: Vec.from_fn(n, { i => i.to_u32() }), codes: Vec.filled<u64>(n, 0), cuts: [] } } else { sort_or_stop(keys, spec, n) }
+        Spill.check()?
         let parts = starts(sorted, keys, nparts, n)
         let last = s == 0
         // Where each input row went.
@@ -107,6 +108,7 @@ pub fn windows(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks
             for q in 0..calls.len() {
                 if calls[q].sort != s || calls[q].order.len() != len { continue }
                 let k = calls[q]
+                Spill.check()?
                 let ready = prepare(k, c, pl, blocks)?
                 let made = std.tasks.par_map_dynamic(blocks, 1, { b => run_block(k, c, pl, ready, b * BLOCK, std.num.min((b + 1) * BLOCK, n)) })
                 let cols: Vec<Column> = []
@@ -126,12 +128,14 @@ pub fn windows(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks
         let from = b * BLOCK
         let to = std.num.min(from + BLOCK, n)
         let cols: Vec<Column> = []
+        if is_stopping() { return Chunk { len: to - from, cols } }
         for i in p.cols { cols.push(gather(c.cols[i].arg(), final_rows[from..to])) }
         for q in 0..calls.len() {
             cols.push(if calls[q].sort == 0 { results[q][b].clone() } else { gather(results[q][0].arg(), final_rows[from..to]) })
         }
         Chunk { len: to - from, cols }
     })
+    Spill.check()?
     out
 }
 
@@ -592,8 +596,8 @@ priv fn reach(off: Arg, row: u64, own: u64, desc: bool, before: bool) -> u64 fai
     v
 }
 
-priv fn run_block(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64) -> Made {
-    try { Made { col: block_values(k, c, pl, r, from, to)? } } catch { Error { msg } => Made { col: Column.new(.Int), error: .Some(msg) } }
+priv fn run_block(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64) -> Made needs { Spill } {
+    try { Spill.check()?; Made { col: block_values(k, c, pl, r, from, to)? } } catch { Error { msg } => Made { col: Column.new(.Int), error: .Some(msg) } }
 }
 
 /// Values for the sorted places `from..to`.

@@ -54,13 +54,16 @@ pub fn Console.open() -> Option<Console> needs { std.sys.Env, std.sys.Fs, std.sy
 }
 
 /// Reads one submission: complete statements, dot commands, or nothing. Tab offers the names in `db`.
+/// Unless the terminal is unusable, `leave` has to follow, and Ctrl-C is a key like others until then.
 pub fn Console.read(mut c: Console, db: Db) -> Typed needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if !enter_raw() { return .Unusable }
     let got = c.type_statement(db)
-    leave_raw()
     if got is .Text(t) { if c.edit.remember(t) { c.save_last() } }
     got
 }
+
+/// Gives the terminal back to the program that runs, with the user's settings.
+pub fn Console.leave(c: Console) needs { std.os.Libc } { leave_raw() }
 
 priv fn Console.type_statement(mut c: Console, db: Db) -> Typed needs { std.os.Libc, std.sys.Process, std.sys.Stdio } {
     c.edit.reset()

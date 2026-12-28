@@ -280,5 +280,5 @@ savepoints, or constraints other than `NOT NULL`.
 `SEMI` or `ANTI` join without an equality or with one key in most of its rows. `string_agg` can return 4 GB at
 most.
 
-**Running.** One process writes, one statement at a time. Ctrl-C ends the program, not only the query. On the web
-page a transaction has to begin and end in one run, and there are no files.
+**Running.** One process writes, one statement at a time. Saving to the database file cannot be stopped with
+Ctrl-C. On the web page a transaction has to begin and end in one run, and there are no files.

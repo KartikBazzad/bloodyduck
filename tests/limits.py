@@ -104,11 +104,17 @@ def answers():
 
 def peak(sql, limit):
     """Megabytes of memory at the highest point, without what the system can drop."""
+    if sys.platform != "darwin":
+        # A process of its own, because the system only tells the highest of all that have ended.
+        code = "import resource, subprocess, sys; c = subprocess.run(sys.argv[1:]).returncode; print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, file=sys.stderr); sys.exit(c)"
+        p = subprocess.run([sys.executable, "-c", code, DUCK, "-csv", "-memory", limit, "-c", sql], capture_output=True, text=True, timeout=170)
+        assert p.returncode == 0, p.stderr
+        return int(p.stderr.split()[-1]) * 1024 / 1e6, p.stdout
     p = subprocess.run(["/usr/bin/time", "-l", DUCK, "-csv", "-memory", limit, "-c", sql], capture_output=True, text=True, timeout=170)
     assert p.returncode == 0, p.stderr
     for line in p.stderr.splitlines():
         if "peak memory footprint" in line: return int(line.split()[0]) / 1e6, p.stdout
-    sys.exit("memory: this needs the time command of macOS")
+    sys.exit("memory: the time command does not tell the peak")
 
 def memory():
     # The rows themselves take no memory, because range() makes them as they are read.

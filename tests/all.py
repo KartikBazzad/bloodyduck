@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Runs every test, a few at a time, and says which failed. About a minute and a half on eight cores.
+
+all.py [JOBS] [NAME ...]   JOBS is how many run side by side (default: 4)
+"""
+import concurrent.futures, os, pathlib, subprocess, sys, time
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PY = sys.executable
+SUITES = {  # The longest first, so that none is left running alone at the end.
+    "durability": [PY, "tests/durability.py"],
+    "files": [PY, "tests/files.py", "150", "9000"],
+    "low memory": [PY, "tests/limits.py"],
+    "unit": ["blood", "test"],
+    "transactions": [PY, "tests/transactions.py"],
+    "random": [PY, "tests/fuzz.py", "250", "44"],
+    "random, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "250", "41"],
+    "random windows": [PY, "tests/fuzz.py", "150", "43", "windows"],
+    "random sorts": [PY, "tests/fuzz.py", "150", "45", "sorts"],
+    "parquet": [PY, "tests/parquet.py"],
+    "partition": [PY, "tests/partition.py", "60", "700"],
+    "sql": [PY, "tests/compare.py", "sql"],
+    "shell": [PY, "tests/shell.py"],
+    "tpch": [PY, "tests/compare.py", "tpch"],
+    "docs": [PY, "tests/docs.py"],
+}
+
+def run(name):
+    t = time.time()
+    p = subprocess.run(SUITES[name], cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    lines = p.stdout.strip().splitlines() or [""]
+    if p.returncode == 0: print(f"ok    {name:<16} {time.time() - t:5.1f} s   {lines[-1][:150]}", flush=True)
+    else: print(f"FAIL  {name} (exit {p.returncode})\n" + "\n".join("      " + l[:600] for l in lines[-40:]), flush=True)
+    return p.returncode == 0
+
+args = sys.argv[1:]
+jobs = int(args.pop(0)) if args and args[0].isdigit() else 4
+names = args or [n for n in SUITES if n != "tpch" or (ROOT / "data/tpch/tpch.bdb").exists()]
+if "tpch" not in names and not args: print("skipped: tpch, because bench/tpch_data.sh has not made the data")
+with concurrent.futures.ThreadPoolExecutor(jobs) as pool: done = list(pool.map(run, names))
+print(f"{sum(done)} of {len(done)} passed")
+sys.exit(not all(done))
