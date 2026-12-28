@@ -50,6 +50,13 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 - **Joins:** hash joins built in parallel on the smaller input, for inner, left, right, full,
   semi and anti. A finished build sends its key range, and a bitmap when the range is small,
   down to the scan on the other side, which skips row groups and rows that cannot match.
+- **Sorting:** as many ORDER BY keys as fit are packed into one 64-bit code per row, using each
+  column's range and leaving out what all its texts start with. Sampled codes split the rows into
+  parts that are sorted side by side. A long run of equal codes is sorted again by what is left.
+- **Window functions:** windows that can share an order are sorted once, and blocks of 65,536
+  sorted rows run in parallel. A frame is a range of sorted places. Counts and exact sums are the
+  difference of two running totals. Sums of DOUBLE, deviations, `min` and `max` extend the last
+  row's result, or combine partial results over 16, 256, 4,096 and more rows.
 - **Text:** stays as dictionary codes through scans, filters, grouping and joins where it can,
   so a comparison runs once per distinct value instead of once per row.
 - **Optimizer:** filter pushdown, including per-table filters taken out of an OR that spans
@@ -102,7 +109,7 @@ dictionary tells the optimizer how many distinct texts there are.
 | `blood test` | Units, and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save and a compaction, 16 ways each. Failed writes too. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
-| `tests/fuzz.py` | Random queries, compared with DuckDB. |
+| `tests/fuzz.py` | Random queries, compared with DuckDB. `windows` and `sorts` at the end of the command run only random window frames, or full sorts compared row by row. |
 | `tests/durability.py` | Kills the real program mid-write, damages a block on purpose, and opens a file written before DECIMAL existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 
@@ -115,7 +122,9 @@ dictionary tells the optimizer how many distinct texts there are.
   them. DuckDB has 128. A result that does not fit is an error, never rounded. A written number
   that does not fit is read as DOUBLE.
 - One Parquet file at a time: no `*.parquet`, and no list of files.
-- No nested types, window frames, `string_agg` or `FULL JOIN USING`.
+- Window frames have no `EXCLUDE`, window functions no `DISTINCT` or `IGNORE NULLS`, and a
+  correlated subquery cannot contain one.
+- No nested types, `string_agg` or `FULL JOIN USING`.
 - Files are about twice the size of DuckDB's on TPC-H.
 - Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
 - The shell has no line editing or history.

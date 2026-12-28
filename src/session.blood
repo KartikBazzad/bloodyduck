@@ -56,6 +56,7 @@ priv fn files_of(q: Select, mut out: Vec<str>) {
     for e in q.filter { files_in(e, mut out) }
     for e in q.group { files_in(e, mut out) }
     for e in q.having { files_in(e, mut out) }
+    for e in q.qualify { files_in(e, mut out) }
     for r in q.rows { for e in r { files_in(e, mut out) } }
     for a in q.arms { files_of(a.sel, mut out) }
     for o in q.order { files_in(o.expr, mut out) }

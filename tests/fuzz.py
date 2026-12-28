@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED]"""
-import pathlib, random, subprocess, sys, tempfile
+"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts]"""
+import pathlib, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 sys.argv, args = [sys.argv[0], "none"], sys.argv[1:]
 import importlib.util
@@ -9,6 +9,8 @@ cmp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cmp)
 
 COUNT, SEED = int(args[0]) if args else 1000, int(args[1]) if len(args) > 1 else 1
 R = random.Random(SEED)
+PART = args[2] if len(args) > 2 else ""
+WINDOWS = PART == "windows"
 TABLES = {"small": 40, "mid": 5000, "wide": 200000}
 SETUP = "".join(f"""create table {t} as select range as id,
   case when (range * 31) % 7 = 0 then null else (range * 7919) % {max(n // 20, 5)} end as i,
@@ -55,10 +57,35 @@ def agg(a):
     return R.choice([lambda: "count(*)", lambda: f"count({a}.{R.choice(['i', 's', 'f'])})", lambda: f"sum({num(a, 2)})", lambda: f"avg({num(a, 2)})",
         lambda: f"min({R.choice([text, num])(a)})", lambda: f"max({R.choice([text, num])(a)})", lambda: f"count(distinct {a}.{R.choice(['i', 's', 'f', 'd'])})",
         lambda: f"max({a}.d)", lambda: f"sum(case when {cond(a, 2)} then 1 else 0 end)"])()
+def window(a):
+    """A window call whose answer does not depend on how ties are ordered."""
+    part = R.choice(["", "", f"partition by {a}.{R.choice(['s', 'i', 'b', 'd', 'r'])} ", f"partition by {a}.b, {a}.j % 7 "])
+    down = lambda: R.choice(["", " desc"]) + R.choice(["", " nulls first"])
+    unit = R.choice(["rows", "rows", "range", "groups", "none"])
+    ends = {"rows": lambda: R.choice(["0", "1", "2", "5", "30", "700", f"abs({a}.j) % 9"]), "groups": lambda: R.choice(["0", "1", "3", "40"]),
+            "range": lambda: R.choice(["0", "1", "2.5", "20", "300"])}.get(unit)
+    order = f"order by {R.choice([f'{a}.i', f'{a}.s', f'{a}.d', f'{a}.f', f'{a}.m', f'{a}.j', f'{a}.b'])}{down()}, {a}.id{down()}" if unit in ("rows", "none") else f"order by {a}.{R.choice(['i', 'j', 'f', 'm', 'r', 'id'])}{down()}"
+    if unit == "range" and R.random() < .3: order = f"order by {a}.d{down()}"; ends = lambda: R.choice(["3", "interval 2 week", "interval 1 month", "0"])
+    lo, hi = sorted((R.randrange(5), R.randrange(5)))
+    lo, hi = min(lo, 3), max(hi, 1)
+    if (lo, hi) == (3, 2): hi = 3
+    word = lambda k: ["unbounded preceding", f"{ends()} preceding", "current row", f"{ends()} following", "unbounded following"][k]
+    frame = "" if unit == "none" else f" {unit} between {word(lo)} and {word(hi)}"
+    calls = ["count(*)", f"count({a}.i)", f"sum({a}.j)", f"sum({a}.m)", f"avg({a}.i)", f"avg({a}.f)", f"sum({a}.f)", f"min({a}.f)", f"max({a}.s)", f"min({a}.s)", f"max({a}.m)", f"min({a}.d)", f"stddev({a}.f)", f"var_pop({a}.j)", f"max({num(a, 2)})"]
+    if unit in ("rows", "none"): calls += [f"first_value({a}.s)", f"last_value({a}.f)", f"nth_value({a}.i, {R.randint(1, 4)})", f"any_value({a}.i)"]
+    if unit == "none": calls = ["row_number()", "rank()", "dense_rank()", "percent_rank()", "cume_dist()", f"ntile({R.randint(1, 50)})", f"lag({a}.f, {R.randint(-1, 40)})", f"lead({a}.s, {R.randint(0, 3)}, 'none')", f"lag({a}.i, 1, {a}.j)"] + calls
+    return f"{R.choice(calls)} over ({part}{order}{frame})"
+def sort():
+    """A full sort, compared row by row. Ties are broken by id."""
+    keys = ["a.i", "a.j", "a.f", "a.s", "a.d", "a.b", "a.m", "a.r", "a.j % 3", "a.s || ' ' || a.j", "'the same start for all ' || a.s", "a.f * a.j", "case when a.b then a.f end", "case when a.j < 0 then a.s end", "null::varchar",
+            "case when a.b then 'a long shared start, ' else '' end || a.j % 50 || ', and more: ' || a.i", "a.id * 4611686018427 - 400000000000000000", "a.d::timestamp", "case when a.id % 1000 = 0 then a.s end", "repeat('ab', (a.id % 9)::int)", "-a.f", "0.0 * a.f"]
+    order = ", ".join(f"{k}{R.choice(['', ' desc'])}{R.choice(['', ' nulls first'])}" for k in R.sample(keys, R.randint(1, 4)))
+    return f"select a.id from {R.choice(['mid', 'wide', 'wide'])} a order by {order}, a.id{R.choice(['', ' desc'])} -- ordered"
 def query():
+    if PART == "sorts": return sort()
     t = R.choice(["small", "mid", "mid", "wide"])
     src, a = f"{t} a", "a"
-    joined = R.random() < .45
+    joined = R.random() < .45 and not WINDOWS
     if joined:
         u = R.choice(["small", "small", "mid"])
         on = R.choice(["a.i = c.i", "a.id = c.id", "a.s = c.s" if t == "small" else "a.id = c.i", "a.id = c.j and a.b = c.b", "a.i = c.id", "a.i = c.m", "a.m = c.m"])
@@ -66,17 +93,18 @@ def query():
         src += f" {R.choice(['join', 'left join', 'right join', 'full join'])} {u} c on {on}"
     pickc = lambda: R.choice(["a", "c"]) if joined else "a"
     where = f" where {cond(pickc())}" if R.random() < .6 else ""
-    k = R.random()
+    k = 1 if WINDOWS else R.random()
     if k < .3:
         return f"select {', '.join(agg(pickc()) for _ in range(3))} from {src}{where}"
     if k < .7:
         keys = [R.choice([lambda: f"{pickc()}.{R.choice(['i', 's', 'b', 'd', 'r'])}", lambda: f"{pickc()}.j % 7", lambda: text(pickc())])() for _ in range(R.choice([1, 1, 2]))]
         having = f" having count(*) > {R.randint(1, 4)}" if R.random() < .3 else ""
         return f"select {', '.join(keys)}, {agg(pickc())}, {agg(pickc())} from {src}{where} group by {', '.join(str(i + 1) for i in range(len(keys)))}{having}"
-    if k < .85 and not joined:
-        w = R.choice(["row_number() over (partition by a.s order by a.id)", "sum(a.j) over (partition by a.b order by a.id)", "rank() over (order by a.i, a.s)",
-                      "lag(a.f) over (partition by a.i order by a.id)", "count(*) over (partition by a.i)", "max(a.f) over (partition by a.s)"])
-        return f"select * from (select a.id, {w} w from {src}{where}) q order by q.id limit 200"
+    if (k < .85 or WINDOWS) and not joined:
+        w = [window("a") for _ in range(R.choice([1, 1, 2, 3]))]
+        if R.random() < .2: return f"select a.id, a.s from {src}{where} qualify {w[0]} {R.choice(['<', '>=', '<>'])} {R.choice(['3', '10', '0'])}" if not re.search(r"^(min|max|first_value|last_value|lead)\(", w[0]) else f"select a.id from {src}{where} qualify {w[0]} is null"
+        rows = "" if R.random() < .3 else "order by q.id limit 300"
+        return f"select * from (select a.id, {', '.join(f'{x} w{i}' for i, x in enumerate(w))} from {src}{where}) q {rows}"
     if joined: return f"select count(*), sum(a.j), sum(c.j), min(a.s), max(c.s) from {src}{where}"
     return f"select {R.choice(['distinct ', ''])}{text('a')} x, {num('a')} y from {src}{where} order by 1 {R.choice(['', 'desc'])} nulls {R.choice(['first', 'last'])}, 2 nulls last limit {R.randint(1, 60)}"
 
@@ -94,7 +122,7 @@ with tempfile.TemporaryDirectory() as tmp:
         # DuckDB has 128 bits for a DECIMAL and we have 64.
         if "Not implemented" in ea or "64 bits" in ea: return "refused"
         if ca or cb: print(f"FAIL {SEED}/{i}: {'ours: ' + ea if ca else 'only DuckDB fails: ' + eb.splitlines()[0]}\n     {q}", flush=True); return "bad"
-        d = cmp.differ(cmp.rows(a), cmp.rows(b), False)
+        d = cmp.differ(cmp.rows(a), cmp.rows(b), q.endswith("-- ordered"))
         if d: print(f"FAIL {SEED}/{i}: {d}\n     {q}", flush=True); return "bad"
         return "ok"
     with ThreadPoolExecutor(5) as pool: res = list(pool.map(one, enumerate(queries)))

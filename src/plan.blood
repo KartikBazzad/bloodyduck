@@ -84,10 +84,10 @@ pub fn expr_eq(a: Expr, b: Expr) -> bool {
     }
     // Expressions are also compared before binding, when names and subqueries are still in them.
     if a.sub.len() > 0 || b.sub.len() > 0 || !same(a.text, b.text) || !same(a.qual, b.qual) { return false }
-    if a.func != b.func || a.agg != b.agg || a.int != b.int || a.part.len() != b.part.len() || a.order.len() != b.order.len() { return false }
+    if a.func != b.func || a.agg != b.agg || a.int != b.int || a.frame != b.frame || a.part.len() != b.part.len() || a.order.len() != b.order.len() { return false }
     for i in 0..a.args.len() { if !expr_eq(a.args[i], b.args[i]) { return false } }
     for i in 0..a.part.len() { if !expr_eq(a.part[i], b.part[i]) { return false } }
-    for i in 0..a.order.len() { if a.order[i].desc != b.order[i].desc || !expr_eq(a.order[i].expr, b.order[i].expr) { return false } }
+    for i in 0..a.order.len() { if a.order[i].desc != b.order[i].desc || a.order[i].nulls_first != b.order[i].nulls_first || !expr_eq(a.order[i].expr, b.order[i].expr) { return false } }
     true
 }
 
@@ -194,6 +194,17 @@ pub fn push_filter(move p: Plan, move cond: Expr) -> Plan {
                 substitute(mut c, p.fields.view_of()[0..p.nkeys], p.exprs.view_of()[0..p.nkeys])
                 let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
                 p.kids.push(push_filter(move kid, move c))
+                return p
+            }
+        }
+        .Window => {
+            // Whole partitions can go early when every window has them.
+            let ids: Vec<u64> = []
+            col_ids(cond, mut ids)
+            if ids.len() > 0 && ids.all({ i => p.exprs.all({ w => w.part.any({ x => x.op == .Col && x.index == i }) }) }) {
+                let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
+                p.kids.push(push_filter(move kid, move cond))
+                p.est = p.kids[0].est
                 return p
             }
         }
@@ -438,7 +449,12 @@ pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
             resolve(mut p.kids[0], below)?
             for i in 0..p.exprs.len() { locate(mut p.exprs[i], p.kids[0].fields)? }
             let made = p.fields.slice(p.fields.len() - p.exprs.len(), p.fields.len())
-            p.fields = p.kids[0].fields.clone()
+            // Only the columns wanted above are carried over.
+            p.fields = []
+            p.cols = []
+            for i in 0..p.kids[0].fields.len() {
+                if need.contains(p.kids[0].fields[i].id) { p.cols.push(i); p.fields.push(p.kids[0].fields[i].clone()) }
+            }
             p.fields.append_move(move made)
         }
         .Limit => {

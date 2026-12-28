@@ -1,10 +1,10 @@
 namespace bloodyduck
 
-/// One row to sort: a class that places nulls, a prefix that orders like the first key, and the row.
+/// One row to sort. Codes order rows by as many of the keys as fit in them.
 @derive(Copy)
-pub struct SortRow { class: u8, key: u64, row: u32 }
+pub struct SortRow { code: u64, row: u32 }
 
-priv fn order_bits(a: Arg, i: u64) -> u64 {
+pub fn order_bits(a: Arg, i: u64) -> u64 {
     match a.ty {
         .Float => {
             let x = a.floats[i]
@@ -13,25 +13,162 @@ priv fn order_bits(a: Arg, i: u64) -> u64 {
             if b >> 63 == 1 { ~b } else { b | 0x8000000000000000 }
         }
         .Bool => a.bools[i].to_u64()
-        .Str => {
-            let s = a.text(i)
-            let k: u64 = 0
-            for j in 0..8u64 { k = (k << 8) | (if j < s.len() { s[j].to_u64() } else { 0 }) }
-            k
-        }
+        .Str => text_bits(a.text(i), 0)
         _ => a.ints[i].to_u64() ^ 0x8000000000000000
     }
 }
 
-/// Compares two rows on every key.
-priv fn compare_rows(keys: [Column], spec: [OrderBy], x: SortRow, y: SortRow) -> Ordering {
-    if x.class != y.class { return x.class.cmp(y.class) }
-    if x.key != y.key { return x.key.cmp(y.key) }
-    let i = x.row.to_u64()
-    let j = y.row.to_u64()
+/// The eight bytes from `from`, padded with zeros, as a number that orders like the text.
+priv fn text_bits(s: [u8], from: u64) -> u64 {
+    if from + 8 <= s.len() { return std.bytes.load_u64_be(s, from) }
+    let k: u64 = 0
+    for j in from..from + 8 { k = (k << 8) | (if j < s.len() { s[j].to_u64() } else { 0 }) }
+    k
+}
+
+/// A key turned into numbers `v - lo` (or `hi - v`) at bits `shift..` of the code.
+priv struct Packed { key: u64, lo: i64, hi: i64, shift: u64, nulls: bool, ints: Vec<i64> = [] }
+
+/// Sorted rows, their codes in the same order, and for each key the code holds completely, how
+/// many bits lie below it.
+pub struct Sorted { pub rows: Vec<u32>, pub codes: Vec<u64>, pub cuts: Vec<u64> }
+
+/// How many bytes all texts start with in common, and the longest length.
+priv fn shared_start(a: Arg, blocks: Vec<u64>) -> (u64, u64) needs { std.tasks.Tasks } {
+    let first: u64 = 0
+    while first < a.len && !a.is_valid(first) { first += 1 }
+    if first == a.len { return (0, 0) }
+    let f = a.text(first)
+    let each = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let same = f.len()
+        let most = f.len()
+        for i in b * BLOCK..std.num.min((b + 1) * BLOCK, a.len) {
+            if !a.is_valid(i) { continue }
+            let s = a.text(i)
+            let k: u64 = 0
+            while k < same && k < s.len() && s[k] == f[k] { k += 1 }
+            same = k
+            most = std.num.max(most, s.len())
+        }
+        (same, most)
+    })
+    let same = f.len()
+    let most = f.len()
+    for x in each { same = std.num.min(same, x.0); most = std.num.max(most, x.1) }
+    (same, most)
+}
+
+/// Short texts as whole numbers that order the same way, without the first `same` bytes. None
+/// when more than seven bytes are left.
+priv fn short_texts(a: Arg, same: u64, most: u64, blocks: Vec<u64>) -> Option<Vec<i64>> needs { std.tasks.Tasks } {
+    if most - same > 7 { return .None }
+    let each: Vec<Vec<i64>> = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let to = std.num.min((b + 1) * BLOCK, a.len)
+        let out = Vec.with_capacity<i64>(to - b * BLOCK)
+        for i in b * BLOCK..to {
+            let v: i64 = 0
+            if a.is_valid(i) {
+                let s = a.text(i)
+                for k in same..same + 7 {
+                    let x = if k < s.len() { s[k].to_i64() } else { 0 }
+                    // A zero byte could not be told from the padding.
+                    if x == 0 && k < s.len() { return [] }
+                    v = (v << 8) | x
+                }
+            }
+            out.push(v)
+        }
+        out
+    })
+    for x in each { if x.len() == 0 { return .None } }
+    .Some(join_parts(each))
+}
+
+@overflow(wrap)
+priv fn code_part(v: i64, lo: i64, hi: i64, desc: bool, base: u64) -> u64 { (if desc { hi - v } else { v - lo }).to_u64() + base }
+
+/// A code for every row, how many keys it settles, and the bits below each of those.
+@overflow(wrap)
+priv fn codes_of(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> (Vec<u64>, Vec<u64>) needs { std.tasks.Tasks } {
+    let blocks: Vec<u64> = Vec.from_fn((n + BLOCK - 1) / BLOCK, { i => i })
+    let packs: Vec<Packed> = []
+    let cuts: Vec<u64> = []
+    let left: u64 = 64
+    // Bytes to leave out of the text key that comes after the packed ones.
+    let same: u64 = 0
     for k in 0..keys.len() {
-        if k == 0 && keys[0].ty != .Str { continue }
-        let a = keys[k].arg()
+        let ty = keys[k].ty
+        if ty == .Float { break }
+        let p = Packed { key: k, lo: std.i64.MAX, hi: std.i64.MIN, shift: 0, nulls: false }
+        if ty == .Bool { p.ints = Vec.from_fn(n, { i => keys[k].bools[i].to_i64() }) }
+        if ty == .Str {
+            let (start, most) = shared_start(keys[k], blocks)
+            same = start
+            if short_texts(keys[k], start, most, blocks) is .Some(v) { p.ints = move v } else { break }
+        }
+        let v: [i64] = if p.ints.len() > 0 { p.ints } else { keys[k].ints }
+        let ok: [u8] = keys[k].valid
+        let lo = std.i64.MAX
+        let hi = std.i64.MIN
+        let nulls = false
+        if ok.len() == 0 { for x in v { lo = std.num.min(lo, x); hi = std.num.max(hi, x) } }
+        else { for i in 0..n { if ok[i] != 0 { lo = std.num.min(lo, v[i]); hi = std.num.max(hi, v[i]) } else { nulls = true } } }
+        if lo > hi { lo = 0; hi = 0 }
+        let span = (hi - lo).to_u64()
+        if nulls { if span == std.u64.MAX { break }; span += 1 }
+        let bits = 64 - span.leading_zeros()
+        if bits > left { break }
+        left -= bits
+        p.lo = lo
+        p.hi = hi
+        p.nulls = nulls
+        p.shift = left
+        cuts.push(left)
+        packs.push(move p)
+    }
+    let tail = packs.len()
+    let codes = Vec.filled<u64>(n, 0)
+    std.tasks.par_for_chunks_mut(mut codes, BLOCK, { at, mut part =>
+        let from = at * BLOCK
+        for p in packs {
+            if p.shift == 64 { continue }
+            let v: [i64] = if p.ints.len() > 0 { p.ints } else { keys[p.key].ints }
+            let ok: [u8] = keys[p.key].valid
+            let desc = spec[p.key].desc
+            let first = spec[p.key].nulls_first
+            let base: u64 = if p.nulls && first { 1 } else { 0 }
+            let none: u64 = if first { 0 } else { (p.hi - p.lo).to_u64() + 1 }
+            if ok.len() == 0 { for i in 0..part.len() { part[i] = part[i] | (code_part(v[from + i], p.lo, p.hi, desc, base) << p.shift) } }
+            else { for i in 0..part.len() { part[i] = part[i] | ((if ok[from + i] != 0 { code_part(v[from + i], p.lo, p.hi, desc, base) } else { none }) << p.shift) } }
+        }
+        // What is left holds the start of the next key.
+        if tail < keys.len() && left > 0 {
+            let a = keys[tail]
+            let desc = spec[tail].desc
+            let first = spec[tail].nulls_first
+            let nulls = holes(a)
+            for i in 0..part.len() {
+                let bits: u64 = 0
+                if a.is_valid(from + i) {
+                    bits = if a.ty == .Str { text_bits(a.text(from + i), same) } else { order_bits(a, from + i) }
+                    if desc { bits = ~bits }
+                    if nulls { bits = (bits >> 1) | (if first { 0x8000000000000000 } else { 0 }) }
+                } else if !first { bits = std.u64.MAX }
+                part[i] = part[i] | (bits >> (64 - left))
+            }
+        }
+    })
+    // Doubles without nulls fit exactly.
+    if tail == 0 && keys[0].ty == .Float && !holes(keys[0]) { cuts.push(0) }
+    (move codes, move cuts)
+}
+
+priv fn holes(a: Arg) -> bool { for v in a.valid { if v == 0 { return true } }; false }
+
+/// Compares two rows whose codes are equal on the keys from `from` on.
+priv fn compare_rest(keys: [Arg], spec: [OrderBy], from: u64, i: u64, j: u64) -> Ordering {
+    for k in from..keys.len() {
+        let a = keys[k]
         let va = a.is_valid(i)
         let vb = a.is_valid(j)
         if va != vb { return if va == spec[k].nulls_first { .Greater } else { .Less } }
@@ -39,51 +176,108 @@ priv fn compare_rows(keys: [Column], spec: [OrderBy], x: SortRow, y: SortRow) ->
         let o = row_cmp(a, i, a, j)
         if o != .Equal { return if spec[k].desc { o.reverse() } else { o } }
     }
-    // Ties keep their input order.
-    x.row.cmp(y.row)
+    .Equal
+}
+
+priv fn by_code(mut rows: [SortRow]) {
+    // Rows arrive in input order, so a part with one code is already sorted.
+    let ready = for i in 1..rows.len() { if rows[i].code < rows[i - 1].code { break false } } else { true }
+    if ready { return }
+    std.slice.sort_unstable_by(mut rows, { x, y => if x.code != y.code { x.code.cmp(y.code) } else { x.row.cmp(y.row) } })
+}
+
+/// Sorts rows whose codes are equal by the keys from `from` on. Ties keep their input order.
+priv fn by_rest(mut rows: [SortRow], keys: [Arg], spec: [OrderBy], from: u64) {
+    std.slice.sort_unstable_by(mut rows, { x, y =>
+        let o = compare_rest(keys, spec, from, x.row.to_u64(), y.row.to_u64())
+        if o != .Equal { o } else { x.row.cmp(y.row) }
+    })
+}
+
+/// Sorts by code, then runs of equal codes by what the code leaves open. Runs of `long` rows or
+/// more are left for later, and returned.
+priv fn sort_part(mut rows: [SortRow], keys: [Arg], spec: [OrderBy], from: u64, long: u64) -> Vec<(u64, u64)> {
+    by_code(mut rows)
+    let later: Vec<(u64, u64)> = []
+    if from >= keys.len() { return later }
+    let i: u64 = 0
+    while i < rows.len() {
+        let j = i + 1
+        while j < rows.len() && rows[j].code == rows[i].code { j += 1 }
+        if j - i >= long { later.push((i, j)) } else if j - i > 1 { by_rest(mut rows[i..j], keys, spec, from) }
+        i = j
+    }
+    later
+}
+
+pub const BLOCK: u64 = 65536
+const LONG: u64 = 8192
+
+/// Sorts `n` rows by `keys`.
+pub fn sort_keys(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> Sorted needs { std.tasks.Tasks } {
+    let (codes, cuts) = codes_of(keys, spec, n)
+    let from = cuts.len()
+    let out = Sorted { rows: Vec.with_capacity<u32>(n), codes: Vec.with_capacity<u64>(n), cuts }
+    if n < 32768 {
+        let rows: Vec<SortRow> = Vec.from_fn(n, { i => SortRow { code: codes[i], row: i.to_u32() } })
+        let _ = sort_part(mut rows, keys, spec, from, NONE)
+        for r in rows { out.rows.push(r.row); out.codes.push(r.code) }
+        return out
+    }
+    // Codes sampled from the input split the rows into parts that are sorted side by side.
+    let sample: Vec<u64> = Vec.from_fn(4096, { i => codes[i * n / 4096] })
+    sample.sort_unstable()
+    let bounds = Vec.filled<u64>(256, std.u64.MAX)
+    let nb: u64 = 0
+    for i in 1..256u64 { if nb == 0 || bounds[nb - 1] != sample[i * 16] { bounds[nb] = sample[i * 16]; nb += 1 } }
+    let blocks: Vec<u64> = Vec.from_fn((n + BLOCK - 1) / BLOCK, { i => i })
+    let cut = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let to: Vec<Vec<SortRow>> = Vec.from_fn(257, { _ => Vec.with_capacity<SortRow>(BLOCK / 200) })
+        for i in b * BLOCK..std.num.min((b + 1) * BLOCK, n) {
+            let c = codes[i]
+            let at: u64 = 0
+            let step: u64 = 128
+            while step > 0 { if bounds[at + step - 1] <= c { at += step }; step = step / 2 }
+            if bounds[at] <= c { at += 1 }
+            to[at].push(SortRow { code: c, row: i.to_u32() })
+        }
+        to
+    })
+    let ids: Vec<u64> = Vec.from_fn(257, { i => i })
+    let done = std.tasks.par_map_dynamic(ids, 1, { k =>
+        let all: u64 = 0
+        for c in cut { all += c[k].len() }
+        let rows = Vec.with_capacity<SortRow>(all)
+        for c in cut { rows.append_copy(c[k]) }
+        let later = sort_part(mut rows, keys, spec, from, LONG)
+        (rows, later)
+    })
+    let later: Vec<(u64, u64)> = []
+    for d in done {
+        for x in d.1 { later.push((x.0 + out.rows.len(), x.1 + out.rows.len())) }
+        for r in d.0 { out.rows.push(r.row); out.codes.push(r.code) }
+    }
+    // A long run is a sort of its own, unless the codes told nothing at all.
+    for x in later {
+        let old = out.rows.slice(x.0, x.1)
+        if old.len() == n {
+            let rows: Vec<SortRow> = Vec.from_fn(n, { i => SortRow { code: 0, row: old[i] } })
+            by_rest(mut rows, keys, spec, from)
+            for i in 0..n { out.rows[i] = rows[i].row }
+            continue
+        }
+        let cols: Vec<Column> = []
+        for k in from..keys.len() { cols.push(gather(keys[k], old)) }
+        let more: Vec<OrderBy> = spec[from..].to_vec()
+        let s = sort_keys(args_of(cols), more, old.len())
+        for i in 0..old.len() { out.rows[x.0 + i] = old[s.rows[i]] }
+    }
+    out
 }
 
 /// Row numbers of `keys` in sorted order.
 pub fn sort_rows(keys: Vec<Column>, spec: Vec<OrderBy>, n: u64) -> Vec<u32> needs { std.tasks.Tasks } {
-    let rows = Vec.with_capacity<SortRow>(n)
-    let a = keys[0].arg()
-    let desc = spec[0].desc
-    for i in 0..n {
-        let ok = a.is_valid(i)
-        let class: u8 = if ok { 1 } else if spec[0].nulls_first { 0 } else { 2 }
-        let bits = if ok { order_bits(a, i) } else { 0 }
-        rows.push(SortRow { class, key: if desc && ok { ~bits } else { bits }, row: i.to_u32() })
-    }
-    let width = std.num.max(std.tasks.Tasks.width(), 1)
-    if n < 32768 || width == 1 {
-        rows.sort_unstable_by { x, y => compare_rows(keys, spec, x, y) }
-        return [r.row for r in rows]
-    }
-    // Sort one run per core, then merge pairs of runs in parallel.
-    let len = n / width + 1
-    std.tasks.par_for_chunks_mut(mut rows, len, { _, mut part => std.slice.sort_unstable_by(mut part, { x, y => compare_rows(keys, spec, x, y) }) })
-    let runs: Vec<Vec<SortRow>> = []
-    let at: u64 = 0
-    while at < n { let end = std.num.min(at + len, n); runs.push(rows.slice(at, end)); at = end }
-    while runs.len() > 1 {
-        let pairs: Vec<u64> = []
-        for i in 0..(runs.len() + 1) / 2 { pairs.push(i * 2) }
-        let next = std.tasks.par_map_dynamic(pairs, 1, { i =>
-            if i + 1 < runs.len() { merge_runs(runs[i], runs[i + 1], keys, spec) } else { runs[i].clone() }
-        })
-        runs = move next
-    }
-    [r.row for r in runs[0]]
-}
-
-priv fn merge_runs(a: [SortRow], b: [SortRow], keys: Vec<Column>, spec: Vec<OrderBy>) -> Vec<SortRow> {
-    let out = Vec.with_capacity<SortRow>(a.len() + b.len())
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < a.len() && j < b.len() {
-        if compare_rows(keys, spec, b[j], a[i]) == .Less { out.push(b[j]); j += 1 } else { out.push(a[i]); i += 1 }
-    }
-    while i < a.len() { out.push(a[i]); i += 1 }
-    while j < b.len() { out.push(b[j]); j += 1 }
-    out
+    let s = sort_keys(args_of(keys), spec, n)
+    let Sorted { rows, .. } = move s
+    rows
 }

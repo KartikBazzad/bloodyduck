@@ -1,0 +1,730 @@
+namespace bloodyduck
+
+// Window functions. The rows are sorted once for all windows that can share the order, then
+// blocks of sorted rows are worked on side by side. A row's frame is a range of sorted places;
+// sums over it come from running totals or from a tree of partial results.
+
+/// A window call with its expressions replaced by columns of the input.
+priv struct Call {
+    kind: AggKind
+    ty: Type
+    frame: Frame
+    args: Vec<u64>
+    part: Vec<u64>
+    order: Vec<(u64, bool, bool)>
+    /// The sort it uses.
+    sort: u64 = 0
+}
+
+/// Sorted rows, where partitions and groups of peers start, and the first group of each partition.
+priv struct Places { rows: [u32], parts: [u32], peers: Vec<u32>, first: Vec<u32> }
+
+/// Count, sum or mean, and spread of some doubles.
+@derive(Copy)
+priv struct Moments { n: i64 = 0, a: f64 = 0.0, b: f64 = 0.0 }
+
+/// What a call needs besides its input, made before the blocks run.
+priv struct Ready {
+    /// Totals before each place: rows with a value, then the low and high halves of the sum.
+    count: Vec<u32> = []
+    lo: Vec<i64> = []
+    hi: Vec<i64> = []
+    /// Values at sorted places, and results over 16, 256, 4,096 ... of them.
+    floats: Vec<f64> = []
+    ok: Vec<u8> = []
+    sums: Vec<Vec<Moments>> = []
+    bits: Vec<u64> = []
+    best: Vec<Vec<u32>> = []
+    /// The next place with a value.
+    next: Vec<u32> = []
+    /// For RANGE offsets: the keys at sorted places, as numbers that go up.
+    keys: Vec<u64> = []
+    keys_hi: Vec<u64> = []
+}
+
+priv struct Made { col: Column, error: Option<str> = .None }
+
+pub fn windows(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
+    let c = concat_wide(move chunks, p.kids[0].fields)
+    if c.len == 0 { return [] }
+    let n = c.len
+    if c.cols.len() == 0 { c.cols.push(Column.nulls(.Bool, n)) }
+    let seen: Vec<Expr> = []
+    let at: Vec<u64> = []
+    let calls: Vec<Call> = []
+    for w in p.exprs {
+        let k = Call { kind: w.agg, ty: w.ty, frame: w.frame, args: [], part: [], order: [] }
+        for e in w.args { k.args.push(place(mut c, mut seen, mut at, e)?) }
+        for e in w.part { let x = place(mut c, mut seen, mut at, e)?; if !k.part.contains(x) { k.part.push(x) } }
+        for o in w.order { k.order.push((place(mut c, mut seen, mut at, o.expr)?, o.desc, o.nulls_first)) }
+        calls.push(move k)
+    }
+    // Longer orders first: a sort by (a, b) also serves a window that orders by a.
+    let turns: Vec<u64> = Vec.from_fn(calls.len(), { i => i })
+    turns.sort_by { x, y => calls[y].order.len().cmp(calls[x].order.len()) }
+    let owners: Vec<u64> = []
+    for t in turns {
+        let found = NONE
+        for s in 0..owners.len() { if serves(calls[owners[s]], calls[t]) { found = s; break } }
+        if found == NONE { found = owners.len(); owners.push(t) }
+        calls[t].sort = found
+    }
+    let blocks: Vec<u64> = Vec.from_fn((n + BLOCK - 1) / BLOCK, { i => i })
+    let results: Vec<Vec<Column>> = Vec.from_fn(calls.len(), { _ => [] })
+    // Sort 0 is done last and decides the order in which the rows come out.
+    let final_rows: Vec<u32> = []
+    for back in 0..owners.len() {
+        let s = owners.len() - 1 - back
+        let own = owners[s]
+        let spec: Vec<OrderBy> = []
+        let keys: Vec<Arg> = []
+        for x in calls[own].part { spec.push(OrderBy { expr: Expr.int_const(0) }); keys.push(c.cols[x].arg()) }
+        for o in calls[own].order { spec.push(OrderBy { expr: Expr.int_const(0), desc: o.1, nulls_first: o.2 }); keys.push(c.cols[o.0].arg()) }
+        let nparts = calls[own].part.len()
+        let sorted = if keys.len() == 0 { Sorted { rows: Vec.from_fn(n, { i => i.to_u32() }), codes: Vec.filled<u64>(n, 0), cuts: [] } } else { sort_keys(keys, spec, n) }
+        let parts = starts(sorted, keys, nparts, n)
+        let last = s == 0
+        // Where each input row went.
+        let went: Vec<u32> = []
+        if last { final_rows = sorted.rows.clone() } else {
+            went = Vec.filled<u32>(n, 0)
+            for i in 0..n { went[sorted.rows[i]] = i.to_u32() }
+        }
+        let lengths: Vec<u64> = []
+        for k in calls { if k.sort == s && !lengths.contains(k.order.len()) { lengths.push(k.order.len()) } }
+        for len in lengths {
+            let peers = if len == 0 { parts.clone() } else { starts(sorted, keys, nparts + len, n) }
+            let first = Vec.with_capacity<u32>(parts.len())
+            let g: u64 = 0
+            for x in parts { while peers[g] < x { g += 1 }; first.push(g.to_u32()) }
+            let pl = Places { rows: sorted.rows, parts, peers, first }
+            for q in 0..calls.len() {
+                if calls[q].sort != s || calls[q].order.len() != len { continue }
+                let k = calls[q]
+                let ready = prepare(k, c, pl, blocks)?
+                let made = std.tasks.par_map_dynamic(blocks, 1, { b => run_block(k, c, pl, ready, b * BLOCK, std.num.min((b + 1) * BLOCK, n)) })
+                let cols: Vec<Column> = []
+                for m in move made {
+                    if m.error is .Some(e) { fail Error.new(e.clone()) }
+                    cols.push(m.col.clone())
+                }
+                if last { results[q] = move cols; continue }
+                // Back to input order; the last sort moves them once more.
+                let whole = Column.new(k.ty)
+                for x in cols { whole.append(x.arg()) }
+                results[q] = [gather(whole.arg(), went)]
+            }
+        }
+    }
+    let out = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let from = b * BLOCK
+        let to = std.num.min(from + BLOCK, n)
+        let cols: Vec<Column> = []
+        for i in p.cols { cols.push(gather(c.cols[i].arg(), final_rows[from..to])) }
+        for q in 0..calls.len() {
+            cols.push(if calls[q].sort == 0 { results[q][b].clone() } else { gather(results[q][0].arg(), final_rows[from..to]) })
+        }
+        Chunk { len: to - from, cols }
+    })
+    out
+}
+
+/// Whether rows sorted for `a` are in a right order for `b` too.
+priv fn serves(a: Call, b: Call) -> bool {
+    if a.part.len() != b.part.len() || a.order.len() < b.order.len() { return false }
+    for x in b.part { if !a.part.contains(x) { return false } }
+    for i in 0..b.order.len() { if a.order[i].0 != b.order[i].0 || a.order[i].1 != b.order[i].1 || a.order[i].2 != b.order[i].2 { return false } }
+    true
+}
+
+/// The column that holds `e`, computed once.
+pub fn place(mut c: Chunk, mut seen: Vec<Expr>, mut at: Vec<u64>, e: Expr) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    if e.op == .Col { return e.index }
+    for i in 0..seen.len() { if expr_eq(seen[i], e) { return at[i] } }
+    let n = c.len
+    let blocks: Vec<u64> = Vec.from_fn((n + BLOCK - 1) / BLOCK, { i => i })
+    let made = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let to = std.num.min((b + 1) * BLOCK, n)
+        let cols: Vec<Arg> = []
+        for x in c.cols { cols.push(x.window(b * BLOCK, to)) }
+        try { Made { col: eval(e, Batch { cols, len: to - b * BLOCK })? } } catch { Error { msg } => Made { col: Column.new(.Int), error: .Some(msg) } }
+    })
+    let whole = Column.new(e.ty)
+    for m in made {
+        if m.error is .Some(x) { fail Error.new(x.clone()) }
+        whole.append(m.col.arg())
+    }
+    c.cols.push(move whole)
+    seen.push(e.clone())
+    at.push(c.cols.len() - 1)
+    c.cols.len() - 1
+}
+
+/// Sorted places where one of the first `k` keys changes, and the end.
+priv fn starts(s: Sorted, keys: Vec<Arg>, k: u64, n: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    if k == 0 { return [0, n.to_u32()] }
+    let blocks: Vec<u64> = Vec.from_fn((n + BLOCK - 1) / BLOCK, { i => i })
+    let coded = k <= s.cuts.len()
+    let cut = if coded { s.cuts[k - 1] } else { 0 }
+    let made = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let out: Vec<u32> = []
+        for i in b * BLOCK..std.num.min((b + 1) * BLOCK, n) {
+            let new = i == 0
+            if !new {
+                if coded { new = cut < 64 && s.codes[i] >> cut != s.codes[i - 1] >> cut }
+                else { new = s.codes[i] != s.codes[i - 1] && k == keys.len() || !same_keys(keys, s.rows[i - 1], s.rows[i], k) }
+            }
+            if new { out.push(i.to_u32()) }
+        }
+        out
+    })
+    let out: Vec<u32> = []
+    for m in made { out.append_copy(m) }
+    out.push(n.to_u32())
+    out
+}
+
+priv fn same_keys(keys: Vec<Arg>, a: u32, b: u32, to: u64) -> bool {
+    for k in 0..to { if !row_eq(keys[k], a.to_u64(), keys[k], b.to_u64()) { return false } }
+    true
+}
+
+/// Joins the parts of a vector that blocks have made.
+priv fn join_parts<T: std.Copy + std.Clone>(parts: Vec<Vec<T>>) -> Vec<T> {
+    let n: u64 = 0
+    for p in parts { n += p.len() }
+    let out = Vec.with_capacity<T>(n)
+    for p in parts { for x in p { out.push(x.clone()) } }
+    out
+}
+
+// ---------------------------------------------------------------- partial results
+
+@inline
+@overflow(wrap)
+priv fn Moments.add(mut m: Moments, v: f64, spread: bool) {
+    m.n += 1
+    if spread {
+        // Welford's running variance.
+        let d = v - m.a
+        m.a += d / m.n.to_f64()
+        m.b += d * (v - m.a)
+    } else { m.a += v }
+}
+
+@inline
+@overflow(wrap)
+priv fn Moments.join(mut m: Moments, o: Moments, spread: bool) {
+    if o.n == 0 { return }
+    if spread {
+        let n1 = m.n.to_f64()
+        let n2 = o.n.to_f64()
+        let d = o.a - m.a
+        m.b += o.b + d * d * n1 * n2 / (n1 + n2)
+        m.a += d * n2 / (n1 + n2)
+    } else { m.a += o.a }
+    m.n += o.n
+}
+
+@inline
+@overflow(wrap)
+priv fn Ready.add(r: Ready, mut m: Moments, i: u64, spread: bool) { if r.ok.len() == 0 || r.ok[i] != 0 { m.add(r.floats[i], spread) } }
+
+/// Totals over the places `lo..hi`.
+priv fn Ready.total(r: Ready, lo: u64, hi: u64, spread: bool) -> Moments {
+    let m = Moments {}
+    if hi - lo <= 40 { for i in lo..hi { r.add(mut m, i, spread) }; return m }
+    let l = lo
+    let h = hi
+    while l & 15 != 0 { r.add(mut m, l, spread); l += 1 }
+    while h & 15 != 0 { h -= 1; r.add(mut m, h, spread) }
+    l = l >> 4
+    h = h >> 4
+    for k in 0..r.sums.len() {
+        let v: [Moments] = r.sums[k]
+        if h - l <= 16 || k + 1 == r.sums.len() { for i in l..h { m.join(v[i], spread) }; return m }
+        while l & 15 != 0 { m.join(v[l], spread); l += 1 }
+        while h & 15 != 0 { h -= 1; m.join(v[h], spread) }
+        l = l >> 4
+        h = h >> 4
+    }
+    m
+}
+
+/// The better of two places, either of which can be `NO_ROW`.
+@inline
+@overflow(wrap)
+priv fn better(r: Ready, x: Arg, rows: [u32], max: bool, a: u32, b: u32) -> u32 {
+    if a == NO_ROW { return b }
+    if b == NO_ROW { return a }
+    let p = r.bits[a]
+    let q = r.bits[b]
+    if p < q { return a }
+    if q < p { return b }
+    if x.ty != .Str { return a }
+    let o = std.bytes.cmp(x.text(rows[a].to_u64()), x.text(rows[b].to_u64()))
+    if o == .Equal || (o == .Less) != max { a } else { b }
+}
+
+@inline
+@overflow(wrap)
+priv fn Ready.leaf(r: Ready, i: u64) -> u32 { if r.ok.len() == 0 || r.ok[i] != 0 { i.to_u32() } else { NO_ROW } }
+
+/// The place of the smallest or largest value in `lo..hi`.
+priv fn Ready.pick(r: Ready, x: Arg, rows: [u32], max: bool, lo: u64, hi: u64) -> u32 {
+    let m = NO_ROW
+    if hi - lo <= 40 { for i in lo..hi { m = better(r, x, rows, max, m, r.leaf(i)) }; return m }
+    let l = lo
+    let h = hi
+    while l & 15 != 0 { m = better(r, x, rows, max, m, r.leaf(l)); l += 1 }
+    while h & 15 != 0 { h -= 1; m = better(r, x, rows, max, m, r.leaf(h)) }
+    l = l >> 4
+    h = h >> 4
+    for k in 0..r.best.len() {
+        let v: [u32] = r.best[k]
+        if h - l <= 16 || k + 1 == r.best.len() { for i in l..h { m = better(r, x, rows, max, m, v[i]) }; return m }
+        while l & 15 != 0 { m = better(r, x, rows, max, m, v[l]); l += 1 }
+        while h & 15 != 0 { h -= 1; m = better(r, x, rows, max, m, v[h]) }
+        l = l >> 4
+        h = h >> 4
+    }
+    m
+}
+
+// ---------------------------------------------------------------- one call
+
+priv fn is_spread(k: AggKind) -> bool { k is .VarSamp | .VarPop | .StdSamp | .StdPop }
+
+priv struct Lane { a: Vec<i64> = [], b: Vec<i64> = [], n: Vec<u32> = [], f: Vec<f64> = [], ok: Vec<u8> = [], bits: Vec<u64> = [] }
+
+@overflow(wrap)
+priv fn prepare(k: Call, c: Chunk, pl: Places, blocks: Vec<u64>) -> Ready needs { std.tasks.Tasks } fails { Error } {
+    let r = Ready {}
+    let n = c.len
+    let f = k.frame
+    if f.unit != .Range {
+        for e in [(f.lo_at, f.lo), (f.hi_at, f.hi)] {
+            if e.0 == NONE { continue }
+            let v = c.cols[k.args[e.0]].arg()
+            for i in 0..n {
+                if !v.is_valid(i) { fail Error.new("Invalid Input Error: the offset of a window frame cannot be NULL") }
+                if v.ints[i] < 0 { fail Error.new("Invalid Input Error: the offset of a window frame cannot be negative") }
+            }
+        }
+    } else {
+        if f.lo_at != NONE { r.keys = range_keys(k, c, pl, f.lo_at + 1, blocks) }
+        if f.hi_at != NONE { if f.lo_at != NONE && k.args[f.lo_at + 1] == k.args[f.hi_at + 1] { r.keys_hi = [] } else { r.keys_hi = range_keys(k, c, pl, f.hi_at + 1, blocks) } }
+    }
+    if k.kind == .Ntile {
+        let v = c.cols[k.args[0]].arg()
+        for i in 0..n { if v.is_valid(i) && v.ints[i] <= 0 { fail Error.new("Invalid Input Error: ntile() needs at least one bucket") } }
+    }
+    if !(k.kind is .Count | .Sum | .Avg | .Min | .Max | .First | .VarSamp | .VarPop | .StdSamp | .StdPop) { return r }
+    let x = c.cols[k.args[0]].arg()
+    let nulls = x.valid.len() > 0
+    if k.kind is .Count | .First && !nulls { return r }
+    let extremes = k.kind is .Min | .Max
+    let exact = k.kind is .Sum | .Avg && x.ty != .Float
+    let floats = is_spread(k.kind) || (k.kind is .Sum | .Avg && !exact)
+    let lanes = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let from = b * BLOCK
+        let to = std.num.min(from + BLOCK, n)
+        let rows: [u32] = pl.rows[from..to]
+        let l = Lane {}
+        if nulls { l.ok = Vec.from_fn(to - from, { i => x.valid[rows[i]] }) }
+        if floats { l.f = if x.ty == .Float { Vec.from_fn(to - from, { i => x.floats[rows[i]] }) } else { Vec.from_fn(to - from, { i => x.ints[rows[i]].to_f64() }) } }
+        if extremes { l.bits = Vec.from_fn(to - from, { i => let v = order_bits(x, rows[i].to_u64()); if k.kind == .Max { ~v } else { v } }) }
+        if nulls && (exact || k.kind == .Count) {
+            let have: u32 = 0
+            l.n = Vec.with_capacity<u32>(to - from)
+            for v in l.ok { l.n.push(have); have += v.to_u32() }
+            l.n.push(have)
+        }
+        if exact {
+            let lo: i64 = 0
+            let hi: i64 = 0
+            l.a = Vec.with_capacity<i64>(to - from + 1)
+            l.b = Vec.with_capacity<i64>(to - from + 1)
+            for i in 0..to - from {
+                l.a.push(lo)
+                l.b.push(hi)
+                if !nulls || l.ok[i] != 0 { let v = x.ints[rows[i]]; lo += v & 0xffffffff; hi += v >> 32 }
+            }
+            l.a.push(lo)
+            l.b.push(hi)
+        }
+        l
+    })
+    // Totals within blocks become totals over everything.
+    let count: u32 = 0
+    let lo: i64 = 0
+    let hi: i64 = 0
+    if nulls && (exact || k.kind == .Count) {
+        r.count = Vec.with_capacity<u32>(n + 1)
+        for l in lanes { for i in 0..l.n.len() - 1 { r.count.push(count + l.n[i]) }; count += l.n[l.n.len() - 1] }
+        r.count.push(count)
+    }
+    if exact {
+        r.lo = Vec.with_capacity<i64>(n + 1)
+        r.hi = Vec.with_capacity<i64>(n + 1)
+        for l in lanes {
+            let last = l.a.len() - 1
+            for i in 0..last { r.lo.push(lo + l.a[i]); r.hi.push(hi + l.b[i]) }
+            lo += l.a[last]
+            hi += l.b[last]
+        }
+        r.lo.push(lo)
+        r.hi.push(hi)
+        return r
+    }
+    if nulls { for l in lanes { r.ok.append_copy(l.ok) } }
+    if k.kind == .First {
+        r.next = Vec.filled<u32>(n, NO_ROW)
+        let at = NO_ROW
+        let i = n
+        while i > 0 { i -= 1; if r.ok[i] != 0 { at = i.to_u32() }; r.next[i] = at }
+    }
+    if floats {
+        r.floats = Vec.with_capacity<f64>(n)
+        for l in lanes { r.floats.append_copy(l.f) }
+        let spread = is_spread(k.kind)
+        let low = std.tasks.par_map_dynamic(blocks, 1, { b =>
+            let out: Vec<Moments> = []
+            let at = b * BLOCK
+            while at + 16 <= std.num.min((b + 1) * BLOCK, n) { let m = Moments {}; for i in at..at + 16 { r.add(mut m, i, spread) }; out.push(m); at += 16 }
+            out
+        })
+        r.sums.push(join_parts(low))
+        while r.sums[r.sums.len() - 1].len() >= 32 {
+            let below: [Moments] = r.sums[r.sums.len() - 1]
+            let up: Vec<Moments> = []
+            for j in 0..below.len() / 16 { let m = Moments {}; for i in j * 16..j * 16 + 16 { m.join(below[i], spread) }; up.push(m) }
+            r.sums.push(move up)
+        }
+    }
+    if extremes {
+        r.bits = Vec.with_capacity<u64>(n)
+        for l in lanes { r.bits.append_copy(l.bits) }
+        let max = k.kind == .Max
+        let low = std.tasks.par_map_dynamic(blocks, 1, { b =>
+            let out: Vec<u32> = []
+            let at = b * BLOCK
+            while at + 16 <= std.num.min((b + 1) * BLOCK, n) { let m = NO_ROW; for i in at..at + 16 { m = better(r, x, pl.rows, max, m, r.leaf(i)) }; out.push(m); at += 16 }
+            out
+        })
+        r.best.push(join_parts(low))
+        while r.best[r.best.len() - 1].len() >= 32 {
+            let below: [u32] = r.best[r.best.len() - 1]
+            let up: Vec<u32> = []
+            for j in 0..below.len() / 16 { let m = NO_ROW; for i in j * 16..j * 16 + 16 { m = better(r, x, pl.rows, max, m, below[i]) }; up.push(m) }
+            r.best.push(move up)
+        }
+    }
+    r
+}
+
+/// Keys at sorted places as numbers that go up, whichever way the window is ordered.
+priv fn range_keys(k: Call, c: Chunk, pl: Places, arg: u64, blocks: Vec<u64>) -> Vec<u64> needs { std.tasks.Tasks } {
+    let a = c.cols[k.args[arg]].arg()
+    let desc = k.order[0].1
+    let parts = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let from = b * BLOCK
+        Vec.from_fn(std.num.min(BLOCK, c.len - from), { i => let v = order_bits(a, pl.rows[from + i].to_u64()); if desc { ~v } else { v } })
+    })
+    join_parts(parts)
+}
+
+/// The first place in `lo..hi` whose key is not below `key`, or with `past` is above it.
+priv fn seek(keys: [u64], lo: u64, hi: u64, key: u64, past: bool, hint: u64) -> u64 {
+    let l = lo
+    let h = hi
+    if hint >= lo && hint <= hi {
+        if hint == lo || (if past { keys[hint - 1] <= key } else { keys[hint - 1] < key }) {
+            // Usually the answer is close to the last one.
+            l = hint
+            let step: u64 = 1
+            while l < hi {
+                let to = std.num.min(l + step, hi)
+                if (if past { keys[to - 1] <= key } else { keys[to - 1] < key }) { l = to; step = step * 2 } else { h = to - 1; break }
+            }
+        } else { h = hint - 1 }
+    }
+    while l < h {
+        let mid = (l + h) / 2
+        if (if past { keys[mid] <= key } else { keys[mid] < key }) { l = mid + 1 } else { h = mid }
+    }
+    l
+}
+
+/// The last of `starts` that is not after `i`.
+priv fn part_at(starts: [u32], i: u64) -> u64 {
+    let l: u64 = 0
+    let h = starts.len() - 1
+    while h - l > 1 { let mid = (l + h) / 2; if starts[mid].to_u64() <= i { l = mid } else { h = mid } }
+    l
+}
+
+/// The partition and the group of peers around a sorted place.
+@derive(Copy)
+priv struct Around { p: u64, p0: u64, p1: u64, g: u64, g0: u64, g1: u64 }
+
+priv fn Places.around(pl: Places, i: u64) -> Around {
+    let p = part_at(pl.parts, i)
+    let g = part_at(pl.peers, i)
+    Around { p, p0: pl.parts[p].to_u64(), p1: pl.parts[p + 1].to_u64(), g, g0: pl.peers[g].to_u64(), g1: pl.peers[g + 1].to_u64() }
+}
+
+@inline
+@overflow(wrap)
+priv fn Places.advance(pl: Places, mut a: Around, i: u64) {
+    if i == a.g1 { a.g += 1; a.g0 = a.g1; a.g1 = pl.peers[a.g + 1].to_u64() }
+    if i == a.p1 { a.p += 1; a.p0 = a.p1; a.p1 = pl.parts[a.p + 1].to_u64() }
+}
+
+/// Where the frames of the places `from..to` start and end.
+priv fn frames(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64) -> (Vec<u32>, Vec<u32>) fails { Error } {
+    let f = k.frame
+    let los = Vec.with_capacity<u32>(to - from)
+    let his = Vec.with_capacity<u32>(to - from)
+    let a = pl.around(from)
+    let part = NONE
+    // Within the partition, where keys are not null.
+    let v0: u64 = 0
+    let v1: u64 = 0
+    let hint_lo: u64 = 0
+    let hint_hi: u64 = 0
+    let ranged = f.unit == .Range && (f.lo_at != NONE || f.hi_at != NONE)
+    let key = if ranged { c.cols[k.order[0].0].arg() } else { c.cols[0].arg() }
+    let off_lo = if f.lo_at != NONE { c.cols[k.args[f.lo_at]].arg() } else { key }
+    let off_hi = if f.hi_at != NONE { c.cols[k.args[f.hi_at]].arg() } else { key }
+    let keys_hi: [u64] = if r.keys_hi.len() > 0 { r.keys_hi } else { r.keys }
+    let desc = ranged && k.order[0].1
+    for i in from..to {
+        pl.advance(mut a, i)
+        let row = pl.rows[i].to_u64()
+        let lo: u64 = 0
+        let hi: u64 = 0
+        let blank = false
+        if ranged {
+            if part != a.p {
+                part = a.p
+                let first = pl.first[a.p].to_u64()
+                let last = pl.first[a.p + 1].to_u64() - 1
+                v0 = if key.is_valid(pl.rows[a.p0].to_u64()) { a.p0 } else { pl.peers[first + 1].to_u64() }
+                v1 = if key.is_valid(pl.rows[a.p1 - 1].to_u64()) { a.p1 } else { pl.peers[last].to_u64() }
+                hint_lo = v0
+                hint_hi = v0
+            }
+            blank = !key.is_valid(row)
+        }
+        match f.lo {
+            .Start => { lo = a.p0 }
+            .Here => { lo = if f.unit == .Rows { i } else { a.g0 } }
+            .End => { lo = a.p1 }
+            _ => {
+                let before = f.lo == .Before
+                if ranged {
+                    // Rows without a key have only each other.
+                    if blank { lo = a.g0 }
+                    else {
+                        lo = seek(r.keys, v0, v1, reach(off_lo, row, r.keys[i], desc, before)?, false, hint_lo)
+                        hint_lo = lo
+                    }
+                } else if f.unit == .Rows {
+                    let d = off_lo.ints[row].to_u64()
+                    lo = if before { if d > i - a.p0 { a.p0 } else { i - d } } else if d > a.p1 - i { a.p1 } else { i + d }
+                } else {
+                    let d = off_lo.ints[row].to_u64()
+                    let g0 = pl.first[a.p].to_u64()
+                    let g1 = pl.first[a.p + 1].to_u64()
+                    lo = if before { if d > a.g - g0 { a.p0 } else { pl.peers[a.g - d].to_u64() } } else if d >= g1 - a.g { a.p1 } else { pl.peers[a.g + d].to_u64() }
+                }
+            }
+        }
+        match f.hi {
+            .Start => { hi = a.p0 }
+            .Here => { hi = if f.unit == .Rows { i + 1 } else { a.g1 } }
+            .End => { hi = a.p1 }
+            _ => {
+                let before = f.hi == .Before
+                if ranged {
+                    if blank { hi = a.g1 }
+                    else {
+                        hi = seek(keys_hi, v0, v1, reach(off_hi, row, keys_hi[i], desc, before)?, true, hint_hi)
+                        hint_hi = hi
+                    }
+                } else if f.unit == .Rows {
+                    let d = off_hi.ints[row].to_u64()
+                    hi = if before { if d > i - a.p0 { a.p0 } else { i + 1 - d } } else if d >= a.p1 - i { a.p1 } else { i + 1 + d }
+                } else {
+                    let d = off_hi.ints[row].to_u64()
+                    let g0 = pl.first[a.p].to_u64()
+                    let g1 = pl.first[a.p + 1].to_u64()
+                    hi = if before { if d > a.g - g0 { a.p0 } else { pl.peers[a.g - d + 1].to_u64() } } else if d >= g1 - a.g { a.p1 } else { pl.peers[a.g + d + 1].to_u64() }
+                }
+            }
+        }
+        los.push(lo.to_u32())
+        his.push(std.num.max(lo, hi).to_u32())
+    }
+    (move los, move his)
+}
+
+/// The furthest key of a RANGE frame, checked to lie on the right side of the row's own.
+priv fn reach(off: Arg, row: u64, own: u64, desc: bool, before: bool) -> u64 fails { Error } {
+    if !off.is_valid(row) { fail Error.new("Invalid Input Error: the offset of a window frame cannot be NULL") }
+    let v = order_bits(off, row)
+    if desc { v = ~v }
+    if (if before { v > own } else { v < own }) { fail Error.new("Invalid Input Error: the offset of a window frame cannot be negative") }
+    v
+}
+
+priv fn run_block(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64) -> Made {
+    try { Made { col: block_values(k, c, pl, r, from, to)? } } catch { Error { msg } => Made { col: Column.new(.Int), error: .Some(msg) } }
+}
+
+/// Values for the sorted places `from..to`.
+@overflow(wrap)
+priv fn block_values(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64) -> Column fails { Error } {
+    let n = to - from
+    let out = Column.new(k.ty)
+    match k.kind {
+        .RowNumber | .Rank | .DenseRank | .PercentRank | .CumeDist | .Ntile => {
+            let a = pl.around(from)
+            let few = if k.kind == .Ntile { c.cols[k.args[0]].arg() } else { c.cols[0].arg() }
+            for i in from..to {
+                pl.advance(mut a, i)
+                match k.kind {
+                    .RowNumber => out.ints.push((i - a.p0 + 1).to_i64())
+                    .Rank => out.ints.push((a.g0 - a.p0 + 1).to_i64())
+                    .DenseRank => out.ints.push((a.g - pl.first[a.p].to_u64() + 1).to_i64())
+                    .PercentRank => out.floats.push(if a.p1 - a.p0 < 2 { 0.0 } else { (a.g0 - a.p0).to_f64() / (a.p1 - a.p0 - 1).to_f64() })
+                    .CumeDist => out.floats.push((a.g1 - a.p0).to_f64() / (a.p1 - a.p0).to_f64())
+                    _ => {
+                        let row = pl.rows[i].to_u64()
+                        if few.valid.len() > 0 { out.valid.push(few.valid[row]) }
+                        let b = few.ints[row].to_u64()
+                        if !few.is_valid(row) { out.ints.push(0); continue }
+                        // The first buckets hold one row more when they cannot all be equal.
+                        let size = (a.p1 - a.p0) / b
+                        let extra = (a.p1 - a.p0) % b
+                        let at = i - a.p0
+                        out.ints.push((if at < extra * (size + 1) { at / (size + 1) } else { extra + (at - extra * (size + 1)) / size }).to_i64() + 1)
+                    }
+                }
+            }
+            out.len = n
+            return out
+        }
+        .Lag | .Lead => {
+            let x = c.cols[k.args[0]].arg()
+            let off = c.cols[k.args[1]].arg()
+            let other = if k.args.len() > 2 { c.cols[k.args[2]].arg() } else { x }
+            let a = pl.around(from)
+            let sel = Vec.with_capacity<u32>(n)
+            let filled = false
+            for i in from..to {
+                pl.advance(mut a, i)
+                let row = pl.rows[i].to_u64()
+                if !off.is_valid(row) { sel.push(NO_ROW); continue }
+                let d = off.ints[row]
+                if k.kind == .Lag { d = if d == std.i64.MIN { std.i64.MAX } else { -d } }
+                let ok = if d >= 0 { d.to_u64() < a.p1 - i } else { (-d).to_u64() <= i - a.p0 && d != std.i64.MIN }
+                if ok { sel.push(pl.rows[(i.to_i64() + d).to_u64()]) } else { sel.push(NO_ROW); if k.args.len() > 2 { filled = true } }
+            }
+            if !filled { return gather_or_null(x, sel) }
+            let blank = Column.nulls(k.ty, 1)
+            for i in 0..n {
+                let row = pl.rows[from + i].to_u64()
+                if sel[i] != NO_ROW { out.push_from(x, sel[i].to_u64()) }
+                else if !off.is_valid(row) { out.push_from(blank.arg(), 0) }
+                else { out.push_from(other, row) }
+            }
+            return out
+        }
+        _ => {}
+    }
+    let (los, his) = frames(k, c, pl, r, from, to)?
+    if k.kind == .CountStar || (k.kind == .Count && r.count.len() == 0) {
+        out.ints = Vec.from_fn(n, { i => (his[i] - los[i]).to_i64() })
+        out.len = n
+        return out
+    }
+    if k.kind == .Count {
+        out.ints = Vec.from_fn(n, { i => (r.count[his[i]] - r.count[los[i]]).to_i64() })
+        out.len = n
+        return out
+    }
+    let x = c.cols[k.args[0]].arg()
+    if k.kind is .FirstValue | .LastValue | .NthValue | .First {
+        let at = if k.kind == .NthValue { c.cols[k.args[1]].arg() } else { x }
+        let sel: Vec<u32> = Vec.from_fn(n, { i =>
+            let lo = los[i].to_u64()
+            let hi = his[i].to_u64()
+            if lo >= hi { NO_ROW }
+            else {
+                match k.kind {
+                    .FirstValue => pl.rows[lo]
+                    .LastValue => pl.rows[hi - 1]
+                    .First => if r.next.len() == 0 { pl.rows[lo] } else if r.next[lo] < his[i] { pl.rows[r.next[lo]] } else { NO_ROW }
+                    _ => {
+                        let row = pl.rows[from + i].to_u64()
+                        if at.is_valid(row) && at.ints[row] > 0 && at.ints[row].to_u64() <= hi - lo { pl.rows[lo + at.ints[row].to_u64() - 1] } else { NO_ROW }
+                    }
+                }
+            }
+        })
+        return gather_or_null(x, sel)
+    }
+    if r.lo.len() > 0 {
+        let a = AggCol { kind: k.kind, input: x.ty, ty: k.ty, count: [0], lo: [0], hi: [0] }
+        for i in 0..n {
+            let lo = los[i].to_u64()
+            let hi = his[i].to_u64()
+            a.count[0] = if r.count.len() > 0 { (r.count[hi] - r.count[lo]).to_i64() } else { (hi - lo).to_i64() }
+            a.lo[0] = r.lo[hi] - r.lo[lo]
+            a.hi[0] = r.hi[hi] - r.hi[lo]
+            a.finish(k.kind, 0, mut out)?
+        }
+        return out
+    }
+    // Frames that all end with the partition grow towards the front, so they are done backwards.
+    let back = k.frame.hi == .End && k.frame.lo != .Start
+    let lo: u64 = 0
+    let hi: u64 = 0
+    if k.kind is .Min | .Max {
+        let max = k.kind == .Max
+        let m = NO_ROW
+        let sel = Vec.filled<u32>(n, NO_ROW)
+        for j in 0..n {
+            let i = if back { n - 1 - j } else { j }
+            let l = los[i].to_u64()
+            let h = his[i].to_u64()
+            if l == lo && h >= hi && h - hi < 32 { while hi < h { m = better(r, x, pl.rows, max, m, r.leaf(hi)); hi += 1 } }
+            else if h == hi && l <= lo && lo - l < 32 { while lo > l { lo -= 1; m = better(r, x, pl.rows, max, m, r.leaf(lo)) } }
+            else { m = r.pick(x, pl.rows, max, l, h); lo = l; hi = h }
+            if m != NO_ROW { sel[i] = pl.rows[m] }
+        }
+        return gather_or_null(x, sel)
+    }
+    let spread = is_spread(k.kind)
+    let m = Moments {}
+    let all = Vec.filled<Moments>(n, m)
+    for j in 0..n {
+        let i = if back { n - 1 - j } else { j }
+        let l = los[i].to_u64()
+        let h = his[i].to_u64()
+        if l == lo && h >= hi && h - hi < 32 { while hi < h { r.add(mut m, hi, spread); hi += 1 } }
+        else if h == hi && l <= lo && lo - l < 32 { while lo > l { lo -= 1; r.add(mut m, lo, spread) } }
+        else { m = r.total(l, h, spread); lo = l; hi = h }
+        all[i] = m
+    }
+    let a = AggCol { kind: k.kind, input: .Float, ty: k.ty, count: [0], f: [0.0], f2: [0.0] }
+    for v in all {
+        a.count[0] = v.n
+        a.f[0] = v.a
+        a.f2[0] = v.b
+        a.finish(k.kind, 0, mut out)?
+    }
+    out
+}

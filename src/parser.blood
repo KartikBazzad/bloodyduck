@@ -3,11 +3,12 @@ namespace bloodyduck
 pub struct Parser { toks: Vec<Tok>, i: u64 = 0 }
 
 /// Words that end an expression or table, so they cannot be a bare alias.
-const RESERVED: [str; 40] = [
+const RESERVED: [str; 42] = [
     "from", "where", "group", "having", "order", "limit", "offset", "union", "except", "intersect",
     "on", "using", "join", "inner", "left", "right", "full", "cross", "natural", "as",
     "and", "or", "not", "is", "in", "like", "ilike", "between", "case", "when",
     "then", "else", "end", "asc", "desc", "nulls", "select", "with", "values", "set",
+    "window", "qualify",
 ]
 
 priv fn reserved(w: str) -> bool {
@@ -253,7 +254,10 @@ pub fn Parser.select(mut p: Parser) -> Select fails { Error } {
     if p.is("order") || p.is("limit") || p.is("offset") {
         if s.order.len() > 0 || s.limit.is_some() { s = wrap(move s) }
     }
-    if p.eat2("order", "by") { s.order = p.order_list()? }
+    if p.eat2("order", "by") {
+        s.order = p.order_list()?
+        for i in 0..s.order.len() { use_windows(mut s.order[i].expr, s.windows)? }
+    }
     loop {
         if p.eat("limit") {
             if !p.eat("all") { s.limit = .Some(p.count()?) }
@@ -324,6 +328,21 @@ priv fn Parser.core(mut p: Parser) -> Select fails { Error } {
         if p.eat("all") { s.group_all = true } else { s.group = p.expr_list()? }
     }
     if p.eat("having") { s.having.push(p.expr()?) }
+    if p.eat("window") {
+        loop {
+            let w = Expr { op: .Window, text: p.ident()? }
+            for x in s.windows { if same(x.text, w.text) { fail Error.new("Parser Error: window \"${w.text}\" is already defined") } }
+            p.need("as")?
+            if !p.is("(") { fail p.unexpected("(") }
+            p.over(mut w)?
+            use_windows(mut w, s.windows)?
+            s.windows.push(move w)
+            if !p.eat(",") { break }
+        }
+    }
+    if p.eat("qualify") { s.qualify.push(p.expr()?) }
+    for i in 0..s.items.len() { use_windows(mut s.items[i].expr, s.windows)? }
+    for i in 0..s.qualify.len() { use_windows(mut s.qualify[i], s.windows)? }
     s
 }
 
@@ -664,14 +683,84 @@ priv fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
         e.args = [Expr { op: .Case, args: [move c, move x] }]
     }
     if p.eat("over") {
-        p.need("(")?
         e.op = .Window
-        if p.eat2("partition", "by") { e.part = p.expr_list()? }
-        if p.eat2("order", "by") { e.order = p.order_list()? }
-        if !p.is(")") { fail Error.new("Not implemented: window frames (ROWS, RANGE) are not supported") }
-        p.need(")")?
+        p.over(mut e)?
     }
     e
+}
+
+/// What follows OVER: a window's name, or a window in parentheses.
+priv fn Parser.over(mut p: Parser, mut e: Expr) fails { Error } {
+    if !p.eat("(") { e.qual = p.ident()?; e.frame.bare = true; return }
+    let unit = p.is("rows") || p.is("range") || p.is("groups")
+    if !unit && !p.is(")") && !(p.is("partition") && p.is_at(1, "by")) && !(p.is("order") && p.is_at(1, "by")) { e.qual = p.ident()? }
+    if p.eat2("partition", "by") { e.part = p.expr_list()? }
+    if p.eat2("order", "by") { e.order = p.order_list()? }
+    if p.is("rows") || p.is("range") || p.is("groups") {
+        let f = Frame { unit: if p.eat("rows") { .Rows } else if p.eat("range") { .Range } else { p.i += 1; .Groups }, own: e.args.len(), given: true }
+        let both = p.eat("between")
+        let (lo, lo_at) = p.edge(mut e)?
+        f.lo = lo
+        f.lo_at = lo_at
+        if both {
+            p.need("and")?
+            let (hi, hi_at) = p.edge(mut e)?
+            f.hi = hi
+            f.hi_at = hi_at
+        }
+        if f.lo == .End { fail Error.new("Parser Error: a frame cannot start at UNBOUNDED FOLLOWING") }
+        if f.hi == .Start { fail Error.new("Parser Error: a frame cannot end at UNBOUNDED PRECEDING") }
+        if f.lo == .After && f.hi == .Here { fail Error.new("Parser Error: a frame that starts at a following row cannot end with the current row") }
+        if f.lo is .Here | .After && f.hi == .Before { fail Error.new("Parser Error: a frame that ends at a preceding row cannot start with a later one") }
+        if p.eat("exclude") {
+            if !p.eat2("no", "others") { fail Error.new("Not implemented: EXCLUDE in a window frame is not supported") }
+        }
+        e.frame = f
+    }
+    p.need(")")?
+}
+
+/// One end of a frame. An offset is added to the arguments of `e`.
+priv fn Parser.edge(mut p: Parser, mut e: Expr) -> (Edge, u64) fails { Error } {
+    if p.eat("unbounded") {
+        if p.eat("preceding") { return (.Start, NONE) }
+        p.need("following")?
+        return (.End, NONE)
+    }
+    if p.eat2("current", "row") { return (.Here, NONE) }
+    e.args.push(p.expr()?)
+    let at = e.args.len() - 1
+    if p.eat("preceding") { return (.Before, at) }
+    p.need("following")?
+    (.After, at)
+}
+
+/// Fills in the named windows that `e` refers to.
+priv fn use_windows(mut e: Expr, all: Vec<Expr>) fails { Error } {
+    for i in 0..e.args.len() { use_windows(mut e.args[i], all)? }
+    for i in 0..e.part.len() { use_windows(mut e.part[i], all)? }
+    for i in 0..e.order.len() { use_windows(mut e.order[i].expr, all)? }
+    if e.op != .Window || e.qual.len() == 0 { return }
+    let name = std.mem.replace(mut e.qual, "")
+    let at = NONE
+    for i in 0..all.len() { if same(all[i].text, name) { at = i } }
+    if at == NONE { fail Error.new("Parser Error: window \"$name\" does not exist") }
+    let w = all[at].clone()
+    if e.part.len() > 0 { fail Error.new("Parser Error: the PARTITION BY of window \"$name\" cannot be replaced") }
+    if e.order.len() > 0 && w.order.len() > 0 { fail Error.new("Parser Error: the ORDER BY of window \"$name\" cannot be replaced") }
+    if w.frame.given {
+        if !e.frame.bare { fail Error.new("Parser Error: window \"$name\" has a frame, so it can only be used as OVER $name") }
+        let f = w.frame
+        f.own = e.args.len()
+        // A definition has no arguments of its own, only offsets.
+        if f.lo_at != NONE { f.lo_at += f.own }
+        if f.hi_at != NONE { f.hi_at += f.own }
+        e.frame = f
+        e.args.append_move(w.args.clone())
+    }
+    e.frame.bare = false
+    e.part = w.part.clone()
+    if w.order.len() > 0 { e.order = w.order.clone() }
 }
 
 test "parses a query with every clause" {

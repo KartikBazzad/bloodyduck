@@ -1,7 +1,7 @@
 # BloodyDuck
 
 An analytical SQL database in the style of DuckDB, written in
-[Blood](https://github.com/anomalyco/blood). One 1.6 MB program, one file per database.
+[Blood](https://github.com/anomalyco/blood). One 1.8 MB program, one file per database.
 
 [Try it in your browser](https://kartikbazzad.github.io/bloodyduck/).
 
@@ -44,6 +44,9 @@ as long on average (geometric mean 1.00), and 267 ms against 241 ms for all 22 q
 It is clearly faster on 9 queries and furthest behind on Q18, at 1.6 times. Money columns are
 DECIMAL(15,2) in both, and all 22 answers are the same to the last digit.
 Its files are about twice as large.
+
+`bench/windows.py` times 12 window queries over the same data. Seven of them, among them moving
+averages, moving maximums and 30-day totals, finish well ahead of DuckDB.
 
 Straight from Parquet files, the same 22 queries take 1.21 times as long as in DuckDB. Loading the
 205 MB `lineitem.parquet` into a new database takes 0.41 s against 0.62 s, and rewriting it as

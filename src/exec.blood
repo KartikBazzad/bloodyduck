@@ -638,12 +638,15 @@ priv fn Sink.keep_top(mut s: Sink, plan: Plan, k: u64) fails { Error } {
 }
 
 priv fn sorted(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
-    let c = concat(move chunks, p.kids[0].fields)
+    let c = concat_wide(move chunks, p.kids[0].fields)
     if c.len == 0 { return [] }
-    let es: Vec<Expr> = []
-    for o in p.sort { es.push(o.expr.clone()) }
-    let keys = eval_all(es, c)?
-    let order = sort_rows(keys, p.sort, c.len)
+    let seen: Vec<Expr> = []
+    let made: Vec<u64> = []
+    let ids: Vec<u64> = []
+    for o in p.sort { ids.push(place(mut c, mut seen, mut made, o.expr)?) }
+    let keys: Vec<Arg> = []
+    for i in ids { keys.push(c.cols[i].arg()) }
+    let order = sort_keys(keys, p.sort, c.len).rows
     let starts: Vec<u64> = []
     let at: u64 = 0
     while at < c.len { starts.push(at); at += GROUP_ROWS }
@@ -724,75 +727,4 @@ priv fn split_large(move chunks: Vec<Chunk>) -> Vec<Chunk> {
         }
     }
     out
-}
-
-// ---------------------------------------------------------------- window functions
-
-priv fn windows(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
-    let c = concat(move chunks, p.kids[0].fields)
-    if c.len == 0 { return [] }
-    let made: Vec<Column> = []
-    for w in p.exprs { made.push(window(w, c)?) }
-    c.cols.append_move(move made)
-    split_large([move c])
-}
-
-/// Computes one window function; results are in input row order.
-priv fn window(w: Expr, c: Chunk) -> Column needs { std.tasks.Tasks } fails { Error } {
-    let spec: Vec<OrderBy> = []
-    for e in w.part { spec.push(OrderBy { expr: e.clone() }) }
-    for o in w.order { spec.push(o.clone()) }
-    let es: Vec<Expr> = []
-    for o in spec { es.push(o.expr.clone()) }
-    let keys = eval_all(es, c)?
-    let rows: Vec<u32> = if keys.len() == 0 { Vec.from_fn(c.len, { i => i.to_u32() }) } else { sort_rows(keys, spec, c.len) }
-    let input: Vec<Column> = if w.args.len() > 0 { eval_all(w.args, c)? } else { [Column.new(.Int)] }
-    let x = input[0].arg()
-    let nparts = w.part.len()
-    // Value for each sorted position, then moved back to input order.
-    let out = Column.new(w.ty)
-    let blank = Column.nulls(w.ty, 1)
-    let at: u64 = 0
-    while at < c.len {
-        let end = at + 1
-        while end < c.len && same_keys(keys, rows[at], rows[end], 0, nparts) { end += 1 }
-        if w.agg is .Lag | .Lead {
-            for i in at..end {
-                let to = if w.agg == .Lag { i.to_i64() - w.int } else { i.to_i64() + w.int }
-                if to >= at.to_i64() && to < end.to_i64() { out.push_from(x, rows[to.to_u64()].to_u64()) } else { out.push_from(blank.arg(), 0) }
-            }
-            at = end
-            continue
-        }
-        let acc = Groups.new([], [AggCol { kind: w.agg, input: x.ty, ty: w.ty }])
-        let dense: i64 = 0
-        let i = at
-        while i < end {
-            // Rows that tie on ORDER BY share one result.
-            let peers = i + 1
-            if w.order.len() == 0 { peers = end } else { while peers < end && same_keys(keys, rows[i], rows[peers], nparts, keys.len()) { peers += 1 } }
-            dense += 1
-            if w.agg is .RowNumber | .Rank | .DenseRank {
-                for k in i..peers {
-                    out.ints.push(if w.agg == .RowNumber { (k - at).to_i64() + 1 } else if w.agg == .Rank { (i - at).to_i64() + 1 } else { dense })
-                    out.len += 1
-                }
-            } else {
-                for k in i..peers { let r = rows[k].to_u64(); if w.agg == .CountStar { acc.aggs[0].count[0] += 1 } else if x.is_valid(r) { acc.aggs[0].step(x, r, 0) } }
-                let one = Column.new(w.ty)
-                acc.aggs[0].finish(w.agg, 0, mut one)?
-                for _ in i..peers { out.push_from(one.arg(), 0) }
-            }
-            i = peers
-        }
-        at = end
-    }
-    let back = Vec.filled<u32>(c.len, 0)
-    for i in 0..c.len { back[rows[i]] = i.to_u32() }
-    gather(out.arg(), back)
-}
-
-priv fn same_keys(keys: Vec<Column>, a: u32, b: u32, from: u64, to: u64) -> bool {
-    for k in from..to { if !row_eq(keys[k].arg(), a.to_u64(), keys[k].arg(), b.to_u64()) { return false } }
-    true
 }

@@ -500,37 +500,69 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
 
 priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files } fails { Error } {
     let out = Expr { op: .Window }
+    if e.qual.len() > 0 { fail bad("window \"${e.qual}\" does not exist") }
+    let own = std.num.min(e.frame.own, e.args.len())
     let named: Option<AggKind> = match e.text {
         "row_number" => .Some(.RowNumber)
         "rank" => .Some(.Rank)
         "dense_rank" => .Some(.DenseRank)
+        "percent_rank" => .Some(.PercentRank)
+        "cume_dist" => .Some(.CumeDist)
+        "ntile" => .Some(.Ntile)
         "lag" => .Some(.Lag)
         "lead" => .Some(.Lead)
-        "first_value" => .Some(.First)
+        "first_value" | "first" => .Some(.FirstValue)
+        "last_value" | "last" => .Some(.LastValue)
+        "nth_value" => .Some(.NthValue)
         _ => .None
     }
+    if e.flag { fail bad("DISTINCT is not supported in window functions") }
     if named is .Some(k) {
         out.agg = k
-        out.args = bind_all(mut c, db, e.args, s)?
-        if k is .RowNumber | .Rank | .DenseRank { if e.args.len() > 0 { fail bad("${e.text}() takes no arguments") } }
-        else if e.args.len() == 0 || e.args.len() > 2 { fail bad("${e.text}() takes a value and an optional offset") }
-        out.ty = if k is .RowNumber | .Rank | .DenseRank { .Int } else { out.args[0].ty }
-        if out.args.len() == 2 {
-            if out.args[1].op != .Const || out.args[1].ty != .Int { fail bad("the offset of ${e.text}() must be a whole number") }
-            out.int = out.args[1].int
-            out.args.truncate(1)
-        } else { out.int = 1 }
+        out.args = bind_all(mut c, db, e.args[0..own].to_vec(), s)?
+        let n = out.args.len()
+        match k {
+            .Ntile => { if n != 1 { fail bad("ntile() takes the number of buckets") }; out.args = [coerce(out.args[0].clone(), .Int)?] }
+            .FirstValue | .LastValue => if n != 1 { fail bad("${e.text}() takes one argument") }
+            .NthValue => { if n != 2 { fail bad("nth_value() takes a value and a position") }; out.args[1] = coerce(out.args[1].clone(), .Int)? }
+            .Lag | .Lead => {
+                if n == 0 || n > 3 { fail bad("${e.text}() takes a value, and optionally an offset and a default") }
+                if n == 1 { out.args.push(Expr.int_const(1)) }
+                out.args[1] = coerce(out.args[1].clone(), .Int)?
+                if n == 3 { out.args[2] = coerce(out.args[2].clone(), out.args[0].ty)? }
+            }
+            _ => if n > 0 { fail bad("${e.text}() takes no arguments") }
+        }
+        out.ty = match k { .RowNumber | .Rank | .DenseRank | .Ntile => .Int, .PercentRank | .CumeDist => .Float, _ => out.args[0].ty }
     } else if match_agg(e.text) is .Some(k) {
-        if e.flag { fail bad("DISTINCT is not supported in window functions") }
-        let a = bind_agg(mut c, db, Expr { op: .Call, text: e.text.clone(), args: e.args.clone(), int: 1 }, k, s)?
+        let a = bind_agg(mut c, db, Expr { op: .Call, text: e.text.clone(), args: e.args[0..own].to_vec(), int: 1 }, k, s)?
         out.agg = a.agg
         out.ty = a.ty
         out.args = move a.args
     } else { fail Error.new("Catalog Error: window function \"${e.text}\" does not exist") }
     out.part = bind_all(mut c, db, e.part, s)?
     for o in e.order { out.order.push(OrderBy { expr: bind(mut c, db, o.expr, s)?, desc: o.desc, nulls_first: o.nulls_first }) }
-    if contains_op(Expr { op: .Case, args: out.args.clone() }, .Window) { fail bad("window functions cannot be nested") }
+    out.text = e.text.clone()
+    out.frame = Frame { unit: e.frame.unit, lo: e.frame.lo, hi: e.frame.hi, own: out.args.len() }
+    if e.frame.lo_at != NONE { out.frame.lo_at = out.args.len(); bind_edge(mut c, db, e.args[e.frame.lo_at], e, e.frame.lo == .Before, s, mut out)? }
+    if e.frame.hi_at != NONE { out.frame.hi_at = out.args.len(); bind_edge(mut c, db, e.args[e.frame.hi_at], e, e.frame.hi == .Before, s, mut out)? }
+    if contains_op(Expr { op: .Case, args: out.args.clone(), part: out.part.clone(), order: out.order.clone() }, .Window) { fail bad("window functions cannot be nested") }
     out
+}
+
+/// Adds the offset of one end of a frame. For RANGE that is the key it reaches, by the same
+/// arithmetic a query would use, and the row's own key in the same type.
+priv fn bind_edge(mut c: Ctx, db: Db, off: Expr, e: Expr, before: bool, s: Scope, mut out: Expr) needs { std.tasks.Tasks, Files } fails { Error } {
+    if e.frame.unit != .Range { out.args.push(coerce(bind(mut c, db, off, s)?, .Int)?); return }
+    if e.order.len() != 1 { fail bad("a RANGE frame with an offset needs exactly one ORDER BY expression") }
+    let key = out.order[0].expr.clone()
+    if !(key.ty is .Int | .Float | .Date | .Time | .Null | .Dec { .. }) { fail bad("a RANGE frame with an offset cannot order by ${key.ty.name()}") }
+    let op: Op = if before != e.order[0].desc { .Sub } else { .Add }
+    let to = if is_interval(off) { add_interval(key.clone(), off, bind(mut c, db, off.args[0], s)?, if op == .Add { 1 } else { -1 })? }
+        else { bind_arith(op, key.clone(), bind(mut c, db, off, s)?)? }
+    let ty = common(key, to)?
+    out.args.push(coerce(move to, ty)?)
+    out.args.push(coerce(move key, ty)?)
 }
 
 // ---------------------------------------------------------------- subqueries
@@ -586,7 +618,7 @@ priv fn bind_membership(mut c: Ctx, db: Db, e: Expr, negated: bool, s: Scope) ne
     let saved = std.mem.take(mut c.corr)
     let lhs: Vec<Expr> = if e.op == .InQuery { [bind(mut c, db, e.args[0], s)?] } else { [] }
     c.outer.push(s.fields.clone())
-    let simple = q.arms.len() == 0 && q.group.len() == 0 && !q.group_all && q.having.len() == 0 && q.rows.len() == 0 && q.limit.is_none() && q.ctes.len() == 0
+    let simple = q.arms.len() == 0 && q.group.len() == 0 && !q.group_all && q.having.len() == 0 && q.qualify.len() == 0 && q.rows.len() == 0 && q.limit.is_none() && q.ctes.len() == 0
     if e.op == .Exists && simple && !q.items.any({ i => i.expr.op == .Call && match_agg(i.expr.text).is_some() }) {
         // Only the rows matter, so skip the select list.
         let p = plan_source(mut c, db, q, true)?
@@ -797,6 +829,7 @@ priv fn uses(q: Select, name: str) -> u64 {
     for x in q.items { n += expr_uses(x.expr, name) }
     for e in q.filter { n += expr_uses(e, name) }
     for e in q.having { n += expr_uses(e, name) }
+    for e in q.qualify { n += expr_uses(e, name) }
     for o in q.order { n += expr_uses(o.expr, name) }
     for a in q.arms { n += uses(a.sel, name) }
     for x in q.ctes { n += uses(x.sel, name) }
@@ -814,6 +847,8 @@ priv fn from_uses(f: From, name: str) -> u64 {
 priv fn expr_uses(e: Expr, name: str) -> u64 {
     let n: u64 = 0
     for a in e.args { n += expr_uses(a, name) }
+    for a in e.part { n += expr_uses(a, name) }
+    for o in e.order { n += expr_uses(o.expr, name) }
     for s in e.sub { n += uses(s, name) }
     n
 }
@@ -947,6 +982,7 @@ pub fn show_expr(e: Expr) -> str {
         .Const => { let v: Vec<u8> = []; let k = splat(e, 1); write_value(mut v, k.arg(), 0); if is_null_const(e) { "NULL" } else if e.ty == .Str { "'${std.text.from_utf8_lossy(v)}'" } else { std.text.from_utf8_lossy(v) } }
         .Call | .Window => {
             let d = if e.flag { "DISTINCT " } else { "" }
+            let e = if e.frame.own == NONE { e.clone() } else { let x = e.clone(); x.args.truncate(e.frame.own); x }
             let a = if e.text == "count" && e.args.len() == 1 && e.args[0].op == .Star { "" } else { show_list(e.args) }
             let n = if e.text == "count" && a.len() == 0 { "count_star" } else { e.text.clone() }
             "$n($d$a)${if e.op == .Window { " OVER (...)" } else { "" }}"
@@ -970,6 +1006,8 @@ pub fn agg_name(k: AggKind) -> str {
         .CountStar | .Count => "count", .Sum => "sum", .Avg => "avg", .Min => "min", .Max => "max"
         .VarSamp => "var_samp", .VarPop => "var_pop", .StdSamp => "stddev", .StdPop => "stddev_pop", .First => "first"
         .RowNumber => "row_number", .Rank => "rank", .DenseRank => "dense_rank", .Lag => "lag", .Lead => "lead"
+        .FirstValue => "first_value", .LastValue => "last_value", .NthValue => "nth_value"
+        .PercentRank => "percent_rank", .CumeDist => "cume_dist", .Ntile => "ntile"
     }
 }
 
@@ -1073,7 +1111,7 @@ pub fn plan_select(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Task
     for i in base..c.ctes.len() {
         let n: u64 = 0
         for k in i + 1..c.ctes.len() { n += uses(c.ctes[k].sel, c.ctes[i].name) }
-        let rest = Select { items: q.items.clone(), from: q.from.clone(), filter: q.filter.clone(), having: q.having.clone(), order: q.order.clone(), arms: q.arms.clone() }
+        let rest = Select { items: q.items.clone(), from: q.from.clone(), filter: q.filter.clone(), having: q.having.clone(), qualify: q.qualify.clone(), order: q.order.clone(), arms: q.arms.clone() }
         c.ctes[i].free = c.outer.all({ f => f.len() == 0 })
         c.ctes[i].uses = n + uses(rest, c.ctes[i].name)
     }
@@ -1191,6 +1229,9 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
     }
     let having: Vec<Expr> = []
     for e in q.having { split_and(boolean(bind(mut c, db, e, scope)?, "HAVING")?, mut having) }
+    for e in having { if contains_op(e, .Window) { fail bad("window functions are not allowed in HAVING; use QUALIFY") } }
+    let picks: Vec<Expr> = []
+    for e in q.qualify { split_and(boolean(bind(mut c, db, e, scope)?, "QUALIFY")?, mut picks) }
 
     let keys: Vec<Expr> = []
     for g in q.group {
@@ -1202,6 +1243,7 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
     }
     let has_agg = having.len() > 0 || keys.len() > 0 || q.group_all
     for e in outs { if contains_op(e, .Agg) { has_agg = true } }
+    for e in picks { if contains_op(e, .Agg) { has_agg = true } }
     if q.group_all { for i in 0..visible { if !contains_op(outs[i], .Agg) { keys.push(outs[i].clone()) } } }
 
     p = attach_pending(mut c, move p)
@@ -1234,10 +1276,12 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
         a.nkeys = a.exprs.len()
         for i in 0..outs.len() { use_groups(mut outs[i], keys, a.fields) }
         for i in 0..having.len() { use_groups(mut having[i], keys, a.fields) }
+        for i in 0..picks.len() { use_groups(mut picks[i], keys, a.fields) }
         let calls: Vec<Expr> = []
         let made: Vec<Field> = []
         for i in 0..outs.len() { extract(mut c, mut outs[i], .Agg, mut calls, mut made) }
         for i in 0..having.len() { extract(mut c, mut having[i], .Agg, mut calls, mut made) }
+        for i in 0..picks.len() { extract(mut c, mut picks[i], .Agg, mut calls, mut made) }
         for x in calls {
             let arg = NONE
             if x.args.len() > 0 {
@@ -1249,6 +1293,7 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
         a.fields.append_move(move made)
         for e in outs { check_grouped(e, a.fields)? }
         for e in having { check_grouped(e, a.fields)? }
+        for e in picks { check_grouped(e, a.fields)? }
         a.est = if a.nkeys == 0 { 1.0 } else { group_est(a.exprs.view_of()[0..a.nkeys], p.fields, p.est) }
         a.kids.push(move p)
         p = move a
@@ -1265,10 +1310,15 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
     let calls: Vec<Expr> = []
     let made: Vec<Field> = []
     for i in 0..outs.len() { extract(mut c, mut outs[i], .Window, mut calls, mut made) }
+    for i in 0..picks.len() { extract(mut c, mut picks[i], .Window, mut calls, mut made) }
+    if q.qualify.len() > 0 && calls.len() == 0 { fail bad("QUALIFY needs a window function there or in the select list; use WHERE") }
     if calls.len() > 0 {
+        // The rows a window sees are chosen by the outer row, but the link is applied afterwards.
+        if c.corr.len() > corr_from { fail Error.new("Not implemented: window functions in a correlated subquery") }
         let fields = p.fields.clone()
         fields.append_move(move made)
         p = Plan { kind: .Window, fields, exprs: calls, est: p.est, kids: [move p] }
+        for e in move picks { p = push_filter(move p, move e) }
     }
 
     let proj = Plan { kind: .Project, est: p.est }

@@ -13,7 +13,30 @@ pub enum Op {
 }
 
 @derive(Copy, Eq)
-pub enum AggKind { CountStar, Count, Sum, Avg, Min, Max, VarSamp, VarPop, StdSamp, StdPop, First, RowNumber, Rank, DenseRank, Lag, Lead }
+pub enum AggKind { CountStar, Count, Sum, Avg, Min, Max, VarSamp, VarPop, StdSamp, StdPop, First, RowNumber, Rank, DenseRank, Lag, Lead, FirstValue, LastValue, NthValue, PercentRank, CumeDist, Ntile }
+
+@derive(Copy, Eq)
+pub enum FrameUnit { Rows, Range, Groups }
+
+@derive(Copy, Eq)
+pub enum Edge { Start, Before, Here, After, End }
+
+/// Which rows of its partition a window function sees. Offsets sit in the call's `args`, after
+/// the first `own`, at the places given here.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub unit: FrameUnit = .Range
+    pub lo: Edge = .Start
+    pub hi: Edge = .Here
+    /// For RANGE, `args[lo_at]` is the furthest key in the frame and the next one the row's own key.
+    pub lo_at: u64 = NONE
+    pub hi_at: u64 = NONE
+    pub own: u64 = NONE
+    /// Written out rather than implied.
+    pub given: bool = false
+    /// `OVER w`, which takes the frame of `w` too, unlike `OVER (w)`.
+    pub bare: bool = false
+}
 
 /// One node of an expression, parsed or bound.
 pub struct Expr {
@@ -34,9 +57,10 @@ pub struct Expr {
     pub func: Func = .None
     pub agg: AggKind = .CountStar
     pub sub: Vec<Select> = []
-    /// Window: PARTITION BY and ORDER BY.
+    /// Window: PARTITION BY, ORDER BY and the frame. `qual` names a window from the WINDOW clause.
     pub part: Vec<Expr> = []
     pub order: Vec<OrderBy> = []
+    pub frame: Frame = Frame {}
 }
 
 pub struct OrderBy { pub expr: Expr, pub desc: bool = false, pub nulls_first: bool = false }
@@ -91,6 +115,9 @@ pub struct Select {
     pub group: Vec<Expr> = []
     pub group_all: bool = false
     pub having: Vec<Expr> = []
+    pub qualify: Vec<Expr> = []
+    /// The WINDOW clause, each as a call that has only a window.
+    pub windows: Vec<Expr> = []
     pub rows: Vec<Vec<Expr>> = []
     pub arms: Vec<Arm> = []
     pub order: Vec<OrderBy> = []

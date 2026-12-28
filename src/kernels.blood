@@ -270,6 +270,13 @@ pub const NO_ROW: u32 = 0xffffffff
 pub fn gather_or_null(a: Arg, sel: [u32]) -> Column {
     let misses = for s in sel { if s == NO_ROW { break true } } else { false }
     if !misses { return gather(a, sel) }
+    if a.ty != .Str && a.len > 0 {
+        let some: Vec<u32> = Vec.from_fn(sel.len(), { i => if sel[i] == NO_ROW { 0 } else { sel[i] } })
+        let out = gather(a, some)
+        if out.valid.len() == 0 { out.valid = Vec.from_fn(sel.len(), { i => if sel[i] == NO_ROW { 0 } else { 1 } }) }
+        else { for i in 0..sel.len() { if sel[i] == NO_ROW { out.valid[i] = 0 } } }
+        return out
+    }
     let c = Column { ty: a.ty }
     let blank = Column.nulls(a.ty, 1)
     let none = blank.arg()
