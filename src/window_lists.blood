@@ -1,0 +1,247 @@
+namespace bloodyduck
+
+// Aggregates over window frames that need the values themselves: medians and other quantiles, the
+// mode, products and joined text. Frames of neighbouring rows overlap, so what is known about one
+// frame is carried to the next by adding and removing the rows at its ends.
+
+/// What is known about the rows of the current frame.
+priv struct Slide {
+    lo: u64 = 0
+    hi: u64 = 0
+    /// Quantiles: which ranks are present, with counts per 4,096 and per 262,144 of them.
+    bits: Vec<u64> = []
+    mid: Vec<u32> = []
+    top: Vec<u32> = []
+    n: u64 = 0
+    /// Mode: how often each value occurs, where first, and how many values occur that often.
+    count: Vec<u32> = []
+    first: Vec<u32> = []
+    times: Vec<u32> = []
+    most: u64 = 0
+    /// The value that wins, or `NO_ROW` when it has to be looked for.
+    best: u32 = NO_ROW
+}
+
+/// Made once for all blocks.
+priv fn prepare_list(k: Call, c: Chunk, pl: Places, mut r: Ready) needs { std.tasks.Tasks } {
+    let n = c.len
+    let x = c.cols[k.args[0]].arg()
+    match k.kind {
+        .QuantCont | .QuantDisc => {
+            r.sorted = sort_keys([x.clone()], [OrderBy { expr: Expr.int_const(0) }], n).rows
+            let rank = Vec.filled<u32>(n, 0)
+            for i in 0..n { rank[r.sorted[i]] = i.to_u32() }
+            r.ids = Vec.from_fn(n, { i => if x.is_valid(pl.rows[i].to_u64()) { rank[pl.rows[i]] } else { NO_ROW } })
+        }
+        .Mode => {
+            let g = Groups.new([x.ty], [])
+            let ids = Vec.filled<u32>(n, 0)
+            let at: u64 = 0
+            while at < n {
+                let to = std.num.min(at + VEC, n)
+                let part = [c.cols[k.args[0]].window(at, to)]
+                let h = hash_keys(part, to - at)
+                g.find(part, h, mut ids[at..to])
+                at = to
+            }
+            r.ids = Vec.from_fn(n, { i => if x.is_valid(pl.rows[i].to_u64()) { ids[pl.rows[i]] } else { NO_ROW } })
+            r.kinds = g.n
+            // The next place with the same value.
+            let seen = Vec.filled<u32>(g.n, NO_ROW)
+            r.next = Vec.filled<u32>(n, NO_ROW)
+            for j in 0..n {
+                let i = n - 1 - j
+                if r.ids[i] == NO_ROW { continue }
+                r.next[i] = seen[r.ids[i]]
+                seen[r.ids[i]] = i.to_u32()
+            }
+        }
+        .Product => {
+            // Products of 16, 256, 4,096 ... values; a null counts as 1.
+            let have: u32 = 0
+            r.count = Vec.with_capacity<u32>(n + 1)
+            r.floats = Vec.with_capacity<f64>(n)
+            for i in 0..n {
+                let row = pl.rows[i].to_u64()
+                r.count.push(have)
+                if x.is_valid(row) { have += 1; r.floats.push(x.floats[row]) } else { r.floats.push(1.0) }
+            }
+            r.count.push(have)
+            let below = r.floats.clone()
+            while below.len() >= 32 {
+                let up: Vec<f64> = Vec.from_fn(below.len() / 16, { j => let m = 1.0; for v in below[j * 16..j * 16 + 16] { m = m * v }; m })
+                r.products.push(up.clone())
+                below = move up
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn product_of(r: Ready, lo: u64, hi: u64) -> f64 {
+    let m = 1.0
+    let l = lo
+    let h = hi
+    let v: [f64] = r.floats
+    for k in 0..r.products.len() + 1 {
+        if h - l <= 32 || k == r.products.len() { break }
+        while l & 15 != 0 { m = m * v[l]; l += 1 }
+        while h & 15 != 0 { h -= 1; m = m * v[h] }
+        l = l >> 4
+        h = h >> 4
+        v = r.products[k]
+    }
+    for i in l..h { m = m * v[i] }
+    m
+}
+
+@inline
+@overflow(wrap)
+priv fn Slide.put(mut s: Slide, r: Ready, quant: bool, i: u64, front: bool) {
+    let id = r.ids[i]
+    if id == NO_ROW { return }
+    if quant {
+        let w = (id >> 6).to_u64()
+        s.bits[w] = s.bits[w] | (1u64 << (id & 63).to_u64())
+        s.mid[w >> 6] += 1
+        s.top[w >> 12] += 1
+        s.n += 1
+        return
+    }
+    let v = id.to_u64()
+    let c = s.count[v].to_u64() + 1
+    s.count[v] = c.to_u32()
+    if c == 1 || front { s.first[v] = i.to_u32() }
+    if c > 1 { s.times[c - 1] -= 1 }
+    while s.times.len() <= c { s.times.push(0) }
+    s.times[c] += 1
+    if c > s.most { s.most = c; s.best = id }
+    else if c == s.most && s.best != NO_ROW && s.first[v] < s.first[s.best] { s.best = id }
+}
+
+@inline
+@overflow(wrap)
+priv fn Slide.take(mut s: Slide, r: Ready, quant: bool, i: u64, front: bool) {
+    let id = r.ids[i]
+    if id == NO_ROW { return }
+    if quant {
+        let w = (id >> 6).to_u64()
+        s.bits[w] = s.bits[w] & ~(1u64 << (id & 63).to_u64())
+        s.mid[w >> 6] -= 1
+        s.top[w >> 12] -= 1
+        s.n -= 1
+        return
+    }
+    let v = id.to_u64()
+    let c = s.count[v].to_u64()
+    s.count[v] = (c - 1).to_u32()
+    if front { s.first[v] = r.next[i] }
+    s.times[c] -= 1
+    if c > 1 { s.times[c - 1] += 1 }
+    if c == s.most && s.times[c] == 0 { s.most = c - 1; s.best = NO_ROW }
+    if s.best == id { s.best = NO_ROW }
+}
+
+/// Makes `l..h` the current frame.
+priv fn Slide.go(mut s: Slide, r: Ready, quant: bool, l: u64, h: u64) {
+    if l >= s.hi || h <= s.lo {
+        for i in s.lo..s.hi { s.take(r, quant, i, true) }
+        for i in l..h { s.put(r, quant, i, false) }
+    } else {
+        while s.hi < h { s.put(r, quant, s.hi, false); s.hi += 1 }
+        while s.lo > l { s.lo -= 1; s.put(r, quant, s.lo, true) }
+        while s.hi > h { s.hi -= 1; s.take(r, quant, s.hi, false) }
+        while s.lo < l { s.take(r, quant, s.lo, true); s.lo += 1 }
+    }
+    s.lo = l
+    s.hi = h
+}
+
+/// The rank of the value at place `k` of the frame's sorted values.
+@overflow(wrap)
+priv fn Slide.nth(s: Slide, k0: u64) -> u64 {
+    let k = k0
+    let t: u64 = 0
+    while k >= s.top[t].to_u64() { k -= s.top[t].to_u64(); t += 1 }
+    let m = t << 6
+    while k >= s.mid[m].to_u64() { k -= s.mid[m].to_u64(); m += 1 }
+    let w = m << 6
+    loop { let c = s.bits[w].popcount(); if k < c { break }; k -= c; w += 1 }
+    let b = s.bits[w]
+    for _ in 0..k { b = b & (b - 1) }
+    (w << 6) + b.trailing_zeros()
+}
+
+/// Results for frames `los..his`, one per place of a block.
+priv fn list_values(k: Call, c: Chunk, pl: Places, r: Ready, los: Vec<u32>, his: Vec<u32>) -> Column fails { Error } {
+    let n = los.len()
+    let x = c.cols[k.args[0]].arg()
+    let out = Column.new(k.ty)
+    let blank = Column.nulls(k.ty, 1)
+    if k.kind == .Product {
+        let lo: u64 = 0
+        let hi: u64 = 0
+        let m = 1.0
+        for i in 0..n {
+            let l = los[i].to_u64()
+            let h = his[i].to_u64()
+            if l == lo && h >= hi && h - hi < 32 { while hi < h { m = m * r.floats[hi]; hi += 1 } } else { m = product_of(r, l, h); lo = l; hi = h }
+            if r.count[h] == r.count[l] { out.push_from(blank.arg(), 0) } else { if out.valid.len() > 0 { out.valid.push(1) }; out.floats.push(m); out.len += 1 }
+        }
+        return out
+    }
+    if k.kind == .StrAgg {
+        let sep = c.cols[k.args[1]].arg()
+        let text: Vec<u8> = []
+        let some = false
+        for i in 0..n {
+            if i == 0 || los[i] != los[i - 1] || his[i] != his[i - 1] {
+                let from = los[i].to_u64()
+                // A frame that only grows at the end keeps its text.
+                if i > 0 && los[i] == los[i - 1] && his[i] > his[i - 1] { from = his[i - 1].to_u64() } else { text.truncate(0); some = false }
+                for j in from..his[i].to_u64() {
+                    let row = pl.rows[j].to_u64()
+                    if !x.is_valid(row) { continue }
+                    if some { text.push_bytes(sep.text(0)) }
+                    text.push_bytes(x.text(row))
+                    some = true
+                }
+            }
+            if out.bytes.len() + text.len() > MAX_TEXT { fail Error.new("Out of Range Error: string_agg() over a window makes too much text") }
+            if some { if out.valid.len() > 0 { out.valid.push(1) }; out.push_text(text); out.len += 1 } else { out.push_from(blank.arg(), 0) }
+        }
+        return out
+    }
+    let quant = k.kind != .Mode
+    let s = Slide {}
+    if quant {
+        s.bits = Vec.filled<u64>((c.len >> 6) + 1, 0)
+        s.mid = Vec.filled<u32>((c.len >> 12) + 1, 0)
+        s.top = Vec.filled<u32>((c.len >> 18) + 1, 0)
+    } else {
+        s.count = Vec.filled<u32>(r.kinds, 0)
+        s.first = Vec.filled<u32>(r.kinds, NO_ROW)
+    }
+    let q = if quant { c.cols[k.args[1]].floats[0] } else { 0.0 }
+    let sel: Vec<u32> = []
+    for i in 0..n {
+        let same = i > 0 && los[i] == los[i - 1] && his[i] == his[i - 1]
+        if !same { s.go(r, quant, los[i].to_u64(), his[i].to_u64()) }
+        if k.kind == .QuantCont {
+            if same { out.push_from(out.window(i - 1, i).to_column().arg(), 0); continue }
+            if s.n == 0 { out.push_from(blank.arg(), 0); continue }
+            let (a, b, along) = cont_place(q, s.n)
+            let lo = order_bits(x, r.sorted[s.nth(a)].to_u64())
+            push_between(mut out, x.ty, lo, if a == b { lo } else { order_bits(x, r.sorted[s.nth(b)].to_u64()) }, along)
+        } else if same { sel.push(sel[i - 1]) }
+        else if quant { sel.push(if s.n == 0 { NO_ROW } else { r.sorted[s.nth(disc_place(q, s.n))] }) }
+        else if s.most == 0 { sel.push(NO_ROW) }
+        else {
+            // Of several, the one that comes first in the frame.
+            if s.best == NO_ROW { for j in s.lo..s.hi { if r.ids[j] != NO_ROW && s.count[r.ids[j]].to_u64() == s.most { s.best = r.ids[j]; break } } }
+            sel.push(pl.rows[s.first[s.best]])
+        }
+    }
+    if k.kind == .QuantCont { return out }
+    gather_or_null(x, sel)
+}

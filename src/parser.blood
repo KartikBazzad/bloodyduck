@@ -651,6 +651,23 @@ priv fn Parser.case_expr(mut p: Parser) -> Expr fails { Error } {
     e
 }
 
+/// ORDER BY inside a call and FILTER after it travel as extra arguments under these names, which
+/// no function can have. `call_parts` takes them out again.
+pub const ORDER_MARK: str = "order by"
+pub const FILTER_MARK: str = "filter where"
+
+pub struct CallParts { pub args: Vec<Expr> = [], pub order: Vec<OrderBy> = [], pub filter: Vec<Expr> = [] }
+
+pub fn call_parts(args: [Expr]) -> CallParts {
+    let p = CallParts {}
+    for a in args {
+        if a.op == .Call && a.text == ORDER_MARK { p.order = a.order.clone() }
+        else if a.op == .Call && a.text == FILTER_MARK { p.filter = a.args.clone() }
+        else { p.args.push(a.clone()) }
+    }
+    p
+}
+
 priv fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
     p.need("(")?
     let e = Expr { op: .Call, text: name.lower() }
@@ -661,7 +678,22 @@ priv fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
         e.args.push(p.expr()?)
         if p.eat("for") { e.args.push(p.expr()?) }
     }
+    if p.eat2("order", "by") { let order = p.order_list()?; e.args.push(Expr { op: .Call, text: ORDER_MARK, order }) }
     p.need(")")?
+    if p.eat2("within", "group") {
+        // percentile_cont(q) WITHIN GROUP (ORDER BY x) is quantile_cont(x, q ORDER BY x).
+        p.need("(")?
+        if !p.eat2("order", "by") { fail Error.new("Parser Error: expected ORDER BY after WITHIN GROUP (") }
+        let order = p.order_list()?
+        p.need(")")?
+        if order.len() != 1 { fail Error.new("Parser Error: WITHIN GROUP needs exactly one ORDER BY expression") }
+        let mode = e.text == "mode"
+        if !(mode || e.text == "percentile_cont" || e.text == "percentile_disc") || e.args.len() != (if mode { 0 } else { 1 }) { fail Error.new("Parser Error: WITHIN GROUP only works with percentile_cont(q), percentile_disc(q) and mode()") }
+        if !mode { e.text = if e.text == "percentile_cont" { "quantile_cont" } else { "quantile_disc" } }
+        let q = std.mem.replace(mut e.args, [order[0].expr.clone()])
+        e.args.append_move(move q)
+        e.args.push(Expr { op: .Call, text: ORDER_MARK, order })
+    }
     if e.text == "mod" && e.args.len() == 2 { return Expr { op: .Mod, args: move e.args } }
     if e.text == "concat" && e.args.len() > 0 {
         // Unlike `||`, concat() skips nulls.
@@ -673,14 +705,11 @@ priv fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
         return out
     }
     if p.eat("filter") {
-        // agg(x) FILTER (WHERE c) is agg(CASE WHEN c THEN x END).
         p.need("(")?
         p.need("where")?
         let c = p.expr()?
         p.need(")")?
-        let star = e.args.len() == 0 || e.args[0].op == .Star
-        let x = if star { Expr.int_const(1) } else { e.args[0].clone() }
-        e.args = [Expr { op: .Case, args: [move c, move x] }]
+        e.args.push(Expr { op: .Call, text: FILTER_MARK, args: [move c] })
     }
     if p.eat("over") {
         e.op = .Window

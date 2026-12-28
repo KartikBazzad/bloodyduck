@@ -17,6 +17,18 @@ pub struct AggCol {
     pub text: Vec<Vec<u8>> = []
     /// Distinct (group, value) pairs seen so far.
     pub seen: Vec<Groups> = []
+    /// For aggregates that need whole rows, see `lists.blood`. Positions are into the expressions
+    /// of the Agg node.
+    pub arg: u64 = 0
+    pub cond: u64 = NONE
+    pub order: Vec<SortBy> = []
+    pub sep: str = ""
+    pub q: f64 = 0.0
+    pub kept: Vec<Kept> = []
+    pub listed: Vec<Listed> = []
+    pub tally: Vec<Tally> = []
+    /// More text than a column can hold.
+    pub full: bool = false
 }
 
 /// A hash table from group keys to group numbers, with aggregate state by column.
@@ -42,7 +54,8 @@ pub fn Groups.new(key_types: [Type], move aggs: Vec<AggCol>) -> Groups {
 priv fn Groups.widen(mut g: Groups) {
     let n = g.n
     for a in mut g.aggs {
-        if a.same != NONE { continue }
+        if a.same != NONE || keeps_list(a.kind) { continue }
+        if keeps_row(a.kind) { a.widen_rows(n); continue }
         let from = a.count.len()
         for _ in from..n { a.count.push(0) }
         if a.input == .Float || a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop | .Avg { for _ in from..n { a.f.push(0.0) } }
@@ -159,7 +172,11 @@ priv fn Groups.find_coded(mut g: Groups, keys: [Arg], n: u64, mut gid: [u32]) ->
 }
 
 /// Adds rows. `args[k]` is the input of aggregate `k`, ignored for COUNT(*).
-pub fn Groups.add(mut g: Groups, keys: [Arg], args: [Arg], n: u64) {
+pub fn Groups.add(mut g: Groups, keys: [Arg], args: [Arg], n: u64) { g.add_rows(keys, args, [], n, 0) }
+
+/// `add`, for aggregates that may need more than their input. `vals` holds every expression of the
+/// Agg node, and `pos` is the place of the first row in the whole input.
+pub fn Groups.add_rows(mut g: Groups, keys: [Arg], args: [Arg], vals: [Arg], n: u64, pos: u64) {
     let gid: Vec<u32> = []
     if keys.len() > 0 {
         gid = Vec.filled<u32>(n, 0)
@@ -174,6 +191,7 @@ pub fn Groups.add(mut g: Groups, keys: [Arg], args: [Arg], n: u64) {
     if is_few { for i in gid { few[i & 15] += 1 } }
     for k in 0..g.aggs.len() {
         if g.aggs[k].same != NONE { continue }
+        if keeps_row(g.aggs[k].kind) || keeps_list(g.aggs[k].kind) { g.aggs[k].collect(vals, gid, n, pos); continue }
         if is_few && g.aggs[k].update_few(args[k], gid, few) { continue }
         g.aggs[k].update(args[k], gid, n)
     }
@@ -325,6 +343,7 @@ pub fn AggCol.step(mut a: AggCol, x: Arg, i: u64, g: u64) {
             if a.input == .Float { a.f[g] += x.floats[i] }
             else { a.lo[g] = a.lo[g].wrapping_add(x.ints[i] & 0xffffffff); a.hi[g] = a.hi[g].wrapping_add(x.ints[i] >> 32) }
         }
+        .Product => a.f[g] = if first { x.floats[i] } else { a.f[g] * x.floats[i] }
         .Min | .Max | .First => {
             let want: Ordering = if a.kind == .Min { .Less } else { .Greater }
             match a.input {
@@ -390,8 +409,9 @@ priv fn AggCol.settle(mut a: AggCol) {
     a.update(s.keys[1].arg(), gid, s.n)
 }
 
-/// Adds groups `ids` of `o` to `g`.
-pub fn Groups.merge(mut g: Groups, o: Groups, ids: [u32]) {
+/// Adds groups `ids` of `o` to `g`. When those are not all groups, `rank` and `rows` come from
+/// `split_rows`.
+pub fn Groups.merge(mut g: Groups, o: Groups, ids: [u32], rank: [u32], rows: Vec<Vec<u32>>) {
     // Group `ids[i]` of `o` is group `to[i]` of `g`.
     let to = Vec.filled<u32>(ids.len(), 0)
     if o.keys.len() > 0 {
@@ -408,7 +428,13 @@ pub fn Groups.merge(mut g: Groups, o: Groups, ids: [u32]) {
         }
         g.widen()
     }
-    for k in 0..g.aggs.len() { if g.aggs[k].same == NONE { g.aggs[k].merge(o.aggs[k], ids, to) } }
+    for k in 0..g.aggs.len() {
+        if g.aggs[k].same != NONE { continue }
+        if keeps_row(g.aggs[k].kind) || keeps_list(g.aggs[k].kind) {
+            let own: [u32] = if rows.len() > 0 { rows[k] } else { [] }
+            g.aggs[k].merge_rows(o.aggs[k], ids, to, rank, own, rows.len() == 0)
+        } else { g.aggs[k].merge(o.aggs[k], ids, to) }
+    }
 }
 
 priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
@@ -444,6 +470,7 @@ priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
                 a.lo[g] = a.lo[g].wrapping_add(o.lo[i])
                 a.hi[g] = a.hi[g].wrapping_add(o.hi[i])
             }
+            .Product => a.f[g] = if a.count[g] == 0 { o.f[i] } else { a.f[g] * o.f[i] }
             .Min | .Max | .First => {
                 let want: Ordering = if a.kind == .Min { .Less } else { .Greater }
                 let first = a.count[g] == 0
@@ -509,13 +536,21 @@ pub fn Groups.expect(mut g: Groups, more: u64) {
     for a in mut g.aggs { if a.same == NONE { a.count.reserve(more); if a.input == .Float { a.f.reserve(more) } } }
 }
 
+/// `into_rows`, on the worker that calls it.
+pub fn Groups.into_chunk(move g: Groups) -> Chunk fails { Error } { provide { std.tasks.Tasks.Deterministic } { g.into_rows()? } }
+
 /// Turns the table into rows: keys, then aggregates.
-pub fn Groups.into_chunk(move g: Groups) -> Chunk fails { Error } {
+pub fn Groups.into_rows(move g: Groups) -> Chunk needs { std.tasks.Tasks } fails { Error } {
     let c = Chunk { len: g.n, cols: move g.keys }
     for i in 0..g.aggs.len() {
+        let from = if g.aggs[i].same == NONE { i } else { g.aggs[i].same }
+        if keeps_row(g.aggs[i].kind) || keeps_list(g.aggs[i].kind) {
+            let want = AggCol { kind: g.aggs[i].kind, input: g.aggs[i].input, ty: g.aggs[i].ty, sep: g.aggs[i].sep.clone(), q: g.aggs[i].q }
+            c.cols.push(g.aggs[from].row_values(want, g.n)?)
+            continue
+        }
         g.aggs[i].settle()
         let out = Column.new(g.aggs[i].ty)
-        let from = if g.aggs[i].same == NONE { i } else { g.aggs[i].same }
         for k in 0..g.n { g.aggs[from].finish(g.aggs[i].kind, k, mut out)? }
         c.cols.push(move out)
     }

@@ -13,7 +13,7 @@ pub enum Op {
 }
 
 @derive(Copy, Eq)
-pub enum AggKind { CountStar, Count, Sum, Avg, Min, Max, VarSamp, VarPop, StdSamp, StdPop, First, RowNumber, Rank, DenseRank, Lag, Lead, FirstValue, LastValue, NthValue, PercentRank, CumeDist, Ntile }
+pub enum AggKind { CountStar, Count, Sum, Avg, Min, Max, VarSamp, VarPop, StdSamp, StdPop, Product, First, FirstRow, LastRow, ArgMin, ArgMax, StrAgg, QuantCont, QuantDisc, Mode, RowNumber, Rank, DenseRank, Lag, Lead, FirstValue, LastValue, NthValue, PercentRank, CumeDist, Ntile }
 
 @derive(Copy, Eq)
 pub enum FrameUnit { Rows, Range, Groups }

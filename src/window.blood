@@ -40,6 +40,12 @@ priv struct Ready {
     /// For RANGE offsets: the keys at sorted places, as numbers that go up.
     keys: Vec<u64> = []
     keys_hi: Vec<u64> = []
+    /// For `window_lists.blood`. Quantiles: rows in order of value, and the rank of each place.
+    /// Mode: a number for the value at each place, and how many there are.
+    sorted: Vec<u32> = []
+    ids: Vec<u32> = []
+    kinds: u64 = 0
+    products: Vec<Vec<f64>> = []
 }
 
 priv struct Made { col: Column, error: Option<str> = .None }
@@ -261,9 +267,11 @@ priv fn better(r: Ready, x: Arg, rows: [u32], max: bool, a: u32, b: u32) -> u32 
     let q = r.bits[b]
     if p < q { return a }
     if q < p { return b }
-    if x.ty != .Str { return a }
+    // Of equals the first counts, which matters to arg_min and arg_max.
+    if x.ty != .Str { return std.num.min(a, b) }
     let o = std.bytes.cmp(x.text(rows[a].to_u64()), x.text(rows[b].to_u64()))
-    if o == .Equal || (o == .Less) != max { a } else { b }
+    if o == .Equal { return std.num.min(a, b) }
+    if (o == .Less) != max { a } else { b }
 }
 
 @inline
@@ -319,11 +327,16 @@ priv fn prepare(k: Call, c: Chunk, pl: Places, blocks: Vec<u64>) -> Ready needs 
         let v = c.cols[k.args[0]].arg()
         for i in 0..n { if v.is_valid(i) && v.ints[i] <= 0 { fail Error.new("Invalid Input Error: ntile() needs at least one bucket") } }
     }
-    if !(k.kind is .Count | .Sum | .Avg | .Min | .Max | .First | .VarSamp | .VarPop | .StdSamp | .StdPop) { return r }
-    let x = c.cols[k.args[0]].arg()
-    let nulls = x.valid.len() > 0
+    if k.kind is .QuantCont | .QuantDisc | .Mode | .Product { prepare_list(k, c, pl, mut r); return r }
+    if !(k.kind is .Count | .Sum | .Avg | .Min | .Max | .ArgMin | .ArgMax | .First | .VarSamp | .VarPop | .StdSamp | .StdPop) { return r }
+    // For arg_min and arg_max the key decides, and only rows that also have a value count.
+    let by_key = k.kind is .ArgMin | .ArgMax
+    let x = c.cols[k.args[if by_key { 1 } else { 0 }]].arg()
+    let other = c.cols[k.args[0]].arg()
+    let nulls = x.valid.len() > 0 || (by_key && other.valid.len() > 0)
     if k.kind is .Count | .First && !nulls { return r }
-    let extremes = k.kind is .Min | .Max
+    let extremes = k.kind is .Min | .Max | .ArgMin | .ArgMax
+    let largest = k.kind is .Max | .ArgMax
     let exact = k.kind is .Sum | .Avg && x.ty != .Float
     let floats = is_spread(k.kind) || (k.kind is .Sum | .Avg && !exact)
     let lanes = std.tasks.par_map_dynamic(blocks, 1, { b =>
@@ -331,9 +344,9 @@ priv fn prepare(k: Call, c: Chunk, pl: Places, blocks: Vec<u64>) -> Ready needs 
         let to = std.num.min(from + BLOCK, n)
         let rows: [u32] = pl.rows[from..to]
         let l = Lane {}
-        if nulls { l.ok = Vec.from_fn(to - from, { i => x.valid[rows[i]] }) }
+        if nulls { l.ok = Vec.from_fn(to - from, { i => if x.is_valid(rows[i].to_u64()) && (!by_key || other.is_valid(rows[i].to_u64())) { 1 } else { 0 } }) }
         if floats { l.f = if x.ty == .Float { Vec.from_fn(to - from, { i => x.floats[rows[i]] }) } else { Vec.from_fn(to - from, { i => x.ints[rows[i]].to_f64() }) } }
-        if extremes { l.bits = Vec.from_fn(to - from, { i => let v = order_bits(x, rows[i].to_u64()); if k.kind == .Max { ~v } else { v } }) }
+        if extremes { l.bits = Vec.from_fn(to - from, { i => let v = order_bits(x, rows[i].to_u64()); if largest { ~v } else { v } }) }
         if nulls && (exact || k.kind == .Count) {
             let have: u32 = 0
             l.n = Vec.with_capacity<u32>(to - from)
@@ -405,7 +418,7 @@ priv fn prepare(k: Call, c: Chunk, pl: Places, blocks: Vec<u64>) -> Ready needs 
     if extremes {
         r.bits = Vec.with_capacity<u64>(n)
         for l in lanes { r.bits.append_copy(l.bits) }
-        let max = k.kind == .Max
+        let max = largest
         let low = std.tasks.par_map_dynamic(blocks, 1, { b =>
             let out: Vec<u32> = []
             let at = b * BLOCK
@@ -676,6 +689,7 @@ priv fn block_values(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64
         })
         return gather_or_null(x, sel)
     }
+    if keeps_list(k.kind) || k.kind == .Product { return list_values(k, c, pl, r, los, his)? }
     if r.lo.len() > 0 {
         let a = AggCol { kind: k.kind, input: x.ty, ty: k.ty, count: [0], lo: [0], hi: [0] }
         for i in 0..n {
@@ -692,17 +706,18 @@ priv fn block_values(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64
     let back = k.frame.hi == .End && k.frame.lo != .Start
     let lo: u64 = 0
     let hi: u64 = 0
-    if k.kind is .Min | .Max {
-        let max = k.kind == .Max
+    if k.kind is .Min | .Max | .ArgMin | .ArgMax {
+        let max = k.kind is .Max | .ArgMax
+        let by = if k.kind is .ArgMin | .ArgMax { c.cols[k.args[1]].arg() } else { x }
         let m = NO_ROW
         let sel = Vec.filled<u32>(n, NO_ROW)
         for j in 0..n {
             let i = if back { n - 1 - j } else { j }
             let l = los[i].to_u64()
             let h = his[i].to_u64()
-            if l == lo && h >= hi && h - hi < 32 { while hi < h { m = better(r, x, pl.rows, max, m, r.leaf(hi)); hi += 1 } }
-            else if h == hi && l <= lo && lo - l < 32 { while lo > l { lo -= 1; m = better(r, x, pl.rows, max, m, r.leaf(lo)) } }
-            else { m = r.pick(x, pl.rows, max, l, h); lo = l; hi = h }
+            if l == lo && h >= hi && h - hi < 32 { while hi < h { m = better(r, by, pl.rows, max, m, r.leaf(hi)); hi += 1 } }
+            else if h == hi && l <= lo && lo - l < 32 { while lo > l { lo -= 1; m = better(r, by, pl.rows, max, m, r.leaf(lo)) } }
+            else { m = r.pick(by, pl.rows, max, l, h); lo = l; hi = h }
             if m != NO_ROW { sel[i] = pl.rows[m] }
         }
         return gather_or_null(x, sel)
