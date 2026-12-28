@@ -7,7 +7,7 @@ priv const FILE: str = "data/t.bdb"
 
 /// Which operation a sweep interrupts.
 @derive(Copy, Eq)
-enum Step { Create, Change, Compact }
+enum Step { Create, Change, Compact, Upgrade }
 
 /// Opens the file, runs SQL and saves, like the shell does.
 priv fn session(sql: str, compact: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -54,12 +54,39 @@ priv const NEW: str = "[\"5000\",\"12497500\",\"name 0\",\"new\"]"
 
 priv fn before(step: Step) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if step != .Create { session(SEED_SQL, false)? }
+    if step == .Upgrade { age()? }
+}
+
+/// Gives the file the header of the format before this one. Its blocks stay readable, as both formats share a reader.
+priv fn age() needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.Fs.read(FILE) catch { std.sys.IoError { .. } => fail io_error(FILE, "read") }
+    let fd = std.sys.Fs.open(FILE, .ReadWriteCreate) catch { std.sys.IoError { .. } => fail io_error(FILE, "open") }
+    try {
+        for k in 0..2u64 {
+            let h = file[k * SLOT..k * SLOT + 40]
+            if std.bytes.load_u64_le(h, 0) != MAGIC { continue }
+            let old: Vec<u8> = []
+            old.push_u64_le(OLD_MAGIC)
+            old.push_bytes(h[8..40])
+            old.push_u64_le(std.hash.crc32c(old).to_u64())
+            let n = std.sys.Fs.write_at(fd, k * SLOT, old)?
+            assert n == 48
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { std.sys.IoError { .. } => { close_fd(move fd); fail io_error(FILE, "write to") } }
+    close_fd(move fd)
+}
+
+/// The formats of the two header slots, where zero is an empty one.
+priv fn formats() -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.Fs.read(FILE) catch { std.sys.IoError { .. } => fail io_error(FILE, "read") }
+    (std.bytes.load_u64_le(file, 0), std.bytes.load_u64_le(file, SLOT))
 }
 
 priv fn during(step: Step) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     match step {
         .Create => session(SEED_SQL, false)?
-        .Change => session(CHANGE_SQL, false)?
+        .Change | .Upgrade => session(CHANGE_SQL, false)?
         .Compact => session(CHANGE_SQL, true)?
     }
 }
@@ -113,6 +140,30 @@ test "a power cut while compacting leaves the old version or the new one" {
     }
 }
 
+test "a power cut while saving to a file of an older version leaves the old version or the new one" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        provide { Target(.Upgrade) } {
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.passed() && s.edges() > 3
+        }
+    }
+}
+
+test "the first save leaves nothing an older version would open" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("data")?
+        before(.Upgrade)?
+        // Reading alone changes nothing.
+        assert answer(COUNT_SQL) == OLD
+        let (a, b) = formats()?
+        assert a != MAGIC && b != MAGIC && (a == OLD_MAGIC || b == OLD_MAGIC)
+        during(.Upgrade)?
+        let (a, b) = formats()?
+        assert a != OLD_MAGIC && b != OLD_MAGIC && (a == MAGIC || b == MAGIC)
+        assert answer(COUNT_SQL) == NEW
+    }
+}
+
 test "a finished save survives a power cut" {
     for compact in [false, true] {
         for seed in 0..32u64 {
@@ -131,7 +182,7 @@ test "a finished save survives a power cut" {
 }
 
 test "a failed write is reported and leaves a version that still works" {
-    for step in [Step.Create, Step.Change, Step.Compact] {
+    for step in [Step.Create, Step.Change, Step.Compact, Step.Upgrade] {
         let done = if step == .Create { OLD } else { NEW }
         let failures: u64 = 0
         for at in 1..60u64 {

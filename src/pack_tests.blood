@@ -1,0 +1,284 @@
+namespace bloodyduck
+
+// Tests of the block format: every shape, width and type, the values at the edges, and damage.
+
+/// The same numbers every time, that look random.
+@overflow(wrap)
+priv fn noise(i: u64) -> u64 {
+    let x = (i + 1) * 0x9E3779B97F4A7C15
+    let y = (x ^ (x >> 31)) * 0xC2B2AE3D27D4EB4F
+    y ^ (y >> 29)
+}
+
+/// Packs and unpacks a list, and returns the packed bytes.
+priv fn check_nums(v: Vec<i64>) -> Vec<u8> fails { Error } {
+    let b: Vec<u8> = []
+    put_nums(mut b, v)
+    let end = b.len()
+    b.push_u64_le(0)
+    let at: u64 = 0
+    let r: Vec<i64> = Vec.filled(v.len(), 77)
+    get_nums(b, mut at, mut r)?
+    assert at == end
+    assert std.slice.eq(r, v)
+    b
+}
+
+/// Packs and unpacks a column. Rows that are null come back as zero or, for text, as they were.
+priv fn check_column(c: Column) -> Vec<u8> fails { Error } {
+    let b = pack(c)
+    // Into memory that held something else, as the executor does.
+    let r = Column { ty: c.ty, len: 5, valid: [0, 1] }
+    match c.ty {
+        .Str => { r.offs = [0, 3]; r.bytes = [9, 9, 9]; r.codes = [3, 3, 3] }
+        .Float => r.floats = Vec.filled(4000, 9.5)
+        .Bool | .Null => r.bools = [1, 1, 1]
+        _ => r.ints = Vec.filled(4000, 9)
+    }
+    unpack_into(mut r, b, c.ty, c.len)?
+    assert r.len == c.len && r.valid.len() == c.valid.len()
+    let x = c.arg()
+    let y = r.arg()
+    for i in 0..c.len {
+        let ok = x.is_valid(i)
+        assert y.is_valid(i) == ok
+        match c.ty {
+            .Str => { assert std.bytes.eq(x.text(i), y.text(i)) }
+            .Float => { assert std.f64.to_bits(y.floats[i]) == if ok { std.f64.to_bits(x.floats[i]) } else { 0 } }
+            .Bool => { assert (y.bools[i] != 0) == (x.bools[i] != 0) }
+            .Null => {}
+            _ => { assert y.ints[i] == if ok { x.ints[i] } else { 0 } }
+        }
+    }
+    b
+}
+
+priv fn int_column(move ints: Vec<i64>) -> Column { Column { ty: .Int, len: ints.len(), ints } }
+
+priv fn texts_of(n: u64, f: |u64| -> str) -> Column {
+    let c = Column { ty: .Str, offs: [0], len: n }
+    for i in 0..n { c.push_text(f(i)) }
+    c
+}
+
+/// The shape of the first frame.
+priv fn shape_of(b: Vec<u8>) -> u8 fails { Error } {
+    let at: u64 = 8
+    let _ = get_varint(b, mut at)?
+    b[at]
+}
+
+test "numbers of every width survive" {
+    for w in 0..65u64 {
+        if w > 57 && w < 64 { continue }
+        for n in [1u64, 2, 255, 256, 257, 600] {
+            let v: Vec<u64> = Vec.from_fn(n, { i => if i == n - 1 { mask_of(w) } else { noise(i * 65 + w) & mask_of(w) } })
+            let b: Vec<u8> = []
+            pack_bits(mut b, v, w)
+            assert b.len() == bits_size(n, w)
+            b.push_u64_le(0)
+            let r: Vec<i64> = Vec.filled(n, 1)
+            unpack_bits(b, 0, w, 0, 1, mut r)
+            for i in 0..n { assert r[i].to_u64() == v[i] }
+        }
+    }
+}
+
+test "lists of numbers survive in every shape" {
+    let none: Vec<i64> = []
+    let _ = check_nums(none)?
+    let ends: Vec<i64> = [std.i64.MIN, std.i64.MAX, 0, -1, 1, std.i64.MAX, std.i64.MIN, std.i64.MIN]
+    let _ = check_nums(ends)?
+    let _ = check_nums([std.i64.MIN])?
+    let _ = check_nums([std.i64.MAX])?
+    for n in [1u64, 3, 1023, 1024, 1025, 3000] {
+        // Constant, sorted, evenly spaced, going down, in long runs, and none of these.
+        assert check_nums(Vec.filled(n, -5i64))?.len() < 60
+        let up = check_nums(Vec.from_fn(n, { i => (i * 9 + noise(i) % 9).to_i64() }))?
+        let even = check_nums(Vec.from_fn(n, { i => (i * 86400000000).to_i64() - 1000000000000000 }))?
+        let down = check_nums(Vec.from_fn(n, { i => 500 - (i * i).to_i64() }))?
+        let runs = check_nums(Vec.from_fn(n, { i => (noise(i / 40) % 1000000).to_i64() }))?
+        let wild = check_nums(Vec.from_fn(n, { i => noise(i).to_i64() }))?
+        let far = check_nums(Vec.from_fn(n, { i => if i % 3 == 0 { std.i64.MIN } else { std.i64.MAX - i.to_i64() } }))?
+        // A step that needs more than 32 bits, one that fits, and numbers of 17 to 32 bits.
+        let big = check_nums(Vec.from_fn(n, { i => (noise(i) % 5000).to_i64() * 86400000000 }))?
+        let cents = check_nums(Vec.from_fn(n, { i => (noise(i) % 50).to_i64() * 100 + 7 }))?
+        let wide = check_nums(Vec.from_fn(n, { i => (noise(i) % 100000000).to_i64() * 300 - 9 }))?
+        if n >= 1023 {
+            assert shape_of(up)? == S_DELTA && up.len() < n
+            assert even.len() < 100
+            assert shape_of(down)? == S_DELTA
+            assert shape_of(runs)? == S_RUNS && runs.len() < n / 5
+            assert shape_of(wild)? == S_PLAIN && wild.len() < n * 8 + 100
+            assert far.len() < n * 8 + 100
+            assert big.len() < n * 2 && cents.len() < n && wide.len() < n * 4
+        }
+    }
+}
+
+test "random lists of numbers survive" {
+    for seed in 0..150u64 {
+        let n = noise(seed) % 2600
+        let bits = noise(seed + 1000) % 64
+        let step = if seed % 3 == 0 { 1u64 } else { noise(seed + 2000) % 100000 + 1 }
+        let repeat = noise(seed + 3000) % 30 + 1
+        let sum: i64 = noise(seed + 4000).to_i64()
+        let v: Vec<i64> = []
+        for i in 0..n {
+            let x = (noise(seed * 5000 + i / repeat) >> bits).wrapping_mul(step).to_i64()
+            // Some seeds add the numbers up, and some switch in the middle of the list.
+            if seed % 4 == 1 || (seed % 4 == 2 && i > n / 2) { sum = sum.wrapping_add(x); v.push(sum) } else { v.push(x) }
+        }
+        let _ = check_nums(v)?
+    }
+}
+
+test "words are joined and shared by their bytes" {
+    let text = b"abcdefghijklmnop"
+    let part = word_at(text, 0, 16)
+    for n in 1..17u64 {
+        for k in 1..n {
+            let j = word_at(text, 0, k).join(word_at(text, k, n))
+            let w = word_at(text, 0, n)
+            assert j.lo == w.lo && j.hi == w.hi && j.n == n
+        }
+        assert shared(part, word_at(text, 0, n)) == n
+    }
+    assert shared(word_at(b"abcdefghiX", 0, 10), part) == 9
+    assert earlier(word_at(b"ab", 0, 2), word_at(b"abc", 0, 3)) == .Less
+    assert earlier(word_at(b"b", 0, 1), word_at(b"abc", 0, 3)) == .Greater
+}
+
+priv fn word_at(s: [u8], from: u64, to: u64) -> Word {
+    let w = Word { lo: 0, hi: 0, n: to - from }
+    for i in from..to {
+        let k = i - from
+        if k < 8 { w.lo = w.lo | (s[i].to_u64() << (k * 8)) } else { w.hi = w.hi | (s[i].to_u64() << (k * 8 - 64)) }
+    }
+    w
+}
+
+test "text survives" {
+    let words = ["slyly", "final", "platelets", "über", "鸭子", "🦆", "", "carefully ironic deposits", "x"]
+    let some = texts_of(4000, { i => "${words[noise(i) % 9]} ${words[noise(i + 9999) % 9]} ${words[noise(i + 77777) % 9]}, ${noise(i) % 1000}" })
+    let b = check_column(some)?
+    assert b[0] == K_WORDS && b.len() * 5 < some.bytes.len() * 2
+    // One letter; every byte there is; no two alike; zeros, which also pad short words; one very long.
+    assert check_column(texts_of(100, { i => std.text.repeat("a", i) }))?.len() < 700
+    let bytes = Column { ty: .Str, offs: [0], len: 40 }
+    for i in 0..40u64 { bytes.push_text(Vec.from_fn(i * 20, { k => (k + i * 7).to_u8() })) }
+    let _ = check_column(bytes)?
+    let wild = Column { ty: .Str, offs: [0], len: 300 }
+    for i in 0..300u64 { wild.push_text(Vec.from_fn(30, { k => noise(i * 30 + k).to_u8() })) }
+    assert check_column(wild)?.len() < 9500
+    let zeros = Column { ty: .Str, offs: [0], len: 200 }
+    for i in 0..200u64 { zeros.push_text(Vec.from_fn(i % 23, { k => if noise(i + k) % 4 == 0 { 1u8 } else { 0 } })) }
+    let _ = check_column(zeros)?
+    let long = texts_of(3, { i => if i == 1 { std.text.repeat("all work and no play makes jack a dull boy. ", 9000) } else { "short" } })
+    assert check_column(long)?.len() < 50000
+    // Around the smallest size that gets a dictionary, and around the sample.
+    for n in [0u64, 1, 15, 16, 17, 63, 64, 65, 131071, 131072, 131073] {
+        let c = Column { ty: .Str, offs: [0], len: 1 }
+        c.push_text(Vec.from_fn(n, { i => b"duck "[i % 5] }))
+        let _ = check_column(c)?
+    }
+    assert check_column(texts_of(0, { _ => "" }))?.len() < 60
+    assert check_column(texts_of(5000, { _ => "" }))?.len() < 200
+}
+
+test "repeated text keeps a dictionary" {
+    let c = texts_of(3000, { i => if noise(i) % 3 == 0 { "red" } else if noise(i) % 3 == 1 { "" } else { "a longer value" } })
+    c.valid = Vec.from_fn(3000, { i => if i % 7 == 0 { 0 } else { 1 } })
+    let b = check_column(c)?
+    assert b[0] == K_CODES && b.len() < 1500
+    assert unpack(b, .Str, 3000)?.codes.len() == 3000
+    let many = check_column(texts_of(9000, { i => "number ${noise(i) % 4000}" }))?
+    assert many[0] == K_CODES
+}
+
+test "doubles survive to the last bit" {
+    let odd: Vec<f64> = [0.0 / 0.0, -0.0, 1.0 / 0.0, -1.0 / 0.0, 5e-324, 1.7976931348623157e308, 0.1, 0.30000000000000004]
+    let _ = check_column(Column { ty: .Float, len: 8, floats: odd.clone() })?
+    let cents: Vec<f64> = Vec.from_fn(3000, { i => (noise(i) % 100000).to_f64() / 100.0 })
+    let b = check_column(Column { ty: .Float, len: 3000, floats: cents.clone() })?
+    assert b[3] == 2 && b.len() < 7000
+    // A few values that are no decimals do not spoil the rest.
+    for i in 0..8u64 { cents[i * 300] = odd[i] }
+    let b = check_column(Column { ty: .Float, len: 3000, floats: cents })?
+    assert b[3] == 2 && b.len() < 7000
+    let fine: Vec<f64> = Vec.from_fn(3000, { i => (noise(i) % 100000000).to_f64() / 1000000.0 })
+    assert check_column(Column { ty: .Float, len: 3000, floats: fine })?[3] == 6
+    let roots: Vec<f64> = Vec.from_fn(3000, { i => std.f64.sqrt(i.to_f64()) })
+    assert check_column(Column { ty: .Float, len: 3000, floats: roots })?[3] == NO_SCALE
+    let same: Vec<f64> = Vec.filled(3000, 0.0 / 0.0)
+    assert check_column(Column { ty: .Float, len: 3000, floats: same })?.len() < 60
+    let none: Vec<f64> = []
+    let _ = check_column(Column { ty: .Float, floats: none })?
+}
+
+test "nulls survive and cost little" {
+    for n in [0u64, 1, 2, 1024, 2500] {
+        for how in 0..6u64 {
+            let valid: Vec<u8> = Vec.from_fn(n, { i => match how { 0 => 0, 1 => 1, 2 => (i % 2).to_u8(), 3 => if i < n / 2 { 0 } else { 1 }, 4 => if i < n / 2 { 1 } else { 0 }, _ => (noise(i) % 2).to_u8() } })
+            let ints: Vec<i64> = Vec.from_fn(n, { i => if valid[i] != 0 { 1700000000000 + (noise(i) % 100).to_i64() } else { 0 } })
+            let b = check_column(Column { ty: .Time, len: n, ints, valid: valid.clone() })?
+            assert b.len() < n * 5 / 4 + 80
+            let floats: Vec<f64> = Vec.from_fn(n, { i => if valid[i] != 0 { (noise(i) % 100).to_f64() / 4.0 } else { 0.0 } })
+            let _ = check_column(Column { ty: .Float, len: n, floats, valid: valid.clone() })?
+            let bools: Vec<u8> = Vec.from_fn(n, { i => (noise(i + 5) % 2).to_u8() & valid[i] })
+            let _ = check_column(Column { ty: .Bool, len: n, bools, valid: valid.clone() })?
+            let c = texts_of(n, { i => if valid[i] != 0 { "text ${noise(i)}" } else { "" } })
+            c.valid = valid.clone()
+            let _ = check_column(c)?
+        }
+        let _ = check_column(Column { ty: .Null, len: n, valid: Vec.filled(n, 0u8) })?
+    }
+}
+
+/// Reads a damaged block. Any answer will do, as long as there is one.
+priv fn read_anyway(b: [u8], ty: Type, len: u64) -> bool {
+    let r: Result<Column, Error> = try unpack(b, ty, len)
+    if r is .Ok(c) {
+        // Whatever comes out must be safe to look at.
+        let a = c.arg()
+        let n: u64 = 0
+        for i in 0..len { if ty == .Str { n += a.text(i).len() } }
+        n < std.u64.MAX
+    } else { false }
+}
+
+test "damaged blocks are refused or read, but never stop the program" {
+    let n: u64 = 1500
+    let cols: Vec<Column> = [
+        int_column(Vec.from_fn(n, { i => (noise(i) % 5000).to_i64() * 100 }))
+        int_column(Vec.from_fn(n, { i => (i * 3 + noise(i) % 3).to_i64() }))
+        int_column(Vec.from_fn(n, { i => (noise(i / 50) % 70000).to_i64() }))
+        texts_of(n, { i => "carefully ${noise(i) % 5000} packed" })
+        texts_of(n, { i => "one of ${noise(i) % 40}" })
+        Column { ty: .Float, len: n, floats: Vec.from_fn(n, { i => if i % 100 == 0 { std.f64.sqrt(i.to_f64() + 0.5) } else { (noise(i) % 1000).to_f64() / 10.0 } }) }
+        Column { ty: .Bool, len: n, bools: Vec.from_fn(n, { i => (noise(i) % 2).to_u8() }) }
+    ]
+    for c in mut cols { c.valid = Vec.from_fn(n, { i => if noise(i) % 5 == 0 { 0u8 } else { 1 } }) }
+    for c in cols {
+        let b = pack(c)
+        assert read_anyway(b, c.ty, n)
+        // Cut anywhere, it is refused.
+        let k: u64 = 0
+        while k < b.len() { assert !read_anyway(b[0..k], c.ty, n); k += 1 + k / 40 }
+        // More rows than it has are refused too, however many.
+        assert !read_anyway(b, c.ty, n * 1000000)
+        // The first bytes one by one, as they say how to read the rest, and then others at random.
+        for i in 0..700u64 {
+            let bad = b.clone()
+            let at = if i < 300 { i % b.len() } else { noise(i) % b.len() }
+            bad[at] = if i % 3 == 0 { 255 } else { bad[at] ^ (1u8 << (noise(i + 1) % 8).to_u8()) }
+            let _ = read_anyway(bad, c.ty, n)
+        }
+    }
+    // Noise under every kind, old and new.
+    for i in 0..1500u64 {
+        let bad: Vec<u8> = Vec.from_fn(8 + noise(i) % 400, { k => if noise(i * 400 + k) % 3 == 0 { 0u8 } else { noise(i * 500 + k).to_u8() } })
+        bad[0] = (i % 13).to_u8()
+        for ty in [Type.Int, Type.Str, Type.Float, Type.Bool] { let _ = read_anyway(bad, ty, 1 + noise(i + 3) % 40) }
+    }
+}

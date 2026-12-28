@@ -2,6 +2,7 @@
 /data/
 *.bdb
 !tests/before-decimal.bdb
+!tests/before-packing.bdb
 .DS_Store
 *.bdb.tmp
 __pycache__/

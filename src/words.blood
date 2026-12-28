@@ -1,0 +1,338 @@
+namespace bloodyduck
+
+// Packed text. Each block has its own dictionary of up to 4,096 words, which are any 1 to 16 bytes
+// that turn up often, and the text is a list of word numbers. Where one row ends does not matter to
+// the words: row lengths are stored apart. Unpacking copies 16 bytes per word and moves on by the
+// word's length, so it is nearly as fast as copying the text.
+//
+// The dictionary is grown from a sample. Each round splits the sample into the words known so far,
+// and keeps those that cover the most bytes among them and all pairs of neighbours.
+
+const MAX_WORDS: u64 = 4096
+const WORD: u64 = 16
+const LEARN_FROM: u64 = 131072
+const LEARN_PARTS: u64 = 32
+const LEARN_ROUNDS: u64 = 6
+/// Words that start with the same three bytes. Finding the longest match tries them one by one.
+const SIBLINGS: u16 = 32
+
+const T_RAW: u8 = 0
+const T_WORDS: u8 = 1
+
+/// Up to 16 bytes in two little-endian halves, with zeros after the end.
+@derive(Copy)
+struct Word { lo: u64, hi: u64, n: u64 }
+
+@derive(Copy)
+priv struct Entry { lo: u64, hi: u64, lo_mask: u64, hi_mask: u64, n: u64, id: u64 }
+
+/// Looks up the longest word at a position.
+priv struct Finder {
+    words: [Word]
+    /// Words of three bytes and more, grouped by the hash of the first three, longest first.
+    from: Vec<u32>
+    list: Vec<Entry>
+    /// Shorter words by their bytes: the word's number plus one.
+    two: Vec<u16>
+    one: Vec<u16>
+}
+
+@overflow(wrap)
+priv fn low_bytes(n: u64) -> u64 { if n >= 8 { std.u64.MAX } else { (1u64 << (n * 8)) - 1 } }
+
+@inline
+@overflow(wrap)
+priv fn bucket_of(lo: u64) -> u64 { (((lo & 0xffffff) * 2654435761) & 0xffffffff) >> 17 }
+
+/// `a` followed by `b`; together at most 16 bytes.
+@overflow(wrap)
+fn Word.join(a: Word, b: Word) -> Word {
+    let n = a.n + b.n
+    let s = (a.n % 8) * 8
+    if a.n >= 8 { return Word { lo: a.lo, hi: a.hi | (b.lo << s), n } }
+    if s == 0 { return b }
+    Word { lo: a.lo | (b.lo << s), hi: (b.lo >> (64 - s)) | (b.hi << s), n }
+}
+
+priv fn Finder.new(words: [Word]) -> Finder from { words } {
+    let f = Finder { words, from: Vec.filled(32769, 0), list: [], two: Vec.filled(65536, 0), one: Vec.filled(256, 0) }
+    let order: Vec<u64> = []
+    for n in 0..WORD {
+        for i in 0..words.len() { if words[i].n == WORD - n { order.push(i) } }
+    }
+    let long: u64 = 0
+    for i in order {
+        let w = words[i]
+        if w.n == 1 { f.one[w.lo] = i.to_u16() + 1 }
+        else if w.n == 2 { f.two[w.lo] = i.to_u16() + 1 }
+        else { f.from[bucket_of(w.lo) + 1] += 1; long += 1 }
+    }
+    for h in 1..f.from.len() { f.from[h] += f.from[h - 1] }
+    f.list = Vec.filled(long, Entry { lo: 0, hi: 0, lo_mask: 0, hi_mask: 0, n: 0, id: 0 })
+    let next = f.from.clone()
+    for i in order {
+        let w = words[i]
+        if w.n < 3 { continue }
+        let h = bucket_of(w.lo)
+        f.list[next[h].to_u64()] = Entry { lo: w.lo, hi: w.hi, lo_mask: low_bytes(w.n), hi_mask: if w.n > 8 { low_bytes(w.n - 8) } else { 0 }, n: w.n, id: i }
+        next[h] += 1
+    }
+    f
+}
+
+/// The number and length of the longest word at `at`, of at most `left` bytes. Every byte that
+/// occurs is a word, so there always is one. WORD more bytes must follow the text.
+@inline
+@overflow(wrap)
+priv fn Finder.longest(f: Finder, d: [u8], at: u64, left: u64) -> (u64, u64) {
+    let lo = std.bytes.load_u64_le(d, at)
+    let hi = std.bytes.load_u64_le(d, at + 8)
+    let h = bucket_of(lo)
+    let k = f.from[h].to_u64()
+    let end = f.from[h + 1].to_u64()
+    while k < end {
+        let e = f.list[k]
+        if ((lo ^ e.lo) & e.lo_mask) | ((hi ^ e.hi) & e.hi_mask) == 0 && e.n <= left { return (e.id, e.n) }
+        k += 1
+    }
+    let pair = f.two[lo & 0xffff]
+    if pair != 0 && left >= 2 { return (pair.to_u64() - 1, 2) }
+    (f.one[lo & 0xff].to_u64() - 1, 1)
+}
+
+/// Evenly spread parts of the text, or all of it when it is short.
+priv fn sample_of(d: [u8], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if size <= LEARN_FROM { out.push_bytes(d[0..size]) }
+    else {
+        let part = LEARN_FROM / LEARN_PARTS
+        for i in 0..LEARN_PARTS { let at = (size - part) / (LEARN_PARTS - 1) * i; out.push_bytes(d[at..at + part]) }
+    }
+    out.resize_u8(out.len() + WORD, 0)
+    out
+}
+
+/// Bytes the dictionary takes. Sorted words share about two fifths of their bytes with the last.
+priv fn guess_dictionary(words: [Word]) -> u64 {
+    let n: u64 = 0
+    for w in words { n += w.n * 3 / 5 + 1 }
+    n
+}
+
+/// Picks a dictionary for the first `size` bytes of `d`, and guesses the packed size.
+/// WORD more bytes must follow.
+@overflow(wrap)
+priv fn learn(d: [u8], size: u64) -> (Vec<Word>, u64) {
+    let seen: Vec<u8> = Vec.filled(256, 0)
+    for i in 0..size { seen[d[i].to_u64()] = 1 }
+    let singles: Vec<Word> = []
+    for b in 0..256u64 { if seen[b] != 0 { singles.push(Word { lo: b, hi: 0, n: 1 }) } }
+    let sample = sample_of(d, size)
+    let whole = sample.len() - WORD
+    let words = singles.clone()
+    // Pairs of neighbours are counted in an open hash table: the pair plus one, and its count.
+    let keys: Vec<u32> = Vec.filled(262144, 0)
+    let hits: Vec<u32> = Vec.filled(262144, 0)
+    let used: Vec<u32> = []
+    for round in 0..LEARN_ROUNDS {
+        // The first rounds only find short words, for which part of the sample is enough.
+        let part = std.num.min(whole, whole * (round + 2) / LEARN_ROUNDS)
+        let counts: Vec<u32> = Vec.filled(words.len(), 0)
+        for h in used { keys[h.to_u64()] = 0; hits[h.to_u64()] = 0 }
+        used.clear()
+        let f = Finder.new(words)
+        let at: u64 = 0
+        let last = MAX_WORDS
+        while at < part {
+            let (id, n) = f.longest(sample, at, part - at)
+            counts[id] += 1
+            if last < MAX_WORDS && words[last].n + n <= WORD {
+                let key = (last * MAX_WORDS + id).to_u32() + 1
+                let h = ((key.to_u64() * 2654435761) & 0xffffffff) >> 14
+                while keys[h] != 0 && keys[h] != key { h = (h + 1) & 262143 }
+                if keys[h] == 0 { keys[h] = key; used.push(h.to_u32()) }
+                hits[h] += 1
+            }
+            last = id
+            at += n
+        }
+        // Best first: the bytes covered, then where the word came from.
+        let ranks: Vec<u64> = []
+        for i in 0..words.len() { if words[i].n > 1 && counts[i] > 0 { ranks.push((counts[i].to_u64() * words[i].n << 32) | i) } }
+        for h in used {
+            let c = hits[h.to_u64()].to_u64()
+            if c < 2 { continue }
+            let key = keys[h.to_u64()].to_u64() - 1
+            ranks.push((c * (words[key / MAX_WORDS].n + words[key % MAX_WORDS].n) << 32) | MAX_WORDS + key)
+        }
+        ranks.sort_unstable()
+        let next = singles.clone()
+        let taken: Vec<u16> = Vec.filled(16384, 0)
+        let siblings: Vec<u16> = Vec.filled(32768, 0)
+        let r = ranks.len()
+        while r > 0 && next.len() < MAX_WORDS {
+            r -= 1
+            let from = ranks[r] & 0xffffffff
+            let w = if from < MAX_WORDS { words[from] } else { let key = from - MAX_WORDS; words[key / MAX_WORDS].join(words[key % MAX_WORDS]) }
+            let h = ((w.lo ^ (w.hi * 0x9E3779B97F4A7C15) ^ w.n) * 0xC2B2AE3D27D4EB4F) >> 50
+            let known = false
+            while taken[h] != 0 {
+                let o = next[taken[h].to_u64() - 1]
+                if o.lo == w.lo && o.hi == w.hi && o.n == w.n { known = true; break }
+                h = (h + 1) & 16383
+            }
+            if known { continue }
+            if w.n > 2 {
+                let b = bucket_of(w.lo)
+                if siblings[b] >= SIBLINGS { continue }
+                siblings[b] += 1
+            }
+            next.push(w)
+            taken[h] = next.len().to_u16()
+        }
+        words = move next
+    }
+    // A shorter list makes shorter numbers and a smaller dictionary, but more of them.
+    let best = words.len()
+    let least = std.u64.MAX
+    let some: u64 = 512
+    loop {
+        let n = std.num.min(some, words.len())
+        if n > 256 || n == words.len() {
+            let f = Finder.new(words[0..n])
+            let at: u64 = 0
+            let count: u64 = 0
+            while at < whole { at += f.longest(sample, at, whole - at).1; count += 1 }
+            let guess = guess_dictionary(words[0..n]) + count * std.num.max(bits_for(n - 1), 1) * size / std.num.max(whole, 1) / 8
+            if guess < least { least = guess; best = n }
+        }
+        if n == words.len() { break }
+        some *= 2
+    }
+    words.truncate(best)
+    (words, least)
+}
+
+/// Words in the order of their bytes.
+priv fn earlier(a: Word, b: Word) -> Ordering {
+    let k = a.lo.swap_bytes().cmp(b.lo.swap_bytes())
+    if k != .Equal { return k }
+    let k = a.hi.swap_bytes().cmp(b.hi.swap_bytes())
+    if k != .Equal { return k }
+    a.n.cmp(b.n)
+}
+
+/// Bytes two words share at the start.
+priv fn shared(a: Word, b: Word) -> u64 {
+    let n = if a.lo != b.lo { (a.lo ^ b.lo).trailing_zeros() / 8 } else if a.hi != b.hi { 8 + (a.hi ^ b.hi).trailing_zeros() / 8 } else { WORD }
+    std.num.min(n, std.num.min(a.n, b.n))
+}
+
+/// Writes the first `size` bytes of `d` as words, or as they are when words would not save a quarter:
+/// text without repetition has short words, which take several times as long to read.
+/// WORD more bytes must follow in `d`.
+@overflow(wrap)
+pub fn put_words(mut out: Vec<u8>, d: [u8], size: u64) {
+    let start = out.len()
+    if size >= 64 {
+        let (words, guess) = learn(d, size)
+        if guess * 4 < size * 3 {
+            words.sort_unstable_by(earlier)
+            out.push(T_WORDS)
+            out.push_u16_le(words.len().to_u16())
+            // Each word: how much it shares with the one before (4 bits), and the rest, less one.
+            let last = Word { lo: 0, hi: 0, n: 0 }
+            for w in words {
+                let same = std.num.min(shared(last, w), w.n - 1)
+                out.push(((same << 4) | (w.n - same - 1)).to_u8())
+                for i in same..w.n { out.push((if i < 8 { w.lo >> (i * 8) } else { w.hi >> (i * 8 - 64) }).to_u8()) }
+                last = w
+            }
+            let count_at = out.len()
+            out.push_u32_le(0)
+            let width = std.num.max(bits_for(words.len() - 1), 1)
+            let f = Finder.new(words)
+            let ids: Vec<u64> = []
+            let count: u64 = 0
+            let at: u64 = 0
+            while at < size {
+                let (id, n) = f.longest(d, at, size - at)
+                ids.push(id)
+                at += n
+                if ids.len() == LOT { pack_bits(mut out, ids, width); count += LOT; ids.clear() }
+            }
+            pack_bits(mut out, ids, width)
+            out.put_u32_le(count_at, (count + ids.len()).to_u32())
+            if (out.len() - start) * 4 < size * 3 { return }
+            out.truncate(start)
+        }
+    }
+    out.push(T_RAW)
+    out.push_bytes(d[0..size])
+}
+
+/// Reads `size` bytes of text into `out`, in place of what it holds, and moves `at` past them.
+@overflow(wrap)
+pub fn get_words(d: [u8], mut at: u64, size: u64, mut out: Vec<u8>) fails { Error } {
+    if at >= d.len() { fail broken() }
+    at += 1
+    if d[at - 1] == T_RAW {
+        if size > d.len() - at { fail broken() }
+        out.clear()
+        out.push_bytes(d[at..at + size])
+        at += size
+        return
+    }
+    if d[at - 1] != T_WORDS || at + 2 > d.len() { fail broken() }
+    let words = std.bytes.load_u16_le(d, at).to_u64()
+    at += 2
+    if words == 0 || words > MAX_WORDS { fail broken() }
+    let text: [u8; 65536] = [0; 65536]
+    // Numbers past the last word stay at length zero, and then the sizes do not add up.
+    let len: [u8; 4096] = [0; 4096]
+    let last = Word { lo: 0, hi: 0, n: 0 }
+    for i in 0..words {
+        if at >= d.len() { fail broken() }
+        let same = (d[at] >> 4).to_u64()
+        let n = same + (d[at] & 15).to_u64() + 1
+        at += 1
+        if n > WORD || same > last.n || at + n - same > d.len() { fail broken() }
+        let w = Word { lo: last.lo & low_bytes(same), hi: if same > 8 { last.hi & low_bytes(same - 8) } else { 0 }, n }
+        for k in same..n { 
+            let b = d[at + k - same].to_u64()
+            if k < 8 { w.lo = w.lo | (b << (k * 8)) } else { w.hi = w.hi | (b << (k * 8 - 64)) }
+        }
+        at += n - same
+        std.bytes.store_u64_le_slice(mut text, i * WORD, w.lo)
+        std.bytes.store_u64_le_slice(mut text, i * WORD + 8, w.hi)
+        len[i] = n.to_u8()
+        last = w
+    }
+    if at + 4 > d.len() { fail broken() }
+    let count = std.bytes.load_u32_le(d, at).to_u64()
+    at += 4
+    let width = std.num.max(bits_for(words - 1), 1)
+    let end = at + bits_size(count, width)
+    // A word takes at least a bit, so the size is known to be sane before memory is set aside.
+    if end + SPARE > d.len() || size > count * WORD { fail broken() }
+    if out.len() < size + WORD { out.resize_u8(size + WORD, 0) }
+    let o: [u8] = out.view_of_mut()
+    let to: u64 = 0
+    let done: u64 = 0
+    let ids: [u16; 256] = [0; 256]
+    while done < count {
+        let n = std.num.min(LOT, count - done)
+        if n == LOT { lot16(d[at..at + width * 32], width, mut ids); at += width * 32 }
+        else { for k in 0..n { ids[k] = stream_at(d, at, width, k).to_u16() } }
+        for k in 0..n {
+            let id = (ids[k] & 4095).to_u64()
+            if to > size { fail broken() }
+            std.simd.u8x16.store(std.simd.u8x16.load(text, id * WORD), mut o, to)
+            to += len[id].to_u64()
+        }
+        done += n
+    }
+    if to != size { fail broken() }
+    out.truncate(size)
+    at = end
+}
