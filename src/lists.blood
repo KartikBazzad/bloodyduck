@@ -477,9 +477,13 @@ pub fn push_between(mut out: Column, ty: Type, lo: u64, hi: u64, d: f64) {
             let y = if ty == .Int { b.0.to_f64() } else { b.1 }
             out.floats.push(if lo == hi { x } else { std.f64.fma(x, 1.0 - d, y * d) })
         }
-        .Dec { .. } => {
+        // DuckDB adds in doubles up to 18 digits, and in its 128-bit type above that.
+        .Dec { w, .. } => {
+            let far = b.0.to_f64() - a.0.to_f64()
             let gap: Option<i64> = try b.0.checked_sub(a.0)
-            out.ints.push(if lo == hi { a.0 } else { std.f64.fma(if gap is .Some(v) { v.to_f64() } else { b.0.to_f64() - a.0.to_f64() }, d, a.0.to_f64()).to_i64() })
+            // Its way to turn a negative number into a double rounds once more.
+            let wide = (if gap is .Some(v) { if v < 0 { -(-(v + 1)).to_f64() - 1.0 } else { v.to_f64() } } else { far }) * d
+            out.ints.push(if lo == hi { a.0 } else if w > 18 { a.0.wrapping_add(wide.to_i64()) } else { std.f64.fma(far, d, a.0.to_f64()).to_i64() })
         }
         _ => {
             let by = if ty == .Date { DAY_US } else { 1 }
