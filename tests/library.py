@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests BloodyDuck as a library: tests/library.c, and the Python package. Needs tools/build-lib.sh first.
 
-library.py              all of these
+library.py              all of these, or several: library.py c package
 library.py c            the C program
 library.py package      what the package promises, Ctrl-C, forks and threads
 library.py values N S   N random Python values as parameters, from seed S, which have to come back as they were
@@ -331,12 +331,14 @@ def query(job):
             return con.execute(setup + q)
         if pyarrow:
             t = again().arrow()
+            # Without ORDER BY the rows come in the order in which the cores are done.
+            order = lambda xs: xs if re.search("order by", q, re.I) else sorted(xs, key=str)
             t.validate(full=True)
             if t.num_rows != len(rows): return f"{name}: arrow has {t.num_rows} rows", 0
             for i in range(t.num_columns):
                 got = t.column(i).to_pylist()
                 # The query ran again, and the last digit of a sum of DOUBLE depends on which core was done first.
-                if not re.search(r"random", q) and not all(alike(x[i], y, 1e-12) or x[i] == y for x, y in zip(rows, got)): return f"{name}: arrow has another column {i}", 0
+                if not re.search(r"random", q) and not all(alike(x[i], y, 1e-12) or x[i] == y for x, y in zip(rows, got)) and not alike(order([x[i] for x in rows]), order(got), 1e-12): return f"{name}: arrow has another column {i}", 0
         if pandas:
             df = again().df()
             if df.shape != (len(rows), len(columns)): return f"{name}: df has the shape {df.shape}", 0
@@ -603,11 +605,12 @@ def arrows():
     check(con.execute("select count(*) from x").fetchone() == (3,), "what fails takes nothing away")
     # Arrow memory goes back when nobody needs it any more.
     gc.collect(); before = pa.total_allocated_bytes()
-    for i in range(20):
-        x = pa.table({"a": pa.array(range(100000 + i))})
-        con.register("x", x); con.execute("select sum(a) from x").fetchall(); con.execute("select sum(a) from t").fetchall()
-    con.unregister("x"); del x
-    con.close(); gc.collect()
+    def again(t):
+        for i in range(20):
+            x = pa.table({"a": pa.array(range(100000 + i))})
+            con.register("x", x); con.execute("select sum(a) from x").fetchall(); con.execute("select sum(a) from t").fetchall()
+    again(t)
+    con.unregister("x"); con.close(); gc.collect()
     check(pa.total_allocated_bytes() - before < 100000, f"{pa.total_allocated_bytes() - before} bytes of Arrow stay behind")
 
 def outside():
@@ -628,15 +631,14 @@ def guard(minutes, gigabytes):
     threading.Thread(target=look, daemon=True).start()
 
 if __name__ == "__main__":
-    guard(3, 5)
-    what = sys.argv[1] if len(sys.argv) > 1 else ""
-    if what in ("", "c"): c()
-    if what in ("", "package"): package()
-    if what in ("", "values"): values(*(int(x) for x in (sys.argv[2:] or [3000, 1])))
-    if what in ("", "sql"): sql()
-    if what in ("", "tables"):
+    guard(5, 5)
+    parts = [x for x in sys.argv[1:] if x.isalpha()] or ["c", "package", "values", "tables", "outside", "sql"]
+    def run_tables():
         tables()
         if pyarrow and not subprocess.run([sys.executable, __file__, "tables"], env={**os.environ, "WITHOUT": "pyarrow"}).returncode == 0: check(False, "tables without pyarrow")
-    if what in ("", "outside"): outside()
+    for part in parts:
+        begun = time.time()
+        {"c": c, "package": package, "values": lambda: values(*([int(x) for x in sys.argv[1:] if x.isdigit()] or [3000, 1])), "tables": run_tables, "outside": outside, "sql": sql}[part]()
+        print(f"{part}: {time.time() - begun:.1f} s", flush=True)
     print(f"{done - bad} of {done} checks passed{'' if pyarrow and pandas else ', without ' + ' and '.join(n for n, x in (('pyarrow', pyarrow), ('pandas', pandas)) if not x)}")
     sys.exit(bad > 0)

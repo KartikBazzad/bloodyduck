@@ -14,6 +14,7 @@ https://kartikbazzad.github.io/bloodyduck/
 import ctypes
 import itertools
 import os
+import inspect
 import signal
 import sys
 import threading
@@ -280,7 +281,12 @@ def _variable(name):
     f = sys._getframe(1)
     while f and f.f_globals.get("__name__") == __name__:
         f = f.f_back
-    for names in (f.f_locals, f.f_globals) if f else ():
+    if not f:
+        return None
+    # Until Python 3.12, f_locals of a function is a copy that keeps all its variables alive, so look only if there is such a one.
+    code = f.f_code
+    own = not code.co_flags & inspect.CO_OPTIMIZED or name in code.co_varnames + code.co_cellvars + code.co_freevars
+    for names in (f.f_locals, f.f_globals) if own else (f.f_globals,):
         if _tables.is_table(names.get(name)):
             return names[name]
 

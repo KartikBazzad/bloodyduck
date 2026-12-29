@@ -30,7 +30,9 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "nested parquet": [PY, "tests/parquet_nested.py"],
     "partition": [PY, "tests/partition.py", "60", "700"],
     "sql": [PY, "tests/compare.py", "sql"],
-    "library": [PY, "tests/library.py"],
+    "library": [PY, "tests/library.py", "c", "package", "values", "tables"],
+    "library, sql": [PY, "tests/library.py", "sql"],
+    "library, tables": [PY, "tests/library.py", "outside"],
     "shell": [PY, "tests/shell.py"],
     "tpch": [PY, "tests/compare.py", "tpch"],
     "docs": [PY, "tests/docs.py"],
@@ -47,7 +49,7 @@ def run(name):
 args = sys.argv[1:]
 jobs = int(args.pop(0)) if args and args[0].isdigit() else 4
 built = list((ROOT / "bin").glob("libbloodyduck.*"))
-names = args or [n for n in SUITES if (n != "tpch" or (ROOT / "data/tpch/tpch.bdb").exists()) and (n != "library" or built)]
+names = args or [n for n in SUITES if (n != "tpch" or (ROOT / "data/tpch/tpch.bdb").exists()) and (n[:7] != "library" or built)]
 if "tpch" not in names and not args: print("skipped: tpch, because bench/tpch_data.sh has not made the data")
 if "library" not in names and not args: print("skipped: library, because tools/build-lib.sh has not built it")
 with concurrent.futures.ThreadPoolExecutor(jobs) as pool: done = list(pool.map(run, names))
