@@ -6,8 +6,12 @@ const MAGIC: u64 = 3616443600588850242
 const NEW_MAGIC: u64 = 3688501194626778178
 const OLD_MAGIC: u64 = 3544386006550922306
 const SLOT: u64 = 4096
-/// Row groups encoded before each write, which bounds the memory a save needs.
-const SAVE_BATCH: u64 = 40
+/// Where the blocks begin, after the two header slots.
+const START: u64 = 8192
+/// Bytes of rows that are encoded before each write, which bounds the memory a save needs.
+const SAVE_BATCH: u64 = 128000000
+/// The `id` of a `Place` that has no flag in `Db.checked` yet. See `Db.know_blocks`.
+const FRESH: u64 = NONE - 2
 
 /// An open database file. The lock is held until it is closed.
 pub linear struct Disk {
@@ -15,6 +19,12 @@ pub linear struct Disk {
     fd: std.os.Fd
     version: u64
     end: u64
+    /// No header points at anything after this, so what was written there can be taken back.
+    fixed: u64 = START
+    /// Everything before this has reached the disk.
+    sure: u64 = START
+    /// A sync failed, so what is in the file from here on may be gone. It is written again.
+    doubt: u64 = NONE
     readonly: bool = false
     /// In the format of an earlier version of this program. The first save rewrites the whole file:
     /// two formats in one would let an older program open the version before the last.
@@ -29,7 +39,7 @@ priv fn io_error(path: str, what: str) -> Error { Error.new("IO Error: cannot $w
 /// Read-only files must exist already, and can be shared with other readers.
 pub fn open_disk(path: str, readonly: bool, mut db: Db) -> Disk needs { std.sys.Fs } fails { Error } {
     let fd = std.sys.Fs.open(path, if readonly { .Read } else { .ReadWriteCreate }) catch { std.sys.IoError { .. } => fail io_error(path, "open") }
-    let disk = Disk { path: path.clone(), fd, version: 0, end: SLOT * 2, readonly }
+    let disk = Disk { path: path.clone(), fd, version: 0, end: START, readonly }
     try {
         disk.lock()?
         disk.read_catalog(mut db)?
@@ -46,7 +56,10 @@ pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
     close_fd(move fd)
 }
 
-priv fn Disk.map(d: Disk) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+/// For a disk that nobody can use any more. The file stays open until the program ends.
+pub fn Disk.forget(move d: Disk) { let Disk { fd, .. } = move d; let _ = std.os.into_raw(move fd) }
+
+pub fn Disk.map(d: Disk) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.mmap_ro_fd(d.fd) catch { std.sys.IoError { .. } => fail io_error(d.path, "read") }
 }
 
@@ -56,7 +69,22 @@ priv fn Disk.read_catalog(mut d: Disk, mut db: Db) needs { std.sys.Fs } fails { 
     let got = db.read_image(d.map()?, d.path)?
     d.version = got.version
     d.end = got.end
+    d.fixed = got.end
+    d.sure = got.end
     d.old = got.old
+    // Rows of a statement that never ended.
+    if size > d.end && !d.readonly { d.cut() }
+}
+
+/// Gives back what is in the file after `end`. If that fails, it is overwritten some time.
+priv fn Disk.cut(d: Disk) needs { std.sys.Fs } { std.sys.Fs.truncate(d.fd, d.end) catch { std.sys.IoError { .. } => {} } }
+
+/// Takes back row groups that were written before their statement or transaction failed.
+pub fn Disk.trim(mut d: Disk, tables: Vec<Table>) needs { std.sys.Fs } {
+    if d.end <= d.fixed { return }
+    let end = d.fixed
+    for t in tables { for g in t.groups { for p in g.places { end = std.num.max(end, p.at + p.size) } } }
+    if end < d.end { d.end = end; d.cut() }
 }
 
 /// The newest version in a file, where its catalog ends, and whether it has the old format.
@@ -110,7 +138,7 @@ pub fn Db.read_image(mut db: Db, move map: std.ReadMap, name: str) -> Found fail
 
 /// The whole database as the bytes of a fresh file.
 pub fn Db.to_image(mut db: Db) -> Vec<u8> {
-    let out = Vec.filled<u8>(SLOT * 2, 0)
+    let out = Vec.filled<u8>(START, 0)
     for t in 0..db.tables.len() {
         if db.tables[t].temp { continue }
         for g in 0..db.tables[t].groups.len() {
@@ -153,7 +181,7 @@ pub fn Disk.save(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } 
 pub fn Disk.commit_txn(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let before = d.saves
     try { d.save(mut db)? } catch { Error { msg } => {
-        if d.saves == before { db.take_back(); fail Error.new("$msg; the transaction was rolled back") }
+        if d.saves == before { db.take_back(); d.trim(db.tables); fail Error.new("$msg; the transaction was rolled back") }
         let _ = db.keep()
         fail Error.new("$msg; the transaction is committed, but a power cut now could undo it")
     } }
@@ -176,7 +204,10 @@ priv fn Disk.create(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
         close_fd(move bad)
         remove_temp(temp)
         d.version = 0
-        d.end = SLOT * 2
+        d.end = START
+        d.fixed = START
+        d.sure = START
+        d.doubt = NONE
         for t in mut db.tables { for g in mut t.groups { g.places = [] } }
         fail Error { msg }
     } }
@@ -194,71 +225,114 @@ priv fn remove_temp(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ca
 priv fn Disk.write_all(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if d.readonly { fail Error.new("IO Error: \"${d.path}\" was opened read-only, so the change was not saved") }
     let todo: Vec<(u64, u64)> = []
-    for t in 0..db.tables.len() { if !db.tables[t].temp { for g in 0..db.tables[t].groups.len() { if db.tables[t].groups[g].places.len() == 0 { todo.push((t, g)) } } } }
+    let before: Vec<Vec<Place>> = []
+    for t in 0..db.tables.len() {
+        if db.tables[t].temp { continue }
+        for g in 0..db.tables[t].groups.len() {
+            let places = db.tables[t].groups[g].places
+            if places.len() == 0 || places.any({ p => p.at >= d.doubt }) { todo.push((t, g)); before.push(places.clone()) }
+        }
+    }
     try {
-        d.put_groups(mut db, todo)?
+        d.put_groups(mut db.tables, db.file.view_of(), todo)?
         d.commit(db)?
     } catch { Error { msg } => {
-        // After a failed sync, what was written may be gone even if the next sync works. The rows
-        // are still in memory, so the next save writes them again.
-        for at in todo { db.tables[at.0].groups[at.1].places = [] }
+        // After a failed sync, what was written may be gone even if the next sync works. The next
+        // save writes it again: from memory, or else from the file if it is still there.
+        for i in 0..todo.len() { db.tables[todo[i].0].groups[todo[i].1].places = before[i].clone() }
+        d.doubt = std.num.min(d.doubt, d.sure)
         fail Error { msg }
     } }
+    db.know_blocks()
 }
 
-/// Appends the blocks of the given row groups (table, group), and notes their places.
-priv fn Disk.put_groups(mut d: Disk, mut db: Db, todo: Vec<(u64, u64)>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+/// Gives every block that was written since the last time a flag that says whether it was checked.
+pub fn Db.know_blocks(mut db: Db) { for t in mut db.tables { know(mut db.checked, mut t.groups) } }
+
+pub fn know(mut checked: Vec<std.sync.Atomic<u32>>, mut groups: Vec<Chunk>) {
+    for g in mut groups { for p in mut g.places { if p.id == FRESH {
+        p.id = checked.len()
+        checked.push(std.sync.Atomic.new(1u32))
+    } } }
+}
+
+/// Appends row groups (table, group) to the file before the statement is over, so that they can be
+/// dropped from memory. They count from the next save on. After this they have to go through `know`.
+pub fn Disk.store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if d.version == 0 {
+        // A new file has to be one that can be opened, whatever happens next.
+        let none = Db.new()
+        let r = try d.create(mut none)
+        none.close()
+        passed(move r)?
+    }
+    d.put_groups(mut tables, [], todo)?
+}
+
+/// Appends the blocks of the given row groups (table, group), and notes their places. `file` is the
+/// file they were in before, if they were in one.
+priv fn Disk.put_groups(mut d: Disk, mut tables: Vec<Table>, file: [u8], todo: Vec<(u64, u64)>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let from: u64 = 0
     while from < todo.len() {
-        let some = todo[from..std.num.min(from + SAVE_BATCH, todo.len())].to_vec()
-        let tables = db.tables.view_of()
-        let file = db.file.view_of()
-        let blocks = std.tasks.par_map_dynamic(some, 1, { at => encode_group(tables[at.0], tables[at.0].groups[at.1], file) })
-        for i in 0..some.len() {
-            let places: Vec<Place> = []
-            for b in blocks[i] {
-                d.put(d.end, b.bytes)?
-                let id = b.id ?? db.checked.len()
-                if b.id.is_none() { db.checked.push(std.sync.Atomic.new(1u32)) }
-                places.push(Place { at: d.end, size: b.bytes.len(), crc: b.crc, id })
-                d.end += b.bytes.len()
-            }
-            db.tables[some[i].0].groups[some[i].1].places = move places
+        let to = from
+        let size: u64 = 0
+        let jobs: Vec<(u64, u64, u64)> = []
+        while to < todo.len() && (to == from || size < SAVE_BATCH) {
+            let (t, g) = todo[to]
+            let c = tables[t].groups[g]
+            if c.places.len() == 0 { for x in c.cols { size += x.size() } } else { for p in c.places { size += p.size } }
+            for i in 0..tables[t].cols.len() { jobs.push((t, g, i)) }
+            to += 1
         }
-        from += some.len()
+        let all = tables.view_of()
+        let blocks = std.tasks.par_map_dynamic(jobs, 1, { j => encode(all[j.0].groups[j.1], j.2, all[j.0].cols[j.2].ty, file) })
+        let at: Vec<u64> = []
+        for i in 0..blocks.len() {
+            let c = tables[jobs[i].0].groups[jobs[i].1]
+            if c.places.len() > 0 && c.places[jobs[i].2].at >= d.doubt && std.hash.crc32c(blocks[i].bytes) != blocks[i].crc {
+                fail Error.new("IO Error: rows that were written to \"${d.path}\" are gone, because the disk failed; open it again to go on from the last save")
+            }
+            at.push(d.end)
+            d.end += blocks[i].bytes.len()
+        }
+        let ids = Vec.from_fn(blocks.len(), { i => i })
+        let own: view Disk = d
+        let done: Vec<Result<(), Error>> = std.tasks.par_map_dynamic(ids, 1, { i => try own.put(at[i], blocks[i].bytes) })
+        for r in move done { passed(move r)? }
+        for i in 0..jobs.len() {
+            let (t, g, k) = jobs[i]
+            if k == 0 { tables[t].groups[g].places = [] }
+            tables[t].groups[g].places.push(Place { at: at[i], size: blocks[i].bytes.len(), crc: blocks[i].crc, id: blocks[i].id })
+        }
+        from = to
     }
 }
 
 /// A block on its way to a file. One that was in a file before keeps its flag in `Db.checked`.
-priv struct Block { bytes: Vec<u8>, crc: u32, id: Option<u64> }
+priv struct Block { bytes: Vec<u8>, crc: u32, id: u64 = FRESH }
 
-/// The blocks of a row group: from memory, or else from the file it was saved to.
-priv fn encode_group(t: Table, g: Chunk, file: [u8]) -> Vec<Block> {
-    let out: Vec<Block> = []
-    for i in 0..t.cols.len() {
-        if g.places.len() == 0 {
-            let bytes = pack(g.cols[i])
-            let crc = std.hash.crc32c(bytes)
-            out.push(Block { bytes, crc, id: .None })
-        } else { out.push(encode_again(file, g.places[i], t.cols[i].ty, g.len)) }
-    }
-    out
+/// Column `i` of a row group: from memory, or else from the file it was saved to.
+priv fn encode(g: Chunk, i: u64, ty: Type, file: [u8]) -> Block {
+    if g.places.len() > 0 { return encode_again(file, g.places[i], ty, g.len) }
+    let bytes = pack(g.cols[i])
+    let crc = std.hash.crc32c(bytes)
+    Block { bytes, crc }
 }
 
 /// A stored block, in the current format. A damaged one is copied with the checksum it should have,
 /// so that whoever reads it still finds out.
 priv fn encode_again(file: [u8], p: Place, ty: Type, len: u64) -> Block {
-    if p.at > file.len() || p.size > file.len() - p.at { return Block { bytes: [], crc: 1, id: .Some(p.id) } }
+    if p.at > file.len() || p.size > file.len() - p.at { return Block { bytes: [], crc: 1, id: p.id } }
     let d = file[p.at..p.at + p.size]
     if is_old_block(d) && std.hash.crc32c(d) == p.crc {
         let r: Result<Column, Error> = try unpack(d, ty, len)
         if r is .Ok(c) {
             let bytes = pack(c)
             let crc = std.hash.crc32c(bytes)
-            return Block { bytes, crc, id: .Some(p.id) }
+            return Block { bytes, crc, id: p.id }
         }
     }
-    Block { bytes: d.to_vec(), crc: p.crc, id: .Some(p.id) }
+    Block { bytes: d.to_vec(), crc: p.crc, id: p.id }
 }
 
 priv fn Disk.put(d: Disk, at: u64, b: [u8]) needs { std.sys.Fs } fails { Error } {
@@ -277,11 +351,14 @@ priv fn Disk.commit(mut d: Disk, db: Db) needs { std.sys.Fs } fails { Error } {
     // A header may reach the disk even if its write or sync fails, so later saves must leave the
     // catalog it points at alone.
     d.end += cat.len()
+    d.fixed = d.end
     d.put(at, cat)?
     d.sync()?
     d.put(((d.version + 1) % 2) * SLOT, header(d.version + 1, at, cat, db.has_extras()))?
     d.sync()?
     d.version += 1
+    d.sure = d.end
+    d.doubt = NONE
 }
 
 /// One header slot, pointing at a catalog.
@@ -316,14 +393,14 @@ pub fn Disk.compact(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
     db.set_file(d.map()?)
     let temp = "${d.path}.tmp"
     let fd = std.sys.Fs.open(temp, .ReadWriteCreateTrunc) catch { std.sys.IoError { .. } => fail io_error(temp, "create") }
-    let next = Disk { path: temp.clone(), fd, version: 0, end: SLOT * 2 }
+    let next = Disk { path: temp.clone(), fd, version: 0, end: START, doubt: d.doubt }
     let before: Vec<Vec<Place>> = []
     for t in db.tables { for g in t.groups { before.push(g.places.clone()) } }
     try {
         next.lock()?
         let todo: Vec<(u64, u64)> = []
         for t in 0..db.tables.len() { if !db.tables[t].temp { for g in 0..db.tables[t].groups.len() { todo.push((t, g)) } } }
-        next.put_groups(mut db, todo)?
+        next.put_groups(mut db.tables, db.file.view_of(), todo)?
         next.commit(db)?
         std.sys.Fs.rename(temp, d.path) catch { std.sys.IoError { .. } => fail io_error(d.path, "replace") }
     } catch { Error { msg } => {
@@ -338,8 +415,12 @@ pub fn Disk.compact(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
     close_fd(move old)
     d.version = version
     d.end = end
+    d.fixed = end
+    d.sure = end
+    d.doubt = NONE
     d.old = false
     d.saves += 1
+    db.know_blocks()
     db.set_file(d.map()?)
     d.sync_name()?
 }

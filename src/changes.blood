@@ -5,9 +5,13 @@ namespace bloodyduck
 
 /// Adds whole chunks, reusing full ones as row groups.
 pub fn load_chunks(mut t: Table, move chunks: Vec<Chunk>) {
-    for c in move chunks {
-        let tidy = c.len <= GROUP_ROWS && c.len * 2 >= GROUP_ROWS
-        if tidy { t.groups.push(if c.stats.len() > 0 { move c } else { c.with_stats() }) } else { t.append(c) }
+    // The last row group may be topped up, which changes its statistics.
+    let from = std.num.max(t.groups.len(), 1) - 1
+    for c in move chunks { if is_tidy(c.len) { t.groups.push(move c) } else { t.append_rows(c, Vec.from_fn(c.cols.len(), { i => i }), 0, c.len) } }
+    for i in from..t.groups.len() {
+        if t.groups[i].stats.len() > 0 || t.groups[i].cols.len() == 0 { continue }
+        let g = std.mem.replace(mut t.groups[i], Chunk { len: 0, cols: [] })
+        t.groups[i] = g.with_stats()
     }
 }
 
@@ -26,11 +30,6 @@ priv fn Table.find_column(t: Table, name: str) -> Option<u64> { t.cols.find_inde
 
 priv fn can_store(from: Type, to: Type) -> bool {
     from == to || from is .Null | .Str || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time && to is .Date | .Time) || to == .Str
-}
-
-priv fn check_nulls(t: str, d: ColDef, c: Column) fails { Error } {
-    if !d.not_null || c.valid.len() == 0 { return }
-    for v in c.valid { if v == 0 { fail Error.new("Constraint Error: column \"${d.name}\" of \"$t\" cannot be null") } }
 }
 
 /// What DEFAULT says, or NULL.
@@ -53,39 +52,22 @@ pub fn check_default(db: Db, d: ColDef) needs { std.tasks.Tasks, Files, Spill } 
     let _ = bind_default(mut c, db, d)?
 }
 
-/// The rows of `r` as rows of `t`: converted, with defaults for the columns that are not in `to`, and
-/// checked.
-pub fn fit_rows(db: Db, t: Table, to: Vec<u64>, r: Rel) -> Vec<Chunk> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    if r.fields.len() != to.len() { fail bad("table \"${t.name}\" needs ${to.len()} values but ${r.fields.len()} were given") }
-    for i in 0..to.len() {
-        let ty = t.cols[to[i]].ty
-        if !can_store(r.fields[i].ty, ty) { fail bad("column \"${t.cols[to[i]].name}\" is ${ty.name()} but the value is ${r.fields[i].ty.name()}; add an explicit CAST") }
-    }
-    let from: Vec<Option<u64>> = [to.find_index({ x => x == i }) for i in 0..t.cols.len()]
-    let c = Ctx {}
-    let fill: Vec<Expr> = []
-    for i in 0..t.cols.len() { fill.push(if from[i].is_some() || t.cols[i].default.len() == 0 { null_const(t.cols[i].ty) } else { coerce(bind_default(mut c, db, t.cols[i])?, t.cols[i].ty)? }) }
-    let ready: Vec<Chunk> = []
-    for x in r.chunks {
-        let own = Batch { cols: [], len: x.len, seed: Spill.ticket() }
-        let cols: Vec<Column> = []
-        for i in 0..t.cols.len() {
-            let col = if from[i] is .Some(k) { cast(x.cols[k].arg(), t.cols[i].ty, false)? } else if t.cols[i].default.len() == 0 { Column.nulls(t.cols[i].ty, x.len) } else { eval(fill[i], own)? }
-            check_nulls(t.name, t.cols[i], col)?
-            cols.push(move col)
-        }
-        ready.push(Chunk { len: x.len, cols })
-    }
-    ready
-}
-
 /// Whether a value in VALUES or SET is the word DEFAULT.
 priv fn is_default(e: Expr) -> bool { e.op == .Name && e.qual.len() == 0 && same(e.text, "default") }
+
+/// A query as a plan that `load` can run.
+pub fn planned(db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let c = Ctx {}
+    plan_select(mut c, db, q)?
+}
 
 pub fn insert(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let at = db.need(s.name)?
     let rows = s.query[0].rows
-    if rows.len() == 1 && rows[0].len() == 0 { return add_rows(mut db, at, s, [], Rel { chunks: [Chunk { len: 1, cols: [] }] })? }
+    if rows.len() == 1 && rows[0].len() == 0 {
+        let fit = fitting(db, db.tables[at], [], [])?
+        return add_chunks(mut db, at, s, fit, [Chunk { len: 1, cols: [] }])?
+    }
     if rows.any({ r => r.any({ e => is_default(e) }) }) {
         let t = db.tables[at]
         let to = pick_columns(t, s.names)?
@@ -93,18 +75,33 @@ pub fn insert(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Sp
         for r in mut q.rows { for i in 0..r.len() {
             if i < to.len() && is_default(r[i]) { r[i] = Expr { op: .Cast, ty: t.cols[to[i]].ty, args: [default_expr(t.cols[to[i]])?] } }
         } }
-        let r = query(db, q)?
-        return add_rows(mut db, at, s, to, r)?
+        let p = planned(db, q)?
+        return add_rows(mut db, at, s, to, move p)?
     }
-    let r = query(db, s.query[0])?
-    let to = pick_columns(db.tables[at], if s.by_name { [f.name.clone() for f in r.fields] } else { s.names })?
-    add_rows(mut db, at, s, to, r)?
+    let p = planned(db, s.query[0])?
+    let to = pick_columns(db.tables[at], if s.by_name { [f.name.clone() for f in p.fields] } else { s.names })?
+    add_rows(mut db, at, s, to, move p)?
 }
 
-/// Adds the rows of `r`, which are values for the columns `to`.
-pub fn add_rows(mut db: Db, at: u64, s: Stmt, to: Vec<u64>, r: Rel) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let ready = fit_rows(db, db.tables[at], to, r)?
-    let n = r.rows()
+/// Adds the rows of `p`, which are values for the columns `to`.
+pub fn add_rows(mut db: Db, at: u64, s: Stmt, to: Vec<u64>, move p: Plan) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if s.returning.len() > 0 {
+        let fit = fitting(db, db.tables[at], to, p.fields)?
+        let Rel { chunks, .. } = execute(move p, db)?
+        return add_chunks(mut db, at, s, fit, move chunks)?
+    }
+    let t = Table { name: db.tables[at].name.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp }
+    let rows = load(mut db, move p, t, to)?
+    let n = rows.rows
+    db.take_in(at, move rows)
+    Outcome { changed: .Some(n), dirty: n > 0 && !db.tables[at].temp }
+}
+
+/// The same for rows that are in memory, and with RETURNING.
+priv fn add_chunks(mut db: Db, at: u64, s: Stmt, fit: Fit, move chunks: Vec<Chunk>) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let ready = fit.all(move chunks)?
+    let n: u64 = 0
+    for c in ready { n += c.len }
     let back: Option<Rel> = if s.returning.len() > 0 { .Some(returned(db, at, s, ready.clone())?) } else { .None }
     db.will_add(at)
     load_chunks(mut db.tables[at], move ready)
@@ -187,9 +184,18 @@ pub fn rewrite(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, S
     }
     if marked { q.items.push(Item { expr: if once && s.kind == .Update { Expr.name("", MARK.clone()) } else { hit.clone() }, alias: MARK.clone() }) }
     else if s.kind == .Delete { q.filter.push(Expr.un(.Not, hit.clone())) }
-    let r = query(db, q)?
     let out = Outcome {}
-    if marked {
+    if !marked {
+        let p = planned(db, q)?
+        let rows = load(mut db, move p, t, pick_columns(t, [])?)?
+        rows.into(mut t)
+        out.changed = .Some(n)
+        out.dirty = !t.temp
+        db.put_table(at, move t)
+        return out
+    }
+    let r = query(db, q)?
+    {
         let changed = split_rows(db, r, true)?
         n = 0
         for c in changed { n += c.len }
@@ -200,8 +206,9 @@ pub fn rewrite(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, S
     }
     out.changed = .Some(n)
     if n == 0 { return out }
-    let ready = fit_rows(db, t, pick_columns(t, [])?, r)?
-    load_chunks(mut t, move ready)
+    let fit = fitting(db, t, pick_columns(t, [])?, r.fields)?
+    let Rel { chunks, .. } = move r
+    load_chunks(mut t, fit.all(move chunks)?)
     out.dirty = !t.temp
     db.put_table(at, move t)
     out
@@ -237,9 +244,9 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
         let t = Table { name: name.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp }
         let old = Vec.from_fn(t.cols.len(), { i => i })
         t.cols.push(move d)
-        let r = query(db, all_of(name))?
-        let ready = fit_rows(db, t, old, r)?
-        load_chunks(mut t, move ready)
+        let p = planned(db, all_of(name))?
+        let rows = load(mut db, move p, t, old)?
+        rows.into(mut t)
         db.put_table(at, move t)
         return done
     }
@@ -282,9 +289,9 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
                 if k == i { e = Expr { op: .Cast, ty: d.ty, args: [if s.exprs.len() > 0 { s.exprs[0].clone() } else { move e }] } }
                 q.items.push(Item { expr: move e, alias: t.cols[k].name.clone() })
             }
-            let r = query(db, q)?
-            let ready = fit_rows(db, t, pick_columns(t, [])?, r)?
-            load_chunks(mut t, move ready)
+            let p = planned(db, q)?
+            let rows = load(mut db, move p, t, pick_columns(t, [])?)?
+            rows.into(mut t)
             db.put_table(at, move t)
             return done
         }

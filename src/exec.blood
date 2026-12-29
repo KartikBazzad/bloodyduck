@@ -94,6 +94,8 @@ pub struct Goal {
     pub scatter: Option<view Scatter> = .None
     /// Bytes of output that may stay in memory. The rest goes to the temporary file.
     pub keep: u64 = NONE
+    /// Take a break once this many bytes have come out, so that they can be used up. See `pour`.
+    pub round: u64 = NONE
 }
 
 /// `part` counts the chunks that come from the same place.
@@ -211,15 +213,11 @@ pub fn keeps_build(k: JoinKind) -> bool { k is .Full | .Right | .RightSemi | .Ri
 /// Runs the streaming part of `p` on every core and collects rows in source order.
 pub fn stream(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
     let keep = goal.keep
-    let sinks = drive(p, db, move goal, hints, room)?
-    let parts: Vec<Tagged> = []
-    for s in move sinks.0 { parts.append_move(move s.out) }
-    parts.sort_by { a, b => a.order(b) }
-    let out: Vec<Chunk> = []
-    for t in move parts { let Tagged { chunk, .. } = move t; if chunk.len > 0 { out.push(move chunk) } }
+    let (sinks, joins) = drive(p, db, move goal, hints, room)?
+    let out = source_order(move sinks)
     // Without tables, this join was done in pieces, and these rows are among the others.
-    if p.kind == .Join && keeps_build(p.join) && sinks.1.len() > 0 {
-        let more = unmatched(p, sinks.1)
+    if p.kind == .Join && keeps_build(p.join) && joins.len() > 0 {
+        let more = unmatched(p, joins)
         for c in more { db.trace.gave(p.tag, c.len) }
         out.append_move(move more)
         return settle_chunks(move out, keep)?
@@ -228,6 +226,12 @@ pub fn stream(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64) -> 
 }
 
 pub fn drive(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64) -> (Vec<Sink>, Vec<JoinTable>) needs { std.tasks.Tasks, Spill } fails { Error } {
+    drive_in_rounds(p, db, move goal, hints, room, false, { move _: Vec<Chunk>, _: bool => Result.Ok(()) })?
+}
+
+/// `drive`. With `Goal.round`, `each` gets the output, in order and part by part, and whether more
+/// will come. `more` says so for the last part.
+pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64, more: bool, each: (move Vec<Chunk>, bool) -> Result<(), Error>) -> (Vec<Sink>, Vec<JoinTable>) needs { std.tasks.Tasks, Spill } fails { Error } {
     let stages: Vec<view Plan> = []
     let joins: Vec<JoinTable> = []
     let cur: view Plan = p
@@ -289,20 +293,88 @@ pub fn drive(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room: u64) -> (
     }
     let t0 = if db.trace.is_on() { std.perf.now_ns() } else { 0 }
     pipe.ready = unpack_early(pipe)
-    let sinks = launch(pipe)?
+    let next = std.sync.Atomic.new(0u64)
+    if pipe.goal.round != NONE {
+        pipe.goal.round = std.num.min(pipe.goal.round, share(left))
+        pipe.goal.keep = pipe.goal.round * 2
+        let late = p.kind == .Join && keeps_build(p.join) && pipe.joins.len() > 0
+        loop {
+            let got = launch(pipe, next)?
+            // Workers finish what they start, so everything before `next` has come out.
+            let done = next.load(.Relaxed) >= pipe.chunks.len()
+            hand_over(source_order(move got), p.fields, pipe.goal.round, !done || late || more, each)?
+            if done { break }
+            pipe.held.store(0, .Relaxed)
+        }
+        if late { hand_over(unmatched(p, pipe.joins), p.fields, pipe.goal.round, more, each)? }
+        return ([], [])
+    }
+    let sinks = launch(pipe, next)?
     if sinks.any({ s => s.full }) {
         // Too many groups. The rows are read again, and scattered into bins that can be grouped one by one.
         pipe.goal.agg = .None
         pipe.full.store(0, .Relaxed)
-        sinks = launch(pipe)?
+        next.store(0, .Relaxed)
+        sinks = launch(pipe, next)?
     } else if pipe.once && pipe.goal.agg.is_some() { for c in pipe.chunks { c.free_temp() } }
     if db.trace.is_on() { db.trace.divide(pipe.tags, pipe.work, std.perf.now_ns() - t0) }
     let Pipe { joins, .. } = move pipe
     (sinks, joins)
 }
 
-priv fn launch(pipe: Pipe) -> Vec<Sink> needs { std.tasks.Tasks, Spill } fails { Error } {
-    let next = std.sync.Atomic.new(0u64)
+/// The output of all workers in the order of the source.
+priv fn source_order(move sinks: Vec<Sink>) -> Vec<Chunk> {
+    let parts: Vec<Tagged> = []
+    for s in move sinks { parts.append_move(move s.out) }
+    parts.sort_by { a, b => a.order(b) }
+    let out: Vec<Chunk> = []
+    for t in move parts { let Tagged { chunk, .. } = move t; if chunk.len > 0 { out.push(move chunk) } }
+    out
+}
+
+/// What `pour` passes on at a time, unless there is less memory than that.
+const ROUND: u64 = 1000000000
+
+/// Runs `p` and passes its rows on part by part, in order. No more of them are in memory at a time than
+/// `room` allows. `each` also gets to know whether more will come, and is called at least once.
+pub fn pour(move p: Plan, db: Db, room: u64, more: bool, each: (move Vec<Chunk>, bool) -> Result<(), Error>) needs { std.tasks.Tasks, Spill } fails { Error } {
+    let round = std.num.min(ROUND, share(room))
+    if p.kind == .UnionAll {
+        let b = p.kids.try_pop() ?? Plan { kind: .Rows }
+        let a = p.kids.try_pop() ?? Plan { kind: .Rows }
+        pour(move a, db, room, true, each)?
+        pour(move b, db, room, more, each)?
+        return
+    }
+    // Rows that are there already.
+    if p.kind == .Rows && p.rows.all({ c => c.cols.len() == p.cols.len() && c.cols.len() > 0 }) && p.cols.all({ i => p.cols[i] == i }) {
+        hand_over(std.mem.take(mut p.rows), p.fields, round, more, each)?
+        return
+    }
+    if is_streaming(p) || p.kind is .Scan | .Rows | .Join { let _ = drive_in_rounds(p, db, Goal { round }, [], room, more, each)?; return }
+    hand_over(run(p, db, [], room, share(room))?, p.fields, round, more, each)?
+}
+
+/// Passes chunks on, those in the temporary file a few at a time.
+priv fn hand_over(move chunks: Vec<Chunk>, fields: Vec<Field>, round: u64, more: bool, each: (move Vec<Chunk>, bool) -> Result<(), Error>) needs { std.tasks.Tasks, Spill } fails { Error } {
+    let part: Vec<Chunk> = []
+    let size: u64 = 0
+    for c in move chunks {
+        let n = if c.in_temp() { c.size } else { c.cost() }
+        if part.len() > 0 && size + n > round * 2 {
+            passed(each(all_from_temp(std.mem.take(mut part), fields)?, true))?
+            size = 0
+        }
+        size += n
+        part.push(move c)
+    }
+    passed(each(all_from_temp(move part, fields)?, more))?
+}
+
+/// Turns a result back into a failure.
+pub fn passed(move r: Result<(), Error>) fails { Error } { match move r { .Ok(_) => {}, .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
+
+priv fn launch(pipe: Pipe, next: std.sync.Atomic<u64>) -> Vec<Sink> needs { std.tasks.Tasks, Spill } fails { Error } {
     let got = std.sync.Atomic.new(0u64)
     let ids: Vec<u64> = Vec.from_fn(pipe.width, { i => i })
     let sinks: Vec<Sink> = if pipe.width == 1 { [work(pipe, next, got)] } else { std.tasks.par_map(ids, { _ => work(pipe, next, got) }) }
@@ -358,6 +430,7 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
     try {
         loop {
             if stop != NONE && got.load(.Relaxed) >= stop { break }
+            if p.held.load(.Relaxed) >= p.goal.round { break }
             Spill.check()?
             let at = next.fetch_add(1, .Relaxed)
             if at >= p.chunks.len() || s.full || p.full.load(.Relaxed) == 1 { break }

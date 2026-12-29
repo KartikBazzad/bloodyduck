@@ -259,8 +259,9 @@ priv fn load_columns(c: Chunk, kept: Vec<u64>, fields: Vec<Field>) -> Chunk need
     out
 }
 
-/// `append` for some rows and columns of a chunk. The statistics wait for `finish`.
-priv fn Table.append_rows(mut t: Table, src: Chunk, cols: Vec<u64>, from: u64, to: u64) {
+/// Adds some rows and columns of a chunk, topping up the last row group before starting another. That
+/// leaves row groups without statistics and places.
+pub fn Table.append_rows(mut t: Table, src: Chunk, cols: Vec<u64>, from: u64, to: u64) {
     let at = from
     while at < to {
         let last = t.groups.len()
@@ -271,6 +272,8 @@ priv fn Table.append_rows(mut t: Table, src: Chunk, cols: Vec<u64>, from: u64, t
         let take = std.num.min(GROUP_ROWS - t.groups[last - 1].len, to - at)
         for k in 0..cols.len() { t.groups[last - 1].cols[k].append(src.cols[cols[k]].window(at, at + take)) }
         t.groups[last - 1].len += take
+        t.groups[last - 1].places = []
+        t.groups[last - 1].stats = []
         at += take
     }
 }

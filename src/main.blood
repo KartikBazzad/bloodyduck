@@ -32,7 +32,6 @@ enum Write { Changes, Compact, Commit }
 
 linear struct Shell {
     db: Db
-    disk: Option<Disk>
     /// Notices Ctrl-C while a statement runs, in the line editor's sessions. Elsewhere Ctrl-C ends
     /// the program, as it does for any other.
     watch: Option<std.sys.SignalWatcher> = .None
@@ -105,11 +104,11 @@ priv fn Shell.save(mut s: Shell) needs { std.sys.Fs, std.tasks.Tasks, std.sys.St
 /// Saves changes to the database file, if there is one.
 priv fn Shell.write(mut s: Shell, how: Write) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let problem = ""
-    match move std.mem.replace(mut s.disk, .None) {
+    match move std.mem.replace(mut s.db.disk, .None) {
         .None => {}
         .Some(d) => {
             try { match how { .Changes => d.save(mut s.db)?, .Compact => d.compact(mut s.db)?, .Commit => d.commit_txn(mut s.db)? } } catch { Error { msg } => { problem = msg } }
-            match move std.mem.replace(mut s.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+            match move std.mem.replace(mut s.db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
         }
     }
     if problem.len() > 0 { fail Error.new(problem) }
@@ -152,7 +151,7 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Clock, std.sys
             }
             if q.kind == .Commit && s.db.can_commit() && s.db.has_changes() {
                 // The changes are safe before anyone is told so.
-                if s.disk.is_some() { s.write(.Commit)?; s.dirty = false } else { let _ = s.db.keep() }
+                if s.db.disk.is_some() { s.write(.Commit)?; s.dirty = false } else { let _ = s.db.keep() }
                 if s.interactive { s.print("committed\n") }
                 s.time(t0)
                 continue
@@ -304,7 +303,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
         let most = memory_size()
         if most != NONE { Spill.set_limit(most / 10 * 6) }
         Spill.set_folder(std.sys.temp_dir())
-        let s = Shell { db: Db.new(), disk: .None }
+        let s = Shell { db: Db.new() }
         let sql: Vec<str> = []
         let path = ""
         let readonly = false
@@ -332,7 +331,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
         if console.is_some() { s.start_watching() }
         if !s.done && path.len() > 0 {
             let problem = ""
-            try { let d = open_disk(path, readonly, mut s.db)?; match move std.mem.replace(mut s.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
+            try { let d = open_disk(path, readonly, mut s.db)?; match move std.mem.replace(mut s.db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
             if problem.len() > 0 { s.fail_with(problem); s.done = true }
             else if !readonly { keep_near(path) }
         }
@@ -341,13 +340,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
             else { s.interactive = std.sys.Stdio.is_tty(0); s.stdin(move console) }
             if s.db.has_changes() { std.sys.Stdio.eprintln("The open transaction was rolled back, because it was not committed.") }
             s.db.take_back()
+            s.db.trim()
             s.save()
         }
         s.stop_watching()
-        let Shell { db, disk, watch, failed, .. } = move s
+        match move std.mem.replace(mut s.db.disk, .None) { .Some(d) => d.close(), .None => {} }
+        let Shell { db, watch, failed, .. } = move s
         match move watch { .Some(w) => w.close() catch { std.sys.IoError { .. } => {} }, .None => {} }
         db.close()
-        match move disk { .Some(d) => d.close(), .None => {} }
         if failed { 1 } else { 0 }
     }
 }

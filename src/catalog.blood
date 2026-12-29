@@ -30,6 +30,8 @@ pub struct Table {
 pub linear struct Db {
     pub tables: Vec<Table>
     pub file: std.ReadMap
+    /// Where the tables are saved, if they are.
+    pub disk: Option<Disk> = .None
     /// One flag per stored block: 1 once its checksum has been verified.
     pub checked: Vec<std.sync.Atomic<u32>> = []
     /// Parquet files the running statement reads.
@@ -58,7 +60,8 @@ pub fn Db.set_clock(mut db: Db, now: i64) {
 pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty(), links: Vec.new_linear() } }
 
 pub fn Db.close(move db: Db) {
-    let Db { file, links, .. } = move db
+    let Db { file, links, disk, .. } = move db
+    match move disk { .Some(d) => d.forget(), .None => {} }
     links.drain_with({ move k => k.close() })
     file.close() catch { std.os.Errno { .. } => {} }
 }
@@ -137,9 +140,15 @@ pub shareable service Files {
     fn write(path: str, bytes: Vec<u8>) -> bool fails { Error }
     /// Removes a file or an empty folder, if that can be done.
     fn remove(path: str)
+    /// Writes row groups to the database file ahead of the next save. See `Disk.store`.
+    fn store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) fails { Error }
+    /// The database file as it is now.
+    fn map_disk(d: Disk) -> std.ReadMap from {} fails { Error }
+    /// Takes back row groups in the database file that no table has. See `Disk.trim`.
+    fn trim(mut d: Disk, tables: Vec<Table>)
 }
 
-pub layer Files.Disk: Files needs { std.sys.Fs } {
+pub layer Files.Disk: Files needs { std.sys.Fs, std.tasks.Tasks } {
     fn read(path: str) -> Vec<u8> fails { Error } {
         std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot read file \"$path\"") }
     }
@@ -164,6 +173,9 @@ pub layer Files.Disk: Files needs { std.sys.Fs } {
         !old
     }
     fn remove(path: str) { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
+    fn store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) fails { Error } { d.store(mut tables, todo)? }
+    fn map_disk(d: Disk) -> std.ReadMap fails { Error } { d.map()? }
+    fn trim(mut d: Disk, tables: Vec<Table>) { d.trim(tables) }
 }
 
 priv fn why(k: std.sys.IoKind) -> str {
@@ -186,6 +198,9 @@ pub layer Files.None: Files {
     fn make_dir(path: str) -> bool fails { Error } { fail Error.new(NO_FILES.clone()) }
     fn write(path: str, bytes: Vec<u8>) -> bool fails { Error } { fail Error.new(NO_FILES.clone()) }
     fn remove(path: str) {}
+    fn store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) fails { Error } { fail Error.new(NO_FILES.clone()) }
+    fn map_disk(d: Disk) -> std.ReadMap fails { Error } { fail Error.new(NO_FILES.clone()) }
+    fn trim(mut d: Disk, tables: Vec<Table>) {}
 }
 
 pub fn Table.rows(t: Table) -> u64 {
@@ -235,25 +250,4 @@ pub fn Chunk.with_stats(move c: Chunk) -> Chunk {
     for x in c.cols { stats.push(x.stat()) }
     c.stats = move stats
     c
-}
-
-/// Appends rows, topping up the last row group before starting another.
-pub fn Table.append(mut t: Table, src: Chunk) {
-    let at: u64 = 0
-    while at < src.len {
-        let last = t.groups.len()
-        if last == 0 || t.groups[last - 1].len >= GROUP_ROWS {
-            let cols: Vec<Column> = []
-            for d in t.cols { cols.push(Column.new(d.ty)) }
-            t.groups.push(Chunk { len: 0, cols })
-            last += 1
-        }
-        let g = std.mem.replace(mut t.groups[last - 1], Chunk { len: 0, cols: [] })
-        g.places = []
-        let take = std.num.min(GROUP_ROWS - g.len, src.len - at)
-        for k in 0..src.cols.len() { g.cols[k].append(src.cols[k].window(at, at + take)) }
-        g.len += take
-        at += take
-        t.groups[last - 1] = g.with_stats()
-    }
 }

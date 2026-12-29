@@ -39,6 +39,7 @@ pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, 
         if db.txn.is_none() { fail txn_error("cannot ${if s.kind == .Commit { "commit" } else { "roll back" }}: no transaction is active") }
         if s.kind == .Commit && db.can_commit() { return Outcome { note: "committed", dirty: db.keep() } }
         db.take_back()
+        db.trim()
         return Outcome { note: if s.kind == .Commit { "rolled back, because a statement in the transaction failed" } else { "rolled back" } }
     }
     try {
@@ -47,11 +48,19 @@ pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, 
         let own: Vec<Stmt> = if db.has_views() { [s.clone()] } else { [] }
         for x in mut own { open_views(mut x, db)? }
         let o = run_linking(mut db, if own.len() > 0 { own[0] } else { s })?
+        if changes_rows(s.kind) { db.release() }
         Spill.clear()
         if db.txn.is_some() { o.dirty = false }
         o
-    } catch { Error { msg } => { Spill.clear(); db.break_txn(); fail Error { msg } } }
+    } catch { Error { msg } => {
+        Spill.clear()
+        db.break_txn()
+        if db.txn.is_none() { db.trim() }
+        fail Error { msg }
+    } }
 }
+
+priv fn changes_rows(k: StmtKind) -> bool { k is .CreateTable | .Alter | .Insert | .CopyFrom | .Delete | .Update }
 
 /// Changes a setting, as in DuckDB.
 priv fn change_setting(name: str, value: str) -> str needs { Spill } fails { Error } {
@@ -214,14 +223,15 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
             } else if s.query.len() > 0 {
                 let q = s.query[0].clone()
                 if s.empty { q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Sub, sub: [move q] }], limit: .Some(0) } }
-                let r = query(db, q)?
-                t.cols = columns_of(r.fields)
+                let p = planned(db, q)?
+                t.cols = columns_of(p.fields)
                 if s.names.len() > t.cols.len() { fail bad("the query has ${t.cols.len()} columns but ${s.names.len()} names were given") }
                 for i in 0..s.names.len() { t.cols[i].name = s.names[i].clone() }
-                let Rel { chunks, .. } = move r
-                load_chunks(mut t, move chunks)
+                check_twice(t)?
+                let rows = load(mut db, move p, t, pick_columns(t, [])?)?
+                rows.into(mut t)
             }
-            for i in 0..t.cols.len() { for k in 0..i { if same(t.cols[i].name, t.cols[k].name) { fail Error.new("Catalog Error: column \"${t.cols[i].name}\" is listed twice") } } }
+            check_twice(t)?
             for d in t.cols { check_default(db, d)? }
             if at is .Some(i) { db.put_table(i, move t) } else { db.add_table(move t) }
             Outcome { note: "created \"${s.name}\"", dirty: !s.temp }
@@ -242,19 +252,16 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
             let at = db.need(s.name)?
             if s.is_parquet() {
                 let q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [copy_source(s)] }
-                let r = query(db, q)?
-                return add_rows(mut db, at, s, pick_columns(db.tables[at], s.names)?, r)?
+                let p = planned(db, q)?
+                return add_rows(mut db, at, s, pick_columns(db.tables[at], s.names)?, move p)?
             }
             let defs = pick_columns(db.tables[at], s.names)?
             let key = FileArgs { paths: [s.path.clone()], header: s.header, delim: s.delim }
             let (files, keep) = read_all(db, key, .None)?
             let (cols, groups) = read_csvs(files, keep, key, [db.tables[at].cols[i].clone() for i in defs], false)?
-            let r = Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty } for d in cols], chunks: groups }
-            if s.names.len() > 0 { return add_rows(mut db, at, s, defs, r)? }
-            let n = r.rows()
-            db.will_add(at)
-            load_chunks(mut db.tables[at], move r.chunks)
-            Outcome { changed: .Some(n), dirty: n > 0 && !db.tables[at].temp }
+            let p = Plan { kind: .Rows, rows: groups }
+            for d in cols { p.fields.push(Field { id: p.fields.len(), name: d.name.clone(), ty: d.ty }) }
+            add_rows(mut db, at, s, defs, move p)?
         }
         .CopyTo => {
             let q = if s.query.len() > 0 { s.query[0].clone() } else { all_of(s.name) }
@@ -282,6 +289,10 @@ priv fn run_linked(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, File
         .Set => Outcome { note: change_setting(s.name, s.value)? }
         .Begin | .Commit | .Rollback => Outcome {}
     }
+}
+
+priv fn check_twice(t: Table) fails { Error } {
+    for i in 0..t.cols.len() { for k in 0..i { if same(t.cols[i].name, t.cols[k].name) { fail Error.new("Catalog Error: column \"${t.cols[i].name}\" is listed twice") } } }
 }
 
 pub fn all_of(name: str) -> Select { Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Table, name: name.clone() }] } }
