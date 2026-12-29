@@ -63,6 +63,8 @@ pub struct Expr {
     pub part: Vec<Expr> = []
     pub order: Vec<OrderBy> = []
     pub frame: Frame = Frame {}
+    /// The finished pattern of a function for regular expressions.
+    pub rx: Vec<Pattern> = []
 }
 
 pub struct OrderBy { pub expr: Expr, pub desc: bool = false, pub nulls_first: bool = false }

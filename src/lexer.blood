@@ -33,6 +33,27 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
             continue
         }
         let at = i
+        if (c == 'e' || c == 'E') && i + 1 < n && s[i + 1] == '\'' {
+            i += 2
+            let body: Vec<u8> = []
+            let end = unescape(s, i, mut body) ?? fail Error.new("Parser Error: quote opened at byte $at is never closed")
+            i = end
+            out.push(Tok { kind: .Text, text: std.text.from_utf8_lossy(body), at })
+            continue
+        }
+        if c == '$' {
+            // Text between $$ and $$, or $x$ and $x$, is taken as it is.
+            let k = i + 1
+            while k < n && (is_word_start(s[k]) || (is_digit(s[k]) && k > i + 1)) { k += 1 }
+            if k < n && s[k] == '$' {
+                let mark = s[i..k + 1]
+                let end = std.bytes.find(s, k + 1, n, mark)
+                if end == n { fail Error.new("Parser Error: quote opened at byte $at is never closed") }
+                out.push(Tok { kind: .Text, text: std.text.from_utf8_lossy(s[k + 1..end]), at })
+                i = end + mark.len()
+                continue
+            }
+        }
         if is_word_start(c) {
             while i < n && (is_word_start(s[i]) || is_digit(s[i]) || s[i] == '$') { i += 1 }
             out.push(Tok { kind: .Word, text: std.text.from_utf8_lossy(s[at..i]), at })
@@ -74,6 +95,13 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
             out.push(Tok { kind: if c == '"' { .Quoted } else { .Text }, text: std.text.from_utf8_lossy(body), at })
             continue
         }
+        let known: str = ""
+        for op in ["!~~*", "!~~", "!~*", "~~*", "!~", "~~", "~*"] { if known.len() == 0 && std.bytes.starts_with(s[i..], op) { known = op.clone() } }
+        if known.len() > 0 {
+            i += known.len()
+            out.push(Tok { kind: .Sym, text: known, at })
+            continue
+        }
         let two = if i + 1 < n { std.text.from_utf8_lossy(s[i..i + 2]) } else { "" }
         if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "//" || two == "==" || two == "**" || two == ":=" || two == "=>" || two == "<<" || two == ">>" || two == "^@" {
             out.push(Tok { kind: .Sym, text: two, at })
@@ -92,6 +120,38 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
     if last > 0 && out[last - 1].end == 0 { out[last - 1].end = n }
     out.push(Tok { kind: .End, text: "", at: n })
     out
+}
+
+/// Reads the text of `E'...'` up to its end, which is where it goes on.
+priv fn unescape(s: [u8], from: u64, mut out: Vec<u8>) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == '\'' {
+            if i < s.len() && s[i] == c { out.push(c); i += 1; continue }
+            return .Some(i)
+        }
+        if c != '\\' || i == s.len() { out.push(c); continue }
+        let x = s[i]
+        i += 1
+        match x {
+            'b' => out.push(8), 'f' => out.push(12), 'n' => out.push(10), 'r' => out.push(13), 't' => out.push(9)
+            'x' if i < s.len() && hex_value(s[i]).is_some() => {
+                let n = hex_value(s[i]) ?? 0
+                i += 1
+                if i < s.len() && hex_value(s[i]) is .Some(d) { n = n * 16 + d; i += 1 }
+                out.push(n.to_u8())
+            }
+            _ if x >= '0' && x <= '7' => {
+                let n = (x - '0').to_u32()
+                for _ in 0..2 { if i < s.len() && s[i] >= '0' && s[i] <= '7' { n = n * 8 + (s[i] - '0').to_u32(); i += 1 } }
+                out.push((n & 255).to_u8())
+            }
+            _ => out.push(x)
+        }
+    }
+    .None
 }
 
 test "lexes words, numbers, strings and comments" {

@@ -7,7 +7,7 @@ every core. This document explains how it works inside. To use it, read the [gui
 
 - [Layers](#layers) · [Where things are](#where-things-are)
 - [Storage](#storage) · [Transactions](#transactions) · [Larger than memory](#larger-than-memory)
-- [Subqueries](#subqueries) · [Recursion and ASOF joins](#recursion-and-asof-joins) · [Views and defaults](#views-and-defaults)
+- [Subqueries](#subqueries) · [Recursion and ASOF joins](#recursion-and-asof-joins) · [Regular expressions](#regular-expressions) · [Views and defaults](#views-and-defaults)
 - [Parquet](#parquet) · [Many files as one table](#many-files-as-one-table)
 - [Shell](#shell) · [How it is tested](#how-it-is-tested) · [Known weak spots](#known-weak-spots)
 - [Measurements that started it](#measurements-that-started-it)
@@ -76,6 +76,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `spill` `large` | The temporary file, and what to do when an operator does not fit |
 | `text_funcs` `date_funcs` `math_funcs` `dates` `decimal` | Functions and number formats |
 | `catalog` `store` `pack` `codec` `words` `txn` | Tables, the database file, its encodings, transactions |
+| `regex` `pattern` `automaton` `unicode` | [Regular expressions](#regular-expressions) |
 | `load` | Rows on their way into a table, and out of memory |
 | `parquet` `csv` `texts` `files` | Reading other files, one or many |
 | `export` `parquet_write` `partition` | Writing files, and folders of them |
@@ -203,6 +204,30 @@ again in every round, so the join order fits the number of new rows. 100,000 rou
 that aggregation uses, says where the rows with the same equal columns are, and each left row finds the nearest of
 them by binary search. Other conditions move it on from there. The left side is worked through in parallel. Five million rows against three million take 0.22 s.
 
+## Regular expressions
+
+Blood's library has none, so this is an engine of our own. It understands the syntax of RE2, as DuckDB does, and gives
+the same matches.
+
+- **A pattern becomes a program over bytes** (`pattern.blood`, `automaton.blood`). A character class turns into the byte
+  ranges of its UTF-8 form, put together so that each byte leaves one way to go on.
+- **The program runs as an automaton.** A set of places in the program is a state, and a table says which state follows on
+  which byte. So a search is one lookup per byte, whatever the pattern is. Most tables are small and are finished when the
+  query is prepared, so all workers share them. The others are filled in while searching, by each worker for itself, and
+  start over when they reach a million entries.
+- **Order decides.** `a|ab` takes `a`, as the first alternative that fits. A state therefore keeps its places in their
+  order, and stops at the first that is a match.
+- **`$` and `\b`** depend on the next byte. A state with such a check is worked out again, from the places that led to it,
+  once that byte is known.
+- **Where a match starts** comes from a second automaton, which reads backwards from its end. Only if a group is asked for,
+  a third pass tries the ways through this one match. It notes what it has tried, so it cannot take long either.
+- **Shortcuts:** a pattern that starts with fixed letters looks for those first, and texts in a dictionary are looked at
+  once each.
+- **Unicode:** the tables for `\p{...}` and for ignoring case come from asking DuckDB about every character.
+
+On the 6 million comments of `lineitem`, `regexp_matches` takes 14 to 41 ms where DuckDB takes 34 to 87 ms, and removing
+all vowels with `regexp_replace` 208 ms against 656 ms.
+
 ## Views and defaults
 
 A view is kept as its text and planned again each time, so it follows changes to its tables. Defaults are text as well.
@@ -323,6 +348,7 @@ kinds of processor.
 | `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
 | `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, that a file several times the size of it can be read, imported, changed and exported, and what is left when any of that cannot be written. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
+| `tests/regex.py` | Random patterns, options and texts, with patterns as constants and out of a column, compared with DuckDB. Also that what DuckDB refuses is refused. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |

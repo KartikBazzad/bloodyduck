@@ -14,6 +14,8 @@ pub enum Func {
     BitAnd, BitOr, BitXor, BitNot, BitCount, ShiftLeft, ShiftRight, Gcd, Lcm, Factorial
     // text_funcs.blood
     Chr, Ascii, Unicode, ByteLen, BitLen, Levenshtein, Hamming, Jaccard, ConcatWs, Translate, TrimSet, LTrimSet, RTrimSet, Hex, Bin, ToBase, Md5, Sha1, Sha256
+    // regex.blood
+    RxTest, RxWhole, RxReplace, RxExtract, RxEscape
     // date_funcs.blood
     DayName, MonthName, LastDay, Strftime, Strptime, MakeTime, EpochUs, EpochMs, EpochNs, FromEpoch, DateSub, TimeBucket
 }
@@ -121,6 +123,11 @@ pub fn match_func(w: str) -> Option<FuncInfo> {
         "md5" => FuncInfo { func: .Md5, min: 1, max: 1, args: "s", out: .Str }
         "sha1" => FuncInfo { func: .Sha1, min: 1, max: 1, args: "s", out: .Str }
         "sha256" => FuncInfo { func: .Sha256, min: 1, max: 1, args: "s", out: .Str }
+        "regexp_matches" => FuncInfo { func: .RxTest, min: 2, max: 3 }
+        "regexp_full_match" => FuncInfo { func: .RxWhole, min: 2, max: 3 }
+        "regexp_replace" => FuncInfo { func: .RxReplace, min: 3, max: 4 }
+        "regexp_extract" => FuncInfo { func: .RxExtract, min: 2, max: 4 }
+        "regexp_escape" => FuncInfo { func: .RxEscape, min: 1, max: 1, args: "s", out: .Str }
         "dayname" => FuncInfo { func: .DayName, min: 1, max: 1, args: "t", out: .Str }
         "monthname" => FuncInfo { func: .MonthName, min: 1, max: 1, args: "t", out: .Str }
         "last_day" => FuncInfo { func: .LastDay, min: 1, max: 1, args: "t", out: .Date }
@@ -211,6 +218,7 @@ pub fn mix_bits(n: u64) -> u64 {
 
 pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
     if e.func == .Coalesce { return coalesce(e, b)? }
+    if e.func is .RxTest | .RxWhole | .RxReplace | .RxExtract | .RxEscape { return regex_func(e, b)? }
     if e.func == .Random { return Column { ty: .Float, len: b.len, floats: Vec.from_fn(b.len, { i => random_at(e.int.to_u64(), b.seed, i) }) } }
     let own: Vec<Column> = []
     for x in e.args { own.push(eval_own(x, b)?) }

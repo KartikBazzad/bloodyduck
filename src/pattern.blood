@@ -1,0 +1,496 @@
+namespace bloodyduck
+
+// Regular expressions, from text to a tree. The syntax is that of RE2, which DuckDB uses, and so is what is
+// refused: look-ahead and back-references would need more time than the length of the text allows.
+
+@derive(Copy, Eq)
+pub enum RxOp { Empty, Set, Start, End, LineStart, LineEnd, Border, NoBorder, Cat, Or, Star, Plus, Maybe, Repeat, Group }
+
+/// Characters `lo` to `hi`.
+@derive(Copy, Eq)
+pub struct Chars { pub lo: u32, pub hi: u32 }
+
+pub struct RxNode {
+    pub op: RxOp
+    pub kids: Vec<u32> = []
+    pub set: Vec<Chars> = []
+    /// Prefers fewer rounds, as in `a*?`.
+    pub lazy: bool = false
+    pub least: u64 = 0
+    pub most: u64 = 0
+    /// Which `(...)` it is, from 1.
+    pub group: u32 = 0
+}
+
+/// `kids` are positions in `nodes`.
+pub struct RxTree { pub nodes: Vec<RxNode>, pub root: u32, pub groups: u64 }
+
+@derive(Copy, Eq)
+pub struct RxFlags { pub fold: bool = false, pub lines: bool = false, pub dot_all: bool = false, pub swap: bool = false }
+
+/// `{2,}` has no end.
+pub const ENDLESS: u64 = 0xffffffff
+const MOST_ROUNDS: u64 = 1000
+const LAST_CHAR: u32 = 0x10ffff
+
+@derive(Copy)
+struct FoldRun { lo: u32, hi: u32, every: u32, step: i64 }
+
+struct RxReader {
+    s: Vec<u8>
+    at: u64 = 0
+    flags: RxFlags
+    nodes: Vec<RxNode> = []
+    groups: u64 = 0
+    folds: Vec<FoldRun> = []
+}
+
+priv fn rx_bad(what: str, part: [u8]) -> Error { Error.new("Invalid Input Error: $what: ${std.text.from_utf8_lossy(part)}") }
+
+pub fn parse_pattern(s: [u8], flags: RxFlags) -> RxTree fails { Error } {
+    let r = RxReader { s: s.to_vec(), flags }
+    if flags.fold { r.folds = fold_runs() }
+    let root = r.either(0)?
+    if r.at < r.s.len() { fail rx_bad("unexpected )", r.s) }
+    RxTree { nodes: move r.nodes, root, groups: r.groups }
+}
+
+/// A tree that matches `s` as it is written.
+pub fn plain_pattern(s: [u8], flags: RxFlags) -> RxTree fails { Error } {
+    let r = RxReader { s: s.to_vec(), flags }
+    if flags.fold { r.folds = fold_runs() }
+    let kids: Vec<u32> = []
+    while r.at < r.s.len() { let c = r.char(); kids.push(r.one(c)) }
+    let root = r.add(RxNode { op: .Cat, kids })
+    RxTree { nodes: move r.nodes, root, groups: 0 }
+}
+
+priv fn fold_runs() -> Vec<FoldRun> {
+    let d = Digits { text: FOLDS }
+    let out: Vec<FoldRun> = []
+    let at: u64 = 0
+    while d.at < d.text.len() {
+        at += d.next()
+        let shape = d.next()
+        let step = d.next()
+        let every = (shape & 1) + 1
+        out.push(FoldRun { lo: at.to_u32(), hi: (at + (shape >> 1) * every).to_u32(), every: every.to_u32(), step: if step & 1 == 0 { (step >> 1).to_i64() } else { -((step >> 1) + 1).to_i64() } })
+    }
+    out
+}
+
+priv fn RxReader.add(mut r: RxReader, move n: RxNode) -> u32 {
+    r.nodes.push(move n)
+    r.nodes.len().to_u32() - 1
+}
+
+/// The byte at `at + k`, or 0 behind the end.
+priv fn RxReader.peek(r: RxReader, k: u64) -> u8 { if r.at + k < r.s.len() { r.s[r.at + k] } else { 0 } }
+
+priv fn RxReader.char(mut r: RxReader) -> u32 {
+    let c = code_at(r.s, r.at).to_u32()
+    r.at = next_char(r.s, r.at)
+    c
+}
+
+/// A node for one character, or for all that differ from it only in case.
+priv fn RxReader.one(mut r: RxReader, c: u32) -> u32 {
+    let set: Vec<Chars> = []
+    r.include(mut set, [Chars { lo: c, hi: c }], false)
+    tidy(mut set)
+    r.add(RxNode { op: .Set, set })
+}
+
+/// Alternatives, up to a closing parenthesis or the end.
+priv fn RxReader.either(mut r: RxReader, depth: u64) -> u32 fails { Error } {
+    if depth > 1000 { fail rx_bad("expression nests too deeply", r.s) }
+    let kids: Vec<u32> = [r.row(depth)?]
+    while r.peek(0) == '|' { r.at += 1; kids.push(r.row(depth)?) }
+    if kids.len() == 1 { return kids[0] }
+    r.add(RxNode { op: .Or, kids })
+}
+
+/// Things one after the other.
+priv fn RxReader.row(mut r: RxReader, depth: u64) -> u32 fails { Error } {
+    let kids: Vec<u32> = []
+    // Where the last repetition operator starts, if nothing came after it.
+    let last = NONE
+    while r.at < r.s.len() {
+        let c = r.s[r.at]
+        if c == '|' || c == ')' { break }
+        let from = r.at
+        if c == '*' || c == '+' || c == '?' || c == '{' {
+            if r.repetition()? is .Some(n) {
+                if kids.len() == 0 { fail rx_bad("no argument for repetition operator", r.s[from..r.at]) }
+                if r.peek(0) == '?' { r.at += 1; n.lazy = !n.lazy }
+                if last != NONE { fail rx_bad("bad repetition operator", r.s[last..r.at]) }
+                let own = kids.len() - 1
+                n.kids = [kids[own]]
+                let deep = n.op == .Repeat
+                kids[own] = r.add(move n)
+                if deep && r.rounds_left(kids[own], MOST_ROUNDS) == 0 { fail rx_bad("invalid repetition size", r.s[from..r.at]) }
+                last = from
+                continue
+            }
+            last = NONE
+            r.at += 1
+            kids.push(r.one('{'))
+            continue
+        }
+        last = NONE
+        match c {
+            '(' => { if r.group(depth)? is .Some(k) { kids.push(k) } }
+            '^' => { r.at += 1; kids.push(r.add(RxNode { op: if r.flags.lines { .LineStart } else { .Start } })) }
+            '$' => { r.at += 1; kids.push(r.add(RxNode { op: if r.flags.lines { .LineEnd } else { .End } })) }
+            '.' => {
+                r.at += 1
+                let set: Vec<Chars> = if r.flags.dot_all { [Chars { lo: 0, hi: LAST_CHAR }] } else { [Chars { lo: 0, hi: 9 }, Chars { lo: 11, hi: LAST_CHAR }] }
+                kids.push(r.add(RxNode { op: .Set, set }))
+            }
+            '[' => kids.push(r.class()?)
+            '\\' => {
+                let edge: RxOp = match r.peek(1) { 'A' => .Start, 'z' => .End, 'b' => .Border, 'B' => .NoBorder, _ => .Empty }
+                if edge != .Empty { r.at += 2; kids.push(r.add(RxNode { op: edge })); continue }
+                if r.peek(1) == 'C' { fail Error.new("Not implemented: \\C, a single byte, in a regular expression") }
+                if r.peek(1) == 'Q' {
+                    r.at += 2
+                    while r.at < r.s.len() {
+                        if r.s[r.at] == '\\' && r.peek(1) == 'E' { r.at += 2; break }
+                        let x = r.char()
+                        kids.push(r.one(x))
+                    }
+                    continue
+                }
+                let set: Vec<Chars> = []
+                if r.named_set(mut set)? { tidy(mut set); kids.push(r.add(RxNode { op: .Set, set })) }
+                else { let x = r.escape()?; kids.push(r.one(x)) }
+            }
+            _ => { let x = r.char(); kids.push(r.one(x)) }
+        }
+    }
+    if kids.len() == 1 { return kids[0] }
+    r.add(RxNode { op: if kids.len() == 0 { .Empty } else { .Cat }, kids })
+}
+
+/// `*`, `+`, `?` or `{2,3}`. A brace that is none of that stands for itself.
+priv fn RxReader.repetition(mut r: RxReader) -> Option<RxNode> fails { Error } {
+    let from = r.at
+    let lazy = r.flags.swap
+    let c = r.s[from]
+    if c != '{' {
+        r.at += 1
+        return .Some(RxNode { op: if c == '*' { .Star } else if c == '+' { .Plus } else { .Maybe }, lazy })
+    }
+    let k = from + 1
+    let least = r.number(mut k) ?? return .None
+    let most = least
+    if k < r.s.len() && r.s[k] == ',' {
+        k += 1
+        if k < r.s.len() && r.s[k] == '}' { most = ENDLESS } else { most = r.number(mut k) ?? return .None }
+    }
+    if k >= r.s.len() || r.s[k] != '}' { return .None }
+    r.at = k + 1
+    if least > MOST_ROUNDS || (most != ENDLESS && (most > MOST_ROUNDS || most < least)) { fail rx_bad("invalid repetition size", r.s[from..r.at]) }
+    .Some(RxNode { op: .Repeat, lazy, least, most })
+}
+
+/// Digits at `k`, without zeros in front.
+priv fn RxReader.number(r: RxReader, mut k: u64) -> Option<u64> {
+    let from = k
+    let n: u64 = 0
+    while k < r.s.len() && r.s[k] >= '0' && r.s[k] <= '9' {
+        if n >= 100000000 { return .None }
+        n = n * 10 + (r.s[k] - '0').to_u64()
+        k += 1
+    }
+    if k == from || (k > from + 1 && r.s[from] == '0') { return .None }
+    .Some(n)
+}
+
+/// How often something inside `at` may still be repeated, if the whole may be `left` times.
+priv fn RxReader.rounds_left(r: RxReader, at: u32, left: u64) -> u64 {
+    let n = r.nodes[at]
+    let own = left
+    if n.op == .Repeat {
+        let m = if n.most == ENDLESS { n.least } else { n.most }
+        if m > 0 { own = left / m }
+    }
+    if own == 0 { return 0 }
+    let out = own
+    for k in n.kids { out = std.num.min(out, r.rounds_left(k, own)) }
+    out
+}
+
+/// What starts with a parenthesis. Flags alone, as in `(?i)`, are nothing that could match.
+priv fn RxReader.group(mut r: RxReader, depth: u64) -> Option<u32> fails { Error } {
+    let from = r.at
+    let outside = r.flags
+    let group: u64 = 0
+    if r.peek(1) != '?' { r.at += 1; r.groups += 1; group = r.groups }
+    else if r.peek(2) == 'P' && r.peek(3) == '<' {
+        let k = from + 4
+        while k < r.s.len() && r.s[k] != '>' { k += 1 }
+        if k == r.s.len() { fail rx_bad("invalid named capture group", r.s[from..]) }
+        let good = k > from + 4
+        for b in r.s[from + 4..k] { if !(is_word(b) || b >= 128) { good = false } }
+        if !good { fail rx_bad("invalid named capture group", r.s[from..k + 1]) }
+        r.at = k + 1
+        r.groups += 1
+        group = r.groups
+    } else {
+        r.at += 2
+        let off = false
+        let some = true
+        let f = r.flags
+        loop {
+            if r.at >= r.s.len() { fail rx_bad("invalid perl operator", r.s[from..]) }
+            let c = r.char()
+            if c == ':' || c == ')' {
+                if off && !some { fail rx_bad("invalid perl operator", r.s[from..r.at]) }
+                if f.fold && r.folds.len() == 0 { r.folds = fold_runs() }
+                r.flags = f
+                if c == ')' { return .None }
+                break
+            }
+            if c == '-' && !off { off = true; some = false; continue }
+            some = true
+            if c == 'i' { f.fold = !off } else if c == 'm' { f.lines = !off } else if c == 's' { f.dot_all = !off } else if c == 'U' { f.swap = !off }
+            else { fail rx_bad("invalid perl operator", r.s[from..r.at]) }
+        }
+    }
+    let inner = r.either(depth + 1)?
+    if r.peek(0) != ')' { fail rx_bad("missing )", r.s) }
+    r.at += 1
+    r.flags = outside
+    if group == 0 { return .Some(inner) }
+    .Some(r.add(RxNode { op: .Group, kids: [inner], group: group.to_u32() }))
+}
+
+@inline
+pub fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+pub fn hex_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    let c = b | 32
+    if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) } else { .None }
+}
+
+/// One character behind a backslash.
+priv fn RxReader.escape(mut r: RxReader) -> u32 fails { Error } {
+    let from = r.at
+    if from + 1 >= r.s.len() { fail Error.new("Invalid Input Error: trailing \\") }
+    r.at += 1
+    let c = r.char()
+    if c < 128 && (c == '_' || !is_word(c.to_u8())) { return c }
+    if c >= '0' && c <= '7' {
+        let n = c - '0'
+        let more: u64 = 0
+        while more < 2 && r.peek(0) >= '0' && r.peek(0) <= '7' { n = n * 8 + (r.peek(0) - '0').to_u32(); r.at += 1; more += 1 }
+        if c != '0' && more == 0 { fail rx_bad("invalid escape sequence", r.s[from..r.at]) }
+        return n
+    }
+    if c == 'x' {
+        let n: u32 = 0
+        if r.peek(0) == '{' {
+            r.at += 1
+            let some = false
+            while r.at < r.s.len() && r.s[r.at] != '}' {
+                n = n * 16 + (hex_value(r.s[r.at]) ?? fail rx_bad("invalid escape sequence", r.s[from..r.at + 1]))
+                if n > LAST_CHAR { fail rx_bad("invalid escape sequence", r.s[from..r.at + 1]) }
+                r.at += 1
+                some = true
+            }
+            if r.at < r.s.len() { r.at += 1; if some { return n } }
+            fail rx_bad("invalid escape sequence", r.s[from..r.at])
+        }
+        for _ in 0..2 {
+            let d = hex_value(r.peek(0)) ?? fail rx_bad("invalid escape sequence", r.s[from..r.at])
+            n = n * 16 + d
+            r.at += 1
+        }
+        return n
+    }
+    match c {
+        'a' => 7, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11
+        _ => fail rx_bad("invalid escape sequence", r.s[from..r.at])
+    }
+}
+
+/// Adds `more` to `set`, or everything else if `not`, with all that differs only in case.
+priv fn RxReader.include(r: RxReader, mut set: Vec<Chars>, more: [Chars], not: bool) {
+    let all: Vec<Chars> = more.to_vec()
+    if r.flags.fold {
+        // At most four characters belong together, so three steps go around.
+        let from: u64 = 0
+        for _ in 0..3 {
+            let to = all.len()
+            for i in from..to {
+                let x = all[i]
+                for f in r.folds {
+                    if f.lo > x.hi { break }
+                    if f.hi < x.lo { continue }
+                    let lo = std.num.max(f.lo, x.lo)
+                    lo += (lo - f.lo) % f.every
+                    let hi = std.num.min(f.hi, x.hi)
+                    if lo > hi { continue }
+                    if f.every == 1 { all.push(Chars { lo: moved(lo, f.step), hi: moved(hi, f.step) }); continue }
+                    while lo <= hi { all.push(Chars { lo: moved(lo, f.step), hi: moved(lo, f.step) }); lo += 2 }
+                }
+            }
+            from = to
+        }
+    }
+    if not { tidy(mut all); invert(mut all) }
+    set.append_copy(all)
+}
+
+priv fn moved(c: u32, step: i64) -> u32 { (c.to_i64() + step).to_u32() }
+
+/// Puts ranges in order and joins those that touch.
+priv fn tidy(mut set: Vec<Chars>) {
+    if set.len() < 2 { return }
+    set.sort_by_key({ x => x.lo })
+    let n: u64 = 0
+    for i in 1..set.len() {
+        if set[i].lo <= set[n].hi || set[i].lo == set[n].hi + 1 { set[n].hi = std.num.max(set[n].hi, set[i].hi); continue }
+        n += 1
+        set[n] = set[i]
+    }
+    set.truncate(n + 1)
+}
+
+priv fn invert(mut set: Vec<Chars>) {
+    let out: Vec<Chars> = []
+    let at: u32 = 0
+    for x in set {
+        if x.lo > at { out.push(Chars { lo: at, hi: x.lo - 1 }) }
+        at = x.hi + 1
+    }
+    if at <= LAST_CHAR { out.push(Chars { lo: at, hi: LAST_CHAR }) }
+    set = move out
+}
+
+/// `\d`, `\pL`, `\p{Greek}` and the like. Without one of those, nothing is read.
+priv fn RxReader.named_set(mut r: RxReader, mut set: Vec<Chars>) -> bool fails { Error } {
+    let from = r.at
+    let c = r.peek(1)
+    let known: Vec<Chars> = match c | 32 {
+        'd' => [Chars { lo: '0', hi: '9' }]
+        's' => [Chars { lo: 9, hi: 10 }, Chars { lo: 12, hi: 13 }, Chars { lo: 32, hi: 32 }]
+        'w' => word_chars()
+        _ => []
+    }
+    let not = c < 'a'
+    if known.len() > 0 { r.at += 2; r.include(mut set, known, not); return true }
+    if c != 'p' && c != 'P' { return false }
+    r.at += 2
+    let name: Vec<u8> = []
+    if r.peek(0) == '{' {
+        while r.at < r.s.len() && r.s[r.at] != '}' { r.at += 1 }
+        if r.at == r.s.len() { fail rx_bad("invalid character class range", r.s[from..]) }
+        name = r.s[from + 3..r.at].to_vec()
+        r.at += 1
+        if name.len() > 0 && name[0] == '^' { not = !not; name = name[1..].to_vec() }
+    } else if r.at < r.s.len() {
+        let _ = r.char()
+        name = r.s[from + 2..r.at].to_vec()
+    }
+    let found = unicode_set(name) ?? fail rx_bad("invalid character class range", r.s[from..r.at])
+    r.include(mut set, found, not)
+    true
+}
+
+priv fn word_chars() -> Vec<Chars> { [Chars { lo: '0', hi: '9' }, Chars { lo: 'A', hi: 'Z' }, Chars { lo: '_', hi: '_' }, Chars { lo: 'a', hi: 'z' }] }
+
+/// The characters of a category such as `Lu`, of all categories that start with one letter, or of a script.
+priv fn unicode_set(name: [u8]) -> Option<Vec<Chars>> {
+    if name.len() == 0 { return .None }
+    let want = std.text.from_utf8_lossy(name)
+    if want == "Any" { return .Some([Chars { lo: 0, hi: LAST_CHAR }]) }
+    // Halves of a pair in UTF-16, which no text can hold.
+    if want == "Cs" { return .Some([]) }
+    let letter = name.len() == 1
+    let ids: Vec<bool> = [false]
+    for w in (if name.len() < 3 { CATEGORIES } else { SCRIPTS }).split(" ") { ids.push(w == want || (letter && w.starts_with(want))) }
+    // Yi is a script with a name as short as a category.
+    let runs = if name.len() < 3 { CATEGORY_RUNS } else { SCRIPT_RUNS }
+    if want == "Yi" {
+        ids = [false]
+        for w in SCRIPTS.split(" ") { ids.push(w == want) }
+        runs = SCRIPT_RUNS
+    }
+    if !ids.any({ x => x }) { return .None }
+    let out: Vec<Chars> = []
+    let d = Digits { text: runs }
+    let at: u64 = 0
+    while d.at < d.text.len() {
+        let id = d.next()
+        let n = d.next()
+        if ids[id] { out.push(Chars { lo: at.to_u32(), hi: (at + n - 1).to_u32() }) }
+        at += n
+    }
+    tidy(mut out)
+    .Some(out)
+}
+
+/// The names inside `[[:alpha:]]`.
+priv fn posix_set(name: str) -> Vec<Chars> {
+    match name {
+        "alnum" => [Chars { lo: '0', hi: '9' }, Chars { lo: 'A', hi: 'Z' }, Chars { lo: 'a', hi: 'z' }]
+        "alpha" => [Chars { lo: 'A', hi: 'Z' }, Chars { lo: 'a', hi: 'z' }]
+        "ascii" => [Chars { lo: 0, hi: 127 }]
+        "blank" => [Chars { lo: 9, hi: 9 }, Chars { lo: 32, hi: 32 }]
+        "cntrl" => [Chars { lo: 0, hi: 31 }, Chars { lo: 127, hi: 127 }]
+        "digit" => [Chars { lo: '0', hi: '9' }]
+        "graph" => [Chars { lo: 33, hi: 126 }]
+        "lower" => [Chars { lo: 'a', hi: 'z' }]
+        "print" => [Chars { lo: 32, hi: 126 }]
+        "punct" => [Chars { lo: 33, hi: 47 }, Chars { lo: 58, hi: 64 }, Chars { lo: 91, hi: 96 }, Chars { lo: 123, hi: 126 }]
+        "space" => [Chars { lo: 9, hi: 13 }, Chars { lo: 32, hi: 32 }]
+        "upper" => [Chars { lo: 'A', hi: 'Z' }]
+        "word" => word_chars()
+        "xdigit" => [Chars { lo: '0', hi: '9' }, Chars { lo: 'A', hi: 'F' }, Chars { lo: 'a', hi: 'f' }]
+        _ => []
+    }
+}
+
+/// `[a-z]`.
+priv fn RxReader.class(mut r: RxReader) -> u32 fails { Error } {
+    let from = r.at
+    let set: Vec<Chars> = []
+    r.at += 1
+    let not = r.peek(0) == '^'
+    if not { r.at += 1 }
+    let first = true
+    // A closing bracket right at the start stands for itself.
+    while r.peek(0) != ']' || first {
+        if r.at >= r.s.len() { fail rx_bad("missing ]", r.s[from..]) }
+        first = false
+        if r.s[r.at] == '[' && r.peek(1) == ':' {
+            let end = std.bytes.find(r.s, r.at + 2, r.s.len(), b":]")
+            if end < r.s.len() {
+                let whole = r.s[r.at..end + 2].to_vec()
+                let other = r.peek(2) == '^'
+                let known = posix_set(std.text.from_utf8_lossy(r.s[r.at + (if other { 3 } else { 2 })..std.num.max(end, r.at + (if other { 3 } else { 2 }))]))
+                if known.len() == 0 { fail rx_bad("invalid character class range", whole) }
+                r.include(mut set, known, other)
+                r.at = end + 2
+                continue
+            }
+        }
+        if r.s[r.at] == '\\' && r.named_set(mut set)? { continue }
+        let start = r.at
+        let lo = if r.s[r.at] == '\\' { r.escape()? } else { r.char() }
+        let hi = lo
+        if r.peek(0) == '-' && r.at + 1 < r.s.len() && r.peek(1) != ']' {
+            r.at += 1
+            hi = if r.s[r.at] == '\\' { r.escape()? } else { r.char() }
+            if hi < lo { fail rx_bad("invalid character class range", r.s[start..r.at]) }
+        }
+        r.include(mut set, [Chars { lo, hi }], false)
+    }
+    r.at += 1
+    tidy(mut set)
+    if not { invert(mut set) }
+    r.add(RxNode { op: .Set, set })
+}

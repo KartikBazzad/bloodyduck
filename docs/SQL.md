@@ -5,7 +5,7 @@ BloodyDuck follows DuckDB's dialect. What works, works the same, unless
 
 - [Statements](#statements) · [Changing tables](#changing-tables) · [Looking around](#looking-around)
 - [Queries](#queries) · [Joins](#joins) · [Subqueries and recursion](#subqueries-and-recursion) · [Totals and pivots](#totals-and-pivots)
-- [Types](#types) · [Operators](#operators)
+- [Types](#types) · [Operators](#operators) · [Regular expressions](#regular-expressions)
 - [Reading files](#reading-files) · [Writing files](#writing-files)
 - [Functions](#functions) · [Aggregates](#aggregates) · [Window functions](#window-functions)
 - [Where answers differ](#where-answers-differ) · [Not supported](#not-supported)
@@ -96,7 +96,9 @@ LIMIT n or 10% OFFSET m
 - **Sets:** `UNION`, `UNION ALL`, `EXCEPT` and `INTERSECT`. `UNION [ALL] BY NAME` matches columns by name.
 - **`FROM` first:** `from birds` is short for `select * from birds`.
 - **All but some columns:** `* EXCLUDE (a)`, `* REPLACE (a + 1 AS a)` and `* RENAME (a AS b)`.
-- **The same for many columns:** `max(columns(*))` or `columns(* exclude (a)) + 1`.
+- **Columns by name:** `* LIKE 'a%'`, `* SIMILAR TO 'a|b.*'`, or with a [pattern](#regular-expressions) as in `columns('_id$')`.
+- **The same for many columns:** `max(columns(*))` or `columns(* exclude (a)) + 1`. In `columns('(.*)_id') as '\1'`, the names come from
+  the pattern.
 - **One row for each:** `DISTINCT ON (a)` keeps the first row for each `a`, in the order of `ORDER BY`.
 - **Aliases** from the select list work in `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY`.
 - **NULLs** come last unless you say otherwise.
@@ -189,9 +191,34 @@ need a cast.
 | Arithmetic | `+ - * / // % **` |
 | Comparison | `= <> < <= > >=`, `BETWEEN`, `IN`, `= ANY`, `> ALL`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM` |
 | Logic | `AND OR NOT`, `CASE WHEN`, `IF(a, b, c)` |
-| Text | `\|\|`, `LIKE`, `ILIKE`, `^@` (starts with) |
+| Text | `\|\|`, `LIKE` (`~~`), `ILIKE` (`~~*`), `^@` (starts with), `SIMILAR TO`, `~` and `~*` for [patterns](#regular-expressions) |
 | Bits | `& \| ~ << >>`, `xor()` |
 | Dates | `day + 1`, `day - day`, `day + INTERVAL 2 MONTH` |
+
+## Regular expressions
+
+```sql
+select species from birds where species ~ '^t.*l$';
+select regexp_replace('2024-03-05', '(\d+)-(\d+)-(\d+)', '\3.\2.\1') as nice, regexp_extract('ring no. 4711', '\d+') as ring;
+```
+
+| | |
+|---|---|
+| `text ~ pattern`, `regexp_matches(text, pattern)` | Whether the pattern occurs anywhere. `~*` ignores case, and `!~` and `!~*` are the opposites |
+| `text SIMILAR TO pattern`, `regexp_full_match(text, pattern)` | Whether it is the whole text |
+| `regexp_extract(text, pattern, group)` | The first match, or one of its groups. Empty if there is none |
+| `regexp_replace(text, pattern, with)` | Replaces the first match, or all with the option `'g'`. `\1` to `\9` are the groups, and `\0` is the whole match |
+| `regexp_escape(text)` | Makes a pattern that matches exactly this text |
+
+All but the last take options as another argument: `i` ignores case, `s` lets `.` match line breaks too, `l` takes the
+pattern as plain text, and `k` makes `regexp_extract` return the text itself if nothing matches.
+
+Patterns are written as in DuckDB, that is, as in RE2: `[a-z]`, `\d \w \s \b`, `(a|b)`, `(?:...)`, `* + ? {2,3}`, each
+with a `?` behind it for the shortest match, `(?i)`, `\pL` and `\p{Greek}`. `\w`, `\d` and `\b` only know the letters
+and digits of ASCII. Look-ahead and back-references are refused. So a pattern never takes more time than the length of
+the text accounts for.
+
+`E'a\tb\n'` is text with escapes, and `$$it's$$` is text without any.
 
 ## Reading files
 
@@ -282,6 +309,7 @@ digits and `-_.~` become `%2F` and the like. If anything goes wrong, the new fil
 | Bits and bases | `xor` `bit_count` `hex` (`to_hex`) `bin` (`to_binary`) `to_base` |
 | Text | `length` (`len`, `char_length`, `character_length`) `strlen` `bit_length` `lower` (`lcase`) `upper` (`ucase`) `trim` `ltrim` `rtrim` `lpad` `rpad` `left` `right` `substr` (`substring`) `split_part` `replace` `translate` `repeat` `reverse` `concat` `concat_ws` |
 | Searching text | `contains` `starts_with` (`prefix`) `ends_with` (`suffix`) `strpos` (`instr`) `levenshtein` (`editdist3`) `hamming` (`mismatches`) `jaccard` |
+| [Regular expressions](#regular-expressions) | `regexp_matches` `regexp_full_match` `regexp_extract` `regexp_replace` `regexp_escape` |
 | Characters and hashes | `chr` `ascii` `unicode` (`ord`) `md5` `sha1` `sha256` |
 | NULL and choice | `coalesce` (`ifnull`) `nullif` `if` `typeof` |
 | Parts of a date | `date_part` (`datepart`) `extract(year from x)` `year` `quarter` `month` `week` `day` `hour` `minute` `second` `dayname` `monthname` `epoch` and the like |
@@ -374,10 +402,10 @@ which may be columns. `QUALIFY` filters by the result.
   percentage or a `FULL JOIN` whose parts would need it.
 - `ASOF SEMI` and `ASOF ANTI` joins, `POSITIONAL JOIN`, and samples.
 - Several columns at once, as in `(a, b) IN (...)`.
-- `COLUMNS()` with a pattern or a function. It takes `*`, with `EXCLUDE` and the like.
+- `COLUMNS()` with a function, or in `WHERE`.
 - `EXCLUDE` in window frames, and `DISTINCT` and `IGNORE NULLS` in window functions.
 
-**Functions.** No regular expressions or `SIMILAR TO`, as Blood's library has none. No `format()`, `printf()`,
+**Functions.** No `regexp_extract_all()` or `regexp_split_to_array()`, which need lists, and no `\C` in a pattern. No `format()`, `printf()`,
 `hash()`, `uuid()` or `s[1]`. `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
 
 **Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No JSON or Excel, and no files from the web.

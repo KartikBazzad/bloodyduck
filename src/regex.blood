@@ -1,0 +1,381 @@
+namespace bloodyduck
+
+// Regular expressions, the part that queries use: finding, replacing and extracting, one column at a time.
+
+/// What a pattern is asked: whether it occurs, whether it is the whole text, or where it is.
+@derive(Copy, Eq)
+pub enum RxUse { Occurs, Whole, Place }
+
+/// Options as bits, in the `int` of a call. The number of a group is in the bits above.
+const RX_FOLD: i64 = 1
+const RX_DOT_ALL: i64 = 2
+const RX_PLAIN: i64 = 4
+const RX_GLOBAL: i64 = 8
+const RX_KEEP: i64 = 16
+const RX_BITS: i64 = 256
+
+pub struct Pattern {
+    ahead: Automaton
+    /// Finds the start of a match from its end.
+    back: Vec<Automaton> = []
+    /// Tells which part each group matched.
+    parts: RxProgram = RxProgram {}
+    pub groups: u64
+    /// Can only match at the start of the text.
+    anchored: bool
+    /// Every match starts with this.
+    lead: Vec<u8> = []
+    /// The pattern is `lead` and nothing else.
+    plain: bool = false
+}
+
+/// Memory for searching, which one worker at a time can use.
+pub struct RxDesk { ahead: Vec<Automaton> = [], back: Vec<Automaton> = [], room: RxRoom = RxRoom {} }
+
+pub fn Pattern.new(text: [u8], options: i64, use: RxUse, many: bool) -> Pattern fails { Error } {
+    let flags = RxFlags { fold: options & RX_FOLD != 0, dot_all: options & RX_DOT_ALL != 0 }
+    let t = if options & RX_PLAIN != 0 { plain_pattern(text, flags)? } else { parse_pattern(text, flags)? }
+    let anchored = use == .Whole || starts_text(t, t.root)
+    let p = Pattern { ahead: Automaton.new(compile_pattern(t, false, false, !anchored, use == .Whole)?, false, many), groups: t.groups, anchored }
+    if !anchored { p.plain = leading(t, t.root, mut p.lead) && t.groups == 0 }
+    if use == .Place {
+        if !anchored { p.back.push(Automaton.new(compile_pattern(t, true, false, false, false)?, true, many)) }
+        if t.groups > 0 { p.parts = compile_pattern(t, false, true, false, false)? }
+    }
+    p
+}
+
+priv fn starts_text(t: RxTree, at: u32) -> bool {
+    let n = t.nodes[at]
+    match n.op {
+        .Start => true
+        .Cat | .Group | .Plus => starts_text(t, n.kids[0])
+        .Or => !n.kids.any({ k => !starts_text(t, k) })
+        .Repeat => n.least > 0 && starts_text(t, n.kids[0])
+        _ => false
+    }
+}
+
+/// Collects the characters that every match has to start with. True if nothing else is in the pattern.
+priv fn leading(t: RxTree, at: u32, mut out: Vec<u8>) -> bool {
+    let n = t.nodes[at]
+    match n.op {
+        .Empty => true
+        .Set => {
+            if n.set.len() != 1 || n.set[0].lo != n.set[0].hi { return false }
+            let _ = out.push_scalar(n.set[0].lo)
+            true
+        }
+        .Cat => { for k in n.kids { if !leading(t, k, mut out) { return false } }; true }
+        .Group => leading(t, n.kids[0], mut out)
+        .Plus => { let _ = leading(t, n.kids[0], mut out); false }
+        _ => false
+    }
+}
+
+/// Where a match from `from` on could start, or `NONE`.
+priv fn Pattern.skip(p: Pattern, text: [u8], from: u64) -> u64 {
+    if p.anchored { return if from == 0 { 0 } else { NONE } }
+    if p.lead.len() == 0 { return from }
+    if from + p.lead.len() > text.len() { return NONE }
+    let at = std.bytes.find(text, from, text.len(), p.lead)
+    if at < text.len() { at } else { NONE }
+}
+
+pub fn Pattern.test(p: Pattern, mut d: RxDesk, text: [u8]) -> bool {
+    let at = p.skip(text, 0)
+    if at == NONE { return false }
+    p.plain || p.ahead.end_of(mut d.ahead, text, at, true) != NONE
+}
+
+/// Finds the first match from `from` on, as the first two of `d.room.slots`. All groups follow if `parts` is set.
+pub fn Pattern.find(p: Pattern, mut d: RxDesk, text: [u8], from: u64, parts: bool) -> bool {
+    let at = p.skip(text, from)
+    if at == NONE { return false }
+    let end = if p.plain { at + p.lead.len() } else { p.ahead.end_of(mut d.ahead, text, at, false) }
+    if end == NONE { return false }
+    let start = if p.anchored || p.plain { at } else { p.back[0].start_of(mut d.back, text, end, at) }
+    if parts && p.groups > 0 { p.parts.groups(mut d.room, text, start, end, p.groups * 2 + 2) }
+    else { d.room.slots.clear(); d.room.slots.push(start); d.room.slots.push(end) }
+    true
+}
+
+/// Reads options such as `'gi'`.
+pub fn rx_options(s: str, f: Func) -> i64 fails { Error } {
+    let out: i64 = 0
+    let b: [u8] = s
+    for c in b {
+        match c {
+            'c' => { out = out & ~RX_FOLD }
+            'i' => { out = out | RX_FOLD }
+            'l' => { out = out | RX_PLAIN }
+            's' => { out = out | RX_DOT_ALL }
+            'm' | 'n' | 'p' => { out = out & ~RX_DOT_ALL }
+            'g' => { if f != .RxReplace { fail Error.new("Invalid Input Error: option 'g' (replace all) is only for regexp_replace()") }; out = out | RX_GLOBAL }
+            'k' => { if f != .RxExtract { fail Error.new("Invalid Input Error: option 'k' (keep the text if nothing matches) is only for regexp_extract()") }; out = out | RX_KEEP }
+            ' ' | '\t' | '\n' => {}
+            _ => fail Error.new("Invalid Input Error: unknown option \"${std.text.from_utf8_lossy([c])}\" for a regular expression")
+        }
+    }
+    out
+}
+
+pub fn rx_use(f: Func) -> RxUse { match f { .RxTest => .Occurs, .RxWhole => .Whole, _ => .Place } }
+
+/// Puts the options, the group and the finished pattern into a call, as far as they are constant.
+pub fn bind_regex(name: str, f: Func, args: Vec<Expr>) -> Expr fails { Error } {
+    let need: u64 = if f == .RxReplace { 3 } else { 2 }
+    let made: Vec<Expr> = []
+    for i in 0..need {
+        if !(args[i].ty is .Str | .Null) { fail Error.new("Binder Error: $name() needs text for argument ${i + 1}, not ${args[i].ty.name()}") }
+        made.push(coerce(args[i].clone(), .Str)?)
+    }
+    let int: i64 = 0
+    let group: i64 = 0
+    for i in need..args.len() {
+        let x = args[i]
+        if x.op != .Const { fail Error.new("Binder Error: argument ${i + 1} of $name() must be a constant") }
+        if f == .RxExtract && i == 2 && !(x.ty == .Str && !x.flag) {
+            // Without a group there is nothing to extract.
+            group = if is_null_const(x) { 100 } else { coerce(x.clone(), .Int)?.int }
+            if group < 0 || (group > 9 && group != 100) || (group == 100 && !is_null_const(x)) { fail Error.new("Invalid Input Error: the group must lie between 0 and 9") }
+            made.push(if is_null_const(x) { null_const(.Int) } else { coerce(x.clone(), .Int)? })
+            continue
+        }
+        if is_null_const(x) { fail Error.new("Invalid Input Error: the options of $name() must not be NULL") }
+        if x.ty != .Str { fail Error.new("Binder Error: $name() needs text for argument ${i + 1}, not ${x.ty.name()}") }
+        int = rx_options(x.text, f)?
+        made.push(x.clone())
+    }
+    let ty: Type = if f is .RxTest | .RxWhole { .Bool } else { .Str }
+    if is_null_const(made[1]) { return null_const(ty) }
+    let e = Expr { op: .Func, func: f, ty, int: int | group * RX_BITS, args: made, text: name.clone() }
+    if e.args[1].op == .Const { e.rx.push(Pattern.new(e.args[1].text, int, rx_use(f), true)?) }
+    e
+}
+
+/// A replacement in pieces: text, or the number of a group.
+struct Rewrite { texts: Vec<Vec<u8>> = [], groups: Vec<u64> = [] }
+
+/// Reads what `\1` and `\\` stand for in a replacement. After each text but the last comes a group.
+priv fn Rewrite.new(s: [u8], groups: u64) -> Rewrite fails { Error } {
+    let w = Rewrite { texts: [[]] }
+    let i: u64 = 0
+    while i < s.len() {
+        let last = w.texts.len() - 1
+        if s[i] != '\\' { w.texts[last].push(s[i]); i += 1; continue }
+        if i + 1 == s.len() { fail Error.new("Invalid Input Error: a replacement cannot end with a single \\") }
+        let c = s[i + 1]
+        if c == '\\' { w.texts[last].push(c) }
+        else if c >= '0' && c <= '9' {
+            let g = (c - '0').to_u64()
+            if g > groups { fail Error.new("Invalid Input Error: the replacement uses group $g, but the regular expression has only $groups") }
+            w.groups.push(g)
+            w.texts.push([])
+        } else { fail Error.new("Invalid Input Error: in a replacement, \\ must be followed by a digit or another \\") }
+        i += 2
+    }
+    w
+}
+
+priv fn Pattern.replace(p: Pattern, mut d: RxDesk, w: Rewrite, text: [u8], all: bool, mut out: Vec<u8>) {
+    let parts = w.groups.any({ g => g > 0 })
+    let at: u64 = 0
+    let last = NONE
+    while at <= text.len() && p.find(mut d, text, at, parts) {
+        let from = d.room.slots[0]
+        let to = d.room.slots[1]
+        out.push_bytes(text[at..from])
+        if from == to && from == last {
+            // Nothing right behind a match is not another match.
+            if at == text.len() { break }
+            let next = next_char(text, at)
+            out.push_bytes(text[at..next])
+            at = next
+            continue
+        }
+        for i in 0..w.texts.len() {
+            out.push_bytes(w.texts[i])
+            if i == w.groups.len() { break }
+            let g = w.groups[i]
+            if d.room.slots[g * 2] != NONE && d.room.slots[g * 2 + 1] != NONE { out.push_bytes(text[d.room.slots[g * 2]..d.room.slots[g * 2 + 1]]) }
+        }
+        at = to
+        last = to
+        if !all { break }
+    }
+    if at < text.len() { out.push_bytes(text[at..]) }
+}
+
+priv fn Pattern.extract(p: Pattern, mut d: RxDesk, text: [u8], group: u64, keep: bool, mut out: Vec<u8>) {
+    if !p.find(mut d, text, 0, group > 0) { if keep { out.push_bytes(text) }; return }
+    if group > p.groups { return }
+    let from = d.room.slots[group * 2]
+    let to = d.room.slots[group * 2 + 1]
+    if from != NONE && to != NONE { out.push_bytes(text[from..to]) }
+}
+
+/// Patterns that came out of a column, so that each is only made once per batch.
+struct Patterns { made: Vec<Pattern> = [], desks: Vec<RxDesk> = [], names: Map<Vec<u8>, u32> = Map.new() }
+
+priv fn Patterns.place(mut ps: Patterns, text: [u8], options: i64, use: RxUse) -> u64 fails { Error } {
+    if ps.names.index_of_slice_opt(text) is .Some(k) { return ps.names.values_view()[k].to_u64() }
+    // A pattern takes more memory than its text, so not all of them are kept.
+    if ps.made.len() >= 64 { ps.made.clear(); ps.desks.clear(); ps.names.clear() }
+    ps.made.push(Pattern.new(text, options, use, false)?)
+    ps.desks.push(RxDesk {})
+    ps.names.insert(text.to_vec(), ps.made.len().to_u32() - 1)
+    ps.made.len() - 1
+}
+
+pub fn regex_func(e: Expr, b: Batch) -> Column fails { Error } {
+    let own = eval_own(e.args[0], b)?
+    let a = pick(e.args[0], b, own)
+    if e.func == .RxEscape { return map_text(a, { mut out, s => for x in s { if !is_word(x) && x < 128 { out.push('\\') }; out.push(x) } }) }
+    let options = e.int % RX_BITS
+    let use = rx_use(e.func)
+    let fixed = e.rx.len() > 0
+    let with = if e.func == .RxReplace { eval(e.args[2], b)? } else { Column.new(.Str) }
+    let pats = if fixed { Column.new(.Str) } else { eval(e.args[1], b)? }
+    let valid: Vec<Arg> = [a]
+    if !fixed { valid.push(pats.arg()) }
+    if e.func == .RxReplace { valid.push(with.arg()) }
+    let c = Column { ty: e.ty, len: b.len, valid: all_valid(valid) }
+    let desk = RxDesk {}
+    let ps = Patterns {}
+    if e.ty == .Bool {
+        c.bools = Vec.filled<u8>(b.len, 0)
+        if fixed && a.has_small_dict() {
+            let d = a.dict()
+            let r = Vec.filled<u8>(d.len, 0)
+            for i in 0..d.len { if e.rx[0].test(mut desk, d.text(i)) { r[i] = 1 } }
+            for i in 0..b.len { c.bools[i] = r[a.codes[i]] }
+            return c
+        }
+        for i in 0..b.len {
+            if c.valid.len() > 0 && c.valid[i] == 0 { continue }
+            let hit = if fixed { e.rx[0].test(mut desk, a.text(i)) } else { let k = ps.place(pats.arg().text(i), options, use)?; ps.made[k].test(mut ps.desks[k], a.text(i)) }
+            if hit { c.bools[i] = 1 }
+        }
+        return c
+    }
+    c.offs.push(0)
+    let group = (e.int / RX_BITS).to_u64()
+    // The same replacement for all rows is only read once.
+    let same_with = e.func == .RxReplace && e.args[2].op == .Const
+    let rewrites: Vec<Rewrite> = []
+    // Texts that are in a dictionary are worked on once each.
+    let once = fixed && a.has_small_dict() && (e.func == .RxExtract || same_with)
+    let done: Vec<u8> = []
+    let ends: Vec<(u64, u64)> = if once { Vec.filled((a.offs.len() - 1), (NONE, 0u64)) } else { [] }
+    for i in 0..b.len {
+        if c.valid.len() > 0 && c.valid[i] == 0 { c.offs.push(c.bytes.len().to_u32()); continue }
+        if once && ends[a.codes[i]].0 != NONE {
+            let at = ends[a.codes[i]]
+            c.bytes.push_bytes(done[at.0..at.1])
+        } else {
+            let start = c.bytes.len()
+            let k = if fixed { 0 } else { ps.place(pats.arg().text(i), options, use)? }
+            if e.func == .RxExtract {
+                if fixed { e.rx[0].extract(mut desk, a.text(i), group, options & RX_KEEP != 0, mut c.bytes) }
+                else { ps.made[k].extract(mut ps.desks[k], a.text(i), group, options & RX_KEEP != 0, mut c.bytes) }
+            } else {
+                let groups = if fixed { e.rx[0].groups } else { ps.made[k].groups }
+                if rewrites.len() == 0 || !same_with || !fixed { rewrites = [Rewrite.new(with.arg().text(i), groups)?] }
+                if fixed { e.rx[0].replace(mut desk, rewrites[0], a.text(i), options & RX_GLOBAL != 0, mut c.bytes) }
+                else { ps.made[k].replace(mut ps.desks[k], rewrites[0], a.text(i), options & RX_GLOBAL != 0, mut c.bytes) }
+            }
+            if once { ends[a.codes[i]] = (done.len(), done.len() + c.bytes.len() - start); done.push_bytes(c.bytes[start..]) }
+        }
+        if c.bytes.len() > 4000000000 { fail Error.new("Out of Range Error: ${e.text}() makes too much text") }
+        c.offs.push(c.bytes.len().to_u32())
+    }
+    c
+}
+
+/// Whether a column belongs to `* LIKE 'a%'` or `COLUMNS('a.*')`, and the name that `alias` gives it.
+pub fn star_takes(star: Expr, name: str) -> bool fails { Error } {
+    let how = star.int % 8
+    let hit = match how {
+        0 => return true
+        1 => Pattern.new(star.text, 0, .Occurs, false)?.test(mut RxDesk {}, name)
+        2 => Pattern.new(star.text, 0, .Whole, false)?.test(mut RxDesk {}, name)
+        3 => like_match(name, star.text)
+        _ => like_match(name.lower(), star.text.lower())
+    }
+    hit != (star.int >= 8)
+}
+
+/// `COLUMNS('(a)(.)') AS '\2'` makes names out of names.
+pub fn star_alias(star: Expr, alias: str, name: str) -> str fails { Error } {
+    if star.int != 1 || !alias.contains("\\") { return alias.clone() }
+    let p = Pattern.new(star.text, 0, .Place, false)?
+    let w = Rewrite.new(alias, p.groups)?
+    let d = RxDesk {}
+    let out: Vec<u8> = []
+    if !p.find(mut d, name, 0, true) { return alias.clone() }
+    for i in 0..w.texts.len() {
+        out.push_bytes(w.texts[i])
+        if i == w.groups.len() { break }
+        let g = w.groups[i]
+        let of: [u8] = name
+        if d.room.slots[g * 2] != NONE && d.room.slots[g * 2 + 1] != NONE { out.push_bytes(of[d.room.slots[g * 2]..d.room.slots[g * 2 + 1]]) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn found(pattern: str, options: i64, text: str) -> str {
+    let made = try Pattern.new(pattern, options, .Place, text.len() % 2 == 0)
+    match made {
+        .Err(e) => e.msg.clone()
+        .Ok(p) => {
+            let d = RxDesk {}
+            if !p.find(mut d, text, 0, true) { return "-" }
+            let out: Vec<str> = []
+            let s: [u8] = text
+            for g in 0..p.groups + 1 { let a = d.room.slots[g * 2]; out.push(if a == NONE { "/" } else { std.text.from_utf8_lossy(s[a..d.room.slots[g * 2 + 1]]) }) }
+            std.text.join(out, "|")
+        }
+    }
+}
+
+test "regular expressions find what they should" {
+    assert found("b+", 0, "abbbc") == "bbb"
+    assert found("(a+)(b+)?", 0, "xaac") == "aa|aa|/"
+    assert found("(a|ab)(c|bcd)(d*)", 0, "abcd") == "abcd|a|bcd|"
+    assert found("a*?b", 0, "caab") == "aab"
+    assert found("^\\s*(\\w+)\\s*=\\s*(.*?)\\s*$", 0, "  key = some value  ") == "  key = some value  |key|some value"
+    assert found("[^/]+$", 0, "a/b/c.txt") == "c.txt"
+    assert found("\\bduck\\b", 0, "ducks duck") == "duck"
+    assert found("(?i)STRASSE|m\u{fc}n", 0, "M\u{dc}NCHEN") == "M\u{dc}N"
+    assert found("\\p{Greek}+", 0, "abc \u{3b1}\u{3b2}\u{3b3} def") == "\u{3b1}\u{3b2}\u{3b3}"
+    assert found("[^a]{2,3}", 0, "a\u{1f986}\u{e9}a") == "\u{1f986}\u{e9}"
+    assert found("a.c", 4, "abc a.c") == "a.c"
+    assert found("(?:(a)|b)*", 0, "ab") == "ab|a"
+}
+
+test "regular expressions that are wrong say why" {
+    assert found("(", 0, "") == "Invalid Input Error: missing ): ("
+    assert found("a**", 0, "") == "Invalid Input Error: bad repetition operator: **"
+    assert found("(?=a)", 0, "") == "Invalid Input Error: invalid perl operator: (?="
+    assert found("(a)\\1", 0, "") == "Invalid Input Error: invalid escape sequence: \\1"
+    assert found("(a{100}){100}", 0, "") == "Invalid Input Error: invalid repetition size: {100}"
+}
+
+/// Tables that are too large to finish in advance are made while searching, and give the same answers.
+test "a pattern with many states" {
+    let text = "ab".repeat(400)
+    let end = text.clone()
+    end.push("a")
+    for _ in 0..14 { end.push("b") }
+    assert found("a[ab]{14}$", 0, end) == end[end.len() - 15..]
+    let p = Pattern.new("(a|b)*a[ab]{14}", 0, .Occurs, true)?
+    assert !p.ahead.ready
+    assert p.test(mut RxDesk {}, text) && !p.test(mut RxDesk {}, "b".repeat(1000))
+}
+
+test "groups in a long text" {
+    let text = "x".repeat(3000000)
+    let whole = "a=${text}; b=y"
+    assert found("a=(x+); b=(.)", 0, whole) == "$whole|$text|y"
+}

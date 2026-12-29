@@ -464,6 +464,7 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
         fail bad("${e.text}() takes ${if info.min == info.max { "${info.min}" } else { "${info.min} to ${info.max}" }} argument${if info.max == 1 { "" } else { "s" }}, not ${e.args.len()}")
     }
     let args = bind_all(mut c, db, e.args, s)?
+    if info.func is .RxTest | .RxWhole | .RxReplace | .RxExtract { return fold(bind_regex(e.text, info.func, args)?) }
     if special(e.text, info, args)? is .Some(x) { return x.clone() }
     if info.func is .DatePart | .DateTrunc | .DateDiff | .DateSub {
         if args[0].op != .Const || args[0].ty != .Str { fail bad("the first argument of ${e.text}() must be a unit such as 'month'") }
@@ -1409,7 +1410,7 @@ priv fn check_grouped(e: Expr, fields: [Field]) fails { Error } {
 priv fn expand_items(q: Select, fields: [Field]) -> Vec<Item> fails { Error } {
     let out: Vec<Item> = []
     for it in q.items {
-        if it.expr.op == .Star { out.append_move(star_items(it.expr, fields)?); continue }
+        if it.expr.op == .Star && it.alias.len() == 0 { out.append_move(star_items(it.expr, fields)?); continue }
         // An expression around COLUMNS(*) is repeated for each column.
         let stars: Vec<Expr> = []
         columns_in(it.expr, mut stars)
@@ -1418,7 +1419,7 @@ priv fn expand_items(q: Select, fields: [Field]) -> Vec<Item> fails { Error } {
         for x in star_items(stars[0], fields)? {
             let e = it.expr.clone()
             put_column(mut e, x.expr)
-            out.push(Item { expr: move e, alias: if it.alias.len() > 0 { it.alias.clone() } else { x.alias.clone() } })
+            out.push(Item { expr: move e, alias: if it.alias.len() > 0 { star_alias(stars[0], it.alias, x.alias)? } else { x.alias.clone() } })
         }
     }
     if out.len() == 0 { fail bad("nothing is left in the select list") }
@@ -1437,7 +1438,7 @@ pub fn star_items(star: Expr, fields: [Field]) -> Vec<Item> fails { Error } {
         found = true
         let drop = false
         for i in 0..star.part.len() { if same(star.part[i].text, f.name) && (star.part[i].qual.len() == 0 || same(star.part[i].qual, f.qual)) { gone[i] = true; drop = true } }
-        if drop { continue }
+        if drop || !star_takes(star, f.name)? { continue }
         // Bound already: the id says which column it is, even when names repeat.
         let x = Item { expr: f.col(), alias: f.name.clone() }
         for i in 0..star.args.len() {
@@ -1450,6 +1451,7 @@ pub fn star_items(star: Expr, fields: [Field]) -> Vec<Item> fails { Error } {
     if !found { fail bad(if star.qual.len() > 0 { "table \"${star.qual}\" not found" } else { "SELECT * needs a FROM clause" }) }
     for i in 0..gone.len() { if !gone[i] { fail bad("column \"${star.part[i].text}\" in EXCLUDE not found") } }
     for i in 0..used.len() { if !used[i] { fail bad("column \"${star.args[i].qual}\" in ${star.args[i].text.upper()} not found") } }
+    if out.len() == 0 && star.int > 0 { fail bad("no column has a name that fits \"${star.text}\"") }
     out
 }
 

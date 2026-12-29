@@ -1,0 +1,615 @@
+namespace bloodyduck
+
+// Regular expressions, from a tree to something that runs. A pattern becomes a program over bytes, which can be in
+// several places at once. An automaton gives each set of places a number and remembers which set follows which on
+// which byte. A search is then one table lookup per byte, whatever the pattern is.
+
+@derive(Copy)
+pub enum RxStep {
+    /// Goes on at the hop among `from..to` that has the next byte.
+    Byte { from: u32, to: u32 }
+    /// Tries `a`, and `b` if that comes to nothing.
+    Either { a: u32, b: u32 }
+    /// Remembers the place in the text.
+    Save { slot: u32, next: u32 }
+    /// Goes on only at such a place in the text.
+    Check { what: RxOp, next: u32 }
+    Done
+    Never
+}
+
+@derive(Copy)
+pub struct RxHop { pub lo: u8, pub hi: u8, pub to: u32 }
+
+pub struct RxProgram { pub steps: Vec<RxStep> = [], pub hops: Vec<RxHop> = [], pub start: u32 = 0 }
+
+/// More than this would not fit into the 8 MB that RE2 takes.
+const MOST_STEPS: u64 = 90000
+
+struct RxMaker { out: RxProgram, back: bool, saves: bool }
+
+/// The program of a tree. `back` reads the text from its end, `saves` keeps the places of groups, `free` starts
+/// anywhere in the text, and `full` has to reach the end.
+pub fn compile_pattern(t: RxTree, back: bool, saves: bool, free: bool, full: bool) -> RxProgram fails { Error } {
+    let m = RxMaker { out: RxProgram {}, back, saves }
+    m.out.steps.push(.Done)
+    let end: u32 = if full { m.push(.Check { what: .End, next: 0 }) } else { 0 }
+    m.out.start = m.make(t, t.root, end)?
+    if free {
+        let loop_at = m.push(.Never)
+        let any = m.hop([RxHop { lo: 0, hi: 255, to: loop_at }])
+        m.out.steps[loop_at] = .Either { a: m.out.start, b: any }
+        m.out.start = loop_at
+    }
+    m.out
+}
+
+priv fn RxMaker.push(mut m: RxMaker, s: RxStep) -> u32 {
+    m.out.steps.push(s)
+    m.out.steps.len().to_u32() - 1
+}
+
+priv fn RxMaker.hop(mut m: RxMaker, hops: Vec<RxHop>) -> u32 {
+    let from = m.out.hops.len().to_u32()
+    m.out.hops.append_copy(hops)
+    m.push(.Byte { from, to: m.out.hops.len().to_u32() })
+}
+
+/// Makes the steps for node `at` that go on at `next`, and says where they start.
+priv fn RxMaker.make(mut m: RxMaker, t: RxTree, at: u32, next: u32) -> u32 fails { Error } {
+    if m.out.steps.len() + m.out.hops.len() / 12 > MOST_STEPS { fail Error.new("Invalid Input Error: pattern too large - compile failed") }
+    let n = t.nodes[at]
+    match n.op {
+        .Empty => next
+        .Set => m.set(n.set, next)
+        .Start | .End | .LineStart | .LineEnd | .Border | .NoBorder => {
+            let what: RxOp = if !m.back { n.op } else { match n.op { .Start => .End, .End => .Start, .LineStart => .LineEnd, .LineEnd => .LineStart, x => x } }
+            m.push(.Check { what, next })
+        }
+        .Cat => {
+            let to = next
+            let k = n.kids.len()
+            for i in 0..k { to = m.make(t, n.kids[if m.back { i } else { k - 1 - i }], to)? }
+            to
+        }
+        .Or => {
+            let k = n.kids.len()
+            let to = m.make(t, n.kids[k - 1], next)?
+            for i in 1..k { let a = m.make(t, n.kids[k - 1 - i], next)?; to = m.push(.Either { a, b: to }) }
+            to
+        }
+        .Star => m.star(t, n.kids[0], next, n.lazy)?
+        .Plus => m.plus(t, n.kids[0], next, n.lazy)?
+        .Maybe => { let a = m.make(t, n.kids[0], next)?; m.choice(a, next, n.lazy) }
+        .Repeat => {
+            let k = n.kids[0]
+            let least = n.least
+            let most = n.most
+            // Something without a width need not be there more than once.
+            if t.nodes[k].op is .Empty | .Start | .End | .LineStart | .LineEnd | .Border | .NoBorder {
+                least = std.num.min(least, 1)
+                if most > 1 { most = 1 }
+            }
+            let to = next
+            if most == ENDLESS {
+                if least == 0 { return m.star(t, k, next, n.lazy)? }
+                to = m.plus(t, k, next, n.lazy)?
+                least -= 1
+            } else {
+                // x{2,4} is xx(x(x)?)?
+                for _ in least..most { let a = m.make(t, k, to)?; to = m.choice(a, next, n.lazy) }
+            }
+            for _ in 0..least { to = m.make(t, k, to)? }
+            to
+        }
+        .Group => {
+            if !m.saves { return m.make(t, n.kids[0], next)? }
+            let end = m.push(.Save { slot: n.group * 2 + 1, next })
+            let inner = m.make(t, n.kids[0], end)?
+            m.push(.Save { slot: n.group * 2, next: inner })
+        }
+    }
+}
+
+priv fn RxMaker.choice(mut m: RxMaker, a: u32, b: u32, lazy: bool) -> u32 { m.push(if lazy { .Either { a: b, b: a } } else { .Either { a, b } }) }
+
+priv fn RxMaker.plus(mut m: RxMaker, t: RxTree, k: u32, next: u32, lazy: bool) -> u32 fails { Error } {
+    let again = m.push(.Never)
+    let start = m.make(t, k, again)?
+    m.out.steps[again] = if lazy { .Either { a: next, b: start } } else { .Either { a: start, b: next } }
+    start
+}
+
+priv fn RxMaker.star(mut m: RxMaker, t: RxTree, k: u32, next: u32, lazy: bool) -> u32 fails { Error } {
+    // If the inside can be empty, one choice is not enough to try everything in the right order.
+    if can_be_empty(t, k) { let a = m.plus(t, k, next, lazy)?; return m.choice(a, next, lazy) }
+    let again = m.push(.Never)
+    let start = m.make(t, k, again)?
+    m.out.steps[again] = if lazy { .Either { a: next, b: start } } else { .Either { a: start, b: next } }
+    again
+}
+
+priv fn can_be_empty(t: RxTree, at: u32) -> bool {
+    let n = t.nodes[at]
+    match n.op {
+        .Set => false
+        .Cat => !n.kids.any({ k => !can_be_empty(t, k) })
+        .Or => n.kids.any({ k => can_be_empty(t, k) })
+        .Plus | .Group => can_be_empty(t, n.kids[0])
+        .Repeat => n.least == 0 || can_be_empty(t, n.kids[0])
+        _ => true
+    }
+}
+
+/// Steps for one character of `set`. In UTF-8 it has up to four bytes, and each range of characters is a few
+/// sequences of byte ranges. They are put together so that each byte leaves one way to go on.
+priv fn RxMaker.set(mut m: RxMaker, set: [Chars], next: u32) -> u32 {
+    let hops: Vec<RxHop> = []
+    let long: Vec<u64> = []
+    for x in set {
+        if x.lo < 128 { hops.push(RxHop { lo: x.lo.to_u8(), hi: std.num.min(x.hi, 127).to_u8(), to: next }) }
+        for part in [Chars { lo: 0x80, hi: 0x7ff }, Chars { lo: 0x800, hi: 0xd7ff }, Chars { lo: 0xe000, hi: 0xffff }, Chars { lo: 0x10000, hi: 0x10ffff }] {
+            let lo = std.num.max(x.lo, part.lo)
+            let hi = std.num.min(x.hi, part.hi)
+            if lo <= hi { byte_ranges(mut long, lo, hi, m.back) }
+        }
+    }
+    if long.len() > 0 {
+        let known: Map<Vec<u64>, u32> = Map.new()
+        m.branch(long, next, mut known, mut hops)
+    }
+    if hops.len() == 0 { return m.push(.Never) }
+    m.hop(hops)
+}
+
+/// The hops that lead into the sequences `all`, each of which holds a range per 16 bits, the first one lowest.
+priv fn RxMaker.branch(mut m: RxMaker, all: [u64], next: u32, mut known: Map<Vec<u64>, u32>, mut hops: Vec<RxHop>) {
+    let cuts: Vec<u64> = []
+    for s in all { cuts.push(s & 255); cuts.push(((s >> 8) & 255) + 1) }
+    cuts.sort_u64()
+    cuts.dedup()
+    for i in 1..cuts.len() {
+        let lo = cuts[i - 1]
+        let rest: Vec<u64> = []
+        for s in all { if (s & 255) <= lo && ((s >> 8) & 255) >= lo { rest.push(s >> 16) } }
+        if rest.len() == 0 { continue }
+        rest.sort_u64()
+        rest.dedup()
+        let to = next
+        if rest[0] != 0 {
+            if known.index_of_slice_opt(rest) is .Some(k) { to = known.values_view()[k] }
+            else {
+                let inner: Vec<RxHop> = []
+                m.branch(rest, next, mut known, mut inner)
+                to = m.hop(inner)
+                known.insert(move rest, to)
+            }
+        }
+        let n = hops.len()
+        if n > 0 && hops[n - 1].to == to && hops[n - 1].hi.to_u64() + 1 == lo { hops[n - 1].hi = (cuts[i] - 1).to_u8() }
+        else { hops.push(RxHop { lo: lo.to_u8(), hi: (cuts[i] - 1).to_u8(), to }) }
+    }
+}
+
+/// Characters of the same length in UTF-8 as sequences of byte ranges.
+priv fn byte_ranges(mut out: Vec<u64>, lo: u32, hi: u32, back: bool) {
+    let size: u64 = if lo < 0x800 { 2 } else if lo < 0x10000 { 3 } else { 4 }
+    for i in 1..size {
+        let m = ((1u64 << (6 * i)) - 1).to_u32()
+        if lo | m == hi | m { continue }
+        if lo & m != 0 { byte_ranges(mut out, lo, lo | m, back); byte_ranges(mut out, (lo | m) + 1, hi, back); return }
+        if hi & m != m { byte_ranges(mut out, lo, (hi | m) - m - 1, back); byte_ranges(mut out, (hi | m) - m, hi, back); return }
+    }
+    let all: u64 = 0
+    for i in 0..size {
+        let from = utf8_byte(lo, size, i)
+        let to = utf8_byte(hi, size, i)
+        all = all | ((from | (to << 8)) << (16 * (if back { size - 1 - i } else { i })))
+    }
+    out.push(all)
+}
+
+/// Byte `i` of the `size` bytes of `c`.
+priv fn utf8_byte(c: u32, size: u64, i: u64) -> u64 {
+    let x = c.to_u64() >> (6 * (size - 1 - i))
+    if i > 0 { return 128 | (x & 63) }
+    x | (if size == 2 { 192 } else if size == 3 { 224 } else { 240 })
+}
+
+/// What lies in front of a place in the text, as far as a pattern can tell.
+@derive(Copy, Eq)
+pub enum RxNear {
+    Edge, Line, Word, Other
+    /// Not the first byte of a character.
+    Inside
+}
+
+@inline
+pub fn near(b: u8) -> RxNear { if b == '\n' { .Line } else if is_word(b) { .Word } else if b >= 128 && b < 192 { .Inside } else { .Other } }
+
+/// What a table entry can be besides the start of a row: nothing can follow, not known yet, and, on top of any of
+/// those, a match that ends in front of the byte.
+const GONE: u32 = 0x10000000
+const UNSEEN: u32 = 0x20000000
+const HIT: u32 = 0x40000000
+/// Marks a set that does not depend on what was in front.
+const SETTLED: u32 = 9
+
+/// A table that is finished before the query runs may take this much work.
+const READY_WORK: u64 = 100000
+/// One that is made while the query runs starts over at this many entries.
+const MOST_ENTRIES: u64 = 1000000
+
+pub struct Automaton {
+    program: RxProgram
+    /// Reads towards the front, for the longest match. Otherwise the first in the order of the pattern counts.
+    back: bool
+    /// Bytes that no step tells apart have the same number. The end of the text is another one.
+    kinds: Vec<u32> = []
+    sample: Vec<u8> = []
+    width: u64 = 0
+    /// A row for each set of places, with an entry for each kind of byte.
+    next: Vec<u32> = []
+    sets: Vec<Vec<u32>> = []
+    known: Map<Vec<u32>, u32> = Map.new()
+    starts: [u32; 5] = [UNSEEN; 5]
+    /// Nothing is left to find out.
+    pub ready: bool = false
+}
+
+/// Where a walk stopped, and the last match it saw.
+@derive(Copy)
+struct Walk { row: u64, at: u64, hit: u64, stuck: bool }
+
+/// `work_ahead` finds out everything now, unless that is a lot. It pays when the pattern is for many rows.
+pub fn Automaton.new(move program: RxProgram, back: bool, work_ahead: bool) -> Automaton {
+    let a = Automaton { program, back }
+    let cut: Vec<bool> = Vec.filled(257, false)
+    for h in a.program.hops { cut[h.lo] = true; cut[h.hi.to_u64() + 1] = true }
+    for s in a.program.steps {
+        let .Check { what, .. } = s else { continue }
+        if what is .LineStart | .LineEnd { cut[10] = true; cut[11] = true }
+        if what is .Border | .NoBorder { for b in 1u64..256 { if is_word(b.to_u8()) != is_word((b - 1).to_u8()) { cut[b] = true } }; cut[128] = true; cut[192] = true }
+    }
+    let k: u32 = 0
+    for b in 0u64..256 {
+        if b == 0 || cut[b] { a.sample.push(b.to_u8()); k = a.sample.len().to_u32() - 1 }
+        a.kinds.push(k)
+    }
+    a.width = a.sample.len() + 1
+    if !work_ahead { return a }
+    // Most patterns have few sets, so all of them can be found at once.
+    for n in [RxNear.Edge, .Line, .Word, .Other, .Inside] { let _ = a.start(n) }
+    let work: u64 = 0
+    let row: u64 = 0
+    while row < a.sets.len() {
+        if work > READY_WORK || a.next.len() > MOST_ENTRIES / 2 { return a }
+        for kind in 0..a.width { if a.next[row * a.width + kind] == UNSEEN { let _ = a.fill(row * a.width, kind); work += a.sets[row].len() + 2 } }
+        row += 1
+    }
+    a.ready = true
+    a.sets = []
+    a.known = Map.new()
+    a
+}
+
+priv fn near_code(n: RxNear) -> u32 { match n { .Edge => 0, .Line => 1, .Word => 2, .Other => 3, .Inside => 4 } }
+
+/// The row to start with.
+priv fn Automaton.start(mut a: Automaton, n: RxNear) -> u32 {
+    let k = near_code(n)
+    if a.starts[k] == UNSEEN {
+        a.starts[k] = a.row_of([a.program.start], n)
+    }
+    a.starts[k]
+}
+
+/// Adds the places that can be reached from `from` without reading a byte, the preferred ones first. Checks that
+/// depend on the next byte wait in the set, until `after` says what it is.
+priv fn Automaton.reach(a: Automaton, mut set: Vec<u32>, mut seen: Vec<bool>, from: u32, n: RxNear, after: Option<RxNear>) {
+    let todo: Vec<u32> = [from]
+    loop {
+        let at = todo.pop() ?? break
+        if seen[at] { continue }
+        seen[at] = true
+        match a.program.steps[at] {
+            .Byte { .. } | .Done => set.push(at)
+            .Either { a: x, b: y } => { todo.push(y); todo.push(x) }
+            .Save { next, .. } => todo.push(next)
+            .Check { what, next } => {
+                let holds = match what {
+                    .Start => n == .Edge
+                    .LineStart => n is .Edge | .Line
+                    _ => {
+                        let b = after ?? { set.push(at); continue }
+                        match what { .End => b == .Edge, .LineEnd => b is .Edge | .Line, .Border => (n == .Word) != (b == .Word), _ => (n == .Word) == (b == .Word) && (if a.back { n } else { b }) != .Inside }
+                    }
+                }
+                if holds { todo.push(next) }
+            }
+            .Never => {}
+        }
+    }
+}
+
+/// All places that can be reached from those in `from`, in their order.
+priv fn Automaton.reach_all(a: Automaton, from: [u32], n: RxNear, after: Option<RxNear>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Vec<bool> = Vec.filled(a.program.steps.len(), false)
+    for s in from { a.reach(mut out, mut seen, s, n, after) }
+    out
+}
+
+/// The number of the set that can be reached from the places in `from`, times the width. If a check waits in it,
+/// the next byte may add places in the middle of the order. Then the set is kept as `from`, with what is in front.
+priv fn Automaton.row_of(mut a: Automaton, move from: Vec<u32>, n: RxNear) -> u32 {
+    let set = a.reach_all(from, n, .None)
+    if set.len() == 0 { return GONE }
+    if set.any({ s => a.program.steps[s] is .Check { .. } }) { set = move from; set.push(near_code(n)) } else { set.push(SETTLED) }
+    if a.known.index_of_slice_opt(set) is .Some(k) { return a.known.values_view()[k] }
+    if a.next.len() + a.width > MOST_ENTRIES {
+        a.next.clear()
+        a.sets.clear()
+        a.known.clear()
+        a.starts = [UNSEEN; 5]
+    }
+    let row = a.next.len().to_u32()
+    for _ in 0..a.width { a.next.push(UNSEEN) }
+    a.sets.push(set.clone())
+    a.known.insert(move set, row)
+    row
+}
+
+/// Finds out what follows on bytes of `kind`.
+priv fn Automaton.fill(mut a: Automaton, row: u64, kind: u64) -> u32 {
+    let set = a.sets[row / a.width].clone()
+    let code = set[set.len() - 1]
+    let settled = code == SETTLED
+    let n: RxNear = if code == 0 { .Edge } else if code == 1 { .Line } else if code == 2 { .Word } else if code == 3 { .Other } else { .Inside }
+    set.truncate(set.len() - 1)
+    let last = kind + 1 == a.width
+    let byte: u8 = if last { 0 } else { a.sample[kind] }
+    if !settled { set = a.reach_all(set, n, .Some(if last { .Edge } else { near(byte) })) }
+    let to: Vec<u32> = []
+    let hit: u32 = 0
+    for s in set {
+        match a.program.steps[s] {
+            .Done => { hit = HIT; if !a.back { break } }
+            .Byte { from, to: end } => {
+                if last { continue }
+                if hop_to(a.program.hops, from, end, byte) is .Some(x) { if !to.contains(x) { to.push(x) } }
+            }
+            _ => {}
+        }
+    }
+    let before = a.sets.len()
+    let made = a.row_of(move to, if last { .Other } else { near(byte) })
+    // After starting over, the old row is gone.
+    if a.sets.len() >= before { a.next[row + kind] = made | hit }
+    made | hit
+}
+
+priv fn hop_to(hops: [RxHop], from: u32, to: u32, b: u8) -> Option<u32> {
+    let lo = from.to_u64()
+    let hi = to.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let h = hops[mid]
+        if b < h.lo { hi = mid } else if b > h.hi { lo = mid + 1 } else { return .Some(h.to) }
+    }
+    .None
+}
+
+/// Reads on from `at`. `first` stops at the first match, wherever it ends.
+priv fn Automaton.walk(a: Automaton, text: [u8], row0: u64, from: u64, first: bool) -> Walk {
+    let next: [u32] = a.next
+    let kinds: [u32] = a.kinds
+    let row = row0
+    let hit = NONE
+    let at = from
+    while at < text.len() {
+        let t = next[row + kinds[text[at]].to_u64()]
+        if t >= GONE {
+            if t == UNSEEN { return Walk { row, at, hit, stuck: true } }
+            if t & HIT != 0 { hit = at; if first { return Walk { row, at, hit, stuck: false } } }
+            if t & GONE != 0 { return Walk { row, at, hit, stuck: false } }
+            t = t & (GONE - 1)
+        }
+        row = t.to_u64()
+        at += 1
+    }
+    let t = next[row + a.width - 1]
+    if t == UNSEEN { return Walk { row, at, hit, stuck: true } }
+    if t & HIT != 0 { hit = at }
+    Walk { row, at, hit, stuck: false }
+}
+
+/// The same towards the front, down to `down`.
+priv fn Automaton.walk_back(a: Automaton, text: [u8], row0: u64, from: u64, down: u64) -> Walk {
+    let next: [u32] = a.next
+    let kinds: [u32] = a.kinds
+    let row = row0
+    let hit = NONE
+    let at = from
+    while at > down {
+        let t = next[row + kinds[text[at - 1]].to_u64()]
+        if t >= GONE {
+            if t == UNSEEN { return Walk { row, at, hit, stuck: true } }
+            if t & HIT != 0 { hit = at }
+            if t & GONE != 0 { return Walk { row, at, hit, stuck: false } }
+            t = t & (GONE - 1)
+        }
+        row = t.to_u64()
+        at -= 1
+    }
+    let t = next[row + (if at == 0 { a.width - 1 } else { kinds[text[at - 1]].to_u64() })]
+    if t == UNSEEN { return Walk { row, at, hit, stuck: true } }
+    if t & HIT != 0 { hit = at }
+    Walk { row, at, hit, stuck: false }
+}
+
+/// Where the match ends that starts at `from` or, if the program is free to, later. `NONE` if there is none.
+pub fn Automaton.end_of(a: Automaton, mut made: Vec<Automaton>, text: [u8], from: u64, first: bool) -> u64 {
+    let n: RxNear = if from == 0 { .Edge } else { near(text[from - 1]) }
+    if a.ready {
+        let s = a.starts[near_code(n)]
+        if s == GONE { return NONE }
+        return a.walk(text, s.to_u64(), from, first).hit
+    }
+    if made.len() == 0 { made.push(a.clone()) }
+    let s = made[0].start(n)
+    if s == GONE { return NONE }
+    let w = Walk { row: s.to_u64(), at: from, hit: NONE, stuck: true }
+    let hit = NONE
+    while w.stuck {
+        w = made[0].walk(text, w.row, w.at, first)
+        if w.hit != NONE { hit = w.hit }
+        if !w.stuck { break }
+        let kind = if w.at < text.len() { made[0].kinds[text[w.at]].to_u64() } else { made[0].width - 1 }
+        let t = made[0].fill(w.row, kind)
+        if t & HIT != 0 { hit = w.at; if first { return hit } }
+        if t & GONE != 0 || w.at == text.len() { break }
+        w.row = (t & (GONE - 1)).to_u64()
+        w.at += 1
+    }
+    hit
+}
+
+/// Where the match starts that ends at `to`, but not before `down`. For a program that reads backwards.
+pub fn Automaton.start_of(a: Automaton, mut made: Vec<Automaton>, text: [u8], to: u64, down: u64) -> u64 {
+    let n: RxNear = if to == text.len() { .Edge } else { near(text[to]) }
+    if a.ready {
+        let s = a.starts[near_code(n)]
+        if s == GONE { return NONE }
+        return a.walk_back(text, s.to_u64(), to, down).hit
+    }
+    if made.len() == 0 { made.push(a.clone()) }
+    let s = made[0].start(n)
+    if s == GONE { return NONE }
+    let w = Walk { row: s.to_u64(), at: to, hit: NONE, stuck: true }
+    let hit = NONE
+    while w.stuck {
+        w = made[0].walk_back(text, w.row, w.at, down)
+        if w.hit != NONE { hit = w.hit }
+        if !w.stuck { break }
+        let kind = if w.at > 0 { made[0].kinds[text[w.at - 1]].to_u64() } else { made[0].width - 1 }
+        let t = made[0].fill(w.row, kind)
+        if t & HIT != 0 { hit = w.at }
+        if t & GONE != 0 || w.at == down { break }
+        w.row = (t & (GONE - 1)).to_u64()
+        w.at -= 1
+    }
+    hit
+}
+
+/// Whether the place `at` in `text` is what a check asks for.
+priv fn check_at(what: RxOp, text: [u8], at: u64) -> bool {
+    match what {
+        .Start => at == 0
+        .End => at == text.len()
+        .LineStart => at == 0 || text[at - 1] == '\n'
+        .LineEnd => at == text.len() || text[at] == '\n'
+        _ => {
+            let a = at > 0 && is_word(text[at - 1])
+            let b = at < text.len() && is_word(text[at])
+            // Between the bytes of one character there is no place.
+            if at < text.len() && text[at] >= 128 && text[at] < 192 { return false }
+            (a != b) == (what == .Border)
+        }
+    }
+}
+
+/// Something still to be tried: a step at a place or, if `slot` is set, putting back what a slot had before.
+@derive(Copy)
+struct RxTry { step: u32, slot: u32, at: u64 }
+
+/// Memory for finding groups, kept from one text to the next.
+pub struct RxRoom { tries: Vec<RxTry> = [], seen: Vec<u64> = [], pub slots: Vec<u64> = [] }
+
+/// Up to this many bits are used to remember what was tried already.
+const TRIED_BITS: u64 = 16000000
+
+/// Fills `room.slots` with the places of all groups of the match between `from` and `to`, which is known to exist.
+pub fn RxProgram.groups(p: RxProgram, mut room: RxRoom, text: [u8], from: u64, to: u64, slots: u64) {
+    room.slots.clear()
+    for _ in 0..slots { room.slots.push(NONE) }
+    room.slots[0] = from
+    room.slots[1] = to
+    let wide = to - from + 1
+    if p.steps.len() * wide > TRIED_BITS { p.crowd(mut room, text, from, to); return }
+    // One way after the other. No step needs a second try at the same place, as it would fail again.
+    room.seen.clear()
+    for _ in 0..(p.steps.len() * wide + 63) / 64 { room.seen.push(0) }
+    room.tries.clear()
+    room.tries.push(RxTry { step: p.start, slot: 0, at: from })
+    loop {
+        let t = room.tries.pop() ?? break
+        if t.slot > 0 { room.slots[t.slot] = t.at; continue }
+        let step = t.step
+        let at = t.at
+        loop {
+            let bit = step.to_u64() * wide + (at - from)
+            if room.seen[bit / 64] >> (bit % 64) & 1 == 1 { break }
+            room.seen[bit / 64] = room.seen[bit / 64] | (1u64 << (bit % 64))
+            match p.steps[step] {
+                .Byte { from: h, to: end } => {
+                    if at == to { break }
+                    step = hop_to(p.hops, h, end, text[at]) ?? break
+                    at += 1
+                }
+                .Either { a, b } => { room.tries.push(RxTry { step: b, slot: 0, at }); step = a }
+                .Save { slot, next } => { room.tries.push(RxTry { step: 0, slot, at: room.slots[slot] }); room.slots[slot] = at; step = next }
+                .Check { what, next } => { if !check_at(what, text, at) { break }; step = next }
+                .Done => { if at == to { return }; break }
+                .Never => break
+            }
+        }
+    }
+}
+
+/// The same for long texts: all ways side by side, each with its own slots.
+priv fn RxProgram.crowd(p: RxProgram, mut room: RxRoom, text: [u8], from: u64, to: u64) {
+    let wide = room.slots.len()
+    let now: Vec<u32> = []
+    let now_slots: Vec<u64> = []
+    let then: Vec<u32> = []
+    let then_slots: Vec<u64> = []
+    let seen: Vec<u64> = Vec.filled(p.steps.len(), NONE)
+    p.join(mut room, mut now, mut now_slots, mut seen, text, p.start, from)
+    for at in from..to + 1 {
+        then.clear()
+        then_slots.clear()
+        for i in 0..now.len() {
+            for k in 0..wide { room.slots[k] = now_slots[i * wide + k] }
+            match p.steps[now[i]] {
+                .Done => { if at == to { return } }
+                .Byte { from: h, to: end } => {
+                    if at == to { continue }
+                    if hop_to(p.hops, h, end, text[at]) is .Some(x) { p.join(mut room, mut then, mut then_slots, mut seen, text, x, at + 1) }
+                }
+                _ => {}
+            }
+        }
+        std.mem.swap(mut now, mut then)
+        std.mem.swap(mut now_slots, mut then_slots)
+    }
+}
+
+/// Adds the ways that lead on from `step` at `at`, with the slots each of them has.
+priv fn RxProgram.join(p: RxProgram, mut room: RxRoom, mut out: Vec<u32>, mut out_slots: Vec<u64>, mut seen: Vec<u64>, text: [u8], step: u32, at: u64) {
+    room.tries.clear()
+    room.tries.push(RxTry { step, slot: 0, at })
+    loop {
+        let t = room.tries.pop() ?? break
+        if t.slot > 0 { room.slots[t.slot] = t.at; continue }
+        if seen[t.step] == at { continue }
+        seen[t.step] = at
+        match p.steps[t.step] {
+            .Byte { .. } | .Done => { out.push(t.step); out_slots.append_copy(room.slots) }
+            .Either { a, b } => { room.tries.push(RxTry { step: b, slot: 0, at }); room.tries.push(RxTry { step: a, slot: 0, at }) }
+            .Save { slot, next } => { room.tries.push(RxTry { step: 0, slot, at: room.slots[slot] }); room.slots[slot] = at; room.tries.push(RxTry { step: next, slot: 0, at }) }
+            .Check { what, next } => if check_at(what, text, at) { room.tries.push(RxTry { step: next, slot: 0, at }) }
+            .Never => {}
+        }
+    }
+}

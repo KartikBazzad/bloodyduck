@@ -1,0 +1,30 @@
+create table t (i bigint, s varchar);
+insert into t values (1, 'a'), (2, '(');
+-- end setup
+-- check
+select regexp_matches('a', '(');
+select 'a' ~ 'a**';
+select 'a' similar to '[z-a]';
+select regexp_replace('a', '(?=a)', '');
+select regexp_extract('a', '(a)\1');
+select regexp_matches('a', s) from t;
+select regexp_matches(s, '(?<!a)') from t where i > 5;
+select regexp_matches('a', 'a', 'x');
+select regexp_matches('a', 'a', 'g');
+select regexp_matches('a', 'a', null);
+select regexp_matches('a', 'a', s) from t;
+select regexp_extract('a', '(a)', i) from t;
+select regexp_extract('a', '(a)', -1);
+select regexp_extract('a', '(a)', 10);
+select regexp_replace('a', 'a', '\1');
+select regexp_replace('a', 'a', '\');
+select regexp_replace('a', 'a', '\x');
+select regexp_replace('a', 'a', 'b', 'k');
+select regexp_matches(i, '1') from t;
+select i ~ '1' from t;
+select columns('x') from t;
+select columns('(') from t;
+select * like 'x%' from t;
+select regexp_matches('a');
+select $$abc;
+select E'abc\';
