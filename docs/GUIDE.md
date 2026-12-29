@@ -417,8 +417,17 @@ set memory_limit = '2GB';
 set temp_directory = '.';
 ```
 
-The limit is a target, not a wall. A single import, and a result that is written to a file, still have
-to fit in memory.
+The limit is a target, not a wall. Files can be larger than memory too, on the way in and on the way
+out, because an import and an export work on a part at a time. The shell prints a large result the
+same way.
+
+Three things to know:
+
+- Rows go to the database file while they are imported, but they count only once the statement ends. If
+  it fails, the file is as before.
+- An `UPDATE` writes the changed parts of the table anew before it gives the old ones back, so it needs
+  free space on the disk.
+- Temporary tables, and everything in a shell started without a file name, stay in memory.
 
 ## Why is it slow?
 

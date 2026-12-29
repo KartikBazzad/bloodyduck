@@ -230,7 +230,8 @@ Each takes one name or a list `['a', 'b']`. The first two also take options:
 
 The column `filename` can be named in any query over files, also without the option. Columns are
 matched by name, whatever their order. In Parquet the types are those of the first file, or fit all files
-with `union_by_name`. In CSV they fit all files.
+with `union_by_name`. In CSV they fit all files, going by their first 2,000 rows. A later value that does not fit
+is an error, but only in a query that uses its column.
 
 Folder values are BIGINT, DATE or TIMESTAMP when every one of them is written in the usual way, and text
 otherwise. `month=01` is text, because of the zero. `__HIVE_DEFAULT_PARTITION__` is NULL.
@@ -247,7 +248,8 @@ copy birds to 'export.txt' (format parquet);
 ```
 
 The format follows from the name, or from `FORMAT csv` or `FORMAT parquet`. Parquet files are compressed
-with Snappy.
+with Snappy. The file is written while the query runs, under another name. It gets its own name when it is
+complete, so an error leaves an older file as it was.
 
 With `PARTITION_BY`, the rows go into folders such as `out/species=teal/month=3/data_0.parquet`:
 
@@ -380,8 +382,8 @@ which may be columns. `QUALIFY` filters by the result.
 
 **Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No JSON or Excel, and no files from the web.
 
-**Size.** These have to fit in memory, whatever the limit says: an import, a result, the rows a recursive query finds,
-the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg` or `mode`, and the hashed side of an outer,
+**Size.** These have to fit in memory, whatever the limit says: temporary tables, a database without a file, the
+rows a recursive query finds, the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg` or `mode`, and the hashed side of an outer,
 `SEMI` or `ANTI` join without an equality or with one key in most of its rows. `string_agg` can return 4 GB at
 most.
 

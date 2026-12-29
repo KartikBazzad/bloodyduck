@@ -76,7 +76,9 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `spill` `large` | The temporary file, and what to do when an operator does not fit |
 | `text_funcs` `date_funcs` `math_funcs` `dates` `decimal` | Functions and number formats |
 | `catalog` `store` `pack` `codec` `words` `txn` | Tables, the database file, its encodings, transactions |
-| `parquet` `parquet_write` `csv` `files` `partition` | Other files, one or many, and writing them into folders |
+| `load` | Rows on their way into a table, and out of memory |
+| `parquet` `csv` `texts` `files` | Reading other files, one or many |
+| `export` `parquet_write` `partition` | Writing files, and folders of them |
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
 | `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
@@ -156,6 +158,24 @@ which shows when the limit is small. What does not fit goes to one temporary fil
   Freed parts are used again. Numbers are packed as in the database file; text is stored plainly, because
   packing it took longer than writing it.
 
+**In and out.** A plan can hand over its result in rounds. The workers stop when they hold about a gigabyte, or
+less with a low limit, the rows go where they should, and the workers carry on where they stopped.
+
+- **Into a table** (`load.blood`), each round becomes row groups. A worker encodes a block and writes it to the
+  database file at once, after the last thing that a header points at. The rows of a statement count when its
+  catalog is written, so an import that fails or loses power leaves only unused space behind, and that is cut off.
+  The same holds for the groups an `UPDATE` rewrites.
+- **Into a file** (`export.blood`), each round is written to a temporary file next to the target, which is renamed
+  at the end. A target that cannot be renamed, such as a pipe, is written directly.
+- **Onto the screen**, rows are printed as they come. A table shows its first and last rows, and nothing else is kept.
+- **From CSV** (`texts.blood`), the file is mapped and cut into pieces of whole lines. Whether a line break ends a
+  line depends on all quotes before it, so the workers count the quotes of their pieces first. The cuts follow from
+  the counts and are then checked. A file with stray quotes fails the check and is cut from the start by one
+  thread. Pieces are parsed when a query gets to them, and only in the columns it needs.
+
+Six million rows of `lineitem` as CSV, 775 MB, take 0.86 s to import, and 1.59 s with a limit of 200 MB, where the
+program never uses more than 209 MB. DuckDB takes 2.85 s and 1.5 GB without a limit.
+
 ## Subqueries
 
 A subquery is planned like any query. Where it reads a column of the query around it, the plan keeps a reference to that
@@ -225,7 +245,7 @@ dictionary tells the optimizer how many distinct texts there are.
   files are errors too.
 - **Changes** FLOAT to DOUBLE, and gives timestamps with a time zone in UTC.
 - **Writes** version 1 pages with Snappy, a dictionary where it is smaller, and min/max for
-  integers, dates, timestamps and decimals. The result is built in memory first.
+  integers, dates, timestamps and decimals.
 
 ## Many files as one table
 
@@ -297,12 +317,12 @@ kinds of processor.
 
 | Check | What it covers |
 |---|---|
-| `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a commit, a compaction and the upgrade of an old file, 16 ways each. Failed writes and syncs too, two in a row, followed by a power cut. |
+| `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a commit, a compaction, a large import and the upgrade of an old file, 16 ways each. Failed writes and syncs too, two in a row, followed by a power cut. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
-| `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, and what happens when temporary data cannot be written. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
+| `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, that a file several times the size of it can be read, imported, changed and exported, and what is left when any of that cannot be written. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
@@ -313,8 +333,8 @@ kinds of processor.
 ## Known weak spots
 
 - Q18 and Q1 of TPC-H take 1.6 and 1.5 times as long as in DuckDB. Both are heavy aggregations.
-- Queries on Parquet take 1.2 times as long, and writing it 1.6 times.
-- An import, a result and the hashed side of some joins have to fit in memory. The
+- Queries on Parquet take 1.2 times as long, and writing it 1.1 times.
+- Temporary tables and the hashed side of some joins have to fit in memory. The
   [reference](SQL.md#not-supported) lists the cases.
 - The first change to a file of an older version rewrites all of it, and needs the space for both.
 - The shell cannot search its history.

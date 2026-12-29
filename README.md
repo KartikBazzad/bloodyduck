@@ -24,8 +24,8 @@ Later versions will read the database files of this one.
   columns. It writes such folders too.
 - **Speaks a lot of SQL.** Every kind of join, window functions with all frames, subqueries
   anywhere, recursion, `PIVOT`, `ASOF` joins, views, exact DECIMAL, and over 200 functions. See the [SQL reference](docs/SQL.md).
-- **Works past the end of memory.** Sorts, joins, groups and windows move to a temporary file when
-  they have to.
+- **Works past the end of memory.** Files of any size go in and out, and sorts, joins, groups and
+  windows move to a temporary file when they have to.
 - **Keeps data safe.** Transactions, checksums on every block, and saves that survive a crash or a
   power cut.
 - **Has a real shell**, with line editing, history and Tab completion.
@@ -66,9 +66,9 @@ TPC-H at scale 1 on an Apple M4, against DuckDB 2.0.0. All 22 answers are the sa
 | 22 queries on a database file | 297 ms | 261 ms |
 | The same from Parquet files | 603 ms | 499 ms |
 | Size of the database file | 197 MB | 292 MB |
-| Import `lineitem.parquet`, 205 MB | 0.50 s | 0.60 s |
-| Import `orders.csv`, 174 MB | 0.35 s | 0.57 s |
-| Write `lineitem.parquet` again | 0.70 s | 0.44 s |
+| Import `lineitem.parquet`, 205 MB | 0.39 s | 0.63 s |
+| Import `orders.csv`, 174 MB | 0.19 s | 0.56 s |
+| Write `lineitem.parquet` again | 0.49 s | 0.44 s |
 | Totals over 2,406 small Parquet files | 79 ms | 90 ms |
 | One month out of those 2,406 files | 29 ms | 46 ms |
 
