@@ -98,6 +98,11 @@ summary { cursor: pointer; margin-top: 1rem; width: fit-content; }
 #numbers { border-collapse: collapse; margin-top: 1rem; font-variant-numeric: tabular-nums; }
 #numbers th, #numbers td { padding: .35rem 1.5rem .35rem 0; text-align: right; border-bottom: 1px solid var(--line); font-weight: 400; }
 #numbers thead th { font-weight: 700; } #numbers th:first-child { text-align: left; }
+.versus { border-collapse: collapse; width: 100%; margin-top: 1.25rem; font-variant-numeric: tabular-nums; }
+.versus th, .versus td { padding: .6rem 0 .6rem 2rem; text-align: right; border-bottom: 1px solid var(--line); font-weight: 400; white-space: nowrap; }
+.versus th:first-child { padding-left: 0; text-align: left; white-space: normal; min-width: 10rem; } .versus thead th { color: var(--soft); }
+.versus .best { font-weight: 700; } .versus td:last-child { color: var(--soft); }
+.aside { margin-top: 1rem; color: var(--soft); max-width: 44rem; }
 .notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 1.5rem 3rem; margin-top: 2.5rem; color: var(--soft); }
 
 .parts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4rem; margin-top: 2.75rem; }
@@ -122,5 +127,10 @@ p code { font: .92em var(--mono); }
   .sky, .bench, .parts, .support { grid-template-columns: 1fr; }
   .sky { gap: 0; } .pitch { padding: 1rem 0 2rem; }
   .bench > .answer { height: 15rem; } textarea { height: 13rem; }
+}
+@media (max-width: 40rem) {
+  .versus th, .versus td { padding-left: .9rem; } .versus th:first-child { min-width: 0; }
+  .versus th:last-child, .versus td:last-child { display: none; }
+  .versus .key::before { display: block; margin: 0 0 .25rem auto; } .versus code { overflow-wrap: anywhere; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
