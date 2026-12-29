@@ -197,9 +197,15 @@ class Shell:
         """Waits for an empty prompt, whatever is above it."""
         return self.until(lambda: self.screen.text().endswith("duck>") and self.screen.cursor() == "duck> ")
 
+    def prompts(self): return sum(l.startswith("duck>") for l in self.screen.text().split("\n"))
+
     def run(self, sql, *answers):
+        # The prompt that is there now is not the one to wait for: between two prompts the terminal
+        # is not raw, and Linux would swallow a Ctrl-D that came then.
+        old = self.prompts()
         self.keys(sql, "\r")
         for a in answers: self.until(a)
+        self.until(lambda: self.prompts() > old)
         return self.ready()
 
     def size(self, rows, cols): fcntl.ioctl(self.tty, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -281,7 +287,7 @@ def statements():
     s.keys("draft", UP * 1, DOWN); s.ready("draft")
     s.keys("\x03"); s.ready()
     s.run(".mode csv"); s.run("select 5 as five;", "\nfive\n5\n")
-    s.keys("\r\r"); s.ready()
+    s.run(""); s.run("")
     s.keys("\x04"); s.ended()
     assert s.saved() == ["select 'a;'\\n as x\\n; -- done", "select 'a;b'\\n as x\\n; -- done", ".mode csv", "select 5 as five;"], s.saved()
 
@@ -468,7 +474,7 @@ def interrupted():
     never = os.path.join(s.home, "never.csv")
     for sql in LONG: stopped(s, sql % never if "%s" in sql else sql)
     assert not os.path.exists(never)
-    s.keys("\x0c"); s.run("show tables;", "0 rows")
+    s.keys("\x0c"); s.until(lambda: s.prompts() == 1); s.run("show tables;", "0 rows")
     # The rest of the line is not run either. What is typed next is, however often Ctrl-C was pressed.
     stopped(s, SLOW + " select 77;", keys="\x03\x03\x03")
     assert "│ 77 │" not in s.screen.text()
@@ -476,7 +482,7 @@ def interrupted():
     script = os.path.join(s.home, "slow.sql")
     with open(script, "w") as f: f.write(SLOW + "\ncreate table after_it (a int);\n")
     stopped(s, ".read " + script)
-    s.keys("\x0c"); s.run("show tables;", "0 rows")
+    s.keys("\x0c"); s.until(lambda: s.prompts() == 1); s.run("show tables;", "0 rows")
     # In a transaction it counts as a statement that failed.
     s.run("create table k as select 5 x;", "created")
     stopped(s, "begin; update k set x = 6; " + SLOW)
@@ -491,9 +497,10 @@ def interrupted():
     s.screen.feed = show
     s.keys("\x04"); s.ended()
     # Outside of the line editor, Ctrl-C ends the program.
-    for args, term in (("-c", SLOW), "xterm"), ((), "dumb"):
+    for args, term in (("-c", "select 'running' as it;" + SLOW), "xterm"), ((), "dumb"):
         s = Shell(*args, term=term)
-        if not args: s.until("duck>"); s.keys(SLOW, "\n")
+        if args: s.until("│ running │")
+        else: s.until("duck>"); s.keys(SLOW, "\n")
         s.pump(0.4); s.keys("\x03"); s.ended(-signal.SIGINT)
 
 
