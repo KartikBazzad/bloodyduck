@@ -192,8 +192,7 @@ group by all</code></pre>
         <li class="done"><span>0.3</span><div><h3>Larger than memory</h3><p>Imports and results of any size, and regular expressions.</p></div></li>
         <li class="done"><span>0.4</span><div><h3>Lists</h3><p>With unnest, lambdas and list functions.</p></div></li>
         <li class="done"><span>0.5</span><div><h3>Structs</h3><p>Named fields in one value, also inside lists.</p></div></li>
-        <li class="done"><span>Ready</span><div><h3>Nested Parquet</h3><p>Lists and structs in Parquet files. Finished, and part of the next release. Until then, build it from source.</p></div></li>
-        <li class="done"><span>Ready</span><div><h3>JSON</h3><p>Files with the types worked out for you, and JSON in a column. Also part of the next release.</p></div></li>
+        <li class="done"><span>0.6</span><div><h3>JSON and nested Parquet</h3><p>JSON files as tables, JSON in a column, and lists and structs in Parquet files.</p></div></li>
         <li><span>Next</span><div><h3>C and Python</h3><p>Open a database from your own program, and get results as Arrow or pandas tables.</p></div></li>
       </ol>
       <div>
@@ -223,7 +222,7 @@ group by all</code></pre>
     <pre><code>bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
 bloodyduck birds.bdb -c "select species, count(*) from t group by species"</code></pre>
     <p>The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
-    <p class="caution">This is version 0.5, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
+    <p class="caution">This is version 0.6, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
   </section>
 </main>
 <noscript><p class="page">The console and the duck need JavaScript and WebAssembly.</p></noscript>

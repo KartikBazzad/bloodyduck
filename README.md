@@ -15,7 +15,7 @@ group by all
 order by sightings desc;
 ```
 
-**This is version 0.5, and Blood is pre-alpha.** Use it to explore data, and keep the originals.
+**This is version 0.6, and Blood is pre-alpha.** Use it to explore data, and keep the originals.
 Later versions will read the database files of this one.
 
 ## What it does
