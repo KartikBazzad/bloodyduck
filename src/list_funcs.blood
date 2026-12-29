@@ -307,7 +307,7 @@ pub fn list_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
         return c
     }
     // These have a use for a NULL that is not the list.
-    c.valid = if f == .ListAny { [] } else if f is .ListAt | .ListIntersect { v[0].valid.to_vec() } else if f == .ListResize { both_valid(v[0], Arg { ty: .Int, of: [], len: n, ints: [], bigs: [], floats: [], bools: [], offs: [], bytes: [], valid: [], codes: [] }) } else { all_valid(v) }
+    c.valid = if f == .ListAny { [] } else if f is .ListAt | .ListIntersect { v[0].valid.to_vec() } else if f == .ListResize { both_valid(v[0], Arg { ty: .Int, of: [], len: n, ints: [], bigs: [], floats: [], bools: [], offs: [], bytes: [], valid: [], codes: [], top: 0 }) } else { all_valid(v) }
     if f == .TextSplit { c.valid = v[0].valid.to_vec() }
     let a = v[0]
     let item = a.item()

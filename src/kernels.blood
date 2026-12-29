@@ -69,12 +69,30 @@ pub fn add_ints(a: [i64], b: [i64], mut out: [i64]) -> i64 {
     let n = out.len()
     let bad: i64 = 0
     if a.len() != n || b.len() != n { return 0 }
-    for i in 0..n {
+    let bad2: i64 = 0
+    let bad3: i64 = 0
+    let bad4: i64 = 0
+    let i: u64 = 0
+    // Four rows at a time, each with a result of its own, so that they need not wait for each other.
+    while i + 4 <= n {
+        let (p, q, s, t) = (a[i] + b[i], a[i + 1] + b[i + 1], a[i + 2] + b[i + 2], a[i + 3] + b[i + 3])
+        bad = bad | ((a[i] ^ p) & (b[i] ^ p))
+        bad2 = bad2 | ((a[i + 1] ^ q) & (b[i + 1] ^ q))
+        bad3 = bad3 | ((a[i + 2] ^ s) & (b[i + 2] ^ s))
+        bad4 = bad4 | ((a[i + 3] ^ t) & (b[i + 3] ^ t))
+        out[i] = p
+        out[i + 1] = q
+        out[i + 2] = s
+        out[i + 3] = t
+        i += 4
+    }
+    while i < n {
         let r = a[i] + b[i]
         bad = bad | ((a[i] ^ r) & (b[i] ^ r))
         out[i] = r
+        i += 1
     }
-    bad
+    bad | bad2 | bad3 | bad4
 }
 
 @overflow(wrap)
@@ -82,12 +100,29 @@ pub fn sub_ints(a: [i64], b: [i64], mut out: [i64]) -> i64 {
     let n = out.len()
     let bad: i64 = 0
     if a.len() != n || b.len() != n { return 0 }
-    for i in 0..n {
+    let bad2: i64 = 0
+    let bad3: i64 = 0
+    let bad4: i64 = 0
+    let i: u64 = 0
+    while i + 4 <= n {
+        let (p, q, s, t) = (a[i] - b[i], a[i + 1] - b[i + 1], a[i + 2] - b[i + 2], a[i + 3] - b[i + 3])
+        bad = bad | ((a[i] ^ b[i]) & (a[i] ^ p))
+        bad2 = bad2 | ((a[i + 1] ^ b[i + 1]) & (a[i + 1] ^ q))
+        bad3 = bad3 | ((a[i + 2] ^ b[i + 2]) & (a[i + 2] ^ s))
+        bad4 = bad4 | ((a[i + 3] ^ b[i + 3]) & (a[i + 3] ^ t))
+        out[i] = p
+        out[i + 1] = q
+        out[i + 2] = s
+        out[i + 3] = t
+        i += 4
+    }
+    while i < n {
         let r = a[i] - b[i]
         bad = bad | ((a[i] ^ b[i]) & (a[i] ^ r))
         out[i] = r
+        i += 1
     }
-    bad
+    bad | bad2 | bad3 | bad4
 }
 
 /// Multiplies, and returns in how many bits every product is sure to fit. Past 62 some may have overflowed.
@@ -97,15 +132,52 @@ pub fn mul_ints(a: [i64], b: [i64], mut out: [i64]) -> u64 {
     let x: i64 = 0
     let y: i64 = 0
     if a.len() != n || b.len() != n { return 64 }
-    for i in 0..n {
+    let x2: i64 = 0
+    let y2: i64 = 0
+    let i: u64 = 0
+    while i + 2 <= n {
         // The bits of a value, inverted when it is negative.
+        x = x | (a[i] ^ (a[i] >> 63))
+        y = y | (b[i] ^ (b[i] >> 63))
+        x2 = x2 | (a[i + 1] ^ (a[i + 1] >> 63))
+        y2 = y2 | (b[i + 1] ^ (b[i + 1] >> 63))
+        out[i] = a[i] * b[i]
+        out[i + 1] = a[i + 1] * b[i + 1]
+        i += 2
+    }
+    if i < n {
         x = x | (a[i] ^ (a[i] >> 63))
         y = y | (b[i] ^ (b[i] >> 63))
         out[i] = a[i] * b[i]
     }
-    let p = 64 - x.to_u64().leading_zeros()
-    let q = 64 - y.to_u64().leading_zeros()
+    let p = 64 - (x | x2).to_u64().leading_zeros()
+    let q = 64 - (y | y2).to_u64().leading_zeros()
     p + q
+}
+
+/// Arithmetic on numbers that are known to be small enough for the result.
+@overflow(wrap)
+pub fn plain_ints(op: Op, a: [i64], b: [i64], mut out: [i64]) {
+    let n = out.len()
+    if a.len() != n || b.len() != n { return }
+    match op {
+        .Add => { for i in 0..n { out[i] = a[i] + b[i] } }
+        .Sub => { for i in 0..n { out[i] = a[i] - b[i] } }
+        _ => { for i in 0..n { out[i] = a[i] * b[i] } }
+    }
+}
+
+/// The same with one number `k` for all rows, which is on the left if `left`.
+@overflow(wrap)
+pub fn plain_const(op: Op, a: [i64], k: i64, left: bool, mut out: [i64]) {
+    let n = out.len()
+    if a.len() != n { return }
+    match op {
+        .Add => { for i in 0..n { out[i] = a[i] + k } }
+        .Sub if left => { for i in 0..n { out[i] = k - a[i] } }
+        .Sub => { for i in 0..n { out[i] = a[i] - k } }
+        _ => { for i in 0..n { out[i] = a[i] * k } }
+    }
 }
 
 /// Whether every value lies strictly between `-m` and `m`.
@@ -113,8 +185,20 @@ pub fn mul_ints(a: [i64], b: [i64], mut out: [i64]) -> u64 {
 pub fn all_within(a: [i64], m: i64) -> bool {
     // Both differences are negative for a value inside, so the sign bit stays set.
     let k: i64 = -1
-    for x in a { k = k & (x - m) & (-m - x) }
-    k < 0
+    let k2: i64 = -1
+    let k3: i64 = -1
+    let k4: i64 = -1
+    let n = a.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        k = k & (a[i] - m) & (-m - a[i])
+        k2 = k2 & (a[i + 1] - m) & (-m - a[i + 1])
+        k3 = k3 & (a[i + 2] - m) & (-m - a[i + 2])
+        k4 = k4 & (a[i + 3] - m) & (-m - a[i + 3])
+        i += 4
+    }
+    while i < n { k = k & (a[i] - m) & (-m - a[i]); i += 1 }
+    (k & k2 & k3 & k4) < 0
 }
 
 pub fn add_floats(a: [f64], b: [f64], mut out: [f64]) {
@@ -232,18 +316,16 @@ pub fn gather(a: Arg, sel: [u32]) -> Column {
     let c = Column { ty: a.full(), len: n }
     match a.ty {
         .Float => {
-            c.floats = Vec.filled<f64>(n, 0.0)
-            let out = c.floats.view_of_mut()
             let src: [f64] = a.floats
-            for i in 0..n { out[i] = src[sel[i]] }
+            c.floats = Vec.from_fn(n, { i => src[sel[i]] })
         }
         .Bool => {
-            c.bools = Vec.filled<u8>(n, 0)
-            for i in 0..n { c.bools[i] = a.bools[sel[i]] }
+            let src: [u8] = a.bools
+            c.bools = Vec.from_fn(n, { i => src[sel[i]] })
         }
         .Str | .Json | .List { .. } | .Struct { .. } => if a.codes.len() > 0 && a.offs.len() <= 256 && a.offs.len() * 4 <= n && a.bytes.len() <= n * 8 {
-            c.codes = Vec.filled<u32>(n, 0)
-            for i in 0..n { c.codes[i] = a.codes[sel[i]] }
+            let src: [u32] = a.codes
+            c.codes = Vec.from_fn(n, { i => src[sel[i]] })
             c.offs = a.offs.to_vec()
             c.bytes = a.bytes.to_vec()
         } else {
@@ -259,17 +341,49 @@ pub fn gather(a: Arg, sel: [u32]) -> Column {
         }
         _ if a.bigs.len() > 0 => { c.bigs = Vec.from_fn(n, { i => a.bigs[sel[i]] }) }
         _ => {
-            c.ints = Vec.filled<i64>(n, 0)
-            let out = c.ints.view_of_mut()
             let src: [i64] = a.ints
-            for i in 0..n { out[i] = src[sel[i]] }
+            c.ints = Vec.from_fn(n, { i => src[sel[i]] })
         }
     }
     if a.valid.len() > 0 {
-        c.valid = Vec.filled<u8>(n, 0)
-        for i in 0..n { c.valid[i] = a.valid[sel[i]] }
+        let src: [u8] = a.valid
+        c.valid = Vec.from_fn(n, { i => src[sel[i]] })
     }
     c
+}
+
+/// Copies all rows but `gone`, in stretches. This is faster than `gather` where only few are dropped.
+/// None for text that has to be put together.
+pub fn drop_rows(a: Arg, gone: [u32]) -> Option<Column> {
+    let c = Column { ty: a.full(), len: a.len - gone.len(), top: a.top }
+    match a.ty {
+        .Float => c.floats = close_gaps(a.floats, gone)
+        .Bool => c.bools = close_gaps(a.bools, gone)
+        .Str | .Json | .List { .. } | .Struct { .. } => {
+            if a.codes.len() == 0 || a.offs.len() > 256 || a.offs.len() * 4 > c.len || a.bytes.len() > c.len * 8 { return .None }
+            c.codes = close_gaps(a.codes, gone)
+            c.offs = a.offs.to_vec()
+            c.bytes = a.bytes.to_vec()
+        }
+        _ if a.bigs.len() > 0 => c.bigs = close_gaps(a.bigs, gone)
+        _ => c.ints = close_gaps(a.ints, gone)
+    }
+    if a.valid.len() > 0 { c.valid = close_gaps(a.valid, gone) }
+    .Some(c)
+}
+
+priv fn close_gaps<T: Copy>(src: [T], gone: [u32]) -> Vec<T> {
+    let v = src.to_vec()
+    if gone.len() == 0 { return v }
+    let at = gone[0].to_u64()
+    for k in 0..gone.len() {
+        let from = gone[k].to_u64() + 1
+        let to = if k + 1 < gone.len() { gone[k + 1].to_u64() } else { src.len() }
+        v.copy_within(at, from, to - from)
+        at += to - from
+    }
+    v.truncate(at)
+    v
 }
 
 pub const NO_ROW: u32 = 0xffffffff
@@ -306,6 +420,7 @@ pub fn Column.nulls(ty: Type, n: u64) -> Column {
 /// Appends every row of `a`.
 pub fn Column.append(mut c: Column, a: Arg) {
     if a.len == 0 { return }
+    c.top = 0
     if a.valid.len() > 0 || c.valid.len() > 0 {
         if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
         if a.valid.len() > 0 { c.valid.push_bytes(a.valid) } else { c.valid.resize_u8(c.len + a.len, 1) }

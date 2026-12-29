@@ -285,6 +285,66 @@ pub fn get_nums(d: [u8], mut at: u64, mut out: [i64]) fails { Error } {
     }
 }
 
+/// A place in packed numbers that are read some frames at a time.
+@derive(Copy)
+pub struct Spot { at: u64 = 0, lo: i64 = 0, step: u64 = 1 }
+
+pub fn spot_at(d: [u8], mut at: u64) -> Spot fails { Error } {
+    let (lo, step) = get_start(d, mut at)?
+    Spot { at, lo, step }
+}
+
+/// Reads the next numbers with `f` of each: as many as `out` holds, which is whole frames or all that is left.
+@inline(always)
+pub fn Spot.read_as<T>(mut s: Spot, d: [u8], mut out: [T], f: |i64| -> T) fails { Error } {
+    let t: [i64; 1024] = [0; 1024]
+    let from: u64 = 0
+    while from < out.len() {
+        let to = std.num.min(from + FRAME, out.len())
+        get_frame(d, mut s.at, s.lo, s.step, mut t[0..to - from])?
+        convert(t, mut out[from..to], f)
+        from = to
+    }
+}
+
+pub fn Spot.read(mut s: Spot, d: [u8], mut out: [i64]) fails { Error } {
+    let from: u64 = 0
+    while from < out.len() {
+        let to = std.num.min(from + FRAME, out.len())
+        get_frame(d, mut s.at, s.lo, s.step, mut out[from..to])?
+        from = to
+    }
+}
+
+/// Moves `at` past `n` packed numbers, looking only at the start of each frame.
+pub fn skip_nums(d: [u8], mut at: u64, n: u64) fails { Error } {
+    let _ = get_start(d, mut at)?
+    skip_frames(d, mut at, n)?
+}
+
+/// Moves past the next `n` numbers, which are whole frames.
+pub fn Spot.skip(mut s: Spot, d: [u8], n: u64) fails { Error } { skip_frames(d, mut s.at, n)? }
+
+priv fn skip_frames(d: [u8], mut at: u64, n: u64) fails { Error } {
+    let from: u64 = 0
+    while from < n {
+        let k = std.num.min(FRAME, n - from)
+        if at + 2 > d.len() { fail broken() }
+        let shape = d[at]
+        let w = d[at + 1].to_u64()
+        at += 2
+        if w > 57 && w != 64 { fail broken() }
+        let _ = get_varint(d, mut at)?
+        match shape {
+            S_PLAIN => at += bits_size(k, w)
+            S_DELTA => { let _ = get_varint(d, mut at)?; at += bits_size(k, w) }
+            S_RUNS => { let runs = get_varint(d, mut at)?; if runs > k { fail broken() }; at += stream_size(runs, w) + stream_size(runs, 10) }
+            _ => fail broken()
+        }
+        from += k
+    }
+}
+
 /// The same for other types, with `f` of each number.
 @inline(always)
 pub fn get_nums_as<T>(d: [u8], mut at: u64, mut out: [T], f: |i64| -> T) fails { Error } {

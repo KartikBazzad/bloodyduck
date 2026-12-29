@@ -73,8 +73,8 @@ TPC-H at scale 1 on an Apple M4, against DuckDB 2.0.0. All 22 answers are the sa
 
 | | BloodyDuck | DuckDB |
 |---|---|---|
-| 22 queries on a database file | 280 ms | 243 ms |
-| The same from Parquet files | 607 ms | 498 ms |
+| 22 queries on a database file | 210 ms | 239 ms |
+| The same from Parquet files | 582 ms | 497 ms |
 | Size of the database file | 197 MB | 292 MB |
 | Import `lineitem.parquet`, 205 MB | 0.38 s | 0.59 s |
 | Import `orders.csv`, 174 MB | 0.19 s | 0.56 s |
@@ -83,8 +83,8 @@ TPC-H at scale 1 on an Apple M4, against DuckDB 2.0.0. All 22 answers are the sa
 | Totals over 2,406 small Parquet files | 79 ms | 90 ms |
 | One month out of those 2,406 files | 29 ms | 46 ms |
 
-On average, by geometric mean, a query takes 1.05 times as long as in DuckDB. It is clearly faster on
-7 of the 22 and furthest behind on Q18, at 1.8 times. Best of 3 to 10 warm runs. `bench/run.py`,
+On average, by geometric mean, a query takes 0.76 times as long as in DuckDB. It is clearly faster on
+18 of the 22 and furthest behind on Q21, at 1.2 times. Best of 3 to 15 warm runs. `bench/run.py`,
 `bench/parquet.py`, `bench/import.py`, `bench/json_import.py` and `bench/windows.py` repeat most of these, once
 `bench/tpch_data.sh` has made the data (about 2 GB).
 
@@ -118,7 +118,8 @@ Linux, name the `.so` and `linux-x64` or `linux-arm64`.
 |---|---|
 | `python3 tests/all.py` | All of these |
 | `blood test` | Units, storage formats and simulated power cuts |
-| `python3 tests/compare.py sql` | 2,446 edge cases of SQL against DuckDB |
+| `python3 tests/compare.py sql` | 2,486 edge cases of SQL against DuckDB |
+| `python3 tests/compare.py stored` | Those that change nothing, on tables in a database file |
 | `python3 tests/compare.py tpch` | The 22 TPC-H answers |
 | `python3 tests/fuzz.py 1500 1` | Random queries; add `windows`, `sorts`, `wider`, `lists`, `structs` or `json` for more of those |
 | `python3 tests/files.py` | Many files as one table |

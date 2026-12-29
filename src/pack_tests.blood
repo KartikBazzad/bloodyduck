@@ -37,6 +37,9 @@ priv fn check_column(c: Column) -> Vec<u8> fails { Error } {
     }
     unpack_into(mut r, b, c.ty, c.len)?
     assert r.len == c.len && r.valid.len() == c.valid.len()
+    check_pieces(b, r, 0)?
+    check_pieces(b, r, SLICE_ROWS)?
+    check_pieces(b, r, SLICE_ROWS * 3)?
     let x = c.arg()
     let y = r.arg()
     for i in 0..c.len {
@@ -51,6 +54,36 @@ priv fn check_column(c: Column) -> Vec<u8> fails { Error } {
         }
     }
     b
+}
+
+/// Reads a block in pieces from row `from` on. Together they must be the rows of `all`.
+priv fn check_pieces(b: Vec<u8>, all: Column, from: u64) fails { Error } {
+    // Not at the start of the file.
+    let file: Vec<u8> = [1, 2, 3]
+    file.push_bytes(b)
+    let c = Column { ty: .Bool, len: 1, bools: [1], valid: [1] }
+    let r = start_reader(file, (3, b.len()), mut c, all.ty, all.len)?
+    assert r.whole == !in_pieces(b)
+    if r.whole || from >= all.len { return }
+    r.skip(file, from)?
+    let at = from
+    while at < all.len {
+        r.next(file, mut c)?
+        assert c.len == std.num.min(SLICE_ROWS, all.len - at) && c.ty == all.ty
+        let x = all.window(at, at + c.len)
+        let y = c.arg()
+        assert x.valid.len() == y.valid.len()
+        for i in 0..c.len {
+            assert x.is_valid(i) == y.is_valid(i)
+            match all.ty {
+                .Str => { assert std.bytes.eq(x.text(i), y.text(i)) }
+                .Float => { assert std.f64.to_bits(y.floats[i]) == std.f64.to_bits(x.floats[i]) }
+                .Bool | .Null => { assert x.bools[i] == y.bools[i] }
+                _ => { assert x.ints[i] == y.ints[i] }
+            }
+        }
+        at += c.len
+    }
 }
 
 priv fn int_column(move ints: Vec<i64>) -> Column { Column { ty: .Int, len: ints.len(), ints } }
@@ -243,8 +276,32 @@ priv fn read_anyway(b: [u8], ty: Type, len: u64) -> bool {
         let a = c.arg()
         let n: u64 = 0
         for i in 0..len { if ty == .Str { n += a.text(i).len() } }
-        n < std.u64.MAX
-    } else { false }
+        n < std.u64.MAX && pieces_anyway(b, ty, len)
+    } else { let _ = pieces_anyway(b, ty, len); false }
+}
+
+/// The same in pieces, from the start and from the second one.
+priv fn pieces_anyway(b: [u8], ty: Type, len: u64) -> bool {
+    for from in [0u64, SLICE_ROWS] {
+        let done: Result<u64, Error> = try {
+            let c = Column.new(ty)
+            let r = start_reader(b, (0, b.len()), mut c, ty, len)?
+            let n: u64 = 0
+            if !r.whole && from < len {
+                r.skip(b, from)?
+                let at = from
+                while at < len {
+                    r.next(b, mut c)?
+                    let a = c.arg()
+                    for i in 0..c.len { if ty == .Str { n += a.text(i).len() } }
+                    at += SLICE_ROWS
+                }
+            }
+            n
+        }
+        let _ = done.is_ok()
+    }
+    true
 }
 
 test "damaged blocks are refused or read, but never stop the program" {
@@ -306,6 +363,29 @@ test "DECIMALs with 128 bits survive, and short ones come back into the same mem
             let short = Column { ty: c.ty.clone(), len: 3, ints: [1, 2, 3] }
             unpack_into(mut r, pack(short), c.ty, 3)?
             assert r.bigs.len() == 0 && r.arg().big(2) == Big.of(3)
+        }
+    }
+}
+
+test "long columns can be read in pieces, from any of them" {
+    for n in [8191u64, 8192, 8193, 30000] {
+        for nulls in [false, true] {
+            let valid: Vec<u8> = if nulls { Vec.from_fn(n, { i => if noise(i) % 7 == 0 { 0u8 } else { 1 } }) } else { [] }
+            // Plain, by distance, in runs, and of 64 bits.
+            for shape in 0..4u64 {
+                let ints: Vec<i64> = Vec.from_fn(n, { i => match shape { 0 => (noise(i) % 5000).to_i64(), 1 => (i * 3 + noise(i) % 3).to_i64(), 2 => (i / 700).to_i64(), _ => noise(i).to_i64() } })
+                let _ = check_column(Column { ty: .Int, len: n, ints, valid: valid.clone() })?
+            }
+            // Doubles with two digits, some of them not, and with all digits.
+            for odd in [0u64, 97, 1] {
+                let floats: Vec<f64> = Vec.from_fn(n, { i => if odd > 0 && i % odd == 0 { 1.0 / (noise(i) % 1000 + 3).to_f64() } else { (noise(i) % 90000).to_f64() / 100.0 } })
+                let _ = check_column(Column { ty: .Float, len: n, floats, valid: valid.clone() })?
+            }
+            let _ = check_column(Column { ty: .Bool, len: n, bools: Vec.from_fn(n, { i => (noise(i) & 1).to_u8() }), valid: valid.clone() })?
+            let few = texts_of(n, { i => "text ${noise(i) % 40}" })
+            few.valid = valid.clone()
+            let b = check_column(few)?
+            assert in_pieces(b)
         }
     }
 }

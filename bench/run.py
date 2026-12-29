@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Times each TPC-H query in both databases: best of N runs inside one process, data on disk."""
+"""Times each TPC-H query in both databases: best of N runs inside one process, data on disk. The databases
+take turns three times, so that whatever else the computer does hits both."""
 import json, pathlib, re, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 5
@@ -10,9 +11,11 @@ def times(cmd, out):
 res = []
 for q in sorted((ROOT / "bench/tpch").glob("q*.sql")):
     sql = q.read_text()
-    a = times([str(ROOT/"bin/bloodyduck"), str(ROOT/"data/tpch/tpch.bdb"), "-csv", "-timer"] + ["-c", sql] * N, r"Run Time: ([\d.]+) ms")
-    b = [x * 1000 for x in times(["duckdb", "-no-agent", "-csv", str(ROOT/"data/tpch/tpch.duckdb"), "-cmd", ".timer on"] + ["-c", sql] * N, r"Run Time \(s\): real ([\d.]+)")]
-    assert len(a) == N and len(b) == N, (q, a, b)
+    a, b = [], []
+    for _ in range(3):
+        a += times([str(ROOT/"bin/bloodyduck"), str(ROOT/"data/tpch/tpch.bdb"), "-csv", "-timer"] + ["-c", sql] * N, r"Run Time: ([\d.]+) ms")
+        b += [x * 1000 for x in times(["duckdb", "-no-agent", "-csv", str(ROOT/"data/tpch/tpch.duckdb"), "-cmd", ".timer on"] + ["-c", sql] * N, r"Run Time \(s\): real ([\d.]+)")]
+    assert len(a) == N * 3 and len(b) == N * 3, (q, a, b)
     res.append({"query": q.stem, "bloodyduck_ms": min(a), "duckdb_ms": min(b), "bloodyduck_first_ms": a[0], "duckdb_first_ms": b[0]})
     print(f"{q.stem}  {min(a):8.1f} ms   duckdb {min(b):8.1f} ms   {min(a)/min(b):5.2f}x", flush=True)
 g = 1

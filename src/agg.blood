@@ -46,6 +46,9 @@ pub struct Groups {
     slots: Vec<u64> = []
     mask: u64 = 0
     pub aggs: Vec<AggCol> = []
+    /// Set in a table that was put aside, see `put_aside`: the groups of partition `k` are those from
+    /// `ends[k]` to `ends[k + 1]`. It has no slots.
+    pub ends: Vec<u64> = []
 }
 
 pub fn Groups.new(key_types: [Type], move aggs: Vec<AggCol>) -> Groups {
@@ -64,13 +67,14 @@ priv fn Groups.widen(mut g: Groups) {
         if keeps_row(a.kind) { a.widen_rows(n); continue }
         let from = a.count.len()
         for _ in from..n { a.count.push(0) }
-        if a.input == .Float || a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop | .Avg { for _ in from..n { a.f.push(0.0) } }
+        if (a.input == .Float && !(a.kind is .CountStar | .Count)) || a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop | .Avg { for _ in from..n { a.f.push(0.0) } }
         if a.input.is_big() && a.kind is .Sum | .Avg {
             for _ in from..n { a.top.push(0) }
             if a.kind == .Sum { for _ in from..n { a.f.push(0.0) } }
         }
         if a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop { for _ in from..n { a.f2.push(0.0) } }
         if a.kind == .CovPop { for _ in from..n { a.pairs.push(Pair {}) }; continue }
+        if a.kind is .CountStar | .Count { continue }
         if a.input.is_bytes() || a.kind == .ApproxCount { for _ in from..n { a.text.push([]) } }
         else if a.input != .Float { for _ in from..n { a.lo.push(0); a.hi.push(0) } }
     }
@@ -112,13 +116,14 @@ pub fn Groups.find(mut g: Groups, keys: [Arg], hashes: [u64], mut gid: [u32]) {
     g.reserve(n)
     // One fixed-size key without nulls can be compared directly.
     let exact = keys.len() == 1 && keys[0].ty.is_int_like() && keys[0].valid.len() == 0 && g.keys[0].valid.len() == 0 && !keys[0].has_bigs() && g.keys[0].bigs.len() == 0
+    if !exact { g.find_by_column(keys, hashes, mut gid); return }
     let mask = g.mask
     let step = g.step()
-    let ints: [i64] = if exact { keys[0].ints } else { [] }
+    let ints: [i64] = keys[0].ints
     for i in 0..n {
         let h = hashes[i]
         // Stored data is often in key order, so look at the row before first.
-        if i > 0 && h == hashes[i - 1] && (if exact { ints[i] == ints[i - 1] } else { keys_match(g.keys, gid[i - 1].to_u64(), keys, i) }) { gid[i] = gid[i - 1]; continue }
+        if i > 0 && h == hashes[i - 1] && ints[i] == ints[i - 1] { gid[i] = gid[i - 1]; continue }
         let tag = h >> 32
         let p = h & mask
         loop {
@@ -128,17 +133,177 @@ pub fn Groups.find(mut g: Groups, keys: [Arg], hashes: [u64], mut gid: [u32]) {
                 gid[i] = g.n.to_u32()
                 g.n += 1
                 g.hashes.push(h)
-                if exact { g.keys[0].ints.push(ints[i]); g.keys[0].len += 1 }
-                else { for k in 0..keys.len() { g.keys[k].push_from(keys[k], i) } }
+                g.keys[0].ints.push(ints[i])
+                g.keys[0].len += 1
                 break
             }
             if s >> 32 == tag {
                 let at = (s & 0xffffffff) - 1
-                if (if exact { g.keys[0].ints[at] == ints[i] } else { g.hashes[at] == h && keys_match(g.keys, at, keys, i) }) { gid[i] = at.to_u32(); break }
+                if g.keys[0].ints[at] == ints[i] { gid[i] = at.to_u32(); break }
             }
             p = (p + step) & mask
         }
     }
+}
+
+/// `find` for keys that take longer to compare. The tags already tell nearly all groups apart, so
+/// each row is matched with a group by its tag, and then the keys are compared one column at a time.
+/// The rare row that has the tag of another group goes around once more.
+@overflow(wrap)
+priv fn Groups.find_by_column(mut g: Groups, keys: [Arg], hashes: [u64], mut gid: [u32]) {
+    let mask = g.mask
+    let step = g.step()
+    let left = hashes.len()
+    // The slot where each row was matched, rows with a new group, and rows to compare.
+    let at = Vec.filled<u64>(left, 0)
+    let fresh = Vec.filled<u32>(left, 0)
+    let check = Vec.filled<u32>(left, 0)
+    let todo: Vec<u32> = []
+    let again = false
+    while left > 0 {
+        let added: u64 = 0
+        let m: u64 = 0
+        for k in 0..left {
+            let i = if again { todo[k].to_u64() } else { k }
+            let h = hashes[i]
+            let p = if again { (at[i] + step) & mask } else { h & mask }
+            loop {
+                let s = g.slots[p]
+                if s == 0 {
+                    g.slots[p] = (h & 0xffffffff00000000) | (g.n + 1)
+                    gid[i] = g.n.to_u32()
+                    g.n += 1
+                    g.hashes.push(h)
+                    fresh[added] = i.to_u32()
+                    added += 1
+                    break
+                }
+                if s >> 32 == h >> 32 {
+                    gid[i] = ((s & 0xffffffff) - 1).to_u32()
+                    at[i] = p
+                    check[m] = i.to_u32()
+                    m += 1
+                    break
+                }
+                p = (p + step) & mask
+            }
+        }
+        if added > 0 { for k in 0..keys.len() { g.keys[k].append_rows(keys[k], fresh.view_of()[0..added]) } }
+        if m == 0 { return }
+        let same = Vec.filled<u8>(m, 1)
+        for k in 0..keys.len() { compare_rows(g.keys[k].arg(), gid, keys[k], check.view_of()[0..m], mut same) }
+        todo.clear()
+        for k in 0..m { if same[k] == 0 { todo.push(check[k]) } }
+        left = todo.len()
+        again = true
+    }
+}
+
+/// Clears `same[k]` if row `rows[k]` of `a` is not the key of its group in `c`.
+priv fn compare_rows(c: Arg, gid: [u32], a: Arg, rows: [u32], mut same: [u8]) {
+    let n = rows.len()
+    if same.len() != n { return }
+    if a.ty.is_int_like() && !a.has_bigs() && !c.has_bigs() && a.valid.len() == 0 && c.valid.len() == 0 {
+        let (x, y): ([i64], [i64]) = (c.ints, a.ints)
+        for k in 0..n { let i = rows[k]; same[k] = same[k] & (if x[gid[i]] == y[i] { 1u8 } else { 0 }) }
+    } else { for k in 0..n { let i = rows[k].to_u64(); if !row_eq(c, gid[i].to_u64(), a, i) { same[k] = 0 } } }
+}
+
+/// Appends some rows of `a`.
+priv fn Column.append_rows(mut c: Column, a: Arg, rows: [u32]) {
+    if a.ty.is_int_like() && !a.has_bigs() && a.valid.len() == 0 && c.valid.len() == 0 && c.bigs.len() == 0 {
+        let v: [i64] = a.ints
+        c.ints.reserve(rows.len())
+        for i in rows { c.ints.push(v[i]) }
+        c.len += rows.len()
+    } else { let part = gather(a, rows); c.append(part.arg()) }
+}
+
+// ---------------------------------------------------------------- many groups
+
+/// With this many groups a table still fits in the cache of one core. When it has more, it is put
+/// aside and a new one is started, because looking up a row in a table that does not fit takes
+/// many times as long. A group is then in several tables, and these are merged later, one partition
+/// at a time, so that this happens in the cache as well.
+pub const TABLE_GROUPS: u64 = 32768
+/// Must be a power of two.
+pub const PARTITIONS: u64 = 256
+
+/// Whether the state of all aggregates is a few numbers for each group.
+pub fn Groups.can_put_aside(g: Groups) -> bool {
+    g.keys.len() > 0 && g.aggs.all({ a => a.same != NONE || (!a.distinct && !keeps_row(a.kind) && !keeps_list(a.kind) && !(a.kind is .ApproxCount | .CovPop) && (a.kind is .CountStar | .Count || !a.input.is_bytes())) })
+}
+
+/// Takes all groups out of the table, ordered by partition.
+@overflow(wrap)
+pub fn Groups.put_aside(mut g: Groups) -> Groups {
+    let ends = Vec.filled<u64>(PARTITIONS + 1, 0)
+    for h in g.hashes { ends[(h >> 56) + 1] += 1 }
+    for k in 0..PARTITIONS { ends[k + 1] += ends[k] }
+    let next = ends.clone()
+    let order = Vec.filled<u32>(g.n, 0)
+    for i in 0..g.n { let k = g.hashes[i] >> 56; order[next[k]] = i.to_u32(); next[k] += 1 }
+    let out = Groups { n: g.n, hashes: take_hashes(mut g.hashes, order), ends }
+    for k in mut g.keys {
+        out.keys.push(gather(k.arg(), order))
+        k = Column.new(k.ty)
+    }
+    for a in mut g.aggs {
+        let b = AggCol { kind: a.kind, input: a.input.clone(), ty: a.ty.clone(), same: a.same, arg: a.arg }
+        if a.same == NONE {
+            b.count = take_ints(mut a.count, order)
+            b.lo = take_ints(mut a.lo, order)
+            b.hi = take_ints(mut a.hi, order)
+            b.top = take_ints(mut a.top, order)
+            b.f = take_floats(mut a.f, order)
+            b.f2 = take_floats(mut a.f2, order)
+        }
+        out.aggs.push(move b)
+    }
+    g.n = 0
+    std.slice.fill(mut g.slots, 0)
+    out
+}
+
+/// Empties `v` and returns its values in another order.
+priv fn take_ints(mut v: Vec<i64>, order: [u32]) -> Vec<i64> { let out: Vec<i64> = if v.len() == 0 { [] } else { Vec.from_fn(order.len(), { i => v[order[i]] }) }; v.clear(); out }
+priv fn take_floats(mut v: Vec<f64>, order: [u32]) -> Vec<f64> { let out: Vec<f64> = if v.len() == 0 { [] } else { Vec.from_fn(order.len(), { i => v[order[i]] }) }; v.clear(); out }
+priv fn take_hashes(mut v: Vec<u64>, order: [u32]) -> Vec<u64> { let out: Vec<u64> = if v.len() == 0 { [] } else { Vec.from_fn(order.len(), { i => v[order[i]] }) }; v.clear(); out }
+
+/// Adds groups `from..to` of a table that was put aside.
+@overflow(wrap)
+pub fn Groups.merge_aside(mut g: Groups, o: Groups, from: u64, to: u64) {
+    let gid = Vec.filled<u32>(VEC, 0)
+    let at = from
+    while at < to {
+        let end = std.num.min(at + VEC, to)
+        let keys: Vec<Arg> = []
+        for k in o.keys { keys.push(k.window(at, end)) }
+        gid.truncate(end - at)
+        g.find(keys, o.hashes.view_of()[at..end], mut gid)
+        g.widen()
+        for k in 0..g.aggs.len() {
+            if g.aggs[k].same != NONE { continue }
+            let (kind, input) = (g.aggs[k].kind, o.aggs[k].input == .Float)
+            if kind is .CountStar | .Count { add_all(mut g.aggs[k].count, gid, o.aggs[k].count.view_of()[at..end]) }
+            else if kind is .Sum | .Avg && !input && o.aggs[k].top.len() == 0 {
+                add_all(mut g.aggs[k].count, gid, o.aggs[k].count.view_of()[at..end])
+                add_all(mut g.aggs[k].lo, gid, o.aggs[k].lo.view_of()[at..end])
+                add_all(mut g.aggs[k].hi, gid, o.aggs[k].hi.view_of()[at..end])
+            } else {
+                let ids: Vec<u32> = Vec.from_fn(end - at, { i => (at + i).to_u32() })
+                g.aggs[k].merge(o.aggs[k], ids, gid)
+            }
+        }
+        at = end
+    }
+}
+
+@overflow(wrap)
+priv fn add_all(mut out: [i64], gid: [u32], v: [i64]) {
+    let n = v.len()
+    if gid.len() != n { return }
+    for i in 0..n { out[gid[i]] += v[i] }
 }
 
 /// Like `find`, without adding anything. Rows without a group get `NO_ROW`.
@@ -184,23 +349,40 @@ priv fn group_hashes(keys: [Arg], n: u64) -> Vec<u64> {
 priv fn Groups.find_coded(mut g: Groups, keys: [Arg], n: u64, mut gid: [u32]) -> bool {
     let size: u64 = 1
     for k in keys { if !k.has_small_dict() { return false }; size = size * (k.offs.len()); if size > n { return false } }
-    let combo = Vec.filled<u32>(n, 0)
+    // The number of each combination of codes. One extra code per key stands for null.
+    let combo: Vec<u32> = []
     for k in keys {
-        // One extra code per key stands for null.
+        let codes: [u32] = k.codes
         let base = k.offs.len().to_u32()
-        for i in 0..n { combo[i] = combo[i] * base + (if k.valid.len() > 0 && k.valid[i] == 0 { base - 1 } else { k.codes[i] }) }
+        if codes.len() != n { return false }
+        if k.valid.len() == n {
+            let own: Vec<u32> = Vec.from_fn(n, { i => if k.valid[i] == 0 { base - 1 } else { codes[i] } })
+            if combo.len() == 0 { combo = move own } else { join_codes(mut combo, own, base) }
+        } else if combo.len() == 0 { combo = codes.to_vec() } else { join_codes(mut combo, codes, base) }
     }
-    let first = Vec.filled<u32>(size, 0)
+    // A row for each combination there is.
+    let at = Vec.filled<u32>(size, NO_ROW)
+    for i in 0..n { at[combo[i]] = i.to_u32() }
     let rows: Vec<u32> = []
-    for i in 0..n { let c = combo[i]; if first[c] == 0 { rows.push(i.to_u32()); first[c] = rows.len().to_u32() } }
+    let found: Vec<u32> = []
+    for c in 0..size { if at[c] != NO_ROW { rows.push(at[c]); found.push(c.to_u32()) } }
     let own: Vec<Column> = [gather(k, rows) for k in keys]
     let few: Vec<Arg> = []
     for i in 0..own.len() { few.push(own[i].arg()) }
     let ids = Vec.filled<u32>(rows.len(), 0)
     let h = hash_keys(few, rows.len())
     g.find(few, h, mut ids)
-    for i in 0..n { gid[i] = ids[first[combo[i]] - 1] }
+    for k in 0..found.len() { at[found[k]] = ids[k] }
+    if gid.len() == n { for i in 0..n { gid[i] = at[combo[i]] } }
     true
+}
+
+/// Adds the codes of another key to numbers of combinations.
+@overflow(wrap)
+priv fn join_codes(mut out: [u32], codes: [u32], base: u32) {
+    let n = out.len()
+    if codes.len() != n { return }
+    for i in 0..n { out[i] = out[i] * base + codes[i] }
 }
 
 /// Adds rows. `args[k]` is the input of aggregate `k`, ignored for COUNT(*).
@@ -218,14 +400,13 @@ pub fn Groups.add_rows(mut g: Groups, keys: [Arg], args: [Arg], vals: [Arg], n: 
         }
         g.widen()
     }
-    let few: [i64; 16] = [0; 16]
-    let is_few = gid.len() > 0 && g.n <= FEW
-    if is_few { for i in gid { few[i & 15] += 1 } }
+    let is_few = gid.len() > 0 && g.n <= FEW && g.aggs.any({ a => a.kind is .Sum | .Avg | .Count | .CountStar })
+    let few = if is_few { few_rows(gid) } else { Few {} }
     for k in 0..g.aggs.len() {
         if g.aggs[k].same != NONE { continue }
         if keeps_row(g.aggs[k].kind) || keeps_list(g.aggs[k].kind) { g.aggs[k].collect(vals, gid, n, pos); continue }
         if g.aggs[k].kind == .CovPop { g.aggs[k].add_pairs(args[k], vals[g.aggs[k].order[0].at], gid, n); continue }
-        if is_few && g.aggs[k].update_few(args[k], gid, few) { continue }
+        if is_few && g.aggs[k].update_few(args[k], few) { continue }
         g.aggs[k].update(args[k], gid, n)
     }
 }
@@ -233,70 +414,107 @@ pub fn Groups.add_rows(mut g: Groups, keys: [Arg], args: [Arg], vals: [Arg], n: 
 /// With this many groups or fewer, `update_few` can be used. Its array sizes and masks match.
 const FEW: u64 = 16
 
-/// Adds rows that fall into very few groups. Adding to one total has to wait for the addition
-/// before it, so each group gets four totals that take turns. `rows` counts the rows per group.
-/// Returns false, having done nothing, for aggregates and inputs it does not handle.
-priv fn AggCol.update_few(mut a: AggCol, x: Arg, gid: [u32], rows: [i64; 16]) -> bool {
-    if a.distinct { return false }
-    if a.kind != .CountStar {
-        if x.valid.len() > 0 || x.has_bigs() { return false }
-        if a.kind is .Sum | .Avg {
-            if a.input != .Float {
-                let sums = sum_few_ints(x.ints, gid) ?? return false
-                for g in 0..a.lo.len() {
-                    let s = (sums[g * 4] + sums[g * 4 + 1]) + (sums[g * 4 + 2] + sums[g * 4 + 3])
-                    a.lo[g] = a.lo[g].wrapping_add(s & 0xffffffff)
-                    a.hi[g] = a.hi[g].wrapping_add(s >> 32)
-                }
-                for g in 0..a.count.len() { a.count[g] += rows[g] }
-                return true
-            }
-            let part = sum_few(x.floats, gid)
-            for g in 0..a.f.len() { a.f[g] += (part[g * 4] + part[g * 4 + 1]) + (part[g * 4 + 2] + part[g * 4 + 3]) }
-        } else if a.kind != .Count { return false }
+/// The rows of a batch by group, for up to `FEW` groups: those of group `g` are in `order` from `ends[g]` to `ends[g + 1]`.
+priv struct Few { order: Vec<u32> = [], ends: [u64; 17] = [0; 17] }
+
+/// Counting one group has to wait for the count before, and so does placing a row behind the one before.
+/// So each quarter of the batch has its own counts and places, and they take turns.
+@overflow(wrap)
+priv fn few_rows(gid: [u32]) -> Few {
+    let n = gid.len()
+    let q = n / 4
+    let t: [u32; 64] = [0; 64]
+    for i in 0..q {
+        t[(gid[i] & 15) * 4] += 1
+        t[(gid[i + q] & 15) * 4 + 1] += 1
+        t[(gid[i + q * 2] & 15) * 4 + 2] += 1
+        t[(gid[i + q * 3] & 15) * 4 + 3] += 1
     }
-    for g in 0..a.count.len() { a.count[g] += rows[g] }
+    for i in q * 4..n { t[(gid[i] & 15) * 4 + 3] += 1 }
+    let out = Few { order: Vec.filled<u32>(n, 0) }
+    let sum: u32 = 0
+    for k in 0..64u64 {
+        if k & 3 == 0 { out.ends[k >> 2] = sum.to_u64() }
+        let c = t[k]
+        t[k] = sum
+        sum += c
+    }
+    out.ends[16] = n
+    let order = out.order.view_of_mut()
+    for i in 0..q {
+        let a = (gid[i] & 15) * 4
+        let b = (gid[i + q] & 15) * 4 + 1
+        let c = (gid[i + q * 2] & 15) * 4 + 2
+        let d = (gid[i + q * 3] & 15) * 4 + 3
+        order[t[a]] = i.to_u32()
+        order[t[b]] = (i + q).to_u32()
+        order[t[c]] = (i + q * 2).to_u32()
+        order[t[d]] = (i + q * 3).to_u32()
+        t[a] += 1
+        t[b] += 1
+        t[c] += 1
+        t[d] += 1
+    }
+    for i in q * 4..n { let d = (gid[i] & 15) * 4 + 3; order[t[d]] = i.to_u32(); t[d] += 1 }
+    out
+}
+
+/// Adds rows that fall into very few groups, one group after the other. Returns false, having done
+/// nothing, for aggregates and inputs it does not handle.
+priv fn AggCol.update_few(mut a: AggCol, x: Arg, few: Few) -> bool {
+    if a.distinct || !(a.kind is .CountStar | .Count | .Sum | .Avg) { return false }
+    let n = a.count.len()
+    if a.kind != .CountStar && (x.valid.len() > 0 || x.has_bigs()) { return false }
+    if a.kind is .Sum | .Avg {
+        if a.input != .Float {
+            // 2^12 values of up to 2^50 have a sum of 64 bits.
+            if x.ints.len() > 4096 || (!(x.top > 0 && x.top <= 1125899906842624) && !all_within(x.ints, 1125899906842624)) { return false }
+            for g in 0..n {
+                let s = sum_rows(x.ints, few.order.view_of()[few.ends[g]..few.ends[g + 1]])
+                a.lo[g] = a.lo[g].wrapping_add(s & 0xffffffff)
+                a.hi[g] = a.hi[g].wrapping_add(s >> 32)
+            }
+        } else { for g in 0..n { a.f[g] += sum_float_rows(x.floats, few.order.view_of()[few.ends[g]..few.ends[g + 1]]) } }
+    }
+    for g in 0..n { a.count[g] += (few.ends[g + 1] - few.ends[g]).to_i64() }
     true
 }
 
-/// None when there are too many or too large values to rule out an overflow.
 @overflow(wrap)
-priv fn sum_few_ints(xs: [i64], gid: [u32]) -> Option<[i64; 64]> {
-    let t: [i64; 64] = [0; 64]
-    let n = std.num.min(xs.len(), gid.len())
-    let bits: i64 = 0
+priv fn sum_rows(xs: [i64], rows: [u32]) -> i64 {
+    let a: i64 = 0
+    let b: i64 = 0
+    let c: i64 = 0
+    let d: i64 = 0
+    let n = rows.len()
     let i: u64 = 0
     while i + 4 <= n {
-        let a = xs[i]
-        let b = xs[i + 1]
-        let c = xs[i + 2]
-        let d = xs[i + 3]
-        t[(gid[i] & 15) * 4] += a
-        t[(gid[i + 1] & 15) * 4 + 1] += b
-        t[(gid[i + 2] & 15) * 4 + 2] += c
-        t[(gid[i + 3] & 15) * 4 + 3] += d
-        bits = bits | (a ^ (a >> 63)) | (b ^ (b >> 63)) | (c ^ (c >> 63)) | (d ^ (d >> 63))
+        a += xs[rows[i]]
+        b += xs[rows[i + 1]]
+        c += xs[rows[i + 2]]
+        d += xs[rows[i + 3]]
         i += 4
     }
-    while i < n { t[(gid[i] & 15) * 4] += xs[i]; bits = bits | (xs[i] ^ (xs[i] >> 63)); i += 1 }
-    // 2^12 values of up to 2^50.
-    if n > 4096 || bits >= 1125899906842624 { .None } else { .Some(t) }
+    while i < n { a += xs[rows[i]]; i += 1 }
+    (a + b) + (c + d)
 }
 
-priv fn sum_few(xs: [f64], gid: [u32]) -> [f64; 64] {
-    let t: [f64; 64] = [0.0; 64]
-    let n = std.num.min(xs.len(), gid.len())
+priv fn sum_float_rows(xs: [f64], rows: [u32]) -> f64 {
+    let a = 0.0
+    let b = 0.0
+    let c = 0.0
+    let d = 0.0
+    let n = rows.len()
     let i: u64 = 0
-    // The masks keep every index inside the array, which spares the bounds checks.
     while i + 4 <= n {
-        t[(gid[i] & 15) * 4] += xs[i]
-        t[(gid[i + 1] & 15) * 4 + 1] += xs[i + 1]
-        t[(gid[i + 2] & 15) * 4 + 2] += xs[i + 2]
-        t[(gid[i + 3] & 15) * 4 + 3] += xs[i + 3]
+        a += xs[rows[i]]
+        b += xs[rows[i + 1]]
+        c += xs[rows[i + 2]]
+        d += xs[rows[i + 3]]
         i += 4
     }
-    while i < n { t[(gid[i] & 15) * 4] += xs[i]; i += 1 }
-    t
+    while i < n { a += xs[rows[i]]; i += 1 }
+    (a + b) + (c + d)
 }
 
 /// Adds `n` values. An empty `gid` means every row belongs to group 0.

@@ -52,6 +52,8 @@ pub struct Pipe {
     /// The mapped database file, for chunks that are only on disk, and the types of `cols`.
     file: [u8]
     checked: [std.sync.Atomic<u32>]
+    /// What a worker takes at a time, if not whole chunks: a chunk, the first row and the one after the last.
+    parts: Vec<(u64, u64, u64)> = []
     /// By chunk: its columns, when they were unpacked before the workers started.
     ready: Vec<Vec<Column>>
     /// Set when the chunks are row groups of Parquet files: for each chunk the file and the group,
@@ -93,6 +95,9 @@ pub struct Goal {
     /// Aggregates: the bytes that all groups may take. Past that, the rows are scattered instead,
     /// and `scatter` has to say how.
     pub agg_room: u64 = NONE
+    /// For each expression of the aggregate that contains another one of them, itself with that one
+    /// as a column behind those of the batch. See `share_exprs`.
+    pub late: Vec<Option<Expr>> = []
     pub scatter: Option<view Scatter> = .None
     /// Bytes of output that may stay in memory. The rest goes to the temporary file.
     pub keep: u64 = NONE
@@ -118,6 +123,8 @@ pub struct Sink {
     /// Batches until the size of `groups` is looked at again, and whether it was too large.
     wait: u64 = 0
     full: bool = false
+    /// Bytes in the tables that were put aside. They follow the first one in `groups`.
+    aside: u64 = 0
     /// For `Goal.scatter`: rows on their way to each bin, and whether a key was null.
     bins: Vec<Bin> = []
     nulls: bool = false
@@ -294,7 +301,9 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
         pipe.work = Vec.from_fn(pipe.tags.len(), { _ => std.sync.Atomic.new(0u64) })
     }
     let t0 = if db.trace.is_on() { std.perf.now_ns() } else { 0 }
-    pipe.ready = unpack_early(pipe)
+    pipe.parts = split_last(pipe)
+    if pipe.parts.len() > 0 && left == NONE { pipe.width = std.num.min(std.tasks.Tasks.width(), pipe.parts.len()) }
+    if pipe.parts.len() == 0 { pipe.ready = unpack_early(pipe) }
     let next = std.sync.Atomic.new(0u64)
     if pipe.goal.round != NONE {
         pipe.goal.round = std.num.min(pipe.goal.round, share(left))
@@ -303,7 +312,7 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
         loop {
             let got = launch(pipe, next)?
             // Workers finish what they start, so everything before `next` has come out.
-            let done = next.load(.Relaxed) >= pipe.chunks.len()
+            let done = next.load(.Relaxed) >= pipe.tasks()
             hand_over(source_order(move got), p.fields, pipe.goal.round, !done || late || more, each)?
             if done { break }
             pipe.held.store(0, .Relaxed)
@@ -397,6 +406,34 @@ priv fn Pipe.load(p: Pipe, c: Chunk, i: u64, mut out: Column) needs { Spill } fa
     c.load_into(mut out, p.file, p.checked, p.cols[i], p.types[i])?
 }
 
+/// Rows in a part of a chunk.
+const PART_ROWS: u64 = 32768
+
+/// Splits the last chunks of an aggregation. All workers then finish at about the same time, while with
+/// whole chunks most of them would wait for the slowest. Empty if there is nothing to split.
+priv fn split_last(p: Pipe) -> Vec<(u64, u64, u64)> needs { std.tasks.Tasks } {
+    let out: Vec<(u64, u64, u64)> = []
+    if p.goal.agg.is_none() || p.set.is_some() { return out }
+    let last = std.tasks.Tasks.width() * 2
+    let any = false
+    for at in 0..p.chunks.len() {
+        let c = p.chunks[at]
+        let split = at + last >= p.chunks.len() && c.len >= PART_ROWS * 2 && p.divides(c)
+        any = any || split
+        let from: u64 = 0
+        while split && from + PART_ROWS * 2 <= c.len { out.push((at, from, from + PART_ROWS)); from += PART_ROWS }
+        out.push((at, from, c.len))
+    }
+    if any { out } else { [] }
+}
+
+/// Whether reading a part of a chunk takes only a part of the time.
+priv fn Pipe.divides(p: Pipe, c: Chunk) -> bool {
+    if c.cols.len() > 0 { return true }
+    if c.in_temp() || c.is_made() || c.is_given() || c.is_text() || can_skip(p, c) { return false }
+    p.cols.all({ k => c.places[k].at < p.file.len() && in_pieces(p.file[c.places[k].at..]) })
+}
+
 /// With fewer chunks than half the workers, unpacks the columns of each side by side instead of
 /// leaving the other workers idle. A column that cannot be read is left for the worker to report.
 priv fn unpack_early(p: Pipe) -> Vec<Vec<Column>> needs { std.tasks.Tasks, Spill } {
@@ -425,6 +462,9 @@ priv fn unpack_early(p: Pipe) -> Vec<Vec<Column>> needs { std.tasks.Tasks, Spill
     out
 }
 
+/// How many times workers can take something to do: a chunk or a part of one.
+priv fn Pipe.tasks(p: Pipe) -> u64 { if p.parts.len() > 0 { p.parts.len() } else { p.chunks.len() } }
+
 /// One worker: takes chunks from a shared counter until none are left.
 priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> Sink needs { Spill } {
     let s = Sink {}
@@ -435,15 +475,21 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
     let trials = Vec.filled<(u64, u64)>(p.hints.len(), (0, 0))
     // The columns of a stored chunk. The next one is unpacked in the same memory.
     let held: Vec<Column> = []
+    // Those of `held` that hold only the piece being worked on.
+    let readers: Vec<Reader> = []
     try {
         loop {
             if stop != NONE && got.load(.Relaxed) >= stop { break }
             if p.held.load(.Relaxed) >= p.goal.round { break }
             Spill.check()?
             let at = next.fetch_add(1, .Relaxed)
-            if at >= p.chunks.len() || s.full || p.full.load(.Relaxed) == 1 { break }
+            if at >= p.tasks() || s.full || p.full.load(.Relaxed) == 1 { break }
+            let from: u64 = 0
+            let until = NONE
+            if p.parts.len() > 0 { let (k, a, b) = p.parts[at]; at = k; from = a; until = b }
             let c = p.chunks[at]
-            s.place = at << 40
+            readers.clear()
+            s.place = (at << 40) + from
             s.at = at
             s.part = 0
             s.total = 0
@@ -461,15 +507,31 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             }
             else if stored {
                 while held.len() < p.cols.len() { held.push(Column.new(p.types[held.len()])) }
-                for i in 0..p.cols.len() { p.load(c, i, mut held[i])? }
+                if c.in_temp() || c.is_made() || c.is_given() || len <= SLICE_ROWS { for i in 0..p.cols.len() { p.load(c, i, mut held[i])? } }
+                else {
+                    for i in 0..p.cols.len() {
+                        let r = start_reader(p.file, c.block(p.file, p.checked, p.cols[i])?, mut held[i], p.types[i], len)?
+                        if !r.whole { r.skip(p.file, from)? }
+                        if r.whole { p.load(c, i, mut held[i])? }
+                        readers.push(move r)
+                    }
+                }
                 if p.once && p.goal.agg.is_none() { c.free_temp() }
             }
-            let from: u64 = 0
+            // How large the numbers are is known for whole chunks.
+            let tops: Vec<i64> = []
+            if p.set.is_none() && !c.is_text() && c.stats.len() > 0 { for k in p.cols { tops.push(c.stats[k].top()) } }
+            len = std.num.min(len, until)
             while from < len {
                 Spill.check()?
                 let to = std.num.min(from + VEC, len)
                 let cols: Vec<Arg> = []
-                for i in 0..p.cols.len() { if early { cols.push(p.ready[at][i].window(from, to)) } else if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) } }
+                if from % SLICE_ROWS == 0 { for i in 0..readers.len() { if !readers[i].whole { readers[i].next(p.file, mut held[i])? } } }
+                let base = from % SLICE_ROWS
+                for i in 0..p.cols.len() {
+                    if early { cols.push(p.ready[at][i].window(from, to)) } else if i < readers.len() && !readers[i].whole { cols.push(held[i].window(base, base + to - from)) } else if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) }
+                    if i < tops.len() { cols[i].top = tops[i] }
+                }
                 screen(p, Batch { cols, len: to - from, seed: Spill.ticket() }, mut trials, mut s)?
                 from = to
                 if (stop != NONE && s.total + s.len >= stop) || s.full { break }
@@ -477,6 +539,8 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             if p.goal.top.is_none() && p.goal.scatter.is_none() { s.flush(p)?; let _ = got.fetch_add(s.total, .Relaxed) }
         }
         if p.goal.top is .Some(t) { s.keep_top(t, p.goal.top_rows)?; s.flush(p)? }
+        // The last table too, unless it is so small that all groups will probably end up in one.
+        if s.groups.len() > 0 && s.groups[0].can_put_aside() && (s.groups.len() > 1 || (p.width > 1 && s.groups[0].n > 2000)) { s.groups[0] = s.groups[0].put_aside() }
         if p.goal.scatter is .Some(x) { if p.goal.agg.is_none() { s.spread(p, x)?; for k in 0..s.bins.len() { s.empty(p, k)? } } }
     } catch { Error { msg } => { s.error = .Some(msg) } }
     if p.work.len() > 0 { let _ = p.work[0].fetch_add(std.perf.now_ns() - t0, .Relaxed) }
@@ -500,8 +564,9 @@ priv fn Hint.has(h: Hint, v: i64) -> bool {
 @overflow(wrap)
 priv fn make_hint(k: Column, col: u64) -> Hint {
     let s = k.stat()
-    let want = std.num.max(k.len * 8, 1024)
-    let size: u64 = 1024
+    let want = k.len * 8
+    // Never so small that many other keys share the bits of the few there are.
+    let size: u64 = 65536
     while size < want { size = size * 2 }
     let h = Hint { col, lo: s.lo, hi: s.hi, bits: Vec.filled<u64>(size / 64, 0), mask: size - 1 }
     // An empty side matches nothing.
@@ -738,9 +803,34 @@ priv fn filter(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, mut s: Sink)
     let own: Vec<Column> = []
     let cols: Vec<Arg> = b.cols.clone()
     let len = b.len
-    if hits < b.len { sel.truncate(hits); own = gather_batch(b, sel); len = hits }
+    if hits < b.len {
+        sel.truncate(hits)
+        // Those that are dropped, if they are few.
+        let gone: Vec<u32> = []
+        if (b.len - hits) * 16 <= b.len {
+            for x in mut mask { x = x ^ 1 }
+            gone = Vec.filled<u32>(b.len, 0)
+            gone.truncate(select_set(mask, mut gone))
+        }
+        if plan.exprs.all({ e => is_simple(e) }) {
+            // Only what is still needed.
+            for c in plan.cols { own.push(kept_rows(b.cols[c], sel, gone)) }
+            push(p, st + 1, joined, Batch { cols: args_of(own), len: hits, seed: Spill.ticket() }, mut s)?
+            return
+        }
+        own = gather_batch(b, sel)
+        len = hits
+    }
     let cur = Batch { cols: if hits < b.len { args_of(own) } else { move cols }, len, seed: Spill.ticket() }
     narrow(p, plan, st, joined, 0, cur, mut s)?
+}
+
+/// The rows `sel`, which are all but `gone` if that is not empty.
+priv fn kept_rows(a: Arg, sel: [u32], gone: [u32]) -> Column {
+    if gone.len() > 0 { if drop_rows(a, gone) is .Some(c) { return c } }
+    let c = gather(a, sel)
+    c.top = a.top
+    c
 }
 
 /// Applies the remaining conditions one at a time, each only to rows that passed the last.
@@ -975,16 +1065,30 @@ priv fn unmatched(plan: Plan, joins: Vec<JoinTable>) -> Vec<Chunk> {
 priv fn consume(p: Pipe, b: Batch, mut s: Sink) needs { Spill } fails { Error } {
     if p.goal.agg is .Some(a) {
         let own: Vec<Column> = []
-        for e in a.exprs { own.push(eval_own(e, b)?) }
+        for i in 0..a.exprs.len() { own.push(if p.goal.late.len() > 0 && p.goal.late[i].is_some() { Column.new(.Null) } else { eval_own(a.exprs[i], b)? }) }
         let vals: Vec<Arg> = []
         for i in 0..own.len() { vals.push(pick(a.exprs[i], b, own[i])) }
+        // Those that use the others.
+        let rest: Vec<Column> = []
+        if p.goal.late.len() > 0 {
+            let more = Batch { cols: b.cols.clone(), len: b.len, seed: b.seed }
+            for v in vals { more.cols.push(v.clone()) }
+            for e in p.goal.late { if e is .Some(x) { rest.push(eval(x, more)?) } }
+            let k: u64 = 0
+            for i in 0..vals.len() { if p.goal.late[i].is_some() { vals[i] = rest[k].arg(); k += 1 } }
+        }
         let blank = Column.new(.Int)
         let args: Vec<Arg> = []
         for x in a.aggs { if x.arg == NONE { args.push(blank.arg()) } else { args.push(vals[x.arg].clone()) } }
         s.groups[0].add_rows(vals.view_of()[0..a.nkeys], args, vals, b.len, s.place)
         s.place += b.len
+        if s.groups[0].n > TABLE_GROUPS && s.groups[0].can_put_aside() {
+            let g = s.groups[0].put_aside()
+            s.aside += g.size()
+            s.groups.push(move g)
+        }
         if p.goal.agg_room != NONE {
-            if s.wait == 0 { s.wait = 16; if s.groups[0].size() > p.goal.agg_room / p.width { s.full = true; p.full.store(1, .Relaxed) } }
+            if s.wait == 0 { s.wait = 16; if s.groups[0].size() + s.aside > p.goal.agg_room / p.width { s.full = true; p.full.store(1, .Relaxed) } }
             s.wait -= 1
         }
         return
@@ -1057,7 +1161,38 @@ priv fn new_groups(a: Plan) -> Groups {
     Groups.new(types, aggs)
 }
 
-const PARTITIONS: u64 = 64
+/// Finds expressions that have another one of them inside, as in `sum(a * b), sum(a * b * c)`, so that each
+/// is computed once. `n` is the number of columns they can use. Empty when there are none.
+priv fn share_exprs(es: Vec<Expr>, n: u64) -> Vec<Option<Expr>> {
+    // The inner ones, which must not wait for another themselves.
+    let inner: Vec<u64> = []
+    for k in 0..es.len() { if is_sum(es[k]) && !is_random(es[k]) && !es.any({ x => is_sum(x) && es[k].args.any({ a => has_part(a, x) }) }) { inner.push(k) } }
+    let out: Vec<Option<Expr>> = []
+    let found = false
+    for e in es {
+        let made = e.clone()
+        let used = false
+        for k in inner { for a in mut made.args { if put_part(mut a, es[k], n + k) { used = true } } }
+        if used && is_sum(e) { found = true; out.push(.Some(move made)) } else { out.push(.None) }
+    }
+    if found { out } else { [] }
+}
+
+/// Expressions whose arguments are always all computed, for the same rows.
+priv fn is_sum(e: Expr) -> bool { e.op is .Add | .Sub | .Mul | .Div | .IntDiv | .Mod | .Neg | .Cast }
+
+priv fn has_part(e: Expr, x: Expr) -> bool { expr_eq(e, x) || (is_sum(e) && e.args.any({ a => has_part(a, x) })) }
+
+/// Replaces `x` in `e` by column `at`.
+priv fn put_part(mut e: Expr, x: Expr, at: u64) -> bool {
+    if expr_eq(e, x) { e = Expr { op: .Col, ty: x.ty.clone(), index: at }; return true }
+    let found = false
+    if is_sum(e) { for a in mut e.args { if put_part(mut a, x, at) { found = true } } }
+    found
+}
+
+/// For groups whose state is more than a few numbers, which are not put aside.
+const OLD_PARTITIONS: u64 = 64
 
 /// Groups the rows of `kid`.
 pub fn aggregate(p: Plan, kid: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: u64) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
@@ -1067,7 +1202,7 @@ pub fn aggregate(p: Plan, kid: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: 
     let x = agg_scatter(p, bins)
     // A single group cannot be split.
     let split = room != NONE && p.nkeys > 0 && p.level < DEEPEST
-    let goal = Goal { agg: .Some(p), agg_room: if split { room / 3 } else { NONE }, scatter: if split { .Some(x) } else { .None }, keep: share(room) }
+    let goal = Goal { agg: .Some(p), late: share_exprs(p.exprs, kid.fields.len()), agg_room: if split { room / 3 } else { NONE }, scatter: if split { .Some(x) } else { .None }, keep: share(room) }
     let sinks = drive(kid, db, move goal, hints, room)?
     if sinks.0.any({ s => s.bins.len() > 0 }) { return large_groups(p, db, gather_bins(move sinks.0, bins), room, keep)? }
     let parts: Vec<Groups> = []
@@ -1076,13 +1211,27 @@ pub fn aggregate(p: Plan, kid: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: 
     for g in parts { total += g.n }
     let out: Vec<Chunk> = []
     if parts.len() == 1 || p.nkeys == 0 || total < 20000 {
-        let g = parts.try_pop() ?? new_groups(p)
+        let g = if parts.any({ o => o.ends.len() > 0 }) { new_groups(p) } else { parts.try_pop() ?? new_groups(p) }
         for o in move parts { let all: Vec<u32> = Vec.from_fn(o.n, { i => i.to_u32() }); g.merge(o, all, [], []) }
         out.push(g.into_rows()?)
+    } else if parts[0].can_put_aside() {
+        for g in mut parts { if g.ends.len() == 0 { g = g.put_aside() } }
+        let all: [Groups] = parts
+        // Neighbouring partitions are merged together until there are enough groups for a table.
+        let jobs: Vec<(u64, u64)> = []
+        let want = std.num.max(std.num.min(total / 32, 32768), 1024)
+        let from: u64 = 0
+        let sum: u64 = 0
+        for k in 0..PARTITIONS {
+            for g in all { sum += g.ends[k + 1] - g.ends[k] }
+            if sum >= want || k == PARTITIONS - 1 { jobs.push((from, k + 1)); from = k + 1; sum = 0 }
+        }
+        let done = std.tasks.par_map_dynamic(jobs, 1, { j => merge_tables(p, all, j) })
+        for d in move done { let Merged { chunk, error } = move d; if error is .Some(m) { fail Error.new(m.clone()) }; out.push(move chunk) }
     } else {
         // Split every worker's groups by hash, then merge the partitions independently.
         let split = std.tasks.par_map_dynamic(parts, 1, { g => g.split_rows(partition(g)) })
-        let ids: Vec<u64> = Vec.from_fn(PARTITIONS, { i => i })
+        let ids: Vec<u64> = Vec.from_fn(OLD_PARTITIONS, { i => i })
         let done = std.tasks.par_map_dynamic(ids, 1, { k => merge_partition(p, parts, split, k) })
         for d in move done { let Merged { chunk, error } = move d; if error is .Some(m) { fail Error.new(m.clone()) }; out.push(move chunk) }
     }
@@ -1090,6 +1239,16 @@ pub fn aggregate(p: Plan, kid: Plan, db: Db, hints: Vec<Hint>, room: u64, keep: 
 }
 
 priv struct Merged { chunk: Chunk, error: Option<str> = .None }
+
+/// Merges partitions `j.0..j.1` of all tables.
+priv fn merge_tables(p: Plan, all: [Groups], j: (u64, u64)) -> Merged needs { Spill } {
+    let g = new_groups(p)
+    let most: u64 = 0
+    for t in all { most = std.num.max(most, t.ends[j.1] - t.ends[j.0]) }
+    g.expect(most)
+    for t in all { g.merge_aside(t, t.ends[j.0], t.ends[j.1]) }
+    try { Spill.check()?; Merged { chunk: g.into_chunk()? } } catch { Error { msg } => Merged { chunk: Chunk { len: 0, cols: [] }, error: .Some(msg) } }
+}
 
 priv fn merge_partition(p: Plan, parts: Vec<Groups>, split: Vec<Split>, k: u64) -> Merged needs { Spill } {
     let g = new_groups(p)
@@ -1101,7 +1260,7 @@ priv fn merge_partition(p: Plan, parts: Vec<Groups>, split: Vec<Split>, k: u64) 
 }
 
 priv fn partition(g: Groups) -> Vec<Vec<u32>> {
-    let out: Vec<Vec<u32>> = Vec.from_fn(PARTITIONS, { _ => Vec.with_capacity<u32>(g.n / PARTITIONS + 16) })
+    let out: Vec<Vec<u32>> = Vec.from_fn(OLD_PARTITIONS, { _ => Vec.with_capacity<u32>(g.n / OLD_PARTITIONS + 16) })
     for i in 0..g.n { out[g.hashes[i] >> 58].push(i.to_u32()) }
     out
 }

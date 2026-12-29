@@ -35,12 +35,28 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 - **Expressions:** a tree evaluated one vector (2,048 rows) at a time. Column references borrow
   the stored data and copy nothing.
 - **Pipelines:** workers take row groups from a shared counter and push vectors through filters,
-  projections and join probes into a sink. Aggregation, join build and sort end a pipeline.
-- **Aggregation:** each worker has its own table. Large results are split by hash into 64
-  partitions, and the partitions are merged in parallel.
+  projections and join probes into a sink. Aggregation, join build and sort end a pipeline. The last
+  row groups of an aggregation are handed out in parts of 32,768 rows, so that all workers finish at
+  about the same time.
+- **Arithmetic** on integers and DECIMALs is checked for overflow. The min/max of a row group often
+  shows that a whole expression cannot overflow, and then its loops leave the checks out.
+- **Filters** copy the rows that pass. When only few are dropped, the stretches between them are
+  copied as a whole.
+- **Aggregation:** each worker has its own table.
+  - A table has at most about 32,768 groups, so that it fits in the cache of one core. When it is full,
+    its groups are ordered by the first 8 bits of their hash and put aside, and a new table is
+    started. At the end those 256 partitions are merged in parallel, each from its places in all
+    tables, which are read from front to back. With millions of groups this takes about a third of the
+    time of one large table for each worker.
+  - Rows find their groups by a tag in the table, one vector at a time. Then the keys are compared one
+    column at a time.
+  - Aggregates that keep text, lists or whole rows do not put tables aside. Their groups are split by
+    hash into 64 partitions at the end.
+  - An expression that contains another one, as `a * b * c` contains `a * b`, uses its result.
   - `sum(x)` and `avg(x)` share one state.
-  - With 16 groups or fewer, each group has four running totals that take turns, because adding
-    to a single total has to wait for the addition before it.
+  - With 16 groups or fewer, the rows of a vector are ordered by group first, and each group is
+    summed up in four running totals that take turns, because adding to a single total has to wait
+    for the addition before it.
   - A single integer key is hashed so that 8 neighbouring keys share a cache line. Stored keys
     often come in order, and then most lookups hit memory that was just used.
   - `string_agg`, `median`, quantiles and `mode` keep their values, in columns that all groups
@@ -52,6 +68,8 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 - **Joins:** hash joins built in parallel on the smaller input, for inner, left, right, full,
   semi and anti. A finished build sends its key range, and a bitmap when the range is small,
   down to the scan on the other side, which skips row groups and rows that cannot match.
+  - `IN (SELECT ...)` and `EXISTS` only drop rows. They are checked at the table that they are
+    about, before it is joined to others, unless those joins leave far fewer rows than it has.
 - **Sorting:** as many ORDER BY keys as fit are packed into one 64-bit code per row, using each
   column's range and leaving out what all its texts start with. Sampled codes split the rows into
   parts that are sorted side by side. A long run of equal codes is sorted again by what is left.
@@ -128,7 +146,8 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
     per word. Text that would not shrink by a quarter stays as it is.
   - **Nulls** repeat the value before them, so they cost next to nothing.
 - **Reading** maps the file into memory and decodes the columns a query needs, into the memory of
-  the row group before. A table with few row groups has its columns decoded in parallel. Each
+  the row group before. Numbers and dictionary codes are decoded 8,192 rows at a time, so that they are
+  still in the cache when they are used. A table with few row groups has its columns decoded in parallel. Each
   block's checksum is verified the first time a session reads it, and decoding checks its input
   too, so even a block with a matching checksum cannot lead it outside its memory.
 - **Files of format `BDUCK001`** open as before, and reading leaves them alone. The first save
@@ -426,7 +445,7 @@ kinds of processor.
 | Check | What it covers |
 |---|---|
 | `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a commit, a compaction, a large import and the upgrade of an old file, 16 ways each. Failed writes and syncs too, two in a row, followed by a power cut. |
-| `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
+| `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. `stored` reads the tables from a database file instead of memory. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, `lists` list columns, their functions, lambdas and `unnest`, `structs` and `json` the same for those, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
@@ -438,13 +457,14 @@ kinds of processor.
 | `tests/json_files.py` | JSON files in every layout, with odd white space, texts full of quotes and brackets, and types that differ from row to row, compared with DuckDB. Also options, files written here and there, files larger than the memory limit, and files damaged at random, which must be refused when DuckDB does. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
-| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 2,446 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |
+| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 2,486 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |
 | `tests/docs.py` | Runs every example in the guide, the reference and the pages for Python and C, compares the output that is shown, and checks that the reference names every function. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 
 ## Known weak spots
 
-- Q18 and Q1 of TPC-H take 1.8 and 1.4 times as long as in DuckDB. Both are heavy aggregations.
+- Grouping six million rows by keys that are all different takes 1.3 times as long as in DuckDB, and Q21 of TPC-H,
+  which joins `lineitem` with itself twice, 1.2 times.
 - Queries on Parquet take 1.2 times as long, and writing it 1.3 times. With lists and structs it is 1.1 to 1.7 times.
 - Temporary tables and the hashed side of some joins have to fit in memory. The
   [reference](SQL.md#not-supported) lists the cases.

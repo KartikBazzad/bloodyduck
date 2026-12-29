@@ -64,7 +64,7 @@
     <figure>
       <figcaption>
         <strong>TPC-H at scale 1, milliseconds per query</strong>
-        <span>Shorter is faster. Best of 10 warm runs in one process, on an Apple M4.</span>
+        <span>Shorter is faster. Best of 15 warm runs in one process, on an Apple M4.</span>
       </figcaption>
       <div class="legend"><span class="key ours">BloodyDuck 0.5</span><span class="key theirs">DuckDB 2.0</span><button type="button" class="plain" id="race">Race again, 60 times slower</button></div>
       <div id="chart"></div>
@@ -83,7 +83,7 @@
             <tr><th scope="row">Import 3 million JSON objects, 473 MB</th><td class="best">0.22 s</td><td>0.64 s</td><td>2.9 times as fast</td></tr>
             <tr><th scope="row">Import a Parquet file, 205 MB</th><td class="best">0.38 s</td><td>0.59 s</td><td>1.6 times as fast</td></tr>
             <tr><th scope="row">Write that table as Parquet</th><td>0.51 s</td><td class="best">0.40 s</td><td>0.8 times as fast</td></tr>
-            <tr><th scope="row">All 22 queries straight from Parquet files</th><td>607 ms</td><td class="best">498 ms</td><td>0.8 times as fast</td></tr>
+            <tr><th scope="row">All 22 queries straight from Parquet files</th><td>582 ms</td><td class="best">497 ms</td><td>0.9 times as fast</td></tr>
             <tr><th scope="row">Totals over 2,406 small Parquet files</th><td class="best">79 ms</td><td>90 ms</td><td>1.1 times as fast</td></tr>
             <tr><th scope="row">One month out of those files</th><td class="best">29 ms</td><td>46 ms</td><td>1.6 times as fast</td></tr>
             <tr><th scope="row">Search 6 million comments with a regular expression</th><td class="best">36 ms</td><td>84 ms</td><td>2.3 times as fast</td></tr>
@@ -118,7 +118,7 @@
         <h3>Every core pulls its own work</h3>
         <canvas id="fig-cores" role="img" aria-label="Ducklings carry row groups from a shared pile. Each takes the next one as soon as it is free"></canvas>
         <div class="control"><div class="choice" id="cores" role="group" aria-label="Cores"><button type="button" value="1" aria-pressed="false">1 core</button><button type="button" value="2" aria-pressed="false">2</button><button type="button" value="4" aria-pressed="true">4</button><button type="button" value="8" aria-pressed="false">8</button></div><span class="note"></span></div>
-        <p>Workers take row groups from a shared counter and push them through filters, projections and join probes. Large GROUP BYs merge in 64 independent partitions.</p>
+        <p>Workers take row groups from a shared counter and push them through filters, projections and join probes. A GROUP BY fills small tables that fit in the cache of one core, and these merge in 256 independent partitions.</p>
       </article>
       <article>
         <h3>One file, safe to interrupt</h3>
@@ -197,8 +197,8 @@ group by all</code></pre>
         <li class="done"><span>In 0.7</span><div><h3>C and Python</h3><p>Open a database from your own program, and get results as Arrow or pandas tables. Built and tested, and part of the next release.</p></div></li>
         <li class="done"><span>In 0.7</span><div><h3>DataFrames as tables</h3><p>Query a pandas, Arrow or polars table from Python without a file in between.</p></div></li>
         <li class="done"><span>In 0.7</span><div><h3>DECIMAL with 38 digits</h3><p>Exact sums and products of large numbers, in tables, files, C and Python.</p></div></li>
-        <li><span>Next</span><div><h3>Faster grouping</h3><p>TPC-H’s Q1 and Q18 as fast as in DuckDB.</p></div></li>
-        <li><span>Then</span><div><h3>The missing types</h3><p>Maps, binary data, times, intervals and time zones, so that every DataFrame and Parquet file can be read.</p></div></li>
+        <li class="done"><span>In 0.7</span><div><h3>Faster grouping</h3><p>GROUP BY is about as fast as in DuckDB, for a handful of groups and for millions.</p></div></li>
+        <li><span>Next</span><div><h3>The missing types</h3><p>Maps, binary data, times, intervals and time zones, so that every DataFrame and Parquet file can be read.</p></div></li>
       </ol>
       <div>
         <h3>Later, in no fixed order</h3>

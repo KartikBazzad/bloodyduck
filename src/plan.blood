@@ -329,6 +329,33 @@ pub fn make_join(kind: JoinKind, move l: Plan, move r: Plan, move conds: Vec<Exp
     p
 }
 
+/// `make_join` for joins that only drop rows of `l`. They go below the joins in `l`, to the table that
+/// `conds` are about, unless that has many more rows than come out of those joins.
+pub fn join_low(kind: JoinKind, move l: Plan, move r: Plan, move conds: Vec<Expr>) -> Plan {
+    if !(kind is .Semi | .Anti | .AntiNull) || conds.any({ c => is_random(c) }) { return make_join(kind, move l, move r, move conds) }
+    let most = l.est * 1.5
+    sink_join(kind, move l, move r, move conds, most)
+}
+
+priv fn sink_join(kind: JoinKind, move l: Plan, move r: Plan, move conds: Vec<Expr>, most: f64) -> Plan {
+    let to = NONE
+    if l.kind == .Join || (l.kind == .Filter && l.kids[0].kind == .Join) {
+        for i in 0..l.kids.len() {
+            if l.kind == .Join && !(l.join is .Inner | .Cross || (i == 0 && l.join is .Left | .Semi | .Anti | .AntiNull)) { continue }
+            let seen = l.kids[i].fields.clone()
+            seen.append_cloned(r.fields)
+            if l.kids[i].est <= most && conds.any({ c => reads_any(c, l.kids[i].fields) }) && conds.all({ c => covered(c, seen) }) { to = i }
+        }
+    }
+    if to == NONE { return make_join(kind, move l, move r, move conds) }
+    let kid = std.mem.replace(mut l.kids[to], Plan { kind: .Rows })
+    let old = kid.est
+    let low = sink_join(kind, move kid, move r, move conds, most)
+    l.est = std.num.max(l.est * low.est / std.num.max(old, 1.0), 1.0)
+    l.kids[to] = move low
+    l
+}
+
 /// What an OR over several tables says about one of them, if every branch says something.
 priv fn part_of_or(c: Expr, fields: [Field]) -> Option<Expr> {
     let branches: Vec<Expr> = []

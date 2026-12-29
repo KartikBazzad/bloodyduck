@@ -314,6 +314,111 @@ pub fn unpack_into(mut c: Column, d: [u8], ty: Type, len: u64) fails { Error } {
     } else { c.valid.clear() }
 }
 
+/// Rows unpacked at a time by a `Reader`: few enough that the columns of a query stay in the cache of
+/// one core from unpacking to the last sum. Whole frames of numbers and whole batches.
+pub const SLICE_ROWS: u64 = 8192
+
+/// Reads a block of numbers or of dictionary codes one piece after the other.
+pub struct Reader {
+    at: u64 = 0
+    size: u64 = 0
+    len: u64 = 0
+    /// Blocks of this kind are only read whole, and there is nothing to read here.
+    pub whole: bool = false
+    done: u64 = 0
+    nums: Spot = Spot {}
+    /// Which rows are valid, unless all are.
+    valid: Spot = Spot {}
+    nulls: bool = false
+    /// The doubles that are not whole numbers of the block's scale: where the next one is and how many are left.
+    odd: u64 = 0
+    odds: u64 = 0
+    /// Texts in the dictionary.
+    words: u64 = 0
+}
+
+/// Starts reading a block at `place` in the file into `c`, which gets the dictionary if there is one.
+pub fn start_reader(file: [u8], place: (u64, u64), mut c: Column, ty: Type, len: u64) -> Reader fails { Error } {
+    let d = file[place.0..place.0 + place.1]
+    if d.len() < 8 || !fits(d[0], ty) || !could_hold(d, len) { fail broken() }
+    if !in_pieces(d) { return Reader { whole: true } }
+    if c.ty != ty { c = Column.new(ty) }
+    if c.bigs.len() > 0 { c.bigs = [] }
+    let r = Reader { at: place.0, size: place.1, len, nulls: d[2] != 0 }
+    let at: u64 = 8
+    if d[0] == K_CODES {
+        if at + 8 > d.len() { fail broken() }
+        r.words = std.bytes.load_u64_le(d, at)
+        at += 8
+        get_texts(mut c, d, mut at, r.words)?
+    }
+    if d[0] == K_FLOAT && d[3] != NO_SCALE && d[3].to_u64() >= TENS.len() { fail broken() }
+    let start = at
+    r.nums = spot_at(d, mut at)?
+    let odd = d[0] == K_FLOAT && d[3] != NO_SCALE
+    if odd || d[2] != 0 {
+        at = start
+        skip_nums(d, mut at, len)?
+    }
+    if odd {
+        if at + 4 > d.len() { fail broken() }
+        r.odds = std.bytes.load_u32_le(d, at).to_u64()
+        r.odd = at + 4
+        at += 4 + r.odds * 12
+        if at > d.len() { fail broken() }
+    }
+    if r.nulls { r.valid = spot_at(d, mut at)? }
+    r
+}
+
+/// Whether a block can be read in pieces.
+pub fn in_pieces(d: [u8]) -> bool { d.len() > 0 && (d[0] == K_NUMS || d[0] == K_FLOAT || d[0] == K_BITS || d[0] == K_CODES) }
+
+/// Moves on to row `to`, where a piece starts.
+pub fn Reader.skip(mut r: Reader, file: [u8], to: u64) fails { Error } {
+    if to <= r.done { return }
+    let d = file[r.at..r.at + r.size]
+    r.nums.skip(d, to - r.done)?
+    if r.nulls { r.valid.skip(d, to - r.done)? }
+    while r.odds > 0 && std.bytes.load_u32_le(d, r.odd).to_u64() < to { r.odd += 12; r.odds -= 1 }
+    r.done = to
+}
+
+/// Unpacks the next piece into `c`.
+pub fn Reader.next(mut r: Reader, file: [u8], mut c: Column) fails { Error } {
+    let d = file[r.at..r.at + r.size]
+    let n = std.num.min(SLICE_ROWS, r.len - r.done)
+    c.len = n
+    match d[0] {
+        K_NUMS => { make_room(mut c.ints, n, 1); r.nums.read(d, mut c.ints)? }
+        K_FLOAT => {
+            make_room(mut c.floats, n, 1.0)
+            if d[3] == NO_SCALE { r.nums.read_as(d, mut c.floats, { x => std.f64.from_bits(x.to_u64()) })? }
+            else {
+                let by = TENS[d[3].to_u64()]
+                r.nums.read_as(d, mut c.floats, { x => x.to_f64() / by })?
+                while r.odds > 0 {
+                    let i = std.bytes.load_u32_le(d, r.odd).to_u64()
+                    if i < r.done { fail broken() }
+                    if i >= r.done + n { break }
+                    c.floats[i - r.done] = std.f64.from_bits(std.bytes.load_u64_le(d, r.odd + 4))
+                    r.odd += 12
+                    r.odds -= 1
+                }
+            }
+        }
+        K_BITS => { make_room(mut c.bools, n, 1); r.nums.read_as(d, mut c.bools, { x => x.to_u8() })? }
+        _ => { make_room(mut c.codes, n, 1); r.nums.read_as(d, mut c.codes, { x => x.to_u32() })?; check_codes(c.codes, r.words)? }
+    }
+    if r.nulls {
+        make_room(mut c.valid, n, 1)
+        r.valid.read_as(d, mut c.valid, { x => x.to_u8() & 1 })?
+        for i in 0..c.ints.len() { c.ints[i] = c.ints[i] & -(c.valid[i].to_i64()) }
+        for i in 0..c.floats.len() { if c.valid[i] == 0 { c.floats[i] = 0.0 } }
+    } else { c.valid.clear() }
+    r.done += n
+}
+
 priv fn get_floats(d: [u8], mut at: u64, mut out: [f64]) fails { Error } {
     if d[3] == NO_SCALE { get_nums_as(d, mut at, mut out, { x => std.f64.from_bits(x.to_u64()) })?; return }
     if d[3].to_u64() >= TENS.len() { fail broken() }
@@ -378,6 +483,12 @@ pub fn Chunk.load(g: Chunk, file: [u8], checked: [std.sync.Atomic<u32>], col: u6
 /// The same in the memory of a column that is no longer needed.
 /// The checksum is verified the first time only.
 pub fn Chunk.load_into(g: Chunk, mut c: Column, file: [u8], checked: [std.sync.Atomic<u32>], col: u64, ty: Type) fails { Error } {
+    let (at, size) = g.block(file, checked, col)?
+    unpack_into(mut c, file[at..at + size], ty, g.len)?
+}
+
+/// Where the block of a column is, after its checksum was verified the first time.
+pub fn Chunk.block(g: Chunk, file: [u8], checked: [std.sync.Atomic<u32>], col: u64) -> (u64, u64) fails { Error } {
     let p = g.places[col]
     if p.at + p.size > file.len() { fail broken() }
     let d = file[p.at..p.at + p.size]
@@ -385,5 +496,5 @@ pub fn Chunk.load_into(g: Chunk, mut c: Column, file: [u8], checked: [std.sync.A
         if std.hash.crc32c(d) != p.crc { fail broken() }
         checked[p.id].store(1, .Relaxed)
     }
-    unpack_into(mut c, d, ty, g.len)?
+    (p.at, p.size)
 }

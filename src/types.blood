@@ -208,6 +208,8 @@ pub struct Column {
     pub valid: Vec<u8> = []
     /// Text only: when set, `offs` and `bytes` hold a dictionary and row `i` is entry `codes[i]`.
     pub codes: Vec<u32> = []
+    /// Set where it is known without looking: no value of `ints` is further from zero. 0 says nothing.
+    pub top: i64 = 0
 }
 
 pub fn Column.new(ty: Type) -> Column { Column { ty: ty.clone() } }
@@ -227,10 +229,11 @@ pub struct Arg {
     pub bytes: [u8]
     pub valid: [u8]
     pub codes: [u32]
+    pub top: i64
 }
 
 pub fn Column.arg(c: Column) -> Arg {
-    Arg { ty: c.ty.kind(), of: if c.ty is .List { of } { of } else if c.ty is .Struct { of } { of } else { c.bools[0..0] }, len: c.len, ints: c.ints, bigs: c.bigs, floats: c.floats, bools: c.bools, offs: c.offs, bytes: c.bytes, valid: c.valid, codes: c.codes }
+    Arg { ty: c.ty.kind(), of: if c.ty is .List { of } { of } else if c.ty is .Struct { of } { of } else { c.bools[0..0] }, len: c.len, ints: c.ints, bigs: c.bigs, floats: c.floats, bools: c.bools, offs: c.offs, bytes: c.bytes, valid: c.valid, codes: c.codes, top: c.top }
 }
 
 /// Rows `from..to` without copying.
@@ -247,6 +250,7 @@ pub fn Column.window(c: Column, from: u64, to: u64) -> Arg from { c } {
         bytes: c.bytes
         valid: some_of(c.valid, from, to)
         codes: some_of(c.codes, from, to)
+        top: c.top
     }
 }
 
@@ -263,6 +267,7 @@ pub fn Arg.slice(a: Arg, from: u64, to: u64) -> Arg from { a } {
         bytes: a.bytes
         valid: some_of(a.valid, from, to)
         codes: some_of(a.codes, from, to)
+        top: a.top
     }
 }
 
@@ -294,7 +299,7 @@ pub fn Arg.text(a: Arg, i: u64) -> [u8] {
 
 /// The distinct texts behind `codes`.
 pub fn Arg.dict(a: Arg) -> Arg from { a } {
-    Arg { ty: a.ty, of: a.of, len: a.offs.len() - 1, ints: a.ints, bigs: a.bigs, floats: a.floats, bools: a.bools, offs: a.offs, bytes: a.bytes, valid: a.valid[0..0], codes: a.codes[0..0] }
+    Arg { ty: a.ty, of: a.of, len: a.offs.len() - 1, ints: a.ints, bigs: a.bigs, floats: a.floats, bools: a.bools, offs: a.offs, bytes: a.bytes, valid: a.valid[0..0], codes: a.codes[0..0], top: a.top }
 }
 
 /// Whether working on the dictionary is cheaper than working on the rows.

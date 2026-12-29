@@ -34,6 +34,7 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "nested parquet": [PY, "tests/parquet_nested.py"],
     "partition": [PY, "tests/partition.py", "60", "700"],
     "sql": [PY, "tests/compare.py", "sql"],
+    "stored": [PY, "tests/compare.py", "stored", *(f"tests/sql/{n}.sql" for n in ("grouping_many", "grouping", "aggregates", "joins", "decimal", "text", "dates"))],
     "library": [PY, "tests/library.py", "c", "package", "values", "tables"],
     "library, sql": [PY, "tests/library.py", "sql"],
     "library, tables": [PY, "tests/library.py", "outside"],

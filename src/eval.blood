@@ -263,9 +263,32 @@ priv fn out_of_range(op: Op, ty: Type) -> Error {
     Error.new("Out of Range Error: overflow in $w of BIGINT")
 }
 
+/// How far from zero the result of `op` can be, if it is sure to stay in range. 0 means it is not.
+priv fn top_of(op: Op, ty: Type, a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 || !(op is .Add | .Sub | .Mul) { return 0 }
+    let r: Result<i64, std.Overflow> = if op == .Mul { try a.checked_mul(b) } else { try a.checked_add(b) }
+    match r { .Ok(x) => if ty is .Dec { w: 18, .. } && x >= dec_limit(18) { 0 } else { x }, .Err(_) => 0 }
+}
+
+/// The bound for a whole number in a query.
+priv fn top_of_const(e: Expr) -> i64 { if e.int == std.i64.MIN { 0 } else { std.num.max(e.int.abs(), 1) } }
+
 priv fn arith(e: Expr, b: Batch) -> Column fails { Error } {
-    let lo = eval_own(e.args[0], b)?
-    let ro = eval_own(e.args[1], b)?
+    let as_one = e.ty.is_int_like() && !e.is_long()
+    let (lk, rk) = (as_one && is_scalar(e.args[0]) && !e.args[0].is_long(), as_one && is_scalar(e.args[1]) && !e.args[1].is_long())
+    let lo = if lk { Column { ty: e.args[0].ty.clone(), len: b.len, top: top_of_const(e.args[0]) } } else { eval_own(e.args[0], b)? }
+    let ro = if rk { Column { ty: e.args[1].ty.clone(), len: b.len, top: top_of_const(e.args[1]) } } else { eval_own(e.args[1], b)? }
+    if lk != rk {
+        let x = if lk { pick(e.args[1], b, ro) } else { pick(e.args[0], b, lo) }
+        let top = top_of(e.op, e.ty, x.top, if lk { lo.top } else { ro.top })
+        if top > 0 && !x.has_bigs() {
+            let c = Column { ty: e.ty.clone(), len: b.len, valid: x.valid.to_vec(), ints: Vec.filled<i64>(b.len, 0), top }
+            plain_const(e.op, x.ints, if lk { e.args[0].int } else { e.args[1].int }, lk, mut c.ints)
+            return c
+        }
+    }
+    if lk { lo = splat(e.args[0], b.len) }
+    if rk { ro = splat(e.args[1], b.len) }
     let l = pick(e.args[0], b, lo)
     let r = pick(e.args[1], b, ro)
     let n = b.len
@@ -292,6 +315,8 @@ priv fn arith(e: Expr, b: Batch) -> Column fails { Error } {
     }
     if l.has_bigs() || r.has_bigs() { big_rows(e.op, l, r, mut c)?; return c }
     c.ints = Vec.filled<i64>(n, 0)
+    c.top = top_of(e.op, e.ty, l.top, r.top)
+    if c.top > 0 { plain_ints(e.op, l.ints, r.ints, mut c.ints); return c }
     match e.op {
         .Add => { if add_ints(l.ints, r.ints, mut c.ints) < 0 { checked_rows(e.op, l, r, mut c)? } }
         .Sub => { if sub_ints(l.ints, r.ints, mut c.ints) < 0 { checked_rows(e.op, l, r, mut c)? } }

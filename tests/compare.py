@@ -3,11 +3,12 @@
 
 compare.py tpch            the 22 TPC-H queries (needs bench/tpch_data.sh first)
 compare.py sql FILE...     files of statements; each `-- check` starts a new query
+compare.py stored FILE...  the same, but our tables are read from a database file
 
 With MEMORY=1KB in the environment, our side has that memory limit, so nearly everything goes
 through the temporary file.
 """
-import csv, io, math, os, pathlib, re, subprocess, sys
+import csv, io, math, os, pathlib, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -67,9 +68,9 @@ def differ(a, b, ordered, exact=False):
 
 show_errors = False
 
-def check(name, sql, ours_db=None, theirs_db=None, may_fail=False):
+def check(name, sql, ours_db=None, theirs_db=None, may_fail=False, ours_sql=None):
     ordered = "order by" in sql.lower().rsplit(")", 1)[-1]
-    a, ea, ca = ours(ours_db, sql)
+    a, ea, ca = ours(ours_db, ours_sql or sql)
     b, eb, cb = theirs_ro(theirs_db, sql) if theirs_db else theirs(None, sql)
     if "blood trap" in ea: print(f"FAIL {name}: crashed: {ea[:300]}"); return False
     if ca and cb:
@@ -78,7 +79,7 @@ def check(name, sql, ours_db=None, theirs_db=None, may_fail=False):
         return True
     if ca or cb: print(f"FAIL {name}: {'ours: ' + ea if ca else 'only DuckDB fails: ' + eb.splitlines()[0]}\n     {sql.split('-- end setup')[-1].strip()[-300:]}"); return False
     # In files about DECIMAL every digit counts, and so does the type.
-    exact = name.startswith("decimal") or ours_db is not None
+    exact = name.startswith("decimal") or theirs_db is not None
     d = differ(rows(a), rows(b), ordered, exact)
     if exact and not d and not ours_db:
         x, y = types(sql)
@@ -95,13 +96,20 @@ def main():
             total += 1
             ok += check(q.stem, q.read_text(), str(ROOT / "data/tpch/tpch.bdb"), str(ROOT / "data/tpch/tpch.duckdb"))
     else:
-        jobs = []
+        jobs, files, stored = [], {}, sys.argv[1] == "stored"
+        folder = tempfile.TemporaryDirectory()
         for f in sys.argv[2:] or sorted((ROOT / "tests/sql").glob("*.sql")):
             setup, *queries = pathlib.Path(f).read_text().split("-- check\n")
+            if stored:
+                files[setup] = f"{folder.name}/{len(files)}.bdb"
+                _, e, code = ours(files[setup], setup, write=True)
+                if code: sys.exit(f"{f}: {e}")
             for i, q in enumerate(x for part in queries for x in re.split(r";[^;\n]*(?:\n|$)", part.strip() + "\n") if x.strip()):
                 jobs.append((f"{pathlib.Path(f).stem}#{i + 1}", setup, q))
+        # Those that change something would find the file read-only.
+        if stored: jobs = [j for j in jobs if not re.search(r"^\s*(create|insert|update|delete|truncate|alter|drop|begin|start|copy|set)\b", j[2], re.I | re.M)]
         total = len(jobs)
-        with ThreadPoolExecutor(4) as pool: ok = sum(pool.map(lambda j: check(j[0], j[1] + j[2], may_fail='error' in j[0]), jobs))
+        with ThreadPoolExecutor(4) as pool: ok = sum(pool.map(lambda j: check(j[0], j[1] + j[2], files.get(j[1]), may_fail='error' in j[0], ours_sql=j[2] if stored else None), jobs))
     print(f"{ok} of {total} match DuckDB")
     sys.exit(ok != total or total == 0)
 

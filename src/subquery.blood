@@ -349,13 +349,13 @@ pub fn attach(mut c: Ctx, db: Db, move left: Plan, move j: Pending) -> Plan need
     let ids: Vec<u64> = []
     plan_ids(plan, mut ids)
     let reads: Vec<Field> = [f.clone() for f in left.fields if ids.contains(f.id)]
-    if reads.len() == 0 { return make_join(kind, move left, move plan, move conds) }
+    if reads.len() == 0 { return join_low(kind, move left, move plan, move conds) }
     // Columns that only help to join stay out of sight.
     let fields = left.fields.clone()
     if !(kind is .Semi | .Anti) { fields.append_cloned(plan.fields) }
     if unlink(mut c, plan, reads, loose) is .Some(u) {
         conds.append_cloned(u.1)
-        let out = make_join(kind, move left, u.0.clone(), move conds)
+        let out = join_low(kind, move left, u.0.clone(), move conds)
         out.fields = move fields
         return out
     }

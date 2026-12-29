@@ -5,6 +5,11 @@ namespace bloodyduck
 @derive(Copy)
 pub struct Stat { pub known: bool = false, pub lo: i64 = 0, pub hi: i64 = 0, pub ndv: u32 = 0 }
 
+/// How far from zero the numbers are at most, or 0 if that is not known. Nulls are zeros.
+pub fn Stat.top(s: Stat) -> i64 {
+    if !s.known || s.lo > s.hi || s.lo == std.i64.MIN { 0 } else { std.num.max(std.num.max(s.hi, -s.lo), 1) }
+}
+
 /// A horizontal slice of a table or an intermediate result.
 /// A chunk that is not in memory has `places` but no `cols`.
 pub struct Chunk {
