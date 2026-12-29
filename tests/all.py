@@ -10,7 +10,7 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "durability": [PY, "tests/durability.py"],
     "files": [PY, "tests/files.py", "150", "9000"],
     "low memory": [PY, "tests/limits.py"],
-    "unit": ["env", "BLOOD_TEST_TIMEOUT_MS=120000", "blood", "test"],  # 30 s is not enough on a busy machine
+    "unit": ["env", "BLOOD_TEST_TIMEOUT_MS=300000", "blood", "test"],  # the longest takes 10 s here, and once took over 120 s on GitHub
     "transactions": [PY, "tests/transactions.py"],
     "random": [PY, "tests/fuzz.py", "250", "44"],
     "random, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "250", "41"],
