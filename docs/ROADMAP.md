@@ -59,7 +59,7 @@ change once others use it. If somebody wants it earlier, it can move up.
   others can be added one at a time: `(a, b) IN (...)`, `s[1]`, `format()`, `uuid()`, samples, `CHECK`, macros, sequences,
   schemas and `ATTACH`.
 - **Safari, Firefox and a phone** for the web page. So far it has been tested in Chrome.
-- **Speed.** On average a TPC-H query takes 1.02 times as long as in DuckDB. Q18 (1.6 times) and Q1 (1.5 times) are the
+- **Speed.** On average a TPC-H query takes 1.04 times as long as in DuckDB. Q18 (1.7 times) and Q1 (1.5 times) are the
   worst, and both are about grouping. Reading Parquet takes 1.2 times as long and writing it 1.6 times.
 - **DECIMAL with 38 digits**, which also gives exact sums of large numbers. It fits best before step 3.
 - **Time zones, TIME and INTERVAL values**, when somebody needs them.

@@ -69,6 +69,15 @@ with tempfile.TemporaryDirectory() as t:
     expect(sql(f"{t}/old.bdb", "select * from n"), [["1", "1.50"], ["-2", "0.10"], ["", ""]])
     expect(sql(f"{t}/old.bdb", "select * from t"), want)
 
+    # So do files that the released 0.1.0 wrote, as its notes promise.
+    shutil.copy(pathlib.Path(__file__).with_name("from-0.1.0.bdb"), f"{t}/released.bdb")
+    released = [["2997", "4495491", "22477455.0", "44954.91", "400", "2397", "1200"]]
+    check = "select count(*), sum(id), sum(d), sum(m), count(distinct dt), count(b), count_if(b) from t"
+    expect(sql(f"{t}/released.bdb", check), released)
+    sql(f"{t}/released.bdb", "alter table e add column c int default 7", "create view v as select count(*) n from t")
+    expect(sql(f"{t}/released.bdb", "select e.*, n from e, v order by a"), [["1", "x", "7", "2997"], ["", "", "7", "2997"]])
+    expect(sql(f"{t}/released.bdb", check), released)
+
     # So do files from before the packed blocks, which hold every kind of block of that format.
     old, new = f"{t}/packing.bdb", f"{t}/fresh.bdb"
     shutil.copy(pathlib.Path(__file__).with_name("before-packing.bdb"), old)

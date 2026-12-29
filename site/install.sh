@@ -2,7 +2,7 @@
 # Installs BloodyDuck for macOS or Linux:
 #   curl -fsSL https://kartikbazzad.github.io/bloodyduck/install.sh | sh
 # It downloads the newest release from GitHub, checks its hash, and puts one program in ~/.local/bin.
-# BLOODYDUCK_DIR names another folder, and BLOODYDUCK_VERSION another version, such as 0.1.0.
+# BLOODYDUCK_DIR names another folder, and BLOODYDUCK_VERSION another version, such as 0.2.0.
 set -eu
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
