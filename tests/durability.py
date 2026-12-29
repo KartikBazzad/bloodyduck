@@ -87,7 +87,8 @@ with tempfile.TemporaryDirectory() as t:
     old, new = f"{t}/packing.bdb", f"{t}/fresh.bdb"
     shutil.copy(pathlib.Path(__file__).with_name("before-packing.bdb"), old)
     sql(new, *EVERY_KIND)
-    same = ["select * from t order by id", "select count(*), sum(five), count(gone) from c"]
+    # One column at a time as well, because a few columns can be unpacked before the workers start.
+    same = ["select * from t order by id", "select count(*), sum(five), count(gone) from c", "select sum(five) from c", "select count(gone) from c", "select five, count(*) from c group by five order by five"]
     was = pathlib.Path(old).read_bytes()
     assert formats(was) == {b"BDUCK001"} and formats(pathlib.Path(new).read_bytes()) == {b"BDUCK002"}
     for q in same: expect(sql(old, q), sql(new, q))

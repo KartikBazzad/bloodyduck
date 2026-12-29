@@ -340,8 +340,10 @@ pub struct Reader {
 /// Starts reading a block at `place` in the file into `c`, which gets the dictionary if there is one.
 pub fn start_reader(file: [u8], place: (u64, u64), mut c: Column, ty: Type, len: u64) -> Reader fails { Error } {
     let d = file[place.0..place.0 + place.1]
-    if d.len() < 8 || !fits(d[0], ty) || !could_hold(d, len) { fail broken() }
+    if d.len() < 8 || !fits(d[0], ty) { fail broken() }
+    // Blocks of the old format can hold any number of equal values in a few bytes.
     if !in_pieces(d) { return Reader { whole: true } }
+    if !could_hold(d, len) { fail broken() }
     if c.ty != ty { c = Column.new(ty) }
     if c.bigs.len() > 0 { c.bigs = [] }
     let r = Reader { at: place.0, size: place.1, len, nulls: d[2] != 0 }

@@ -389,3 +389,17 @@ test "long columns can be read in pieces, from any of them" {
         }
     }
 }
+
+test "blocks of the old format are read whole, however many rows they have in a few bytes" {
+    // Kind, width, nulls, scale and padding, then the one value that all rows have.
+    let old: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 0]
+    old.push_u64_le(5)
+    let c = Column.new(.Int)
+    let r = start_reader(old, (0, old.len()), mut c, .Int, 122880)?
+    assert r.whole
+    unpack_into(mut c, old, .Int, 122880)?
+    assert c.ints.len() == 122880 && c.ints[122879] == 5
+    // One of now that is too short for its rows is damaged.
+    let new = pack(int_column([5, 5, 5]))
+    assert (try start_reader(new, (0, new.len()), mut c, .Int, 1000000000)).is_err()
+}
