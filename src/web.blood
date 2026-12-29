@@ -30,7 +30,6 @@ pub fn bduck_run(image: [u8], sql: [u8]) -> i32 needs { Page } {
                 own.temp = false
                 let o = run_stmt(mut db, own)?
                 if o.dirty { dirty = true }
-                if o.file.is_some() { fail Error.new("IO Error: COPY TO writes files, which a web page cannot do") }
                 Page.emit(EMIT_RESULT, outcome_json(o))
             }
             if db.has_changes() { fail txn_error("on this page, a transaction must be committed in the run that starts it, so nothing was changed") }

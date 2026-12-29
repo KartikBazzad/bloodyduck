@@ -1,7 +1,7 @@
 namespace bloodyduck
 
-/// Draws a result as a table, at most `most` rows.
-pub fn render(r: Rel, most: u64) -> str {
+/// Draws a result of `total` rows as a table, at most `most` of them, which are in `r`.
+pub fn render(r: Rel, most: u64, total: u64) -> str {
     let cells: Vec<Vec<str>> = []
     let widths: Vec<u64> = []
     for f in r.fields { widths.push(std.num.max(char_count(f.name).to_u64(), f.ty.name().len())) }
@@ -30,7 +30,6 @@ pub fn render(r: Rel, most: u64) -> str {
     rule(mut out, widths, "\u{251c}", "\u{253c}", "\u{2524}\n")
     for row in cells { line(mut out, widths, row, r.fields, true) }
     rule(mut out, widths, "\u{2514}", "\u{2534}", "\u{2518}\n")
-    let total = r.rows()
     if total > shown { out.push("$total rows ($shown shown)\n") } else { out.push("$total ${if total == 1 { "row" } else { "rows" }}\n") }
     out
 }
@@ -58,33 +57,33 @@ priv fn line(mut out: str, widths: Vec<u64>, row: Vec<str>, fields: Vec<Field>, 
     out.push("\n")
 }
 
-/// Writes a result as a JSON array of objects.
-pub fn to_json(r: Rel) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push('[')
-    let first = true
-    let cell: Vec<u8> = []
-    for c in r.chunks {
-        for i in 0..c.len {
-            if first { first = false } else { out.push(',') }
-            out.push_str("\n{")
-            for k in 0..c.cols.len() {
-                if k > 0 { out.push(',') }
-                json_text(mut out, r.fields[k].name)
-                out.push(':')
-                let a = c.cols[k].arg()
-                if !a.is_valid(i) { out.push_str("null"); continue }
-                cell.clear()
-                write_value(mut cell, a, i)
-                // DECIMAL is written as text, as DuckDB does: a reader may only have DOUBLEs.
-                let bare = a.ty is .Int | .Bool || (a.ty == .Float && a.floats[i].is_finite())
-                if bare { out.push_bytes(cell) } else { json_text(mut out, cell) }
-            }
-            out.push('}')
-        }
-    }
-    out.push_str("\n]\n")
+/// Each chunk as JSON objects. `first` says that nothing comes before them in the array.
+pub fn json_parts(fields: Vec<Field>, chunks: [Chunk], first: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let ids = Vec.from_fn(chunks.len(), { i => i })
+    let out = std.tasks.par_map_dynamic(ids, 1, { i => let b: Vec<u8> = []; if !is_stopping() { push_json(mut b, fields, chunks[i], first && i == 0) }; b })
+    Spill.check()?
     out
+}
+
+priv fn push_json(mut out: Vec<u8>, fields: Vec<Field>, c: Chunk, first: bool) {
+    let cell: Vec<u8> = []
+    for i in 0..c.len {
+        if !first || i > 0 { out.push(',') }
+        out.push_str("\n{")
+        for k in 0..c.cols.len() {
+            if k > 0 { out.push(',') }
+            json_text(mut out, fields[k].name)
+            out.push(':')
+            let a = c.cols[k].arg()
+            if !a.is_valid(i) { out.push_str("null"); continue }
+            cell.clear()
+            write_value(mut cell, a, i)
+            // DECIMAL is written as text, as DuckDB does: a reader may only have DOUBLEs.
+            let bare = a.ty is .Int | .Bool || (a.ty == .Float && a.floats[i].is_finite())
+            if bare { out.push_bytes(cell) } else { json_text(mut out, cell) }
+        }
+        out.push('}')
+    }
 }
 
 pub fn json_text(mut out: Vec<u8>, s: [u8]) {

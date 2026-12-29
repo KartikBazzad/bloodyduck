@@ -1,0 +1,106 @@
+namespace bloodyduck
+
+// COPY ... TO one file. The rows come in rounds that fit in memory, and are written as they come. The
+// file gets its name when it is complete, so that nobody sees half of it, whatever goes wrong.
+
+/// A file that is being written. Until it is done it is called `temp`, unless what is at `path` is not
+/// an ordinary file and cannot be replaced, like a pipe.
+pub linear struct OutFile { path: str, temp: str = "", fd: std.os.Fd }
+
+priv fn no_write(path: str, k: std.sys.IoKind) -> Error { Error.new("IO Error: cannot write \"$path\"${why(k)}") }
+
+pub fn OutFile.create(path: str) -> OutFile needs { std.sys.Fs } fails { Error } {
+    let real = path.clone()
+    let mode: u32 = 438
+    // A file that is replaced keeps its permissions, and a link still leads to it.
+    if kind_of(path) == .Some(.File) {
+        real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+        let old: Option<std.sys.Stat> = try std.sys.Fs.stat(real)
+        if old is .Some(x) && x.mode != 0 { mode = x.mode.to_u32() & 511 }
+    }
+    if kind_of(path) is .None | .Some(.File) {
+        let temp = "$real.${std.perf.now_ns()}.tmp"
+        let got = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)
+        match move got { .Ok(fd) => return OutFile { path: real, temp, fd }, .Err(_) => {} }
+    }
+    // It may be allowed to change the file but not the folder it is in.
+    let fd = std.sys.Fs.open(path, .Truncate) catch { std.sys.IoError { kind, .. } => fail no_write(path, kind) }
+    OutFile { path: path.clone(), fd }
+}
+
+pub fn OutFile.append(f: OutFile, b: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_all(f.fd, b) catch { std.sys.IoError { kind, .. } => fail no_write(f.path, kind) }
+}
+
+pub fn OutFile.finish(move f: OutFile) needs { std.sys.Fs } fails { Error } {
+    let OutFile { path, temp, fd } = move f
+    let problem: Option<Error> = .None
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { kind, .. } => problem = .Some(no_write(path, kind)) }
+    if temp.len() > 0 && problem.is_none() { std.sys.Fs.rename(temp, path) catch { std.sys.IoError { kind, .. } => problem = .Some(no_write(path, kind)) } }
+    if problem is .Some(e) {
+        if temp.len() > 0 { remove_temp(temp) }
+        fail Error { msg: e.msg.clone() }
+    }
+}
+
+pub fn OutFile.abandon(move f: OutFile) needs { std.sys.Fs } {
+    let OutFile { temp, fd, .. } = move f
+    close_fd(move fd)
+    if temp.len() > 0 { remove_temp(temp) }
+}
+
+/// For a build without files, where nobody has one of these.
+pub fn OutFile.forget(move f: OutFile) { let OutFile { fd, .. } = move f; let _ = std.os.into_raw(move fd) }
+
+/// Cuts chunks into stretches that take about `most` bytes each.
+pub fn stretches(chunks: Vec<Chunk>, most: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let size: u64 = 0
+    for i in 0..chunks.len() {
+        if i > from && size + chunks[i].cost() > most { out.push((from, i)); from = i; size = 0 }
+        size += chunks[i].cost()
+    }
+    if from < chunks.len() { out.push((from, chunks.len())) }
+    out
+}
+
+/// How many bytes of rows are turned into text or pages before those are written.
+pub fn at_once() -> u64 needs { Spill } { if Spill.room() == NONE { 256000000 } else { std.num.min(Spill.room() / 4, 256000000) } }
+
+/// Runs a query and writes its rows to a file. Returns how many there were.
+pub fn copy_to(db: Db, q: Select, s: Stmt, parquet: bool) -> u64 needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let p = planned(db, q)?
+    resolve(mut p, [f.id for f in p.fields])?
+    let fields = p.fields.clone()
+    let delim = s.delim ?? ','
+    let rows: u64 = 0
+    // Rows for Parquet wait here until there are enough for a row group.
+    let t = Table { name: "", cols: [ColDef { name: f.name.clone(), ty: if f.ty == .Null { .Int } else { f.ty } } for f in fields] }
+    let pq = PqFile { cols: t.cols.clone() }
+    let most = at_once()
+    let out: Option<OutFile> = .None
+    let got: Result<(), Error> = try pour(move p, db, Spill.room(), false, { move chunks, more => try {
+        for c in chunks { rows += c.len }
+        let first = out.is_none()
+        let f = match move std.mem.replace(mut out, .None) { .Some(f) => move f, .None => Files.create(s.path)? }
+        let r: Result<(), Error> = try {
+            if parquet {
+                if first { Files.append(mut f, b"PAR1")? }
+                load_chunks(mut t, move chunks)
+                let ready = std.mem.take(mut t.groups)
+                if more && ready.len() > 0 && ready[ready.len() - 1].len < GROUP_ROWS { if ready.try_pop() is .Some(last) { t.groups.push(move last) } }
+                for x in stretches(ready, most) { for b in pq.add(ready[x.0..x.1])? { Files.append(mut f, b)? } }
+                if !more { Files.append(mut f, pq.footer())? }
+            } else {
+                if first && (s.header ?? true) { Files.append(mut f, csv_header(fields, delim))? }
+                for x in stretches(chunks, most) { for b in csv_parts(chunks[x.0..x.1], delim)? { Files.append(mut f, b)? } }
+            }
+        }
+        match move std.mem.replace(mut out, .Some(move f)) { .Some(old) => old.forget(), .None => {} }
+        passed(move r)?
+    } })
+    match move out { .Some(f) => if got.is_ok() { Files.finish(move f)? } else { Files.abandon(move f) }, .None => {} }
+    passed(move got)?
+    rows
+}

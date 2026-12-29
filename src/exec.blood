@@ -306,7 +306,12 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
             if done { break }
             pipe.held.store(0, .Relaxed)
         }
-        if late { hand_over(unmatched(p, pipe.joins), p.fields, pipe.goal.round, more, each)? }
+        if late {
+            let rows = unmatched(p, pipe.joins)
+            for c in rows { db.trace.gave(p.tag, c.len) }
+            hand_over(move rows, p.fields, pipe.goal.round, more, each)?
+        }
+        if db.trace.is_on() { db.trace.divide(pipe.tags, pipe.work, std.perf.now_ns() - t0) }
         return ([], [])
     }
     let sinks = launch(pipe, next)?
@@ -339,7 +344,7 @@ const ROUND: u64 = 1000000000
 /// `room` allows. `each` also gets to know whether more will come, and is called at least once.
 pub fn pour(move p: Plan, db: Db, room: u64, more: bool, each: (move Vec<Chunk>, bool) -> Result<(), Error>) needs { std.tasks.Tasks, Spill } fails { Error } {
     let round = std.num.min(ROUND, share(room))
-    if p.kind == .UnionAll {
+    if p.kind == .UnionAll && !db.trace.is_on() {
         let b = p.kids.try_pop() ?? Plan { kind: .Rows }
         let a = p.kids.try_pop() ?? Plan { kind: .Rows }
         pour(move a, db, room, true, each)?

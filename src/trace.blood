@@ -56,7 +56,7 @@ priv fn number_steps(mut p: Plan, from: u64) -> u64 {
     n
 }
 
-/// Runs a query for EXPLAIN ANALYZE, and drops the result.
+/// Runs a query for EXPLAIN ANALYZE, and drops the result as it comes.
 pub fn analyze(mut db: Db, q: Select) -> Vec<str> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let t0 = std.perf.now_ns()
     let c = Ctx {}
@@ -65,11 +65,12 @@ pub fn analyze(mut db: Db, q: Select) -> Vec<str> needs { std.tasks.Tasks, Files
     resolve(mut p, need)?
     db.trace = Trace.new(number_steps(mut p, 0))
     let t1 = std.perf.now_ns()
-    let got = try run(p, db, [], Spill.room(), NONE)
+    let rows: u64 = 0
+    let got: Result<(), Error> = try pour(p.clone(), db, Spill.room(), false, { move chunks, _ => for c in chunks { rows += c.len }; Result.Ok(()) })
     let t2 = std.perf.now_ns()
     let trace = std.mem.replace(mut db.trace, Trace {})
-    let chunks = match move got { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
-    trace.settle(0, chunks)
+    passed(move got)?
+    trace.rows[0].store(rows, .Relaxed)
     let lines: Vec<str> = []
     describe_plan(p, db, 0, trace, mut lines)
     lines.push("Total: ${show_ms(t2 - t1)}, after ${show_ms(t1 - t0)} of planning")

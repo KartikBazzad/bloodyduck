@@ -288,25 +288,36 @@ priv fn bad_cell(s: [u8], def: ColDef) -> Error {
 
 /// Writes a result as CSV.
 pub fn write_csv(r: Rel, header: bool, delim: u8) -> Vec<u8> needs { Spill } fails { Error } {
+    let out: Vec<u8> = if header { csv_header(r.fields, delim) } else { [] }
+    for c in r.chunks { Spill.check()?; push_csv(mut out, c, delim) }
+    out
+}
+
+pub fn csv_header(fields: Vec<Field>, delim: u8) -> Vec<u8> {
     let out: Vec<u8> = []
-    if header {
-        for i in 0..r.fields.len() { if i > 0 { out.push(delim) }; quote(mut out, r.fields[i].name, delim, false) }
+    for i in 0..fields.len() { if i > 0 { out.push(delim) }; quote(mut out, fields[i].name, delim, false) }
+    out.push('\n')
+    out
+}
+
+/// Each chunk as CSV.
+pub fn csv_parts(chunks: [Chunk], delim: u8) -> Vec<Vec<u8>> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let out = std.tasks.par_map_dynamic(chunks, 1, { c => let b: Vec<u8> = []; if !is_stopping() { push_csv(mut b, c, delim) }; b })
+    Spill.check()?
+    out
+}
+
+priv fn push_csv(mut out: Vec<u8>, c: Chunk, delim: u8) {
+    let cell: Vec<u8> = []
+    for i in 0..c.len {
+        for k in 0..c.cols.len() {
+            if k > 0 { out.push(delim) }
+            let a = c.cols[k].arg()
+            if a.ty == .Str { if a.is_valid(i) { quote(mut out, a.text(i), delim, true) } }
+            else { cell.clear(); write_value(mut cell, a, i); out.push_bytes(cell) }
+        }
         out.push('\n')
     }
-    let cell: Vec<u8> = []
-    for c in r.chunks {
-        Spill.check()?
-        for i in 0..c.len {
-            for k in 0..c.cols.len() {
-                if k > 0 { out.push(delim) }
-                let a = c.cols[k].arg()
-                if a.ty == .Str { if a.is_valid(i) { quote(mut out, a.text(i), delim, true) } }
-                else { cell.clear(); write_value(mut cell, a, i); out.push_bytes(cell) }
-            }
-            out.push('\n')
-        }
-    }
-    out
 }
 
 /// Empty text is quoted so that it does not read back as null.

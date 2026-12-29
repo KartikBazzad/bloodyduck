@@ -138,6 +138,11 @@ pub shareable service Files {
     fn make_dir(path: str) -> bool fails { Error }
     /// Writes a file, which has either its old or its new contents at any time. Says whether it is new.
     fn write(path: str, bytes: Vec<u8>) -> bool fails { Error }
+    /// The same for a file that is written in parts. See `OutFile`.
+    fn create(path: str) -> OutFile fails { Error }
+    fn append(mut f: OutFile, b: [u8]) fails { Error }
+    fn finish(move f: OutFile) fails { Error }
+    fn abandon(move f: OutFile)
     /// Removes a file or an empty folder, if that can be done.
     fn remove(path: str)
     /// Writes row groups to the database file ahead of the next save. See `Disk.store`.
@@ -172,6 +177,10 @@ pub layer Files.Disk: Files needs { std.sys.Fs, std.tasks.Tasks } {
         std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { kind, .. } => fail Error.new("IO Error: cannot write \"$path\"${why(kind)}") }
         !old
     }
+    fn create(path: str) -> OutFile fails { Error } { OutFile.create(path)? }
+    fn append(mut f: OutFile, b: [u8]) fails { Error } { f.append(b)? }
+    fn finish(move f: OutFile) fails { Error } { f.finish()? }
+    fn abandon(move f: OutFile) { f.abandon() }
     fn remove(path: str) { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
     fn store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) fails { Error } { d.store(mut tables, todo)? }
     fn map_disk(d: Disk) -> std.ReadMap fails { Error } { d.map()? }
@@ -197,6 +206,10 @@ pub layer Files.None: Files {
     fn names(path: str) -> Vec<str> fails { Error } { fail Error.new(NO_FILES.clone()) }
     fn make_dir(path: str) -> bool fails { Error } { fail Error.new(NO_FILES.clone()) }
     fn write(path: str, bytes: Vec<u8>) -> bool fails { Error } { fail Error.new(NO_FILES.clone()) }
+    fn create(path: str) -> OutFile fails { Error } { fail Error.new(NO_FILES.clone()) }
+    fn append(mut f: OutFile, b: [u8]) fails { Error } { fail Error.new(NO_FILES.clone()) }
+    fn finish(move f: OutFile) fails { Error } { f.forget(); fail Error.new(NO_FILES.clone()) }
+    fn abandon(move f: OutFile) { f.forget() }
     fn remove(path: str) {}
     fn store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) fails { Error } { fail Error.new(NO_FILES.clone()) }
     fn map_disk(d: Disk) -> std.ReadMap fails { Error } { fail Error.new(NO_FILES.clone()) }

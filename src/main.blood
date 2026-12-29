@@ -45,24 +45,61 @@ linear struct Shell {
     done: bool = false
 }
 
-priv fn Shell.print(mut s: Shell, b: [u8]) needs { std.sys.Stdio } {
-    // A closed pipe (`bloodyduck ... | head`) ends the session quietly.
-    let ok = std.sys.Stdio.write_out_or_broken_pipe(b) catch { std.sys.IoError { .. } => false }
-    if !ok { s.done = true }
+priv fn Shell.print(mut s: Shell, b: [u8]) needs { std.sys.Stdio } { if !print_out(b) { s.done = true } }
+
+/// A closed pipe (`bloodyduck ... | head`) ends the session quietly.
+priv fn print_out(b: [u8]) -> bool needs { std.sys.Stdio } { std.sys.Stdio.write_out_or_broken_pipe(b) catch { std.sys.IoError { .. } => false } }
+
+/// Prints a result, as it comes. A table is drawn once all rows are counted.
+struct Printer {
+    mode: Mode
+    rows: u64
+    /// Nothing is printed yet, and nobody reads any more.
+    first: bool = true
+    closed: bool = false
+    /// The rows that a table shows, and how many there are.
+    kept: Vec<Chunk> = []
+    have: u64 = 0
+    total: u64 = 0
 }
 
-/// Prints a result. Ctrl-C stops a long one.
-priv fn Shell.print_long(mut s: Shell, b: [u8]) needs { std.sys.Stdio, Spill } fails { Error } {
+const PIECE: u64 = 65536
+
+/// Prints something long. Ctrl-C stops it, and so does a closed pipe.
+priv fn Printer.print(mut p: Printer, b: [u8]) needs { std.sys.Stdio, Spill } fails { Error } {
     let at: u64 = 0
-    while at < b.len() && !s.done {
-        if at > 0 { Spill.check()? }
+    while at < b.len() {
+        Spill.check()?
         let to = std.num.min(at + PIECE, b.len())
-        s.print(b[at..to])
+        if !print_out(b[at..to]) { p.closed = true; fail Error.new("") }
         at = to
     }
 }
 
-const PIECE: u64 = 65536
+/// Takes the next rows of a result. `more` says whether they are the last.
+priv fn Printer.show(mut p: Printer, fields: Vec<Field>, move chunks: Vec<Chunk>, more: bool) needs { std.sys.Stdio, std.tasks.Tasks, Spill } fails { Error } {
+    match p.mode {
+        .Box => {
+            for c in move chunks {
+                p.total += c.len
+                if p.have >= p.rows { continue }
+                p.have += c.len
+                p.kept.push(move c)
+            }
+            if !more { p.print(render(Rel { fields: fields.clone(), chunks: std.mem.take(mut p.kept) }, p.rows, p.total))? }
+        }
+        .Csv => {
+            if p.first { p.print(csv_header(fields, ','))? }
+            for x in stretches(chunks, at_once()) { for b in csv_parts(chunks[x.0..x.1], ',')? { p.print(b)? } }
+        }
+        .Json => {
+            if p.first { p.print(b"[")? }
+            for x in stretches(chunks, at_once()) { for b in json_parts(fields, chunks[x.0..x.1], p.total == 0)? { p.print(b)? }; for c in chunks[x.0..x.1] { p.total += c.len } }
+            if !more { p.print(b"\n]\n")? }
+        }
+    }
+    p.first = false
+}
 
 priv fn Shell.fail_with(mut s: Shell, msg: str) needs { std.sys.Stdio } {
     s.failed = true
@@ -114,14 +151,6 @@ priv fn Shell.write(mut s: Shell, how: Write) needs { std.sys.Fs, std.tasks.Task
     if problem.len() > 0 { fail Error.new(problem) }
 }
 
-priv fn Shell.show(mut s: Shell, r: Rel) needs { std.sys.Stdio, Spill } fails { Error } {
-    match s.mode {
-        .Box => { let t = render(r, s.rows); s.print_long(t)? }
-        .Csv => s.print_long(write_csv(r, true, ',')?)?
-        .Json => s.print_long(to_json(r))?
-    }
-}
-
 priv fn Shell.time(s: Shell, since: u64) needs { std.sys.Stdio } {
     if s.timer { std.sys.Stdio.eprintln("Run Time: ${((std.perf.now_ns() - since).to_f64() / 1000.0).round() / 1000.0} ms") }
 }
@@ -157,11 +186,16 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Clock, std.sys
                 continue
             }
             s.db.set_clock(local_time())
-            let o = run_stmt(mut s.db, q)?
-            if o.file is .Some(f) { std.sys.Fs.write(f.0, f.1) catch { std.sys.IoError { .. } => fail Error.new("IO Error: cannot write \"${f.0}\"") } }
+            let out = Printer { mode: s.mode, rows: s.rows }
+            let got = try {
+                let o = run_showing(mut s.db, q, { fields, move chunks, more => try out.show(fields, move chunks, more) })?
+                if o.rel is .Some(r) { out.show(r.fields, r.chunks.clone(), false)? }
+                o
+            }
+            if out.closed { s.done = true; s.db.break_txn(); break }
+            let o = match move got { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
             if o.dirty { s.dirty = true }
-            if o.rel is .Some(r) { s.show(r)? }
-            else if s.interactive {
+            if s.interactive && o.rel.is_none() {
                 if o.changed is .Some(n) { s.print("$n ${if n == 1 { "row" } else { "rows" }}\n") }
                 else if o.note.len() > 0 { s.print("${o.note}\n") }
             }
