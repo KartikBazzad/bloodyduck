@@ -1,6 +1,6 @@
 Package {
     name: "bloodyduck"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "bloodyduck.main"
     toolchain: "0.0.25"
     // The browser build hands results to JavaScript through one imported function. sysconf tells how

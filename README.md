@@ -15,7 +15,7 @@ group by all
 order by sightings desc;
 ```
 
-**This is version 0.3, and Blood is pre-alpha.** Use it to explore data, and keep the originals.
+**This is version 0.4, and Blood is pre-alpha.** Use it to explore data, and keep the originals.
 Later versions will read the database files of this one.
 
 ## What it does
@@ -63,17 +63,17 @@ TPC-H at scale 1 on an Apple M4, against DuckDB 2.0.0. All 22 answers are the sa
 
 | | BloodyDuck | DuckDB |
 |---|---|---|
-| 22 queries on a database file | 280 ms | 253 ms |
-| The same from Parquet files | 603 ms | 499 ms |
+| 22 queries on a database file | 282 ms | 240 ms |
+| The same from Parquet files | 612 ms | 505 ms |
 | Size of the database file | 197 MB | 292 MB |
-| Import `lineitem.parquet`, 205 MB | 0.39 s | 0.63 s |
-| Import `orders.csv`, 174 MB | 0.19 s | 0.56 s |
-| Write `lineitem.parquet` again | 0.49 s | 0.44 s |
+| Import `lineitem.parquet`, 205 MB | 0.36 s | 0.58 s |
+| Import `orders.csv`, 174 MB | 0.20 s | 0.57 s |
+| Write `lineitem.parquet` again | 0.47 s | 0.44 s |
 | Totals over 2,406 small Parquet files | 79 ms | 90 ms |
 | One month out of those 2,406 files | 29 ms | 46 ms |
 
-On average, by geometric mean, a query takes 1.01 times as long as in DuckDB. It is clearly faster on
-8 of the 22 and furthest behind on Q18, at 1.6 times. Best of 3 to 10 warm runs. `bench/run.py`,
+On average, by geometric mean, a query takes 1.05 times as long as in DuckDB. It is clearly faster on
+7 of the 22 and furthest behind on Q18, at 1.8 times. Best of 3 to 10 warm runs. `bench/run.py`,
 `bench/parquet.py`, `bench/import.py` and `bench/windows.py` repeat most of these, once
 `bench/tpch_data.sh` has made the data (about 2 GB).
 
