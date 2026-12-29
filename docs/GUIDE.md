@@ -10,6 +10,7 @@ the order it is written. For the details of the language, see the [SQL reference
 - [Getting to know a table](#getting-to-know-a-table)
 - [Totals and tables for reading](#totals-and-tables-for-reading)
 - [Matching by the nearest time](#matching-by-the-nearest-time)
+- [Lists in a column](#lists-in-a-column)
 - [Files](#files)
 - [Many files as one table](#many-files-as-one-table)
 - [Views and changing tables](#views-and-changing-tables)
@@ -241,6 +242,44 @@ select id, day, measured, cm from sightings asof join levels on day >= measured 
 └────────┴────────────┴────────────┴────────┘
 5 rows
 ```
+
+## Lists in a column
+
+A column can hold a list, such as all tags of a photo. `list()` makes one from many rows, and `unnest()` turns
+one back into rows:
+
+```sql
+create table photos (id bigint, tags varchar[]);
+insert into photos values (1, ['teal', 'pond']), (2, ['smew', 'pond', 'ice']), (3, []);
+select tag, count(*) as photos, list(id order by id) as ids
+from photos, unnest(tags) u(tag)
+group by tag
+order by photos desc, tag;
+```
+
+```text
+┌─────────┬────────┬──────────┐
+│ tag     │ photos │ ids      │
+│ varchar │ bigint │ bigint[] │
+├─────────┼────────┼──────────┤
+│ pond    │      2 │ [1, 2]   │
+│ ice     │      1 │ [2]      │
+│ smew    │      1 │ [2]      │
+│ teal    │      1 │ [1]      │
+└─────────┴────────┴──────────┘
+4 rows
+```
+
+Many questions need no rows at all. The functions on lists work in place, and a lambda changes each element:
+
+```sql
+select id, len(tags) as n, tags[1] as first, 'ice' in tags as cold, list_transform(tags, lambda t: upper(t)) as loud
+from photos
+where len(tags) > 0
+order by id;
+```
+
+The [reference](SQL.md#lists) has all of them.
 
 ## Files
 

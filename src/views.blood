@@ -94,7 +94,7 @@ pub fn view_of(s: Stmt, fields: Vec<Field>) -> Table fails { Error } {
 
 /// The columns of a table made from a query.
 pub fn columns_of(fields: Vec<Field>) -> Vec<ColDef> {
-    let cols: Vec<ColDef> = [ColDef { name: f.name.clone(), ty: if f.ty == .Null { .Int } else { f.ty } } for f in fields]
+    let cols: Vec<ColDef> = [ColDef { name: f.name.clone(), ty: f.ty.stored() } for f in fields]
     for i in 0..cols.len() { for k in 0..i { if same(cols[i].name, cols[k].name) { cols[i].name = "${cols[i].name}_$i" } } }
     cols
 }

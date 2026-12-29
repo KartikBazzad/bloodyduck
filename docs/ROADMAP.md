@@ -4,25 +4,24 @@ What comes next, in order, and why. What works today is in the [SQL reference](S
 
 BloodyDuck answers all 22 TPC-H queries at about DuckDB's speed, there are programs to download for macOS and
 Linux, and most of the SQL people type every day works. Files larger than memory can be imported, changed and
-exported. Regular expressions work too.
-What gets in the way now is nested data.
+exported. Regular expressions and lists work too.
+What gets in the way now is the rest of nested data.
 
 | | Step | Size | What you can do after it |
 |---|---|---|---|
-| 1 | [Lists, structs and JSON](#1-lists-structs-and-json) | Large | Read nested Parquet and JSON files |
+| 1 | [Structs, nested Parquet and JSON](#1-structs-nested-parquet-and-json) | Large | Read nested Parquet and JSON files |
 | 2 | [Use it from other programs](#2-use-it-from-other-programs) | Medium | Call it from C and Python |
 
 Medium is about as much as transactions or reading many files, and large is several of those.
 
-## 1. Lists, structs and JSON
+## 1. Structs, nested Parquet and JSON
 
-The largest step, as a column can then hold columns. It touches the storage, the file format, Parquet, sorting,
-grouping and the shell. In parts that each work on their own:
+Lists are done: `[1, 2]`, `list()`, `unnest()`, lambdas, and some 60 functions. What is left, in parts that each
+work on their own:
 
-1. `LIST` with `[1, 2]`, `list()`, `unnest()`, `string_split()` and `regexp_extract_all()`.
-2. `STRUCT` with `{'a': 1}` and `s.a`.
-3. Both in Parquet files, for reading and writing.
-4. `read_json()`, once there are types to read it into.
+1. `STRUCT` with `{'a': 1}` and `s.a`.
+2. Lists and structs in Parquet files, for reading and writing.
+3. `read_json()`, once there are types to read it into.
 
 **Done when** Parquet files with nested columns, from Spark and DuckDB, read the same in both.
 
@@ -35,13 +34,13 @@ change once others use it. If somebody wants it earlier, it can move up.
 ## Along the way
 
 - **Smaller gaps in the SQL.** Of 82 statements picked for likely gaps, DuckDB runs 80. BloodyDuck ran 47 before regular
-  expressions were added. Lists and JSON are most of the rest. The
-  others can be added one at a time: `(a, b) IN (...)`, `s[1]`, `format()`, `uuid()`, samples, `CHECK`, macros, sequences,
+  expressions and lists were added. JSON and structs are most of the rest. The
+  others can be added one at a time: `(a, b) IN (...)`, `format()`, `uuid()`, samples, `CHECK`, macros, sequences,
   schemas and `ATTACH`.
 - **Safari, Firefox and a phone** for the web page. So far it has been tested in Chrome.
 - **Speed.** On average a TPC-H query takes 1.01 times as long as in DuckDB. Q18 and Q1 (both 1.6 times) are the
   worst, and both are about grouping. Reading Parquet takes 1.2 times as long and writing it 1.1 times.
-- **DECIMAL with 38 digits**, which also gives exact sums of large numbers. It fits best before step 1.
+- **DECIMAL with 38 digits**, which also gives exact sums of large numbers. Lists already have room for it.
 - **Time zones, TIME and INTERVAL values**, when somebody needs them.
 - **The shell:** searching the history with Ctrl-R, and tables that line up with wide characters.
 

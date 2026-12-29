@@ -249,7 +249,7 @@ priv fn sample_ndv(c: Column) -> u32 {
 }
 
 pub fn Column.stat(c: Column) -> Stat {
-    if c.ty == .Str && c.len > 0 { return Stat { ndv: sample_ndv(c) } }
+    if c.ty.is_bytes() && c.len > 0 { return Stat { ndv: sample_ndv(c) } }
     if !c.ty.is_int_like() || c.ty == .Null || c.len == 0 { return Stat {} }
     let lo = std.i64.MAX
     let hi = std.i64.MIN

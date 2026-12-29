@@ -11,7 +11,15 @@ pub struct Error { pub msg: str }
 pub fn Error.new(move msg: str) -> Error { Error { msg } }
 
 @derive(Copy, Eq)
-pub enum Type { Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 } }
+pub enum Type {
+    Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 }
+    /// Lists of `of`, `deep` times over: INTEGER[][] has 2. See `nested.blood`.
+    List { of: Elem, deep: u8 }
+}
+
+/// What is in a list, at the bottom of it.
+@derive(Copy, Eq)
+pub enum Elem { Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 } }
 
 pub fn Type.name(t: Type) -> str {
     match t {
@@ -23,7 +31,43 @@ pub fn Type.name(t: Type) -> str {
         .Date => "DATE"
         .Time => "TIMESTAMP"
         .Dec { w, s } => "DECIMAL($w,$s)"
+        .List { of, deep } => "${if of == .Null { "\"NULL\"" } else { of.ty().name() }}${"[]".repeat(deep.to_u64())}"
     }
+}
+
+/// Types stored as bytes that sort and compare as they are.
+@inline
+pub fn Type.is_bytes(t: Type) -> bool { t is .Str | .List { .. } }
+
+pub fn Type.is_list(t: Type) -> bool { t is .List { .. } }
+
+pub fn Elem.ty(e: Elem) -> Type {
+    match e { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s } }
+}
+
+/// The type of what is in a list.
+pub fn Type.item(t: Type) -> Type {
+    match t { .List { of, deep } => if deep <= 1 { of.ty() } else { .List { of, deep: deep - 1 } }, _ => .Null }
+}
+
+/// The type of a list of `t`.
+pub fn Type.listed(t: Type) -> Type {
+    match t {
+        .List { of, deep } => .List { of, deep: deep + 1 }
+        .Null => .List { of: .Null, deep: 1 }
+        .Bool => .List { of: .Bool, deep: 1 }
+        .Int => .List { of: .Int, deep: 1 }
+        .Float => .List { of: .Float, deep: 1 }
+        .Str => .List { of: .Str, deep: 1 }
+        .Date => .List { of: .Date, deep: 1 }
+        .Time => .List { of: .Time, deep: 1 }
+        .Dec { w, s } => .List { of: .Dec { w, s }, deep: 1 }
+    }
+}
+
+/// The type of a column in a table for values of type `t`. Nothing but NULL says nothing about it.
+pub fn Type.stored(t: Type) -> Type {
+    match t { .Null => .Int, .List { of, deep } => if of == .Null { .List { of: .Int, deep } } else { t }, _ => t }
 }
 
 /// Types stored in the integer vector.
@@ -100,7 +144,7 @@ pub fn Arg.text(a: Arg, i: u64) -> [u8] {
 
 /// The distinct texts behind `codes`.
 pub fn Arg.dict(a: Arg) -> Arg from { a } {
-    Arg { ty: .Str, len: a.offs.len() - 1, ints: a.ints, floats: a.floats, bools: a.bools, offs: a.offs, bytes: a.bytes, valid: a.valid[0..0], codes: a.codes[0..0] }
+    Arg { ty: a.ty, len: a.offs.len() - 1, ints: a.ints, floats: a.floats, bools: a.bools, offs: a.offs, bytes: a.bytes, valid: a.valid[0..0], codes: a.codes[0..0] }
 }
 
 /// Whether working on the dictionary is cheaper than working on the rows.
@@ -120,7 +164,7 @@ pub fn Column.push_from(mut c: Column, a: Arg, i: u64) {
     match c.ty {
         .Float => { c.floats.push(if ok { a.floats[i] } else { 0.0 }) }
         .Bool => { c.bools.push(if ok { a.bools[i] } else { 0 }) }
-        .Str => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
+        .Str | .List { .. } => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
         _ => { c.ints.push(if ok { a.ints[i] } else { 0 }) }
     }
     c.len += 1

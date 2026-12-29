@@ -29,6 +29,7 @@ pub fn pick_columns(t: Table, names: Vec<str>) -> Vec<u64> fails { Error } {
 priv fn Table.find_column(t: Table, name: str) -> Option<u64> { t.cols.find_index({ c => same(c.name, name) }) }
 
 priv fn can_store(from: Type, to: Type) -> bool {
+    if from.is_list() && to.is_list() { return can_store(from.item(), to.item()) }
     from == to || from is .Null | .Str || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time && to is .Date | .Time) || to == .Str
 }
 
@@ -59,6 +60,15 @@ priv fn is_default(e: Expr) -> bool { e.op == .Name && e.qual.len() == 0 && same
 pub fn planned(db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let c = Ctx {}
     plan_select(mut c, db, q)?
+}
+
+/// The same for a new table, whose columns have to be able to hold values.
+pub fn planned_table(db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let c = Ctx {}
+    let p = plan_select(mut c, db, q)?
+    if !p.fields.any({ f => f.ty.is_list() && f.ty.stored() != f.ty }) { return p }
+    let types: Vec<Type> = [f.ty.stored() for f in p.fields]
+    retype(mut c, move p, types)?
 }
 
 pub fn insert(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {

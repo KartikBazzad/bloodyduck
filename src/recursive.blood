@@ -50,7 +50,7 @@ priv fn run_rounds(mut c: Ctx, db: Db, s: Cte) -> Plan needs { std.tasks.Tasks, 
     if reads_out(p, c.around()) { fail Error.new("Not implemented: a recursive query cannot read the enclosing query") }
     if s.cols.len() > p.fields.len() { fail bad("\"${s.name}\" has ${p.fields.len()} columns but ${s.cols.len()} names were given") }
     let fields = p.fields.clone()
-    for f in mut fields { if f.ty == .Null { f.ty = .Int }; f.ndv = 1000.0 }
+    for f in mut fields { f.ty = f.ty.stored(); f.ndv = 1000.0 }
     let types: Vec<Type> = [f.ty for f in fields]
     p = retype(mut c, move p, types)?
     let seen = Groups.new(types, [])

@@ -15,7 +15,7 @@ pub struct Field {
 }
 
 @derive(Copy, Eq)
-pub enum PlanKind { Scan, Rows, Filter, Project, Join, Agg, Sort, Limit, UnionAll, Window, AsOf }
+pub enum PlanKind { Scan, Rows, Filter, Project, Join, Agg, Sort, Limit, UnionAll, Window, AsOf, Unnest }
 
 pub const NONE: u64 = 0xffffffffffffffff
 
@@ -43,7 +43,7 @@ pub struct Plan {
     pub kind: PlanKind
     pub kids: Vec<Plan> = []
     pub fields: Vec<Field> = []
-    /// Filter: conjuncts. Project: outputs. Agg: group keys, then arguments. Join: extra conditions.
+    /// Filter: conjuncts. Project: outputs. Unnest: the lists. Agg: group keys, then arguments. Join: extra conditions.
     pub exprs: Vec<Expr> = []
     pub table: u64 = 0
     /// Scan: read these Parquet files, a position in `Db.sets`, instead of a table.
@@ -59,6 +59,8 @@ pub struct Plan {
     /// Join keys treat null as equal to null (INTERSECT, EXCEPT).
     pub null_eq: bool = false
     pub nkeys: u64 = 0
+    /// Unnest: the last column numbers the elements. With `join` a LEFT, a row without any stays.
+    pub counted: bool = false
     pub aggs: Vec<AggCall> = []
     pub sort: Vec<OrderBy> = []
     pub limit: Option<u64> = .None
@@ -108,8 +110,8 @@ pub fn expr_eq(a: Expr, b: Expr) -> bool {
     if a.op == .Func && a.func == .Random { return false }
     if a.op != b.op || a.ty != b.ty || a.flag != b.flag || a.args.len() != b.args.len() { return false }
     match a.op {
-        .Col => { return a.index == b.index }
-        .Const => { return a.int == b.int && a.float == b.float && a.text == b.text }
+        .Col | .Param => { return a.index == b.index }
+        .Const => { return a.int == b.int && a.float == b.float && a.text == b.text && std.bytes.eq(a.raw, b.raw) }
         _ => {}
     }
     // Expressions are also compared before binding, when names and subqueries are still in them.
@@ -249,6 +251,15 @@ pub fn push_filter(move p: Plan, move cond: Expr) -> Plan {
                 let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
                 p.kids.push(push_filter(move kid, move cond))
                 p.est = p.kids[0].est
+                return p
+            }
+        }
+        .Unnest => {
+            if covered(cond, p.kids[0].fields) {
+                let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
+                let est = kid.est
+                p.kids.push(push_filter(move kid, move cond))
+                p.est = p.est * p.kids[0].est / std.num.max(est, 1.0)
                 return p
             }
         }
@@ -397,12 +408,19 @@ pub fn join_all(move rels: Vec<Plan>, move conds: Vec<Expr>) -> Plan {
     out
 }
 
+/// How many columns a Window or an Unnest adds to those of its input.
+pub fn Plan.made(p: Plan) -> u64 { p.exprs.len() + (if p.counted { 1 } else { 0 }) }
+
+/// What is left of unnest() once the planner is done is in a place where rows cannot be repeated.
+pub fn misplaced() -> Error { Error.new("Binder Error: unnest() can only be in the select list, in GROUP BY and in FROM, and not inside another unnest(), an aggregate or a window function") }
+
 /// Turns column ids into input positions.
 priv fn locate(mut e: Expr, fields: [Field]) fails { Error } {
     if e.op == .Col {
         for i in 0..fields.len() { if fields[i].id == e.index { e.index = i; return } }
         fail Error.new("Not implemented: this part of the query cannot read \"${e.text}\" from the query around it")
     }
+    if e.op == .Unnest { fail misplaced() }
     for i in 0..e.args.len() { locate(mut e.args[i], fields)? }
     for i in 0..e.part.len() { locate(mut e.part[i], fields)? }
     for i in 0..e.order.len() { locate(mut e.order[i].expr, fields)? }
@@ -498,13 +516,13 @@ pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
             resolve(mut p.kids[0], below)?
             for i in 0..p.exprs.len() { locate(mut p.exprs[i], p.kids[0].fields)? }
         }
-        .Window => {
+        .Window | .Unnest => {
             let below: Vec<u64> = []
             for n in need { if has_id(p.kids[0].fields, n) { below.push(n) } }
             for e in p.exprs { col_ids(e, mut below) }
             resolve(mut p.kids[0], below)?
             for i in 0..p.exprs.len() { locate(mut p.exprs[i], p.kids[0].fields)? }
-            let made = p.fields.slice(p.fields.len() - p.exprs.len(), p.fields.len())
+            let made = p.fields.slice(p.fields.len() - p.made(), p.fields.len())
             // Only the columns wanted above are carried over.
             p.fields = []
             p.cols = []

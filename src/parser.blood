@@ -49,6 +49,7 @@ pub fn Parser.eat2(mut p: Parser, a: str, b: str) -> bool {
 }
 
 pub fn Parser.unexpected(p: Parser, want: str) -> Error {
+    if p.i > 0 && p.is(">") && p.toks[p.i - 1].text == "-" { return Error.new("Parser Error: a lambda is written as lambda x: x + 1, not as x -> x + 1") }
     let t = p.toks[p.i]
     if t.kind == .End { return Error.new("Parser Error: expected $want but the query ended") }
     Error.new("Parser Error: expected $want at or near \"${t.text}\" (byte ${t.at})")
@@ -379,6 +380,19 @@ pub fn Parser.on_or_off(mut p: Parser) -> bool {
 }
 
 pub fn Parser.type_name(mut p: Parser) -> Type fails { Error } {
+    let ty = p.plain_type()?
+    let deep: u64 = 0
+    while p.eat("[") {
+        if p.toks[p.i].kind == .Number { fail Error.new("Not implemented: arrays of a fixed size are not supported; use a list, as in ${ty.name()}[]") }
+        p.need("]")?
+        deep += 1
+        if deep > 50 { fail Error.new("Parser Error: a list cannot be more than 50 deep") }
+        ty = ty.listed()
+    }
+    ty
+}
+
+priv fn Parser.plain_type(mut p: Parser) -> Type fails { Error } {
     let w = p.ident()?.lower()
     if one_of(w, ["decimal", "numeric", "dec"]) { return p.decimal_type()? }
     let ty: Type = match_type(w) ?? .Null
@@ -712,6 +726,7 @@ pub fn Parser.table(mut p: Parser) -> From fails { Error } {
             f.kind = .Func
             if !p.is(")") { p.arguments(mut f)? }
             p.need(")")?
+            f.counted = p.eat2("with", "ordinality")
         }
     }
     p.alias(mut f)?
@@ -740,7 +755,7 @@ pub fn Parser.arguments(mut p: Parser, mut f: From) fails { Error } {
             if f.opts.any({ o => same(o.0, name) }) { fail bad("$name is given twice") }
             f.opts.push((name, p.expr()?))
         } else if f.opts.len() > 0 { fail bad("a value cannot come after the named options of ${f.name}()") }
-        else if f.args.len() == 0 && !f.list && p.eat("[") {
+        else if f.args.len() == 0 && !f.list && !one_of(f.name.lower(), ["unnest", "unlist"]) && p.eat("[") {
             f.list = true
             if !p.is("]") { f.args = p.expr_list()? }
             p.need("]")?
@@ -812,6 +827,11 @@ pub fn Parser.comparison(mut p: Parser) -> Expr fails { Error } {
         } else if p.eat("like") { made = .Some(Expr.bin(.Like, a.clone(), p.other()?)) }
         else if p.eat("ilike") { made = .Some(Expr.bin(.ILike, a.clone(), p.other()?)) }
         else if p.eat2("similar", "to") { made = .Some(Expr { op: .Call, text: "regexp_full_match", args: [a.clone(), p.other()?] }) }
+        else if p.is("in") && !p.is_at(1, "(") {
+            // Without parentheses it is a list, or a text that `a` is a part of.
+            p.i += 1
+            made = .Some(Expr { op: .Call, text: "contains", args: [p.other()?, a.clone()] })
+        }
         else if p.eat("in") {
             p.need("(")?
             if p.is_query() { made = .Some(Expr { op: .InQuery, args: [a.clone()], sub: [p.select()?] }) }
@@ -832,11 +852,17 @@ pub fn Parser.comparison(mut p: Parser) -> Expr fails { Error } {
 pub fn Parser.any_all(mut p: Parser, op: Op, move x: Expr) -> Expr fails { Error } {
     let all = p.is("all")
     p.i += 2
-    if !p.is_query() { fail Error.new("Not implemented: ANY and ALL take a query") }
-    let q = p.select()?
-    p.need(")")?
     let not: Op = match op { .Eq => .Ne, .Ne => .Eq, .Lt => .Ge, .Le => .Gt, .Gt => .Le, _ => .Lt }
     let one = if all { not } else { op }
+    if !p.is_query() {
+        // The elements of a list.
+        let l = p.expr()?
+        p.need(")")?
+        let e = Expr { op: .Call, text: "${match one { .Eq => "=", .Ne => "<>", .Lt => "<", .Le => "<=", .Gt => ">", _ => ">=" }} any", args: [move x, move l] }
+        return if all { Expr.un(.Not, move e) } else { e }
+    }
+    let q = p.select()?
+    p.need(")")?
     let e = if one == .Eq { Expr { op: .InQuery, args: [move x], sub: [move q] } } else {
         Expr { op: .AnyQuery, text: match one { .Ne => "<>", .Lt => "<", .Le => "<=", .Gt => ">", _ => ">=" }, args: [move x], sub: [move q] }
     }
@@ -860,7 +886,8 @@ priv fn Parser.concat(mut p: Parser) -> Expr fails { Error } {
     let a = p.other_side()?
     loop {
         if p.eat("||") { a = Expr.bin(.Concat, move a, p.other_side()?); continue }
-        let name = if p.eat("&") { "&" } else if p.eat("|") { "|" } else if p.eat("<<") { "<<" } else if p.eat(">>") { ">>" } else if p.eat("^@") { "^@" } else { break }
+        if p.eat("<@") { a = Expr { op: .Call, text: "list_has_all", args: [p.other_side()?, move a] }; continue }
+        let name = if p.eat("&&") { "list_has_any" } else if p.eat("@>") { "list_has_all" } else if p.eat("&") { "&" } else if p.eat("|") { "|" } else if p.eat("<<") { "<<" } else if p.eat(">>") { ">>" } else if p.eat("^@") { "^@" } else { break }
         a = Expr { op: .Call, text: name, args: [move a, p.other_side()?] }
     }
     a
@@ -916,7 +943,56 @@ pub fn Parser.unary(mut p: Parser) -> Expr fails { Error } {
 
 pub fn Parser.casts(mut p: Parser, move a: Expr) -> Expr fails { Error } {
     let e = move a
-    while p.eat("::") { e = Expr { op: .Cast, ty: p.type_name()?, args: [move e] } }
+    loop {
+        if p.eat("::") { e = Expr { op: .Cast, ty: p.type_name()?, args: [move e] }; continue }
+        if !p.eat("[") { break }
+        // l[2], l[2:3] and l[1:9:2]. `-` stands for an end that is left out.
+        let from: Vec<Expr> = if p.is(":") { [] } else { [p.expr()?] }
+        if from.len() == 1 && p.eat("]") { e = Expr { op: .Call, text: LIST_GET, args: [move e, from[0].clone()] }; continue }
+        p.need(":")?
+        let to: Vec<Expr> = if p.is("]") || p.is(":") || (p.is("-") && p.is_at(1, ":") && p.eat("-")) { [] } else { [p.expr()?] }
+        let args: Vec<Expr> = [move e, if from.len() > 0 { from[0].clone() } else { Expr.int_const(std.i64.MIN) }, if to.len() > 0 { to[0].clone() } else { Expr.int_const(std.i64.MAX) }]
+        if p.eat(":") { args.push(p.expr()?) }
+        p.need("]")?
+        e = Expr { op: .Call, text: LIST_SLICE, args }
+    }
+    e
+}
+
+/// What `x[1]` and `x[1:2]` are calls of.
+pub const LIST_GET: str = "array_extract"
+pub const LIST_SLICE: str = "array_slice"
+
+/// What is in the brackets of `[1, 2]`, after the first one.
+priv fn Parser.list_items(mut p: Parser) -> Expr fails { Error } {
+    if p.eat("]") { return Expr { op: .Call, text: "list_value" } }
+    let args = p.expr_list()?
+    if args.len() == 1 && p.eat("for") {
+        // [f(x) for x in l if g(x)]
+        let names: Vec<Expr> = []
+        loop { names.push(Expr.str_const(p.ident()?)); if !p.eat(",") { break } }
+        p.need("in")?
+        let l = p.expr()?
+        let cond: Vec<Expr> = if p.eat("if") { [p.expr()?] } else { [] }
+        p.need("]")?
+        let body = args[0].clone()
+        // The place of an element is that before any are left out.
+        let flat = cond.len() > 0 && names.len() > 1
+        if cond.len() > 0 && !flat { l = Expr { op: .Call, text: "list_filter", args: [move l, lambda(cond[0].clone(), names)] } }
+        if flat { body = Expr { op: .Case, args: [cond[0].clone(), Expr { op: .Call, text: "list_value", args: [move body] }, Expr { op: .Call, text: "list_value" }], flag: true } }
+        let e = Expr { op: .Call, text: "list_transform", args: [move l, lambda(move body, names)] }
+        return if flat { Expr { op: .Call, text: "flatten", args: [move e] } } else { e }
+    }
+    p.need("]")?
+    Expr { op: .Call, text: "list_value", args }
+}
+
+/// A lambda travels as a call of this name, with its body first and then its parameters as texts.
+pub const LAMBDA_MARK: str = "lambda :"
+
+priv fn lambda(move body: Expr, names: Vec<Expr>) -> Expr {
+    let e = Expr { op: .Call, text: LAMBDA_MARK, args: [move body] }
+    e.args.append_cloned(names)
     e
 }
 
@@ -955,6 +1031,7 @@ pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
     }
     if kind == .Text { return Expr.str_const(p.text()?) }
     if p.eat("*") { return p.star("")? }
+    if p.eat("[") { return p.list_items()? }
     if p.eat("(") {
         if p.is_query() {
             let q = p.select()?
@@ -990,6 +1067,22 @@ pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
             let ty: Type = if p.is("date") { .Date } else { .Time }
             p.i += 1
             return Expr { op: .Cast, ty, args: [Expr.str_const(p.text()?)] }
+        }
+        if p.is("array") && p.is_at(1, "[") { p.i += 2; return p.list_items()? }
+        if p.is("array") && p.is_at(1, "(") {
+            p.i += 2
+            if !p.is_query() { fail p.unexpected("a query") }
+            let q = p.select()?
+            p.need(")")?
+            let made = Select { items: [Item { expr: Expr { op: .Call, text: "list", args: [Expr { op: .Star, flag: true }] } }], from: [From { kind: .Sub, alias: "array", sub: [move q] }] }
+            return Expr { op: .Call, text: "coalesce", args: [Expr { op: .Subquery, sub: [move made] }, Expr { op: .Call, text: "list_value" }] }
+        }
+        if p.is("lambda") && p.toks[p.i + 1].kind is .Word | .Quoted {
+            p.i += 1
+            let names: Vec<Expr> = []
+            loop { names.push(Expr.str_const(p.ident()?)); if !p.eat(",") { break } }
+            p.need(":")?
+            return lambda(p.expr()?, names)
         }
         if p.is("interval") && (p.toks[p.i + 1].kind is .Text | .Number || p.is_at(1, "(")) { return p.interval()? }
         if p.is("columns") && p.is_at(1, "(") {
@@ -1127,6 +1220,17 @@ pub fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
         if p.eat("from") { e.args = [p.expr()?]; p.need(")")?; return e }
     }
     if p.eat("distinct") { e.flag = true }
+    if one_of(e.text, ["unnest", "unlist"]) && !p.is(")") {
+        e.args.push(p.expr()?)
+        if p.eat(",") {
+            // unnest(l, recursive := true), or how many levels with max_depth.
+            let name = p.ident()?
+            if !p.eat(":=") && !p.eat("=>") && !p.eat("=") { fail p.unexpected("recursive := true or max_depth := 2") }
+            e.args.push(Expr { op: .Call, text: name.lower(), args: [p.expr()?] })
+        }
+        p.need(")")?
+        return e
+    }
     if !p.is(")") { e.args = p.expr_list()? }
     // TRIM(LEADING a FROM b)
     if one_of(e.text, ["trim", "ltrim", "rtrim"]) && e.args.len() == 1 && p.eat("from") { e.args = [p.expr()?, e.args[0].clone()] }
@@ -1152,15 +1256,6 @@ pub fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
         e.args.push(Expr { op: .Call, text: ORDER_MARK, order })
     }
     if e.text == "mod" && e.args.len() == 2 { return Expr { op: .Mod, args: move e.args } }
-    if e.text == "concat" && e.args.len() > 0 {
-        // Unlike `||`, concat() skips nulls.
-        let out = Expr.str_const("")
-        for a in move e.args {
-            let t = Expr { op: .Cast, ty: .Str, args: [move a] }
-            out = Expr.bin(.Concat, move out, Expr { op: .Call, text: "coalesce", args: [move t, Expr.str_const("")] })
-        }
-        return out
-    }
     if p.eat("filter") {
         p.need("(")?
         p.need("where")?

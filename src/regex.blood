@@ -134,8 +134,9 @@ pub fn bind_regex(name: str, f: Func, args: Vec<Expr>) -> Expr fails { Error } {
     let group: i64 = 0
     for i in need..args.len() {
         let x = args[i]
+        if f == .RxAll && is_null_const(x) { return null_const(Type.Str.listed()) }
         if x.op != .Const { fail Error.new("Binder Error: argument ${i + 1} of $name() must be a constant") }
-        if f == .RxExtract && i == 2 && !(x.ty == .Str && !x.flag) {
+        if i == 2 && (f == .RxAll || (f == .RxExtract && !(x.ty == .Str && !x.flag))) {
             // Without a group there is nothing to extract.
             group = if is_null_const(x) { 100 } else { coerce(x.clone(), .Int)?.int }
             if group < 0 || (group > 9 && group != 100) || (group == 100 && !is_null_const(x)) { fail Error.new("Invalid Input Error: the group must lie between 0 and 9") }
@@ -147,8 +148,9 @@ pub fn bind_regex(name: str, f: Func, args: Vec<Expr>) -> Expr fails { Error } {
         int = rx_options(x.text, f)?
         made.push(x.clone())
     }
-    let ty: Type = if f is .RxTest | .RxWhole { .Bool } else { .Str }
-    if is_null_const(made[1]) { return null_const(ty) }
+    let ty: Type = if f is .RxTest | .RxWhole { .Bool } else if f is .RxSplit | .RxAll { Type.Str.listed() } else { .Str }
+    // Without a pattern the text stays in one piece.
+    if is_null_const(made[1]) { return if f == .RxSplit && !is_null_const(made[0]) { list_one(made[0].clone()) } else { null_const(ty) } }
     let e = Expr { op: .Func, func: f, ty, int: int | group * RX_BITS, args: made, text: name.clone() }
     if e.args[1].op == .Const { e.rx.push(Pattern.new(e.args[1].text, int, rx_use(f), true)?) }
     e
@@ -215,6 +217,38 @@ priv fn Pattern.extract(p: Pattern, mut d: RxDesk, text: [u8], group: u64, keep:
     if from != NONE && to != NONE { out.push_bytes(text[from..to]) }
 }
 
+/// What lies between the matches, as the elements of a list. Each search starts where the last match ended,
+/// as if the text began there, and an empty match cuts behind the next character.
+priv fn Pattern.split(p: Pattern, mut d: RxDesk, text: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let rest = text[at..]
+        if !p.find(mut d, rest, 0, false) { break }
+        let from = d.room.slots[0]
+        let to = d.room.slots[1]
+        if to == 0 {
+            from = next_char(rest, 0)
+            to = from
+            if from == rest.len() { break }
+        }
+        put_text_elem(mut out, rest[0..from])
+        at += to
+    }
+    put_text_elem(mut out, text[at..])
+}
+
+/// Every match, or one group of each, as the elements of a list.
+priv fn Pattern.extract_all(p: Pattern, mut d: RxDesk, text: [u8], group: u64, mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at <= text.len() && p.find(mut d, text, at, group > 0) {
+        let from = d.room.slots[group * 2]
+        let to = d.room.slots[group * 2 + 1]
+        if from == NONE || to == NONE { out.push(TAG_NULL) } else { put_text_elem(mut out, text[from..to]) }
+        let end = d.room.slots[1]
+        at = if end > d.room.slots[0] { end } else if end < text.len() { next_char(text, end) } else { end + 1 }
+    }
+}
+
 /// Patterns that came out of a column, so that each is only made once per batch.
 struct Patterns { made: Vec<Pattern> = [], desks: Vec<RxDesk> = [], names: Map<Vec<u8>, u32> = Map.new() }
 
@@ -265,7 +299,7 @@ pub fn regex_func(e: Expr, b: Batch) -> Column fails { Error } {
     let same_with = e.func == .RxReplace && e.args[2].op == .Const
     let rewrites: Vec<Rewrite> = []
     // Texts that are in a dictionary are worked on once each.
-    let once = fixed && a.has_small_dict() && (e.func == .RxExtract || same_with)
+    let once = fixed && a.has_small_dict() && (e.func is .RxExtract | .RxSplit | .RxAll || same_with)
     let done: Vec<u8> = []
     let ends: Vec<(u64, u64)> = if once { Vec.filled((a.offs.len() - 1), (NONE, 0u64)) } else { [] }
     for i in 0..b.len {
@@ -279,6 +313,12 @@ pub fn regex_func(e: Expr, b: Batch) -> Column fails { Error } {
             if e.func == .RxExtract {
                 if fixed { e.rx[0].extract(mut desk, a.text(i), group, options & RX_KEEP != 0, mut c.bytes) }
                 else { ps.made[k].extract(mut ps.desks[k], a.text(i), group, options & RX_KEEP != 0, mut c.bytes) }
+            } else if e.func == .RxSplit {
+                if fixed { e.rx[0].split(mut desk, a.text(i), mut c.bytes) } else { ps.made[k].split(mut ps.desks[k], a.text(i), mut c.bytes) }
+            } else if e.func == .RxAll {
+                let groups = if fixed { e.rx[0].groups } else { ps.made[k].groups }
+                if group > groups { fail Error.new("Invalid Input Error: the regular expression has only $groups group${if groups == 1 { "" } else { "s" }}, so there is no group $group") }
+                if fixed { e.rx[0].extract_all(mut desk, a.text(i), group, mut c.bytes) } else { ps.made[k].extract_all(mut ps.desks[k], a.text(i), group, mut c.bytes) }
             } else {
                 let groups = if fixed { e.rx[0].groups } else { ps.made[k].groups }
                 if rewrites.len() == 0 || !same_with || !fixed { rewrites = [Rewrite.new(with.arg().text(i), groups)?] }

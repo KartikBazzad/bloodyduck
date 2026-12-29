@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider]"""
+"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider|lists]"""
 import pathlib, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 sys.argv, args = [sys.argv[0], "none"], sys.argv[1:]
@@ -23,6 +23,10 @@ SETUP = "".join(f"""create table {t} as select range as id,
   cast(((range * 911) % 2001 - 1000) / 1000.0 as decimal(4,3)) as r
 from range({n});
 """ for t, n in TABLES.items())
+
+if PART == "lists": SETUP += """create table deep as select id, i, j, f, s, d, b, m, r, case when id % 13 = 0 then null else [case when x % 4 = 3 then null else (id * x * 7919) % 11 - 3 end for x in range(id % 7)] end li,
+  [s, 'q''r' || i, upper(s), 'a, b'][:id % 5] ls, [f, j / 4.0::double, null][:(id % 5) - 1] lf, case when id % 17 = 1 then null else [m, m + 1, null, m][:id % 6] end lm, [d, null, date '2021-01-01'][:id % 4] ld from mid;
+create table deeper as select id, i, li, [li, [id % 3, null], null, []][:id % 5] ll from deep;"""
 
 INTS, STRS = ["id", "i", "j"], ["s"]
 def num(a, depth=0):
@@ -174,7 +178,45 @@ def wider():
         call = lambda: R.choice([lambda: f"{R.choice(['corr', 'covar_pop', 'covar_samp', 'regr_slope', 'regr_intercept', 'regr_r2', 'regr_count', 'regr_sxy'])}(a.{R.choice('fjm')}, a.{R.choice('ij')})", lambda: f"{R.choice(['skewness', 'kurtosis', 'sem', 'mad', 'entropy', 'geomean'])}(abs(a.{R.choice('fj')}) + 1)", lambda: f"bit_{R.choice(['and', 'or', 'xor'])}(a.{R.choice(INTS)})"])()
         return f"select a.b, a.i, {call()}, {call()}, {call()} from {t} a group by 1, 2"
     return f"pivot (select i, b, j, s from {t} where i < 6) on {R.choice(['b', 'i'])} using {R.choice(['sum(j)', 'count(*)', 'max(s)', 'sum(j) as x, count(*) as n'])} group by {R.choice(['s', 's, b'])}"
+KINDS = {"li": "int", "lf": "float", "lm": "dec", "ls": "text", "ld": "date"}
+def elem(a, k): return R.choice({"li": [f"{a}.i", f"{a}.j", "2", "null", "-3"], "lf": [f"{a}.f", "0.5::double", "null"], "lm": [f"{a}.m", "1.5", "null"], "ls": [f"{a}.s", "'k1'", "null", "'a, b'"], "ld": [f"{a}.d", "date '2021-01-01'"]}[k])
+def alist(a, k, depth=0):
+    """A list of the same kind as the column `k`."""
+    if depth > 1 or R.random() < .35: return f"{a}.{k}"
+    x = lambda: alist(a, k, depth + 1)
+    n = lambda: R.choice(["1", "2", "-1", "-2", f"{a}.id % 4", "null", "0", "9"])
+    return R.choice([lambda: f"({x()} || {x()})", lambda: f"list_append({x()}, {elem(a, k)})", lambda: f"list_prepend({elem(a, k)}, {x()})", lambda: f"list_concat({x()}, {x()})", lambda: f"list_reverse({x()})",
+        lambda: f"list_sort({x()}{R.choice(['', ", 'desc'", ", 'asc', 'nulls first'", ", 'desc', 'nulls last'"])})", lambda: f"list_reverse_sort({x()})", lambda: f"{x()}[{n().replace('null', '1')}:{R.choice(['', n().replace('null', '3')])}]", lambda: f"list_sort(list_distinct({x()}))",
+        lambda: f"[{elem(a, k)}, {elem(a, k)}, {a}.{k}[1]]", lambda: f"list_filter({x()}, lambda e: e {R.choice(['<', '>=', '<>'])} {elem(a, k)})", lambda: f"list_filter({x()}, lambda e, n: n % 2 = {a}.id % 2)", lambda: f"[e for e in {x()} if e is not null]",
+        lambda: f"list_resize({x()}, {R.randint(0, 5)})", lambda: f"coalesce({x()}, {x()})", lambda: f"list_where({a}.{k}, list_transform({a}.{k}, lambda e: e is not null))", lambda: f"list_sort(list_intersect({x()}, {x()}))",
+        lambda: f"case when {cond(a, 3)} then {x()} else {x()} end", lambda: f"list_transform({x()}, lambda e, n: {R.choice([f'coalesce(e, {elem(a, k)})', 'e', f'case when n > 1 then e end'])})"])()
+def from_list(a):
+    k = R.choice(list(KINDS))
+    x = lambda: alist(a, k)
+    some = [lambda: f"len({x()})", lambda: f"{x()}[{R.choice(['1', '2', '-1', a + '.id % 3', '0', '99'])}]", lambda: f"list_contains({x()}, {elem(a, k)})", lambda: f"list_position({x()}, {elem(a, k)})", lambda: f"{x()} {R.choice(['=', '<', '>', '<=', '>=', '<>', 'is distinct from'])} {x()}",
+        lambda: f"list_has_any({x()}, {x()})", lambda: f"list_has_all({x()}, {x()})", lambda: f"list_unique({x()})", lambda: f"list_min({x()})", lambda: f"list_max({x()})", lambda: f"list_count({x()})", lambda: f"list_first({x()})", lambda: f"list_last({x()})",
+        lambda: f"array_to_string({x()}, '-')" if k not in ("lf",) else f"len({x()})", lambda: f"{x()}::varchar", lambda: x(), lambda: x(), lambda: f"{elem(a, k)} = any({x()})", lambda: f"(select count(*) from unnest({x()}) u(e))", lambda: f"(select max(e) from unnest({a}.{k}) u(e) where e {R.choice(['<', '>'])} {elem(a, k)})"]
+    if KINDS[k] in ("int", "float", "dec"): some += [lambda: f"list_sum({x()})", lambda: f"list_avg({x()})", lambda: f"list_median({x()})", lambda: f"list_reduce({a}.{k}, lambda p, q: p + q, {elem(a, k).replace('null', '1')})", lambda: f"list_transform({x()}, lambda e: e * 2 + {a}.id)"]
+    if KINDS[k] == "text": some += [lambda: f"string_split({a}.s, '{R.choice(['1', 'k', ''])}')", lambda: f"list_transform({x()}, lambda e: upper(e) || {a}.id)", lambda: f"regexp_extract_all({a}.s, '[0-9]')", lambda: f"list_string_agg({x()})"]
+    return R.choice(some)()
+def lists():
+    t, k, c = "deep a", R.random(), lambda: "a." + R.choice(list(KINDS))
+    where = R.choice(["", f" where {cond('a', 2)}", f" where len({c()}) > {R.randint(0, 3)}", " where a.id < 400"])
+    if k < .4: return f"select a.id, {from_list('a')} x, {from_list('a')} y from {t}{where}"
+    if k < .5: g = c(); return f"select {g}, count(*), min({c()}), max({c()}), count(distinct {c()}) from {t}{where} group by 1"
+    if k < .58: return f"select a.id from {t}{where} order by {c()}{R.choice(['', ' desc'])}{R.choice(['', ' nulls first'])}, {c()}, a.id -- ordered"
+    if k < .72:
+        x = R.choice(list(KINDS)); y = R.choice(list(KINDS))
+        return R.choice([lambda: f"select a.id, unnest({alist('a', x)}) x, unnest({alist('a', y)}) y from {t}{where}", lambda: f"select e, count(*), sum(a.j) from {t}, unnest({alist('a', x)}) u(e){where} group by e",
+            lambda: f"select a.id, e, n from {t} {R.choice(['cross join', 'left join'])} unnest(a.{x}) with ordinality u(e, n)".replace("ordinality u(e, n)", "ordinality u(e, n) on true" if R.random() < 2 else "").replace("cross join", "join"), lambda: f"select unnest(a.{x}) e, count(*) from {t}{where} group by e",
+            lambda: f"select a.id, e from {t} left join unnest(a.{x}) u(e) on e {R.choice(['<', '>'])} {elem('a', x)}"])()
+    if k < .8: return f"select a.{R.choice(['b', 's', 'i'])} g, list({R.choice([elem('a', 'li'), 'a.s', 'a.f', 'a.li', 'a.m'])} order by {R.choice(['', 'a.j desc, '])}a.id){R.choice(['', f' filter (where {cond(chr(97), 3)})'])} l, md5(array_agg(a.id order by a.id)::varchar) from {t}{where} group by 1"
+    if k < .86: x = R.choice(list(KINDS)); return f"select count(*), sum(a.id), max(c.id) from {t} {R.choice(['join', 'left join', 'semi join', 'full join'])} (select * from deep where id < 900) c on a.{x} = c.{x}".replace(", max(c.id)", "" if R.random() < 2 else "")
+    if k < .92: return f"select a.id, list({R.choice(['a.i', 'a.s', 'a.m'])}) over (partition by a.b order by a.id rows between {R.randint(0, 5)} preceding and {R.choice(['current row', '2 following'])}) w, lag({c()}) over (order by a.id) v from {t} where a.id < 700"
+    if k < .96: return f"select a.ll, a.ll[{R.choice(['1', '-1', '2'])}], flatten(a.ll), len(a.ll), list_sort(a.ll), a.ll::varchar, unnest(a.ll) from deeper a where a.id < 500"
+    return f"select {R.choice(['distinct ', ''])}{c()} from {t}{where} {R.choice(['union', 'except', 'intersect'])} select {c()} from deep a where a.id % 3 = 0".replace(chr(0), "")
 def query():
+    if PART == "lists": return lists()
     if PART == "sorts": return sort()
     if PART == "wider": return wider()
     if not WINDOWS and R.random() < .08: return shared()

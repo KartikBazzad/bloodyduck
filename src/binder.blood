@@ -13,7 +13,8 @@ pub struct Ctx {
 pub fn Ctx.id(mut c: Ctx) -> u64 { c.next += 1; c.next - 1 }
 
 /// What names mean while an expression is bound.
-priv struct Scope { fields: Vec<Field>, items: Vec<Item> = [], subqueries: bool = true }
+/// `params` are those of the lambdas around, outermost first; their place is their number.
+priv struct Scope { fields: Vec<Field>, items: Vec<Item> = [], subqueries: bool = true, params: Vec<Field> = [] }
 
 pub fn bad(move m: str) -> Error { Error.new("Binder Error: $m") }
 
@@ -46,6 +47,7 @@ pub fn const_of(a: Arg) -> Expr {
         .Float => { e.float = a.floats[0] }
         .Bool => { e.int = a.bools[0].to_i64() }
         .Str => { e.text = std.text.from_utf8_lossy(a.text(0)) }
+        .List { .. } => { e.raw = a.text(0).to_vec() }
         _ => { e.int = a.ints[0] }
     }
     e
@@ -91,6 +93,12 @@ pub fn common(a: Expr, b: Expr) -> Type fails { Error } {
     if x is .Date | .Time && y is .Date | .Time { return .Time }
     if x == .Str && a.op == .Const { return y }
     if y == .Str && b.op == .Const { return x }
+    if x.is_list() && y.is_list() {
+        let p = x.item()
+        let q = y.item()
+        if (p == .Str) != (q == .Str) && p != .Null && q != .Null { fail bad("cannot combine ${x.name()} with ${y.name()}; add an explicit CAST") }
+        return common(Expr { op: .Col, ty: p }, Expr { op: .Col, ty: q })?.listed()
+    }
     if x == .Bool && y is .Int | .Float { return y }
     if y == .Bool && x is .Int | .Float { return x }
     fail bad("cannot combine ${x.name()} with ${y.name()}; add an explicit CAST")
@@ -177,6 +185,10 @@ priv fn narrow_dates(move l: Expr, move r: Expr) -> (Expr, Expr) {
 priv fn equal_type(a: Expr, b: Expr) -> Type fails { Error } {
     if a.ty == .Str && b.ty != .Null { return b.ty }
     if b.ty == .Str && a.ty != .Null { return a.ty }
+    if a.ty.is_list() && b.ty.is_list() {
+        if a.op == .Const && a.ty == Type.Str.listed() { return b.ty }
+        if b.op == .Const && b.ty == Type.Str.listed() { return a.ty }
+    }
     common(a, b)?
 }
 
@@ -206,20 +218,19 @@ priv fn add_interval(move base: Expr, iv: Expr, move amount: Expr, sign: i64) ->
     let count = coerce(move amount, .Int)?
     let unit = iv.args[1].text
     let ts = coerce(move base, .Time)?
-    let part = match_part(unit) ?? fail bad("unknown interval unit \"$unit\"")
-    let months: i64 = match part { .Millennium => 12000, .Century => 1200, .Decade => 120, .Year => 12, .Quarter => 3, .Month => 1, _ => 0 }
+    let (months, us) = interval_size(unit)?
     if months > 0 { return fold(Expr { op: .Func, func: .AddMonths, ty: .Time, args: [move ts, times(move count, months * sign)?] }) }
-    let us: i64 = match part {
-        .Week => DAY_US * 7
-        .Day => DAY_US
-        .Hour => 3600000000
-        .Minute => 60000000
-        .Second => 1000000
-        .Milli => 1000
-        .Micro => 1
+    fold(Expr { op: .Add, ty: .Time, args: [move ts, times(move count, us * sign)?] })
+}
+
+/// An interval of one `unit`: in months, or else in microseconds.
+priv fn interval_size(unit: str) -> (i64, i64) fails { Error } {
+    let part = match_part(unit) ?? fail bad("unknown interval unit \"$unit\"")
+    match part {
+        .Millennium => (12000, 0), .Century => (1200, 0), .Decade => (120, 0), .Year => (12, 0), .Quarter => (3, 0), .Month => (1, 0)
+        .Week => (0, DAY_US * 7), .Day => (0, DAY_US), .Hour => (0, 3600000000), .Minute => (0, 60000000), .Second => (0, 1000000), .Milli => (0, 1000), .Micro => (0, 1)
         _ => fail bad("unknown interval unit \"$unit\"")
     }
-    fold(Expr { op: .Add, ty: .Time, args: [move ts, times(move count, us * sign)?] })
 }
 
 priv fn times(move e: Expr, by: i64) -> Expr fails { Error } { fold(Expr { op: .Mul, ty: .Int, args: [move e, Expr.int_const(by)] }) }
@@ -266,7 +277,7 @@ pub fn match_agg(w: str) -> Option<AggKind> {
         "bool_and" => .Some(.Min)
         "bool_or" => .Some(.Max)
         "product" => .Some(.Product)
-        "string_agg" | "group_concat" | "listagg" => .Some(.StrAgg)
+        "string_agg" | "group_concat" | "listagg" | "list" | "array_agg" => .Some(.StrAgg)
         "median" | "quantile_cont" => .Some(.QuantCont)
         "quantile" | "quantile_disc" => .Some(.QuantDisc)
         "mode" => .Some(.Mode)
@@ -297,6 +308,26 @@ priv fn agg_type(k: AggKind, arg: Type) -> Type fails { Error } {
     }
 }
 
+/// What unnest() opens: a list, with `depth` - 1 of the levels inside it taken away.
+priv fn deep_list(move l: Expr, depth: u64) -> Expr fails { Error } {
+    if l.ty == .Null { l = null_const(Type.Null.listed()) }
+    if !l.ty.is_list() { fail bad("unnest() takes a list, not ${l.ty.name()}") }
+    for _ in 1..depth {
+        if !l.ty.item().is_list() { break }
+        let ty = l.ty.item()
+        l = Expr { op: .Func, func: .ListFlat, ty, text: "flatten", args: [move l] }
+    }
+    if l.ty.item() == .Null { coerce(move l, Type.Int.listed())? } else { l }
+}
+
+/// How many levels `recursive := true` or `max_depth := n` means.
+priv fn depth_of(mut c: Ctx, db: Db, name: str, e: Expr) -> u64 needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let x = bind_alone(mut c, db, e)?
+    if same(name, "recursive") && x.op == .Const && x.ty == .Bool && !x.flag { return if x.int == 1 { 1000 } else { 1 } }
+    if same(name, "max_depth") && x.op == .Const && x.ty == .Int && !x.flag && x.int > 0 { return x.int.to_u64() }
+    fail bad("unnest() takes a list, and then recursive := true or max_depth := a whole number from 1")
+}
+
 priv fn bind_all(mut c: Ctx, db: Db, es: Vec<Expr>, s: Scope) -> Vec<Expr> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let out: Vec<Expr> = []
     for e in es { out.push(bind(mut c, db, e, s)?) }
@@ -308,6 +339,10 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
     match e.op {
         .Const => e.clone()
         .Name => {
+            if e.qual.len() == 0 { for i in 0..s.params.len() {
+                let k = s.params.len() - 1 - i
+                if same(s.params[k].name, e.text) { return Expr { op: .Param, ty: s.params[k].ty, index: k, text: e.text.clone() } }
+            } }
             if find_field(s.fields, e.qual, e.text)? is .Some(f) { return f.col() }
             if e.qual.len() == 0 {
                 for i in 0..s.items.len() {
@@ -354,8 +389,11 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
             fold(Expr { op: .Neg, ty, args: [coerce(move x, ty)?] })
         }
         .Concat => {
-            let l = coerce(bind(mut c, db, e.args[0], s)?, .Str)?
-            let r = coerce(bind(mut c, db, e.args[1], s)?, .Str)?
+            let l = bind(mut c, db, e.args[0], s)?
+            let r = bind(mut c, db, e.args[1], s)?
+            if l.ty.is_list() || r.ty.is_list() { return join_lists("||", [move l, move r], true)? }
+            l = coerce(move l, .Str)?
+            r = coerce(move r, .Str)?
             fold(Expr { op: .Concat, ty: .Str, args: [move l, move r] })
         }
         .IsNull | .IsNotNull => fold(Expr { op: e.op, ty: .Bool, args: [bind(mut c, db, e.args[0], s)?] })
@@ -434,6 +472,11 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
         if e.args.len() == 0 || e.args.len() > 62 { fail bad("${e.text}() takes some of the expressions in GROUP BY") }
         return Expr { op: .Agg, agg: .Grouping, ty: .Int, args: bind_all(mut c, db, e.args, s)? }
     }
+    if one_of(e.text, ["unnest", "unlist"]) {
+        if e.args.len() == 0 { fail bad("unnest() takes a list") }
+        let l = deep_list(bind(mut c, db, e.args[0], s)?, if e.args.len() > 1 { depth_of(mut c, db, e.args[1].text, e.args[1].args[0])? } else { 1 })?
+        return Expr { op: .Unnest, ty: l.ty.item(), text: "unnest", args: [move l] }
+    }
     if e.text == "random" {
         if e.args.len() > 0 { fail bad("random() takes no arguments") }
         return Expr { op: .Func, func: .Random, ty: .Float, int: (mix_bits(db.seed ^ c.id()) >> 1).to_i64(), text: e.text.clone() }
@@ -459,11 +502,35 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
         _ => ""
     }
     if form.len() > 0 { fail bad("${e.text}() $form") }
+    if lambda_kind(e.text) is .Some(f) { return bind_lambda(mut c, db, e, f, s)? }
+    if folded_name(e.text) is .Some(name) { let args = bind_all(mut c, db, e.args, s)?; return bind_fold(e.text, name, mut c, db, args)? }
+    if e.text == "concat" && e.args.len() > 0 {
+        let args = bind_all(mut c, db, e.args, s)?
+        if args.any({ a => a.ty.is_list() }) { return join_lists(e.text, args, false)? }
+        // Unlike `||`, concat() skips nulls.
+        let out = Expr.str_const("")
+        for a in move args { out = fold(Expr { op: .Concat, ty: .Str, args: [move out, fold(Expr { op: .Func, func: .Coalesce, ty: .Str, args: [coerce(move a, .Str)?, Expr.str_const("")], text: "coalesce" })] }) }
+        return out
+    }
+    if e.text.ends_with(" any") && e.args.len() == 2 {
+        let args = bind_all(mut c, db, e.args, s)?
+        return bind_any(e.text[0..e.text.len() - 4], args[0], args[1])?
+    }
+    if e.text == LAMBDA_MARK { fail bad("a lambda can only be given to a list function such as list_transform()") }
+    if e.args.len() == 3 && is_list_func(e.text) && is_interval(e.args[2]) {
+        let args = bind_all(mut c, db, e.args[0..2].to_vec(), s)?
+        let (months, us) = interval_size(e.args[2].args[1].text)?
+        let count = coerce(bind(mut c, db, e.args[2].args[0], s)?, .Int)?
+        args.push(Expr { op: .Call, text: "interval", flag: months > 0, args: [times(move count, months + us)?] })
+        return bind_list(e.text, args)? ?? fail bad("INTERVAL can only be added to or subtracted from a date")
+    }
+    if is_list_func(e.text) { let args = bind_all(mut c, db, e.args, s)?; return bind_list(e.text, args)? ?? fail bad("${e.text}() needs a list") }
     let info = match_func(e.text) ?? fail Error.new("Catalog Error: function \"${e.text}\" does not exist")
     if e.args.len() < info.min || e.args.len() > info.max {
         fail bad("${e.text}() takes ${if info.min == info.max { "${info.min}" } else { "${info.min} to ${info.max}" }} argument${if info.max == 1 { "" } else { "s" }}, not ${e.args.len()}")
     }
     let args = bind_all(mut c, db, e.args, s)?
+    if bind_list(e.text, args)? is .Some(x) { return x.clone() }
     if info.func is .RxTest | .RxWhole | .RxReplace | .RxExtract { return fold(bind_regex(e.text, info.func, args)?) }
     if special(e.text, info, args)? is .Some(x) { return x.clone() }
     if info.func is .DatePart | .DateTrunc | .DateDiff | .DateSub {
@@ -530,6 +597,84 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     fold(Expr { op: .Func, func: info.func, ty, args: out, text: e.text.clone() })
 }
 
+/// Functions that take a lambda.
+priv fn lambda_kind(name: str) -> Option<Func> {
+    match name {
+        "list_transform" | "array_transform" | "list_apply" | "array_apply" | "apply" => .Some(.ListMap)
+        "list_filter" | "array_filter" | "filter" => .Some(.ListFilter)
+        "list_reduce" | "array_reduce" | "reduce" => .Some(.ListReduce)
+        _ => .None
+    }
+}
+
+/// `list_transform(l, lambda x: x + 1)`. The parameters become numbers, counted from the outermost lambda.
+priv fn bind_lambda(mut c: Ctx, db: Db, e: Expr, f: Func, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let most: u64 = if f == .ListReduce { 3 } else { 2 }
+    if e.args.len() < 2 || e.args.len() > most || e.args[1].op != .Call || e.args[1].text != LAMBDA_MARK { fail bad("${e.text}() takes a list and a lambda${if most == 3 { ", and optionally a value to start with" } else { "" }}, as in ${e.text}(l, ${if most == 3 { "lambda x, y: x + y" } else if f == .ListMap { "lambda x: x + 1" } else { "lambda x: x > 1" }})") }
+    let l = bind(mut c, db, e.args[0], s)?
+    if !(l.ty.is_list() || l.ty == .Null) { fail bad("${e.text}() needs a list, not ${l.ty.name()}") }
+    if l.ty == .Null { l = null_const(Type.Null.listed()) }
+    let names = [x.text.clone() for x in e.args[1].args[1..]]
+    let need: u64 = if f == .ListReduce { 2 } else { 1 }
+    if names.len() < need || names.len() > need + 1 { fail bad("the lambda of ${e.text}() takes $need or ${need + 1} parameters, not ${names.len()}") }
+    let at = s.params.len()
+    let item = l.ty.item()
+    let seed: Vec<Expr> = if e.args.len() == 3 { [bind(mut c, db, e.args[2], s)?] } else { [] }
+    if seed.len() > 0 { item = common(Expr { op: .Col, ty: item }, seed[0])? }
+    let out = Expr { op: .Func, func: f, index: at, text: e.text.clone() }
+    loop {
+        let inner = Scope { fields: s.fields.clone(), items: s.items.clone(), subqueries: false, params: s.params.clone() }
+        if need == 2 { inner.params.push(Field { id: 0, name: names[0].clone(), ty: item }) }
+        inner.params.push(Field { id: 0, name: names[need - 1].clone(), ty: item })
+        // Its place is there even without a name, so that the numbers of inner lambdas do not depend on it.
+        inner.params.push(Field { id: 0, name: if names.len() > need { names[need].clone() } else { "" }, ty: .Int })
+        let body = bind(mut c, db, e.args[1].args[0], inner)?
+        if contains_op(body, .Window) { fail bad("window functions cannot be inside a lambda") }
+        if contains_op(body, .Unnest) { fail bad("unnest() cannot be inside a lambda") }
+        if f == .ListFilter { out.args = [move l, boolean(move body, "the lambda of ${e.text}()")?]; out.ty = out.args[0].ty; break }
+        if f == .ListMap { out.ty = body.ty.listed(); out.args = [move l, move body]; break }
+        // The values so far and the elements have one type, which the lambda may widen.
+        let ty = common(Expr { op: .Col, ty: item }, Expr { op: .Col, ty: body.ty })?
+        if ty != item { item = ty; continue }
+        out.ty = ty
+        out.args = [coerce(move l, ty.listed())?, coerce(move body, ty)?]
+        if seed.len() > 0 { out.args.push(coerce(seed[0].clone(), ty)?) }
+        break
+    }
+    out
+}
+
+/// The aggregate in names like `list_sum`, or nothing for list_aggregate(), which is told.
+priv fn folded_name(name: str) -> Option<str> {
+    if one_of(name, ["list_aggregate", "list_aggr", "array_aggregate", "array_aggr"]) { return .Some("") }
+    if !name.starts_with("list_") || is_list_func(name) || match_agg(name[5..]).is_none() { return .None }
+    .Some(name[5..].clone())
+}
+
+/// An aggregate over the elements of a list. It is bound like any other, to a column that has the elements.
+priv fn bind_fold(name: str, agg: str, mut c: Ctx, db: Db, args: Vec<Expr>) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let own = args.clone()
+    let agg = agg.clone()
+    if agg.len() == 0 {
+        if own.len() < 2 || own[1].op != .Const || own[1].ty != .Str { fail bad("$name() takes a list and the name of an aggregate, as in $name(l, 'sum')") }
+        agg = own[1].text.lower()
+        own = [own[0].clone()]
+        own.append_cloned(args[2..].to_vec())
+    }
+    if own.len() == 0 || !(own[0].ty.is_list() || own[0].ty == .Null) { fail bad("$name() needs a list${if own.len() > 0 { ", not ${own[0].ty.name()}" } else { "" }}") }
+    let kind = match_agg(agg) ?? fail Error.new("Catalog Error: $name() does not know the aggregate \"$agg\"")
+    if own[0].ty == .Null { own[0] = null_const(Type.Null.listed()) }
+    let l = own[0].clone()
+    let call = Expr { op: .Call, text: agg.clone(), args: own }
+    call.args[0] = Expr.name("", "x")
+    let a = bind_agg(mut c, db, call, kind, Scope { fields: [Field { id: 0, name: "x", ty: l.ty.item() }], subqueries: false })?
+    let x = a.args[0].clone()
+    if a.order.len() > 0 || !(x.op == .Col || (x.op == .Cast && x.args[0].op == .Col)) { fail Error.new("Not implemented: $agg() over the elements of a list") }
+    let out = Expr { op: .Func, func: .ListFold, agg: a.agg, ty: a.ty, args: [coerce(move l, x.ty.listed())?], text: name.clone() }
+    if a.args.len() > 1 { out.qual = a.args[1].text.clone(); out.float = a.args[1].float }
+    fold(move out)
+}
+
 /// Functions that are other ways to write something else.
 priv fn rewritten(e: Expr) -> Option<Expr> {
     let op: Op = match e.text {
@@ -550,11 +695,7 @@ priv fn bind_bucket(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.t
     if x.ty is .Str | .Null { x = coerce(move x, .Time)? }
     if !(x.ty is .Date | .Time) { fail bad("time_bucket() needs a DATE or TIMESTAMP, not ${x.ty.name()}") }
     let count = coerce(bind(mut c, db, e.args[0].args[0], s)?, .Int)?
-    let unit = e.args[0].args[1].text
-    let part = match_part(unit) ?? fail bad("unknown interval unit \"$unit\"")
-    let months: i64 = match part { .Millennium => 12000, .Century => 1200, .Decade => 120, .Year => 12, .Quarter => 3, .Month => 1, _ => 0 }
-    let us: i64 = match part { .Week => DAY_US * 7, .Day => DAY_US, .Hour => 3600000000, .Minute => 60000000, .Second => 1000000, .Milli => 1000, .Micro => 1, _ => 0 }
-    if months + us == 0 { fail bad("unknown interval unit \"$unit\"") }
+    let (months, us) = interval_size(e.args[0].args[1].text)?
     if count.op != .Const || is_null_const(count) { fail bad("the interval of time_bucket() must be a constant") }
     if count.int <= 0 || count.int > std.i64.MAX / 4 / std.num.max(us, 1) || count.int > 1000000000 && months > 0 { fail bad("the interval of time_bucket() must be greater than zero and not too long") }
     fold(Expr { op: .Func, func: .TimeBucket, ty: x.ty, int: if months > 0 { -months * count.int } else { us * count.int }, args: [coerce(x.clone(), .Time)?], text: e.text.clone() })
@@ -625,6 +766,11 @@ priv fn counted_if(e: Expr) -> Expr {
     out
 }
 
+/// Whether `e` uses one of the first `n` lambda parameters, which come from around it.
+priv fn contains_free(e: Expr, n: u64) -> bool {
+    (e.op == .Param && e.index < n) || (n > 0 && (e.args.any({ a => contains_free(a, n) }) || e.part.any({ a => contains_free(a, n) }) || e.order.any({ o => contains_free(o.expr, n) })))
+}
+
 /// Whether `e` can be worked out from the value of `x` alone.
 priv fn built_from(e: Expr, x: Expr) -> bool { expr_eq(e, x) || (e.op != .Col && e.args.all({ a => built_from(a, x) })) }
 
@@ -637,7 +783,8 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
     for f in filter { cond.push(boolean(bind(mut c, db, f, s)?, "FILTER")?) }
     let star = args.len() == 0 || args[0].op == .Star
     if kind == .Count && star && cond.len() == 0 { return Expr { op: .Agg, agg: .CountStar, ty: .Int } }
-    let most: u64 = match kind { .StrAgg | .ArgMin | .ArgMax | .CovPop | .QuantCont | .QuantDisc if e.text != "median" => 2, _ => 1 }
+    let alone = one_of(e.text, ["median", "list", "array_agg"])
+    let most: u64 = match kind { .StrAgg | .ArgMin | .ArgMax | .CovPop | .QuantCont | .QuantDisc if !alone => 2, _ => 1 }
     let least: u64 = if kind == .StrAgg { 1 } else { most }
     if args.len() == 3 && kind is .ArgMin | .ArgMax { fail Error.new("Not implemented: ${e.text}() with a number of rows returns a list") }
     if !(kind == .Count && star) && (star || args.len() < least || args.len() > most) { fail bad("${e.text}() takes ${if most == 1 { "one argument" } else if least == most { "two arguments" } else { "one or two arguments" }}") }
@@ -648,6 +795,7 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
     // `int` marks a window function's argument, where sum(sum(x)) is fine.
     if e.int == 0 && contains_op(all, .Agg) { fail bad("aggregate calls cannot be nested") }
     if contains_op(all, .Window) { fail bad("a window function cannot be inside an aggregate") }
+    if contains_free(all, s.params.len()) { fail bad("an aggregate inside a lambda cannot use the parameters of the lambda; for the elements of a list there is list_${e.text}()") }
     let x = own[0].clone()
     if one_of(e.text, ["bool_and", "bool_or"]) && !(x.ty is .Bool | .Null) { fail bad("${e.text}() needs a BOOLEAN, not ${x.ty.name()}") }
     if one_of(e.text, ["bool_and", "bool_or"]) { x = coerce(move x, .Bool)? }
@@ -658,11 +806,19 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
     match kind {
         .StrAgg => {
             if e.flag && !order.all({ o => built_from(o.expr, x) }) { fail bad("with DISTINCT, ${e.text}() can only be ordered by its own argument") }
+            if one_of(e.text, ["list", "array_agg"]) {
+                // Lists of one element, joined.
+                x = list_one(move x)
+                out.ty = x.ty
+                out.args.push(Expr.str_const(""))
+                out.order = move order
+            } else {
             let sep = if own.len() == 2 { coerce(own[1].clone(), .Str)? } else { Expr.str_const(",") }
             if sep.op != .Const { fail bad("the separator of ${e.text}() must be a constant") }
             x = if is_null_const(sep) { null_const(.Str) } else { coerce(move x, .Str)? }
             out.args.push(if is_null_const(sep) { Expr.str_const("") } else { move sep })
             out.order = move order
+            }
         }
         .QuantCont | .QuantDisc => {
             let q = if own.len() == 2 { coerce(own[1].clone(), .Float)? } else { Expr { op: .Const, ty: .Float, float: 0.5 } }
@@ -887,7 +1043,7 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
 
 /// How many numbers range() and generate_series() make.
 @overflow(wrap)
-priv fn count_steps(from: i64, to: i64, step: i64, closed: bool) -> u64 {
+pub fn count_steps(from: i64, to: i64, step: i64, closed: bool) -> u64 {
     if from == to { return if closed { 1 } else { 0 } }
     if (step > 0) != (from < to) { return 0 }
     let span = (if from < to { to - from } else { from - to }).to_u64()
@@ -1051,6 +1207,24 @@ priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Ta
         let p = Plan { kind: .Rows, fields: [Field { id: c.id(), name: "file", ty: .Str }], est: std.num.max(c1.len, 1).to_f64() }
         if c1.len > 0 { p.rows.push(Chunk { len: c1.len, cols: [move c1] }) }
         return p
+    }
+    let opens = one_of(name.lower(), ["unnest", "unlist"])
+    if f.counted && !opens && !one_of(name.lower(), ["range", "generate_series"]) { fail Error.new("Not implemented: WITH ORDINALITY after $name()") }
+    if opens || one_of(name.lower(), ["range", "generate_series"]) {
+        // Names are those of the tables to the left.
+        let bound = bind_all(mut c, db, f.args, Scope { fields: [] })?
+        if opens || f.counted || bound.any({ x => x.op != .Const }) {
+            if opens && (bound.len() != 1 || f.opts.len() > 1) { fail bad("unnest() in FROM takes one list; to go through several side by side, use unnest() in the select list") }
+            if !opens && f.opts.len() > 0 { fail bad("$name() does not take named options") }
+            let depth: u64 = if f.opts.len() > 0 { depth_of(mut c, db, f.opts[0].0, f.opts[0].1)? } else { 1 }
+            let l = if opens { deep_list(bound[0].clone(), depth)? } else { bind(mut c, db, Expr { op: .Call, text: name.lower(), args: f.args.clone() }, Scope { fields: [] })? }
+            if contains_op(l, .Agg) || contains_op(l, .Window) { fail bad("$name() in FROM cannot read aggregates or window functions") }
+            let p = Plan { kind: .Unnest, est: 5.0, fields: [Field { id: c.id(), name: if opens { "unnest" } else { name.lower() }, ty: l.ty.item() }], counted: f.counted }
+            if f.counted { p.fields.push(Field { id: c.id(), name: "ordinality", ty: .Int }) }
+            p.exprs.push(move l)
+            p.kids.push(Plan { kind: .Rows, rows: [Chunk { len: 1, cols: [] }] })
+            return p
+        }
     }
     if f.list || f.opts.len() > 0 { fail bad("$name() does not take ${if f.list { "a list" } else { "named options" }}") }
     let args = const_args(db, f)?
@@ -1329,9 +1503,11 @@ priv fn show_list(xs: Vec<Expr>) -> str {
 pub fn show_expr(e: Expr) -> str {
     match e.op {
         .Name => e.text.clone()
-        .Col => e.text.clone()
+        .Col | .Param => e.text.clone()
         .Star => "*"
         .Const => { let v: Vec<u8> = []; let k = splat(e, 1); write_value(mut v, k.arg(), 0); if is_null_const(e) { "NULL" } else if e.ty == .Str { "'${std.text.from_utf8_lossy(v)}'" } else { std.text.from_utf8_lossy(v) } }
+        .Call if e.text == "list_value" => "[${show_list(e.args)}]"
+        .Call if e.text == LAMBDA_MARK => "lambda ${show_list(e.args[1..].to_vec()).replace("'", "")}: ${show_expr(e.args[0])}"
         .Call | .Window => {
             let d = if e.flag { "DISTINCT " } else { "" }
             let e = if e.frame.own == NONE { e.clone() } else { let x = e.clone(); x.args.truncate(e.frame.own); x }
@@ -1340,8 +1516,8 @@ pub fn show_expr(e: Expr) -> str {
             let n = if e.text == "count" && a.len() == 0 { "count_star" } else { e.text.clone() }
             "$n($d$a)${if e.op == .Window { " OVER (...)" } else { "" }}"
         }
-        .Agg => if e.agg == .CountStar { "count_star()" } else { "${agg_name(e.agg)}(${if e.flag { "DISTINCT " } else { "" }}${show_list(e.args)})" }
-        .Func => "${if e.text.len() > 0 { e.text.clone() } else { "fn" }}(${show_list(e.args)})"
+        .Agg => if e.agg == .CountStar { "count_star()" } else { "${if e.agg == .StrAgg && e.ty.is_list() { "list" } else { agg_name(e.agg) }}(${if e.flag { "DISTINCT " } else { "" }}${show_list(e.args)})" }
+        .Func | .Unnest => "${if e.text.len() > 0 { e.text.clone() } else { "fn" }}(${show_list(e.args)})"
         .Cast => "CAST(${show_expr(e.args[0])} AS ${e.ty.name()})"
         .Not => "(NOT ${show_expr(e.args[0])})"
         .Neg => "-${show_expr(e.args[0])}"
@@ -1398,6 +1574,13 @@ priv fn use_groups(mut e: Expr, keys: [Expr], fields: [Field]) {
     for i in 0..e.args.len() { use_groups(mut e.args[i], keys, fields) }
     for i in 0..e.part.len() { use_groups(mut e.part[i], keys, fields) }
     for i in 0..e.order.len() { use_groups(mut e.order[i].expr, keys, fields) }
+}
+
+/// Replaces each of `from` with the one in the same place of `to`.
+priv fn put_exprs(mut e: Expr, from: [Expr], to: [Expr]) {
+    if e.op == .Agg { return }
+    for i in 0..from.len() { if expr_eq(from[i], e) { e = to[i].clone(); return } }
+    for i in 0..e.args.len() { put_exprs(mut e.args[i], from, to) }
 }
 
 priv fn check_grouped(e: Expr, fields: [Field]) fails { Error } {
@@ -1633,7 +1816,7 @@ priv fn output_at(fields: [Field], n: i64) -> Field fails { Error } {
     fields[n.to_u64() - 1].clone()
 }
 
-priv fn retype(mut c: Ctx, move p: Plan, types: Vec<Type>) -> Plan fails { Error } {
+pub fn retype(mut c: Ctx, move p: Plan, types: Vec<Type>) -> Plan fails { Error } {
     let out = Plan { kind: .Project, est: p.est }
     for i in 0..p.fields.len() {
         out.exprs.push(coerce(p.fields[i].col(), types[i])?)
@@ -1737,6 +1920,15 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
     p = attach_pending(mut c, db, move p)?
     c.pending = move held
 
+    if keys.any({ k => contains_op(k, .Unnest) }) {
+        // Grouped by elements, so the lists are opened first.
+        let opened: Vec<Expr> = []
+        let cols: Vec<Field> = []
+        let plain = keys.clone()
+        for i in 0..keys.len() { extract(mut c, mut keys[i], .Unnest, mut opened, mut cols) }
+        for i in 0..outs.len() { put_exprs(mut outs[i], plain, keys) }
+        p = open_rows(move p, move opened, move cols)
+    }
     if has_agg {
         let a = Plan { kind: .Agg }
         for k in keys { a.fields.push(Field { id: c.id(), name: show_expr(k), ty: k.ty }) }
@@ -1809,6 +2001,11 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
         for e in move picks { p = push_filter(move p, move e) }
     }
 
+    let opened: Vec<Expr> = []
+    let cols: Vec<Field> = []
+    for i in 0..outs.len() { extract(mut c, mut outs[i], .Unnest, mut opened, mut cols) }
+    if opened.len() > 0 { p = open_rows(move p, move opened, move cols) }
+
     let proj = Plan { kind: .Project, est: p.est }
     for i in 0..outs.len() {
         let ndv = 1000.0
@@ -1835,6 +2032,15 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
         p = Plan { kind: .Sort, fields: p.fields.slice(0, visible), sort, est: p.est, kids: [move p] }
     }
     p
+}
+
+/// `p` with a row for each element of the lists in `calls`, which are calls of unnest().
+priv fn open_rows(move p: Plan, move calls: Vec<Expr>, move made: Vec<Field>) -> Plan {
+    let out = Plan { kind: .Unnest, fields: p.fields.clone(), est: p.est * 5.0 }
+    for e in move calls { out.exprs.push(e.args[0].clone()) }
+    out.fields.append_move(move made)
+    out.kids.push(move p)
+    out
 }
 
 /// A call of GROUPING(): which keys it is about, and the column with its value.

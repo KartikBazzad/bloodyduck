@@ -63,7 +63,7 @@ pub fn AggCol.widen_rows(mut a: AggCol, n: u64) {
     for _ in a.kept[0].at.len()..n { a.kept[0].at.push(NO_ROW) }
 }
 
-priv fn grow_over(a: AggCol, have: Column, x: Arg) -> bool { a.input == .Str && have.bytes.len() + (if x.codes.len() > 0 { x.bytes.len() * x.len } else { x.bytes.len() }) > FULL && text_size(x) + have.bytes.len() > FULL }
+priv fn grow_over(a: AggCol, have: Column, x: Arg) -> bool { a.input.is_bytes() && have.bytes.len() + (if x.codes.len() > 0 { x.bytes.len() * x.len } else { x.bytes.len() }) > FULL && text_size(x) + have.bytes.len() > FULL }
 
 priv fn text_size(x: Arg) -> u64 {
     let n: u64 = 0
@@ -336,8 +336,8 @@ pub fn AggCol.row_values(mut a: AggCol, want: AggCol, n: u64) -> Column needs { 
     }
     if a.listed.len() == 0 { return Column.nulls(want.ty, n) }
     let l = a.listed[0]
-    if want.kind == .StrAgg { return joined_text(l, a.order, want.sep, n)? }
-    if a.input == .Str { return text_quantiles(l, want.q, n) }
+    if want.kind == .StrAgg { return joined_text(l, a.order, want.sep, want.ty, n)? }
+    if a.input.is_bytes() { return text_quantiles(l, want.q, n) }
     quantiles(l, a.input, want, n)
 }
 
@@ -393,12 +393,12 @@ priv fn Listed.sorted(l: Listed, keys: Vec<Arg>, order: Vec<SortBy>, starts: Vec
     sort_keys(all, spec, n).rows
 }
 
-priv fn joined_text(l: Listed, order: Vec<SortBy>, sep: str, n: u64) -> Column needs { std.tasks.Tasks } fails { Error } {
+priv fn joined_text(l: Listed, order: Vec<SortBy>, sep: str, ty: Type, n: u64) -> Column needs { std.tasks.Tasks } fails { Error } {
     let starts = l.starts(n)
     let rows = l.sorted(args_of(l.by), order, starts)
     let vals = l.vals.arg()
-    if l.vals.bytes.len() + sep.len() * l.vals.len > FULL { fail Error.new("Out of Range Error: string_agg() makes more than 4 GB of text at once") }
-    let out = Column { ty: .Str, len: n, offs: [0] }
+    if l.vals.bytes.len() + sep.len() * l.vals.len > FULL { fail Error.new("Out of Range Error: ${if ty == .Str { "string_agg" } else { "list" }}() makes more than 4 GB at once") }
+    let out = Column { ty, len: n, offs: [0] }
     out.bytes.reserve(l.vals.bytes.len() + sep.len() * l.vals.len)
     for g in 0..n {
         for i in starts[g]..starts[g + 1] {
@@ -431,7 +431,7 @@ priv fn is_down(q: f64) -> bool { q.to_bits() >> 63 == 1 }
 
 priv fn text_quantiles(l: Listed, q: f64, n: u64) -> Column needs { std.tasks.Tasks } {
     let starts = l.starts(n)
-    let rows = l.sorted([l.vals.arg()], [SortBy { ty: .Str }], starts)
+    let rows = l.sorted([l.vals.arg()], [SortBy { ty: l.vals.ty }], starts)
     let sel: Vec<u32> = Vec.from_fn(n, { g => if starts[g] == starts[g + 1] { NO_ROW } else { rows[starts[g] + disc_place(q, starts[g + 1] - starts[g])] } })
     gather_or_null(l.vals.arg(), sel)
 }

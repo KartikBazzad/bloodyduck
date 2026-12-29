@@ -191,7 +191,7 @@ pub const NULL_HASH: u64 = 0x7fb5d329728ea185
 pub fn hash_column(a: Arg, first: bool, mut out: [u64]) {
     let n = out.len()
     match a.ty {
-        .Str => if a.has_small_dict() {
+        .Str | .List { .. } => if a.has_small_dict() {
             let d = a.dict()
             let h: Vec<u64> = Vec.from_fn(d.len, { i => hash_bytes(d.text(i)) })
             for i in 0..n { out[i] = join_hash(out[i], h[a.codes[i]], first) }
@@ -234,7 +234,7 @@ pub fn gather(a: Arg, sel: [u32]) -> Column {
             c.bools = Vec.filled<u8>(n, 0)
             for i in 0..n { c.bools[i] = a.bools[sel[i]] }
         }
-        .Str => if a.codes.len() > 0 && a.offs.len() <= 256 && a.offs.len() * 4 <= n && a.bytes.len() <= n * 8 {
+        .Str | .List { .. } => if a.codes.len() > 0 && a.offs.len() <= 256 && a.offs.len() * 4 <= n && a.bytes.len() <= n * 8 {
             c.codes = Vec.filled<u32>(n, 0)
             for i in 0..n { c.codes[i] = a.codes[sel[i]] }
             c.offs = a.offs.to_vec()
@@ -270,7 +270,7 @@ pub const NO_ROW: u32 = 0xffffffff
 pub fn gather_or_null(a: Arg, sel: [u32]) -> Column {
     let misses = for s in sel { if s == NO_ROW { break true } } else { false }
     if !misses { return gather(a, sel) }
-    if a.ty != .Str && a.len > 0 {
+    if !a.ty.is_bytes() && a.len > 0 {
         let some: Vec<u32> = Vec.from_fn(sel.len(), { i => if sel[i] == NO_ROW { 0 } else { sel[i] } })
         let out = gather(a, some)
         if out.valid.len() == 0 { out.valid = Vec.from_fn(sel.len(), { i => if sel[i] == NO_ROW { 0 } else { 1 } }) }
@@ -289,7 +289,7 @@ pub fn Column.nulls(ty: Type, n: u64) -> Column {
     match ty {
         .Float => { c.floats = Vec.filled<f64>(n, 0.0) }
         .Bool => { c.bools = Vec.filled<u8>(n, 0) }
-        .Str => { c.offs = Vec.filled<u32>(n + 1, 0) }
+        .Str | .List { .. } => { c.offs = Vec.filled<u32>(n + 1, 0) }
         _ => { c.ints = Vec.filled<i64>(n, 0) }
     }
     c
@@ -305,7 +305,7 @@ pub fn Column.append(mut c: Column, a: Arg) {
     match c.ty {
         .Float => { c.floats.reserve(a.len); for x in a.floats { c.floats.push(x) } }
         .Bool => { c.bools.push_bytes(a.bools) }
-        .Str => {
+        .Str | .List { .. } => {
             if c.offs.len() == 0 { c.offs.push(0) }
             if a.codes.len() > 0 {
                 c.offs.reserve(a.len)

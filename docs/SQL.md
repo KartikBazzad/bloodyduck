@@ -5,7 +5,7 @@ BloodyDuck follows DuckDB's dialect. What works, works the same, unless
 
 - [Statements](#statements) · [Changing tables](#changing-tables) · [Looking around](#looking-around)
 - [Queries](#queries) · [Joins](#joins) · [Subqueries and recursion](#subqueries-and-recursion) · [Totals and pivots](#totals-and-pivots)
-- [Types](#types) · [Operators](#operators) · [Regular expressions](#regular-expressions)
+- [Types](#types) · [Operators](#operators) · [Lists](#lists) · [Regular expressions](#regular-expressions)
 - [Reading files](#reading-files) · [Writing files](#writing-files)
 - [Functions](#functions) · [Aggregates](#aggregates) · [Window functions](#window-functions)
 - [Where answers differ](#where-answers-differ) · [Not supported](#not-supported)
@@ -172,6 +172,7 @@ NULL. `PIVOT` finds the columns by itself, or takes them from `IN (...)`. Both `
 | `BOOLEAN` | `BOOL` | `true` or `false` |
 | `DATE` | | `date '2024-03-01'` |
 | `TIMESTAMP` | `DATETIME` | Microseconds, without a time zone |
+| `INT[]`, `VARCHAR[]`, `INT[][]` and so on | | [Lists](#lists) of any of these, and lists of lists |
 
 Numbers written with a point are DECIMAL, so `0.1 + 0.2` is exactly `0.3`. Division with `/` gives a DOUBLE,
 and `//` a whole number. Convert with `CAST(x AS type)` or `x::type`; `TRY_CAST` gives NULL instead of an
@@ -194,6 +195,57 @@ need a cast.
 | Text | `\|\|`, `LIKE` (`~~`), `ILIKE` (`~~*`), `^@` (starts with), `SIMILAR TO`, `~` and `~*` for [patterns](#regular-expressions) |
 | Bits | `& \| ~ << >>`, `xor()` |
 | Dates | `day + 1`, `day - day`, `day + INTERVAL 2 MONTH` |
+| [Lists](#lists) | `l[1]`, `l[2:3]`, `l \|\| [4]`, `&&`, `@>`, `<@`, `x IN l`, `x = ANY(l)` |
+
+## Lists
+
+A list holds any number of values of one type, in order, some of which may be NULL. Lists can be stored, compared,
+sorted, grouped and joined like any other value.
+
+```sql
+create table walks (id bigint, tags varchar[], counts int[]);
+insert into walks values (1, ['pond', 'rain'], [4, 0, 9]), (2, [], [2]), (3, null, '[7, 1]');
+select id, tags[1] as first, counts[-1] as last, counts[1:2] as two, len(counts) as n from walks order by id;
+select species, list(id order by id) as ids from birds group by species order by species;
+```
+
+Places count from 1, and from the end with a minus. A place that is not there gives NULL. `l[from:to]` includes
+both ends, and either can be left out. Both work on text too.
+
+`unnest` turns a list into rows, in the select list or in `FROM`:
+
+```sql
+select id, unnest(tags) as tag from walks;
+select tag, count(*) as walks from walks, unnest(tags) u(tag) group by tag order by tag;
+select id, n, place from walks left join unnest(counts) with ordinality u(n, place) on true order by id, place;
+```
+
+In the select list, several lists are opened side by side, and shorter ones filled up with NULL. A row whose lists are
+all empty disappears, there as in `FROM`. `LEFT JOIN ... ON true` keeps it. `unnest(l, recursive := true)` opens lists in
+lists as well, and `max_depth := 2` two levels.
+
+Each element can go through an expression, written as a lambda or as in Python. The old way to write a lambda,
+`x -> x * 10`, is refused, as in DuckDB 2:
+
+```sql
+select list_transform([1, 2, 3], lambda x: x * 10) as tens, [x for x in [1, 2, 3] if x <> 2] as odd,
+       list_reduce([1, 2, 3], lambda a, b: a * b) as product;
+```
+
+| | |
+|---|---|
+| Making them | `[1, 2]`, `list_value` (`list_pack`), `range(from, to, step)` `generate_series(from, to)`, `array(SELECT ...)`, `list(x)` (`array_agg`) as an [aggregate](#aggregates) |
+| From text | `string_split` (`str_split`, `split`, `string_to_array`) `string_split_regex` (`str_split_regex`, `regexp_split_to_array`) `regexp_extract_all` |
+| One element | `list_extract` (`list_element`) `list_first` `list_last` |
+| Some of them | `list_slice` `list_select` `list_where` `list_filter` (`filter`) `list_pop_back` `list_pop_front` `list_resize` |
+| Looking for one | `list_contains` (`list_has`) `list_position` (`list_indexof`) `list_has_any` `list_has_all` |
+| Putting together | `list_concat` (`list_cat`) `list_append` (`list_push_back`) `list_prepend` (`list_push_front`) `flatten` `list_intersect` |
+| Order | `list_sort` `list_reverse_sort` `list_reverse` `list_grade_up` `list_distinct` |
+| Every element | `list_transform` (`list_apply`, `apply`) `list_reduce` (`reduce`) |
+| To one value | `len` (`list_length`) `list_unique` `array_to_string`, and `list_sum`, `list_max`, `list_string_agg` and so on for most [aggregates](#aggregates), or `list_aggregate(l, 'sum')` (`list_aggr`) |
+| As vectors | `list_distance` `list_cosine_similarity` `list_cosine_distance` `list_inner_product` (`list_dot_product`) `list_negative_inner_product` (`list_negative_dot_product`) |
+
+All that begin with `list_` can also be written with `array_`, except the aggregates.
 
 ## Regular expressions
 
@@ -208,6 +260,8 @@ select regexp_replace('2024-03-05', '(\d+)-(\d+)-(\d+)', '\3.\2.\1') as nice, re
 | `text SIMILAR TO pattern`, `regexp_full_match(text, pattern)` | Whether it is the whole text |
 | `regexp_extract(text, pattern, group)` | The first match, or one of its groups. Empty if there is none |
 | `regexp_replace(text, pattern, with)` | Replaces the first match, or all with the option `'g'`. `\1` to `\9` are the groups, and `\0` is the whole match |
+| `regexp_extract_all(text, pattern, group)` | All matches, as a [list](#lists) |
+| `regexp_split_to_array(text, pattern)` | What is between the matches, as a list |
 | `regexp_escape(text)` | Makes a pattern that matches exactly this text |
 
 All but the last take options as another argument: `i` ignores case, `s` lets `.` match line breaks too, `l` takes the
@@ -264,7 +318,7 @@ Folder values are BIGINT, DATE or TIMESTAMP when every one of them is written in
 otherwise. `month=01` is text, because of the zero. `__HIVE_DEFAULT_PARTITION__` is NULL.
 
 Parquet files may use any page version or encoding, and Snappy, Gzip, Zstandard, LZ4_RAW or no
-compression. Nested columns, binary, UUID, TIME and half floats are refused, but only if a query uses them.
+compression. Lists, structs, binary, UUID, TIME and half floats are refused, but only if a query uses them.
 
 ## Writing files
 
@@ -273,6 +327,9 @@ copy birds to 'copy.parquet';
 copy (select species, count(*) as n from birds group by species) to 'counts.csv' (header true, delimiter ';');
 copy birds to 'export.txt' (format parquet);
 ```
+
+CSV files hold [lists](#lists) as text like `[1, 2]`, which `COPY ... FROM` reads back into a list column. They cannot go
+into Parquet files yet.
 
 The format follows from the name, or from `FORMAT csv` or `FORMAT parquet`. Parquet files are compressed
 with Snappy. The file is written while the query runs, under another name. It gets its own name when it is
@@ -309,6 +366,7 @@ digits and `-_.~` become `%2F` and the like. If anything goes wrong, the new fil
 | Bits and bases | `xor` `bit_count` `hex` (`to_hex`) `bin` (`to_binary`) `to_base` |
 | Text | `length` (`len`, `char_length`, `character_length`) `strlen` `bit_length` `lower` (`lcase`) `upper` (`ucase`) `trim` `ltrim` `rtrim` `lpad` `rpad` `left` `right` `substr` (`substring`) `split_part` `replace` `translate` `repeat` `reverse` `concat` `concat_ws` |
 | Searching text | `contains` `starts_with` (`prefix`) `ends_with` (`suffix`) `strpos` (`instr`) `levenshtein` (`editdist3`) `hamming` (`mismatches`) `jaccard` |
+| [Lists](#lists) | See there |
 | [Regular expressions](#regular-expressions) | `regexp_matches` `regexp_full_match` `regexp_extract` `regexp_replace` `regexp_escape` |
 | Characters and hashes | `chr` `ascii` `unicode` (`ord`) `md5` `sha1` `sha256` |
 | NULL and choice | `coalesce` (`ifnull`) `nullif` `if` `typeof` |
@@ -336,7 +394,7 @@ from birds order by id limit 2;
 | Two columns | `corr` `covar_pop` `covar_samp` `regr_slope` `regr_intercept` `regr_r2` `regr_count` `regr_avgx` `regr_avgy` `regr_sxx` `regr_syy` `regr_sxy` |
 | Bits and counting | `bit_and` `bit_or` `bit_xor` `approx_count_distinct` |
 | Picking a row | `first` (`arbitrary`) `last` `any_value` `arg_min` (`argmin`, `min_by`) `arg_max` (`argmax`, `max_by`) |
-| Text | `string_agg` (`group_concat`, `listagg`) |
+| Text and lists | `string_agg` (`group_concat`, `listagg`) `list` (`array_agg`) |
 
 They take `DISTINCT`, `ORDER BY` inside the parentheses, and `FILTER (WHERE ...)`. Only `covar_pop` and those made
 from it have no `DISTINCT`.
@@ -347,7 +405,7 @@ select count(distinct species) as kinds, string_agg(species, ', ' order by speci
 from birds;
 ```
 
-Without an `ORDER BY`, `string_agg` and `first` go by the order of the input, whichever core gets there first.
+Without an `ORDER BY`, `string_agg`, `list` and `first` go by the order of the input, whichever core gets there first.
 
 ## Window functions
 
@@ -373,6 +431,8 @@ which may be columns. `QUALIFY` filters by the result.
   `bit_count(-1)` or `typeof(1)`, or needs 128 bits, as in `factorial(21)`, ours differs or is an error.
 - **DECIMAL has about 18 digits**, not 38. More can be declared, but a result that does not fit is an error,
   never rounded. A written number that does not fit is read as DOUBLE.
+- **`list_distinct`** keeps the order of the list. DuckDB's result comes in any order.
+- **`[]` on its own** makes a column of BIGINT[] in a new table. DuckDB's cannot hold values.
 - **`now()`** is a TIMESTAMP in local time. DuckDB's has a time zone.
 - **`approx_quantile`** gives the exact value, and `approx_count_distinct` another estimate than DuckDB's, usually
   within 5%.
@@ -390,12 +450,12 @@ which may be columns. `QUALIFY` filters by the result.
 
 ## Not supported
 
-**Types.** No lists, structs or maps, so no `list`, `array_agg`, `histogram`, lists of quantiles, or
-`arg_min(x, y, n)`. No BLOB, TIME, UUID or INTERVAL values: an interval can only be written directly after `+` or
+**Types.** No structs or maps, so no `histogram` or `list_zip`. No lists of quantiles, and no `arg_min(x, y, n)`. No lists of
+a fixed size, as in `INT[3]`. No BLOB, TIME, UUID or INTERVAL values: an interval can only be written directly after `+` or
 `-`, or in `date_add()`, `time_bucket()` and window frames. No time zones.
 
 **Statements.** No indexes, constraints other than `NOT NULL`, sequences, macros, schemas, `ATTACH`, prepared statements,
-`MERGE`, `ON CONFLICT` or savepoints.
+`MERGE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING` or savepoints.
 
 **Queries.**
 - A subquery in the `ON` of a join cannot read the query around it. Neither can a recursive query, a `LIMIT` with a
@@ -405,15 +465,15 @@ which may be columns. `QUALIFY` filters by the result.
 - `COLUMNS()` with a function, or in `WHERE`.
 - `EXCLUDE` in window frames, and `DISTINCT` and `IGNORE NULLS` in window functions.
 
-**Functions.** No `regexp_extract_all()` or `regexp_split_to_array()`, which need lists, and no `\C` in a pattern. No `format()`, `printf()`,
-`hash()`, `uuid()` or `s[1]`. `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
+**Functions.** No `\C` in a pattern. No `format()`, `printf()`, `hash()` or `uuid()`, and no functions behind a point, as in
+`s.upper()`. `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
 
-**Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No JSON or Excel, and no files from the web.
+**Files.** No lists or structs in Parquet, neither for reading nor for writing. No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No JSON or Excel, and no files from the web.
 
 **Size.** These have to fit in memory, whatever the limit says: temporary tables, a database without a file, the
-rows a recursive query finds, the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg` or `mode`, and the hashed side of an outer,
+rows a recursive query finds, the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg`, `list` or `mode`, and the hashed side of an outer,
 `SEMI` or `ANTI` join without an equality or with one key in most of its rows. `string_agg` can return 4 GB at
-most.
+most, and so can `list`.
 
 **Running.** One process writes, one statement at a time. Saving to the database file cannot be stopped with
 Ctrl-C. On the web page a transaction has to begin and end in one run, and there are no files.

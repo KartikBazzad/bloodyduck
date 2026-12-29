@@ -44,6 +44,9 @@ known = (ROOT / "docs/SQL.md").read_text()
 names = [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+) => FuncInfo', (ROOT / "src/funcs.blood").read_text(), re.M) for n in re.findall(r'"(\w+)"', m)]
 names += [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+) => \.Some\(', (ROOT / "src/binder.blood").read_text(), re.M) for n in re.findall(r'"(\w+)"', m)]
 names += [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+) => \.Some\("', (ROOT / "src/stats.blood").read_text(), re.M) for n in re.findall(r'"(\w+)"', m)]
+names += [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+)(?: if [^=]*== "\w+")? => ListInfo', (ROOT / "src/list_funcs.blood").read_text(), re.M) for n in re.findall(r'"(\w+)"', m)]
+# The reference says once that `array_` can stand for `list_`.
+names = [n for n in names if n != "list_to_string" and not (n.startswith("array_") and "list_" + n[6:] in names)]
 missing = [n for n in names if not re.search(rf"\b{n}\b", known)]
 if missing: bad += 1; print("FAIL docs/SQL.md does not name", *missing)
 print(f"{done} examples ran and {len(names)} functions are listed, {bad} problems")

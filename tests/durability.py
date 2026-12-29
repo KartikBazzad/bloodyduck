@@ -23,7 +23,9 @@ def blocks(raw):
         table, cols = name(), []
         for _ in range(*take("<Q")):
             cols.append(name())
-            if take("<B")[0] == 7: take("<BB")
+            kind = take("<B")[0]
+            if kind == 8: _, kind = take("<BB")
+            if kind == 7: take("<BB")
             take("<B")
         for _ in range(*take("<Q")):
             take("<Q")
@@ -95,15 +97,34 @@ with tempfile.TemporaryDirectory() as t:
     # Files from a later version are refused with a reason.
     later = bytearray(pathlib.Path(new).read_bytes())
     for slot in (0, 4096):
-        if later[slot]: later[slot : slot + 8] = b"BDUCK004"
+        if later[slot]: later[slot : slot + 8] = b"BDUCK005"
     pathlib.Path(f"{t}/later.bdb").write_bytes(later)
     p = subprocess.run([DUCK, f"{t}/later.bdb", "-c", "select 1"], capture_output=True, text=True)
     assert p.returncode == 1 and "newer version" in p.stderr, p
 
+    # Lists need a newer format, which a file only has while there is one in a table.
+    lists = f"{t}/lists.bdb"
+    sql(lists, "create table p as select range a from range(10)")
+    assert formats(pathlib.Path(lists).read_bytes()) == {b"BDUCK002"}
+    sql(lists, "create temp table x as select [1] l", "insert into p values (10)")
+    assert formats(pathlib.Path(lists).read_bytes()) == {b"BDUCK002"}
+    sql(lists, "create table t as select range id, case when range % 7 = 0 then null else range(range % 5) end l, [['é', 'a' || range % 900], null] n, [range / 4, null]::decimal(30,2)[] d, [range % 2 = 0] b from range(130000)")
+    check = "select count(*), count(l), sum(list_sum(l)), sum(len(n)), max(n), max(d), count(distinct l), sum(list_sum(d)) from t"
+    want = [["130000", "111428", "222859", "260000", '"[[é', ' a99]', ' NULL]"', '"[32499.75', ' NULL]"', "5", "2112483750.00"]]
+    expect(sql(lists, check), want)
+    assert b"BDUCK004" in formats(pathlib.Path(lists).read_bytes())
+    sql(lists, "update t set l = [id, 1] where id < 3", "delete from t where id >= 3", "insert into t values (9, [], [[]], null, null)", "checkpoint")
+    expect(sql(lists, "select id, len(l), list_sum(l), len(n), d is null, b from t order by id"), [["0", "2", "1", "2", "false", "[true]"], ["1", "2", "2", "2", "false", "[false]"], ["2", "2", "3", "2", "false", "[true]"], ["9", "0", "", "1", "true", ""]])
+    sql(lists, "alter table p add column z int[] default [1, 2]")
+    expect(sql(lists, "select count(*), sum(len(z)) from p"), [["11", "22"]])
+    sql(lists, "drop table t", "alter table p drop column z", "checkpoint", "checkpoint")
+    assert formats(pathlib.Path(lists).read_bytes()) == {b"BDUCK002"}
+    sql(lists, "create table c as select range id, [range % 300, null] l, ['x' || range % 50] s from range(5000)")
+
     # A damaged block is reported, never returned as data.
     rnd, flips = random.Random(5), 0
     sql(new, "insert into t select t.* from t, range(20)")
-    for file, table in ((new, "t"), (new, "c"), (f"{t}/before.bdb", "t")):
+    for file, table in ((new, "t"), (new, "c"), (lists, "c"), (f"{t}/before.bdb", "t")):
         if not pathlib.Path(file).exists(): shutil.copy(pathlib.Path(__file__).with_name("before-packing.bdb"), file)
         raw = pathlib.Path(file).read_bytes()
         for name, col, at, size in blocks(raw):

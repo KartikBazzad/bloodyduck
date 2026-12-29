@@ -18,6 +18,10 @@ pub enum Func {
     RxTest, RxWhole, RxReplace, RxExtract, RxEscape
     // date_funcs.blood
     DayName, MonthName, LastDay, Strftime, Strptime, MakeTime, EpochUs, EpochMs, EpochNs, FromEpoch, DateSub, TimeBucket
+    // list_funcs.blood
+    ListValue, ListOne, ListGet, ListSlice, ListLen, ListHas, ListAt, ListAny, ListCat, ListSort, ListGrade, ListReverse, ListDistinct, ListUnique, ListHasAny, ListHasAll, ListIntersect, ListResize, ListSelect, ListWhere, ListFlat, ListJoin, ListRepeat, ListMath, ListRange
+    ListFold, ListMap, ListFilter, ListReduce
+    TextSplit, TextSlice, RxSplit, RxAll
 }
 
 pub struct FuncInfo {
@@ -162,7 +166,7 @@ pub fn char_count(s: [u8]) -> i64 {
 }
 
 /// Byte offset of character `k`, or the end.
-priv fn char_at(s: [u8], k: i64) -> u64 {
+pub fn char_at(s: [u8], k: i64) -> u64 {
     let i: u64 = 0
     let left = k
     while left > 0 && i < s.len() { i = next_char(s, i); left -= 1 }
@@ -218,7 +222,10 @@ pub fn mix_bits(n: u64) -> u64 {
 
 pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
     if e.func == .Coalesce { return coalesce(e, b)? }
-    if e.func is .RxTest | .RxWhole | .RxReplace | .RxExtract | .RxEscape { return regex_func(e, b)? }
+    if e.func is .RxTest | .RxWhole | .RxReplace | .RxExtract | .RxEscape | .RxSplit | .RxAll { return regex_func(e, b)? }
+    if e.func == .ListFold { return fold_lists(e, b)? }
+    if e.func is .ListMap | .ListFilter { return map_lists(e, b)? }
+    if e.func == .ListReduce { return reduce_lists(e, b)? }
     if e.func == .Random { return Column { ty: .Float, len: b.len, floats: Vec.from_fn(b.len, { i => random_at(e.int.to_u64(), b.seed, i) }) } }
     let own: Vec<Column> = []
     for x in e.args { own.push(eval_own(x, b)?) }
@@ -395,6 +402,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         }
         .DayName | .MonthName | .LastDay | .Strftime | .Strptime | .MakeTime | .EpochUs | .EpochMs | .EpochNs | .FromEpoch | .DateSub | .TimeBucket => date_func(e, v, n)?
         .Chr | .Ascii | .Unicode | .ByteLen | .BitLen | .Levenshtein | .Hamming | .Jaccard | .ConcatWs | .Translate | .TrimSet | .LTrimSet | .RTrimSet | .Hex | .Bin | .ToBase | .Md5 | .Sha1 | .Sha256 => text_func(e, v, n)?
+        .ListValue | .ListOne | .ListGet | .ListSlice | .ListLen | .ListHas | .ListAt | .ListAny | .ListCat | .ListSort | .ListGrade | .ListReverse | .ListDistinct | .ListUnique | .ListHasAny | .ListHasAll | .ListIntersect | .ListResize | .ListSelect | .ListWhere | .ListFlat | .ListJoin | .ListRepeat | .ListMath | .ListRange | .TextSplit | .TextSlice => list_func(e, v, n)?
         _ => math_func(e, v, n)?
     }
 }
@@ -537,7 +545,7 @@ priv fn coalesce(e: Expr, b: Batch) -> Column fails { Error } {
         for i in 0..b.len { if first.valid[i] == 0 { miss.push(i.to_u32()) } }
         if miss.len() == 0 { break }
         let sub = gather_batch(b, miss)
-        let alt = eval(e.args[k], Batch { cols: args_of(sub), len: miss.len(), seed: b.seed })?
+        let alt = eval(e.args[k], b.with(sub, miss.len()))?
         let c = Column { ty: e.ty }
         let at: u64 = 0
         for i in 0..b.len {

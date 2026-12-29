@@ -207,7 +207,7 @@ priv fn trim(move chunks: Vec<Chunk>, offset: u64, limit: Option<u64>, fields: V
     out
 }
 
-priv fn is_streaming(p: Plan) -> bool { p.kind is .Filter | .Project || (p.kind == .Join && !keeps_build(p.join)) }
+priv fn is_streaming(p: Plan) -> bool { p.kind is .Filter | .Project | .Unnest || (p.kind == .Join && !keeps_build(p.join)) }
 
 /// Joins that report on hashed rows after every probe is done.
 pub fn keeps_build(k: JoinKind) -> bool { k is .Full | .Right | .RightSemi | .RightAnti }
@@ -530,6 +530,7 @@ pub fn below(p: Plan, hints: Vec<Hint>, side: u64) -> Vec<Hint> {
         match p.kind {
             .Filter | .Sort => to = p.cols[h.col]
             .Project => if p.exprs[h.col].op == .Col { to = p.exprs[h.col].index }
+            .Unnest => if h.col < p.cols.len() { to = p.cols[h.col] }
             .Agg => if h.col < p.nkeys && p.exprs[h.col].op == .Col { to = p.exprs[h.col].index }
             .Join => {
                 let c = p.cols[h.col]
@@ -659,8 +660,59 @@ priv fn stage(p: Pipe, st: u64, joined: u64, b: Batch, mut s: Sink) needs { Spil
             for i in 0..own.len() { cols.push(pick(plan.exprs[i], b, own[i])) }
             push(p, st + 1, joined, Batch { cols, len: b.len, seed: Spill.ticket() }, mut s)?
         }
+        .Unnest => unnest(p, plan, st, joined, b, mut s)?
         _ => probe(p, plan, st, joined, b, mut s)?
     }
+}
+
+/// A row for each element of the lists. When one is shorter than the others, nulls make up for it.
+priv fn unnest(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, mut s: Sink) needs { Spill } fails { Error } {
+    let lists: Vec<Opened> = []
+    // Where the elements of each row start.
+    let first: Vec<Vec<u32>> = []
+    let most = Vec.filled<u32>(b.len, if plan.join == .Left { 1 } else { 0 })
+    for e in plan.exprs {
+        let own = eval_own(e, b)?
+        let o = open_lists(pick(e, b, own))
+        let at = Vec.filled<u32>(b.len + 1, 0)
+        for r in o.row { at[r.to_u64() + 1] += 1 }
+        for i in 0..b.len {
+            most[i] = std.num.max(most[i], at[i + 1])
+            at[i + 1] += at[i]
+        }
+        lists.push(move o)
+        first.push(move at)
+    }
+    let ls: Vec<u32> = []
+    let rs: Vec<Vec<u32>> = [[] for _ in lists]
+    let nums: Vec<i64> = []
+    let have: Vec<u8> = []
+    for i in 0..b.len {
+        for k in 0..most[i] {
+            ls.push(i.to_u32())
+            let any = false
+            for x in 0..lists.len() {
+                let at = first[x][i] + k
+                if at < first[x][i + 1] { rs[x].push(at); any = true } else { rs[x].push(NO_ROW) }
+            }
+            if plan.counted { nums.push(if any { k.to_i64() + 1 } else { 0 }); have.push(if any { 1 } else { 0 }) }
+            if ls.len() < VEC && !(k + 1 == most[i] && i + 1 == b.len) { continue }
+            pass_elements(p, plan, st, joined, b, lists, ls, rs, std.mem.take(mut nums), std.mem.take(mut have), mut s)?
+            ls.clear()
+            for r in mut rs { r.clear() }
+        }
+    }
+    if ls.len() > 0 { pass_elements(p, plan, st, joined, b, lists, ls, rs, move nums, move have, mut s)? }
+}
+
+priv fn pass_elements(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, lists: Vec<Opened>, ls: Vec<u32>, rs: Vec<Vec<u32>>, move nums: Vec<i64>, move have: Vec<u8>, mut s: Sink) needs { Spill } fails { Error } {
+    // Long lists make many rows of one batch.
+    Spill.check()?
+    let own: Vec<Column> = []
+    for c in plan.cols { own.push(gather(b.cols[c], ls)) }
+    for x in 0..lists.len() { own.push(gather_or_null(lists[x].vals.arg(), rs[x])) }
+    if plan.counted { own.push(Column { ty: .Int, len: ls.len(), ints: nums, valid: have }) }
+    push(p, st + 1, joined, Batch { cols: args_of(own), len: ls.len(), seed: Spill.ticket() }, mut s)?
 }
 
 /// Cheap conditions that cannot fail, evaluated together before anything is copied.
@@ -720,7 +772,7 @@ pub fn concat(move chunks: Vec<Chunk>, fields: [Field]) -> Chunk {
         out.len += c.len
     }
     // Empty text columns still need their first offset.
-    for i in 0..out.cols.len() { if out.cols[i].ty == .Str && out.cols[i].offs.len() == 0 { out.cols[i].offs.push(0) } }
+    for i in 0..out.cols.len() { if out.cols[i].ty.is_bytes() && out.cols[i].offs.len() == 0 { out.cols[i].offs.push(0) } }
     out
 }
 
@@ -742,7 +794,7 @@ priv fn concat_wide(move chunks: Vec<Chunk>, fields: Vec<Field>) -> Chunk needs 
     let cols = std.tasks.par_map_dynamic(ids, 1, { i =>
         let out = Column.new(fields[i].ty)
         for c in chunks { out.append(c.cols[i].arg()) }
-        if out.ty == .Str && out.offs.len() == 0 { out.offs.push(0) }
+        if out.ty.is_bytes() && out.offs.len() == 0 { out.offs.push(0) }
         out
     })
     Chunk { len: rows, cols }

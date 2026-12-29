@@ -290,6 +290,8 @@ pub fn attach_pending(mut c: Ctx, db: Db, move p: Plan) -> Plan needs { std.task
 
 pub fn attach(mut c: Ctx, db: Db, move left: Plan, move j: Pending) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let Pending { plan, conds, kind, loose } = move j
+    // ON true
+    conds = [c.clone() for c in conds if !(c.op == .Const && c.int == 1 && !c.flag)]
     let ids: Vec<u64> = []
     plan_ids(plan, mut ids)
     let reads: Vec<Field> = [f.clone() for f in left.fields if ids.contains(f.id)]
@@ -303,6 +305,15 @@ pub fn attach(mut c: Ctx, db: Db, move left: Plan, move j: Pending) -> Plan need
         out.fields = move fields
         return out
     }
+    if kind is .Inner | .Cross || (kind == .Left && conds.len() == 0 && plan.kind == .Unnest) {
+        // Row by row, there is nothing to join.
+        if graft(plan, left) is .Some(g) {
+            let out = g.clone()
+            if kind == .Left { out.join = .Left }
+            for c in move conds { out = push_filter(move out, move c) }
+            return out
+        }
+    }
     let (from, d) = domain(mut c, db, move left, move reads)?
     let (right, keys) = widen(mut c, plan, d, loose)?
     let rows = from.est
@@ -312,6 +323,22 @@ pub fn attach(mut c: Ctx, db: Db, move left: Plan, move j: Pending) -> Plan need
     if kind is .Inner | .Cross | .Left { out.est = std.num.max(rows * std.num.max(share, 1.0), 1.0) }
     out.fields = move fields
     out
+}
+
+/// `p` for each row of `left`, next to its columns, when all that `p` does is to work on one row.
+priv fn graft(p: Plan, left: Plan) -> Option<Plan> {
+    if p.kind == .Rows { return if p.fields.len() == 0 && p.rows.len() == 1 && p.rows[0].len == 1 { .Some(left.clone()) } else { .None } }
+    if !(p.kind is .Project | .Unnest | .Filter) { return .None }
+    let .Some(kid) = graft(p.kids[0], left) else { return .None }
+    let q = Plan { kind: p.kind, exprs: p.exprs.clone(), join: p.join, counted: p.counted, est: kid.est * std.num.max(p.est / std.num.max(p.kids[0].est, 1.0), 0.1) }
+    q.fields = if p.kind == .Project { left.fields.clone() } else { kid.fields.clone() }
+    if p.kind == .Project {
+        q.exprs = [f.col() for f in left.fields]
+        q.exprs.append_cloned(p.exprs)
+        q.fields.append_cloned(p.fields)
+    } else if p.kind == .Unnest { q.fields.append_cloned(p.fields.slice(p.fields.len() - p.made(), p.fields.len())) }
+    q.kids.push(kid.clone())
+    .Some(q)
 }
 
 /// Moves the conditions of `p` that read `out` out of it, if they are all it reads of them.
@@ -529,6 +556,17 @@ priv fn widen(mut c: Ctx, p: Plan, d: Domain, loose: bool) -> (Plan, Vec<Field>)
             q.fields = k.fields.clone()
             q.fields.append_cloned(p.fields.slice(p.fields.len() - p.exprs.len(), p.fields.len()))
             q.est = k.est
+            q.kids.push(move k)
+            (move q, keys)
+        }
+        .Unnest => {
+            let (k, keys) = widen(mut c, p.kids[0], d, false)?
+            for e in mut q.exprs { swap_cols(mut e, out, keys) }
+            q.join = p.join
+            q.counted = p.counted
+            q.fields = k.fields.clone()
+            q.fields.append_cloned(p.fields.slice(p.fields.len() - p.made(), p.fields.len()))
+            q.est = k.est * std.num.max(p.est / std.num.max(p.kids[0].est, 1.0), 1.0)
             q.kids.push(move k)
             (move q, keys)
         }

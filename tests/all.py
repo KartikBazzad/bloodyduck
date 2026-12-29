@@ -18,6 +18,8 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "regex": [PY, "tests/regex.py", "900", "7"],
     "random sorts": [PY, "tests/fuzz.py", "150", "45", "sorts"],
     "random, wider": [PY, "tests/fuzz.py", "200", "46", "wider"],
+    "random lists": [PY, "tests/fuzz.py", "250", "48", "lists"],
+    "lists, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "150", "49", "lists"],
     "wider, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "150", "47", "wider"],
     "parquet": [PY, "tests/parquet.py"],
     "partition": [PY, "tests/partition.py", "60", "700"],

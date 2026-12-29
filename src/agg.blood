@@ -63,7 +63,7 @@ priv fn Groups.widen(mut g: Groups) {
         if a.input == .Float || a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop | .Avg { for _ in from..n { a.f.push(0.0) } }
         if a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop { for _ in from..n { a.f2.push(0.0) } }
         if a.kind == .CovPop { for _ in from..n { a.pairs.push(Pair {}) }; continue }
-        if a.input == .Str || a.kind == .ApproxCount { for _ in from..n { a.text.push([]) } }
+        if a.input.is_bytes() || a.kind == .ApproxCount { for _ in from..n { a.text.push([]) } }
         else if a.input != .Float { for _ in from..n { a.lo.push(0); a.hi.push(0) } }
     }
 }
@@ -376,7 +376,7 @@ pub fn AggCol.step(mut a: AggCol, x: Arg, i: u64, g: u64) {
                     let o = float_cmp(v, a.f[g])
                     if first || (a.kind != .First && o == want) { a.f[g] = v }
                 }
-                .Str => {
+                .Str | .List { .. } => {
                     if first || (a.kind != .First && std.bytes.cmp(x.text(i), a.text[g]) == want) { a.text[g] = x.text(i).to_vec() }
                 }
                 .Bool => { let v = x.bools[i].to_i64(); if first || (a.kind != .First && v.cmp(a.lo[g]) == want) { a.lo[g] = v } }
@@ -504,7 +504,7 @@ priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
                 let any = a.kind != .First
                 match a.input {
                     .Float => { if first || (any && float_cmp(o.f[i], a.f[g]) == want) { a.f[g] = o.f[i] } }
-                    .Str => { if first || (any && std.bytes.cmp(o.text[i], a.text[g]) == want) { a.text[g] = o.text[i].clone() } }
+                    .Str | .List { .. } => { if first || (any && std.bytes.cmp(o.text[i], a.text[g]) == want) { a.text[g] = o.text[i].clone() } }
                     _ => { if first || (any && o.lo[i].cmp(a.lo[g]) == want) { a.lo[g] = o.lo[i] } }
                 }
             }
@@ -550,7 +550,7 @@ pub fn AggCol.finish(a: AggCol, kind: AggKind, g: u64, mut out: Column) fails { 
         .StdPop => out.floats.push((a.f2[g] / n.to_f64()).sqrt())
         _ => match a.input {
             .Float => out.floats.push(a.f[g])
-            .Str => out.push_text(a.text[g])
+            .Str | .List { .. } => out.push_text(a.text[g])
             .Bool => out.bools.push(a.lo[g].to_u8())
             _ => out.ints.push(a.lo[g])
         }

@@ -1,0 +1,689 @@
+namespace bloodyduck
+
+// Functions about lists. They work on the bytes of the elements, see `nested.blood`, and mostly
+// need not know what those stand for.
+
+priv struct ListInfo { func: Func, min: u64, max: u64 }
+
+/// Which function a name stands for when its first argument is a list. `array_x` is `list_x`.
+priv fn list_info(name: str) -> Option<ListInfo> {
+    let w = if name.starts_with("array_") { "list_${name[6..]}" } else { name.clone() }
+    let f = match w {
+        "list_value" | "list_pack" => ListInfo { func: .ListValue, min: 0, max: std.u64.MAX }
+        "list_extract" | "list_element" => ListInfo { func: .ListGet, min: 2, max: 2 }
+        "list_first" | "list_last" => ListInfo { func: .ListGet, min: 1, max: 1 }
+        "list_slice" => ListInfo { func: .ListSlice, min: 3, max: 4 }
+        "list_pop_back" | "list_pop_front" => ListInfo { func: .ListSlice, min: 1, max: 1 }
+        "list_length" => ListInfo { func: .ListLen, min: 1, max: 2 }
+        "list_contains" | "list_has" => ListInfo { func: .ListHas, min: 2, max: 2 }
+        "list_position" | "list_indexof" => ListInfo { func: .ListAt, min: 2, max: 2 }
+        "list_concat" | "list_cat" => ListInfo { func: .ListCat, min: 1, max: std.u64.MAX }
+        "list_append" | "list_push_back" | "list_prepend" | "list_push_front" => ListInfo { func: .ListCat, min: 2, max: 2 }
+        "list_sort" => ListInfo { func: .ListSort, min: 1, max: 3 }
+        "list_reverse_sort" => ListInfo { func: .ListSort, min: 1, max: 2 }
+        "list_grade_up" => ListInfo { func: .ListGrade, min: 1, max: 3 }
+        "list_reverse" => ListInfo { func: .ListReverse, min: 1, max: 1 }
+        "list_distinct" => ListInfo { func: .ListDistinct, min: 1, max: 1 }
+        "list_unique" => ListInfo { func: .ListUnique, min: 1, max: 1 }
+        "list_has_any" => ListInfo { func: .ListHasAny, min: 2, max: 2 }
+        "list_has_all" => ListInfo { func: .ListHasAll, min: 2, max: 2 }
+        "list_intersect" => ListInfo { func: .ListIntersect, min: 2, max: 2 }
+        "list_resize" => ListInfo { func: .ListResize, min: 2, max: 3 }
+        "list_select" => ListInfo { func: .ListSelect, min: 2, max: 2 }
+        "list_where" => ListInfo { func: .ListWhere, min: 2, max: 2 }
+        "flatten" => ListInfo { func: .ListFlat, min: 1, max: 1 }
+        "list_to_string" if name == "array_to_string" => ListInfo { func: .ListJoin, min: 2, max: 2 }
+        "list_distance" | "list_cosine_similarity" | "list_cosine_distance" | "list_inner_product" | "list_dot_product" | "list_negative_inner_product" | "list_negative_dot_product" => ListInfo { func: .ListMath, min: 2, max: 2 }
+        "string_split" | "str_split" | "split" | "string_to_array" => ListInfo { func: .TextSplit, min: 2, max: 2 }
+        "string_split_regex" | "str_split_regex" | "regexp_split_to_array" => ListInfo { func: .RxSplit, min: 2, max: 3 }
+        "regexp_extract_all" => ListInfo { func: .RxAll, min: 2, max: 4 }
+        "range" | "generate_series" => ListInfo { func: .ListRange, min: 1, max: 3 }
+        _ => return .None
+    }
+    .Some(f)
+}
+
+pub fn is_list_func(name: str) -> bool { list_info(name).is_some() }
+
+/// `e` as a list, for argument `i`. NULL is a list of nothing known.
+priv fn need_list(e: Expr, name: str, i: u64) -> Expr fails { Error } {
+    if e.ty.is_list() { return e.clone() }
+    if e.ty == .Null { return null_const(Type.Null.listed()) }
+    fail bad("$name() needs a list for argument $i, not ${e.ty.name()}")
+}
+
+priv fn need_int(e: Expr, name: str, i: u64) -> Expr fails { Error } {
+    if !(e.ty is .Int | .Null || (e.ty == .Str && e.op == .Const)) { fail bad("$name() needs a whole number for argument $i, not ${e.ty.name()}") }
+    coerce(e.clone(), .Int)?
+}
+
+/// The type of a list with all of `es` in it.
+priv fn element_type(es: Vec<Expr>) -> Type fails { Error } {
+    let seed = null_const(.Null)
+    for e in es { let ty = common(seed, e)?; seed = if ty == seed.ty { move seed } else { Expr { op: e.op, ty, int: e.int } } }
+    seed.ty
+}
+
+priv fn list_call(name: str, f: Func, ty: Type, int: i64, move args: Vec<Expr>) -> Expr { fold(Expr { op: .Func, func: f, ty, int, args, text: name.clone() }) }
+
+/// `x` as a list of one element.
+pub fn list_one(move x: Expr) -> Expr { let ty = x.ty.listed(); fold(Expr { op: .Func, func: .ListOne, ty, args: [move x], text: "list_value" }) }
+
+/// `x` in a list for `l`: both with the type that fits the two.
+priv fn with_item(l: Expr, x: Expr) -> (Expr, Expr) fails { Error } {
+    let ty = common(Expr { op: .Col, ty: l.ty.item() }, x)?
+    (coerce(l.clone(), ty.listed())?, coerce(x.clone(), ty)?)
+}
+
+priv fn both_lists(a: Expr, b: Expr) -> (Expr, Expr) fails { Error } {
+    let ty = common(a, b)?
+    (coerce(a.clone(), ty)?, coerce(b.clone(), ty)?)
+}
+
+/// `'DESC'` and `'NULLS FIRST'` as bits.
+priv fn sort_options(name: str, args: Vec<Expr>, from: u64) -> Option<i64> fails { Error } {
+    let bits: i64 = if name.contains("reverse_sort") { 1 } else { 0 }
+    for i in from..args.len() {
+        if args[i].op != .Const || !(args[i].ty is .Str | .Null) { fail bad("the order of $name() must be a constant such as 'DESC'") }
+        if is_null_const(args[i]) { return .None }
+        let early = i == 1 && bits == 0
+        let late = i == args.len() - 1 && (i > 1 || bits == 1)
+        match args[i].text.upper() {
+            "ASC" | "ASCENDING" | "DEFAULT" if early => {}
+            "DESC" | "DESCENDING" if early => { bits = bits | 1 }
+            "NULLS FIRST" if late => { bits = bits | 2 }
+            "NULLS LAST" if late => {}
+            _ => fail bad("$name() takes 'ASC' or 'DESC' and then 'NULLS FIRST' or 'NULLS LAST', not '${args[i].text}'")
+        }
+    }
+    .Some(bits)
+}
+
+/// Binds a function about lists, if `name` is one for these arguments.
+pub fn bind_list(name: str, args: Vec<Expr>) -> Option<Expr> fails { Error } {
+    let of_list = args.len() > 0 && args[0].ty.is_list()
+    let info = list_info(name) ?? (if !of_list { return .None } else { match name {
+        "len" | "length" => ListInfo { func: .ListLen, min: 1, max: 1 }
+        "contains" => ListInfo { func: .ListHas, min: 2, max: 2 }
+        "repeat" => ListInfo { func: .ListRepeat, min: 2, max: 2 }
+        _ => return .None
+    } })
+    let f = info.func
+    let n = args.len()
+    if n < info.min || n > info.max { fail bad("$name() takes ${if info.max > 100 { "at least ${info.min}" } else if info.min == info.max { "${info.min}" } else { "${info.min} to ${info.max}" }} argument${if info.max == 1 { "" } else { "s" }}, not $n") }
+    match f {
+        .ListValue => {
+            if n == 0 { return .Some(Expr { op: .Const, ty: Type.Null.listed() }) }
+            let ty = element_type(args)?
+            return .Some(list_call(name, f, ty.listed(), 0, [coerce(a.clone(), ty)? for a in args]))
+        }
+        .ListCat if name.contains("append") || name.contains("prepend") || name.contains("push") => {
+            let front = name.contains("prepend") || name.contains("front")
+            // Only list_prepend() has the element first.
+            let at: u64 = if name.contains("prepend") { 1 } else { 0 }
+            let (l, x) = with_item(need_list(args[at], name, at + 1)?, args[1 - at])?
+            let one = list_one(move x)
+            let ty = l.ty
+            return .Some(list_call(name, f, ty, 0, if front { [move one, move l] } else { [move l, move one] }))
+        }
+        .ListCat => return .Some(join_lists(name, args, false)?)
+        .TextSplit => {
+            for i in 0..2u64 { if !(args[i].ty is .Str | .Null) { fail bad("$name() needs text for argument ${i + 1}, not ${args[i].ty.name()}") } }
+            return .Some(list_call(name, f, Type.Str.listed(), 0, [coerce(args[0].clone(), .Str)?, coerce(args[1].clone(), .Str)?]))
+        }
+        .RxSplit | .RxAll => return .Some(fold(bind_regex(name, f, args)?))
+        .ListRange => return .Some(bind_range(name, args)?)
+        .ListGet | .ListSlice if args[0].ty == .Str => {
+            if n == 1 { fail bad("$name() needs a list, not VARCHAR") }
+            let own: Vec<Expr> = [args[0].clone()]
+            for i in 1..n { own.push(need_int(args[i], name, i + 1)?) }
+            if f == .ListGet { own.push(Expr.int_const(1)); return .Some(list_call(name, .Substr, .Str, 0, own)) }
+            if n == 4 { fail Error.new("Not implemented: a step in a slice of text") }
+            return .Some(list_call(name, .TextSlice, .Str, 0, own))
+        }
+        _ => {}
+    }
+    let l = if name == "list_prepend" || name == "array_prepend" { args[0].clone() } else { need_list(args[0], name, 1)? }
+    let item = l.ty.item()
+    let own: Vec<Expr> = [l.clone()]
+    let ty = l.ty
+    let int: i64 = 0
+    match f {
+        .ListGet => { ty = item; own.push(if n == 1 { Expr.int_const(if name.ends_with("first") { 1 } else { -1 }) } else { need_int(args[1], name, 2)? }) }
+        .ListSlice => {
+            if n == 1 { own.append_move([Expr.int_const(if name.ends_with("front") { 2 } else { std.i64.MIN }), Expr.int_const(if name.ends_with("front") { std.i64.MAX } else { -2 })]) }
+            else { for i in 1..n { own.push(need_int(args[i], name, i + 1)?) } }
+        }
+        .ListLen => {
+            ty = .Int
+            if n == 2 && !(args[1].op == .Const && args[1].int == 1) { fail Error.new("Not implemented: $name() for other dimensions than 1") }
+        }
+        .ListHas | .ListAt => {
+            let (a, x) = with_item(l, args[1])?
+            own = [move a, move x]
+            ty = if f == .ListHas { .Bool } else { .Int }
+        }
+        .ListSort | .ListGrade => {
+            int = sort_options(name, args, 1)? ?? return .Some(null_const(ty))
+            if f == .ListGrade { ty = Type.Int.listed() }
+        }
+        .ListUnique => { ty = .Int }
+        .ListHasAny | .ListHasAll | .ListIntersect => {
+            let (a, b) = both_lists(l, need_list(args[1], name, 2)?)?
+            if f == .ListIntersect { ty = a.ty } else { ty = .Bool }
+            own = [move a, move b]
+        }
+        .ListResize => {
+            own = if n == 3 { let (a, x) = with_item(l, args[2])?; ty = a.ty; [move a, need_int(args[1], name, 2)?, move x] } else { [l.clone(), need_int(args[1], name, 2)?] }
+        }
+        .ListSelect => own.push(coerce(need_list(args[1], name, 2)?, Type.Int.listed())?)
+        .ListWhere => own.push(coerce(need_list(args[1], name, 2)?, Type.Bool.listed())?)
+        .ListRepeat => own.push(need_int(args[1], name, 2)?)
+        .ListFlat => {
+            if !(item.is_list() || item == .Null) { fail bad("flatten() needs a list of lists, not ${l.ty.name()}") }
+            if item == .Null { return .Some(list_call(name, .ListWhere, ty, 1, [l.clone()])) }
+            ty = item
+        }
+        .ListJoin => {
+            own = [coerce(l.clone(), Type.Str.listed())?, if is_null_const(args[1]) { Expr.str_const(",") } else { coerce(args[1].clone(), .Str)? }]
+            ty = .Str
+        }
+        .ListMath => {
+            own = [coerce(l.clone(), Type.Float.listed())?, coerce(need_list(args[1], name, 2)?, Type.Float.listed())?]
+            ty = .Float
+            int = if name.ends_with("cosine_similarity") { 1 } else if name.ends_with("cosine_distance") { 2 } else if name.contains("negative") { 4 } else if name.ends_with("product") { 3 } else { 0 }
+        }
+        _ => {}
+    }
+    .Some(list_call(name, f, ty, int, move own))
+}
+
+/// The lists one after the other. With `strict` a NULL makes the result NULL, as for `||`.
+pub fn join_lists(name: str, args: Vec<Expr>, strict: bool) -> Expr fails { Error } {
+    let ls: Vec<Expr> = []
+    if args.all({ a => a.ty == .Null }) { return null_const(Type.Null.listed()) }
+    for i in 0..args.len() {
+        if !(args[i].ty.is_list() || args[i].ty == .Null) { fail bad("cannot join ${args[i].ty.name()} to a list; add an explicit CAST, or brackets around it") }
+        ls.push(need_list(args[i], name, i + 1)?)
+    }
+    let ty = element_type(ls)?
+    list_call(name, .ListCat, ty, if strict { 1 } else { 0 }, [coerce(a.clone(), ty)? for a in ls])
+}
+
+/// range() and generate_series() as lists. Moments go in steps of an INTERVAL, which the caller has turned
+/// into a call of `interval`: months if `int` is set, else microseconds.
+priv fn bind_range(name: str, args: Vec<Expr>) -> Expr fails { Error } {
+    let n = args.len()
+    let int: i64 = if name == "range" { 0 } else { 1 }
+    if n == 3 && args[2].op == .Call {
+        let step = args[2]
+        for i in 0..2u64 { if !(args[i].ty is .Date | .Time | .Null || (args[i].ty == .Str && args[i].op == .Const)) { fail bad("$name() with an INTERVAL needs dates or timestamps, not ${args[i].ty.name()}") } }
+        return list_call(name, .ListRange, Type.Time.listed(), int | 2 | (if step.flag { 4 } else { 0 }), [coerce(args[0].clone(), .Time)?, coerce(args[1].clone(), .Time)?, step.args[0].clone()])
+    }
+    let own: Vec<Expr> = if n == 1 { [Expr.int_const(0)] } else { [] }
+    for i in 0..n { own.push(need_int(args[i], name, i + 1)?) }
+    if n < 3 { own.push(Expr.int_const(1)) }
+    list_call(name, .ListRange, Type.Int.listed(), int, move own)
+}
+
+/// `x = ANY (list)`. ALL is NOT ANY of the opposite.
+pub fn bind_any(op: str, x: Expr, l: Expr) -> Expr fails { Error } {
+    let int: i64 = match op { "=" => 0, "<>" => 1, "<" => 2, "<=" => 3, ">" => 4, _ => 5 }
+    if !(l.ty.is_list() || l.ty == .Null) { fail bad("ANY and ALL need a list or a query, not ${l.ty.name()}") }
+    let (a, y) = with_item(need_list(l, "any", 1)?, x)?
+    list_call("any", .ListAny, .Bool, int, [move a, move y])
+}
+
+// ---------------------------------------------------------------- running them
+
+/// The elements of one list: element `i` is at `at[i]..at[i + 1]`.
+struct Cut { at: Vec<u64> = [] }
+
+priv fn Cut.len(c: Cut) -> u64 { c.at.len() - 1 }
+
+@inline
+priv fn Cut.elem(c: Cut, s: [u8], i: u64) -> [u8] { s[c.at[i]..c.at[i + 1]] }
+
+/// Places of the elements in order. NULL is behind the others, or before them if `first`.
+priv fn Cut.sorted(c: Cut, s: [u8], desc: bool, first: bool) -> Vec<u32> {
+    let some: Vec<u32> = []
+    let none: Vec<u32> = []
+    for i in 0..c.len() { if s[c.at[i]] == TAG_NULL { none.push(i.to_u32()) } else { some.push(i.to_u32()) } }
+    let at: [u64] = c.at
+    std.slice.sort_unstable_by(mut some, { x, y =>
+        let o = std.bytes.cmp(s[at[x]..at[x + 1]], s[at[y]..at[y + 1]])
+        if o == .Equal { x.cmp(y) } else if desc { o.reverse() } else { o }
+    })
+    if !first { some.append_copy(none); return some }
+    none.append_copy(some)
+    none
+}
+
+/// For each element that is not NULL, in order of value, whether it is the first of its kind.
+priv fn Cut.firsts(c: Cut, s: [u8]) -> Vec<bool> {
+    let out = Vec.filled<bool>(c.len(), false)
+    let last = NONE
+    for i in c.sorted(s, false, false) {
+        let k = i.to_u64()
+        if s[c.at[k]] == TAG_NULL { break }
+        out[k] = last == NONE || !std.bytes.eq(c.elem(s, last), c.elem(s, k))
+        last = k
+    }
+    out
+}
+
+/// Where in the sorted elements `x` is, or `NONE`.
+priv fn Cut.search(c: Cut, s: [u8], sorted: Vec<u32>, x: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(c.elem(s, sorted[mid].to_u64()), x) { .Equal => return true, .Less => { lo = mid + 1 }, .Greater => { hi = mid } }
+    }
+    false
+}
+
+/// The first and last place, from 1, that a slice of `n` elements covers.
+pub fn slice_ends(from: i64, to: i64, n: u64) -> (i64, i64) {
+    let k = n.to_i64()
+    let a = if from == std.i64.MIN { 1 } else if from < 0 { std.num.max(from + k + 1, 1) } else { std.num.max(from, 1) }
+    let z = if to < 0 { std.num.max(to, -k - 1) + k + 1 } else { std.num.min(to, k) }
+    (a, z)
+}
+
+priv fn count_out(steps: u64, name: str) fails { Error } { if steps > 200000000 { fail Error.new("Out of Range Error: $name() makes a list of more than 200 million elements") } }
+
+/// Runs a function about lists over `n` rows.
+pub fn list_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
+    let f = e.func
+    let c = Column { ty: e.ty, len: n }
+    if e.ty.is_bytes() { c.offs = Vec.with_capacity<u32>(n + 1); c.offs.push(0) }
+    if f is .ListValue | .ListOne {
+        for i in 0..n { for a in v { put_elem(mut c.bytes, a, i) }; if c.bytes.len() > MAX_LISTS { check_size(c, e.text)? }; c.offs.push(c.bytes.len().to_u32()) }
+        return c
+    }
+    if f == .ListCat && e.int == 0 {
+        for i in 0..n { for k in 0..v.len() { if v[k].is_valid(i) { c.bytes.push_bytes(v[k].text(i)) } }; if c.bytes.len() > MAX_LISTS { check_size(c, e.text)? }; c.offs.push(c.bytes.len().to_u32()) }
+        return c
+    }
+    // These have a use for a NULL that is not the list.
+    c.valid = if f == .ListAny { [] } else if f is .ListAt | .ListIntersect { v[0].valid.to_vec() } else if f == .ListResize { both_valid(v[0], Arg { ty: .Int, len: n, ints: [], floats: [], bools: [], offs: [], bytes: [], valid: [], codes: [] }) } else { all_valid(v) }
+    if f == .TextSplit { c.valid = v[0].valid.to_vec() }
+    let a = v[0]
+    let item = a.ty.item()
+    let cut = Cut {}
+    let two = Cut {}
+    let want: Vec<u8> = []
+    for i in 0..n {
+        let ok = c.valid.len() == 0 || c.valid[i] != 0
+        if !ok {
+            match c.ty { .Str | .List { .. } => c.offs.push(c.bytes.len().to_u32()), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.ints.push(0) }
+            continue
+        }
+        if f == .ListRange { push_range(e, v, i, mut c.bytes)?; check_size(c, e.text)?; c.offs.push(c.bytes.len().to_u32()); continue }
+        // ANY of a list that is NULL is ANY of nothing.
+        if f == .ListAny && !a.is_valid(i) { c.bools.push(0); if c.valid.len() > 0 { c.valid[i] = 1 }; continue }
+        let s = a.text(i)
+        match f {
+            .TextSplit => { split_text(s, v[1], i, mut c.bytes); check_size(c, e.text)?; c.offs.push(c.bytes.len().to_u32()); continue }
+            .TextSlice => {
+                let (from, to) = slice_ends(v[1].ints[i], v[2].ints[i], char_count(s).to_u64())
+                if from <= to { let x = char_at(s, from - 1); let y = x + char_at(s[x..], to - from + 1); c.bytes.push_bytes(s[x..y]) }
+                c.offs.push(c.bytes.len().to_u32())
+                continue
+            }
+            .ListLen => { c.ints.push(list_len(s, item).to_i64()); continue }
+            .ListGet => {
+                // Straight to the element when all have the same size.
+                let w = stride(item)
+                let k = v[1].ints[i]
+                if w > 0 {
+                    let m = (s.len() / w).to_i64()
+                    let at = if k < 0 { k.saturating_add(m) } else { k - 1 }
+                    if at >= 0 && at < m { push_at(mut c, i, s[at.to_u64() * w..(at.to_u64() + 1) * w]) } else { push_at(mut c, i, [TAG_NULL]) }
+                    continue
+                }
+                cut_list(s, item, mut cut.at)
+                let m = cut.len().to_i64()
+                let at = if k < 0 { k.saturating_add(m) } else { k - 1 }
+                if at >= 0 && at < m { push_at(mut c, i, cut.elem(s, at.to_u64())) } else { push_at(mut c, i, [TAG_NULL]) }
+                continue
+            }
+            _ => {}
+        }
+        cut_list(s, item, mut cut.at)
+        let m = cut.len()
+        match f {
+            .ListSlice => {
+                let step = if v.len() > 3 { v[3].ints[i] } else { 1 }
+                if step == 0 { fail Error.new("Invalid Input Error: the step of a slice cannot be zero") }
+                let (x, y) = (v[1].ints[i], v[2].ints[i])
+                if step == 1 {
+                    let (from, to) = slice_ends(x, y, m)
+                    if from <= to { c.bytes.push_bytes(s[cut.at[from.to_u64() - 1]..cut.at[to.to_u64()]]) }
+                } else {
+                    let (from, to) = slice_ends(x, y, m)
+                    if step < 0 {
+                        if x == std.i64.MIN { from = m.to_i64() }
+                        if y == std.i64.MAX { to = 1 }
+                        from = std.num.min(from, m.to_i64())
+                        to = std.num.max(to, 1)
+                    }
+                    let k = from
+                    while if step > 0 { k <= to } else { k >= to } { c.bytes.push_bytes(cut.elem(s, k.to_u64() - 1)); k = k.saturating_add(step) }
+                }
+            }
+            .ListHas | .ListAt => {
+                want.clear()
+                put_elem(mut want, v[1], i)
+                let hit: i64 = 0
+                for k in 0..m { if std.bytes.eq(cut.elem(s, k), want) { hit = k.to_i64() + 1; break } }
+                if f == .ListHas { c.bools.push(if hit > 0 { 1 } else { 0 }) }
+                else { c.ints.push(hit); if hit == 0 { late_null(mut c, i) } }
+                continue
+            }
+            .ListAny => {
+                want.clear()
+                put_elem(mut want, v[1], i)
+                let hit = false
+                let none = !v[1].is_valid(i) && m > 0
+                for k in 0..(if none { 0 } else { m }) {
+                    let x = cut.elem(s, k)
+                    if is_null_elem(x) { none = true; continue }
+                    let o = std.bytes.cmp(want, x)
+                    if match e.int { 0 => o == .Equal, 1 => o != .Equal, 2 => o == .Less, 3 => o != .Greater, 4 => o == .Greater, _ => o != .Less } { hit = true; break }
+                }
+                // What was found counts, whatever else is NULL.
+                c.bools.push(if hit { 1 } else { 0 })
+                if none && !hit { late_null(mut c, i) }
+                continue
+            }
+            .ListCat => for k in 0..v.len() { c.bytes.push_bytes(v[k].text(i)) }
+            .ListSort => for k in cut.sorted(s, e.int & 1 != 0, e.int & 2 != 0) { c.bytes.push_bytes(cut.elem(s, k.to_u64())) }
+            .ListGrade => for k in cut.sorted(s, e.int & 1 != 0, e.int & 2 != 0) { put_int_elem(mut c.bytes, k.to_i64() + 1) }
+            .ListReverse => for k in 0..m { c.bytes.push_bytes(cut.elem(s, m - 1 - k)) }
+            .ListDistinct => { let one = cut.firsts(s); for k in 0..m { if one[k] { c.bytes.push_bytes(cut.elem(s, k)) } } }
+            .ListUnique => { let k: i64 = 0; for x in cut.firsts(s) { if x { k += 1 } }; c.ints.push(k); continue }
+            .ListHasAny | .ListHasAll | .ListIntersect => {
+                // Nothing is in both when the other list is NULL.
+                let t: [u8] = if v[1].is_valid(i) { v[1].text(i) } else { b"" }
+                cut_list(t, item, mut two.at)
+                if f == .ListIntersect {
+                    let sorted = cut.sorted(s, false, false)
+                    let one = two.firsts(t)
+                    for k in 0..two.len() { if one[k] && cut.search(s, sorted, two.elem(t, k)) { c.bytes.push_bytes(two.elem(t, k)) } }
+                } else {
+                    let sorted = cut.sorted(s, false, false)
+                    let any = false
+                    let all = true
+                    for k in 0..two.len() {
+                        let x = two.elem(t, k)
+                        if is_null_elem(x) { continue }
+                        if cut.search(s, sorted, x) { any = true } else { all = false }
+                        if if f == .ListHasAny { any } else { !all } { break }
+                    }
+                    c.bools.push(if if f == .ListHasAny { any } else { all } { 1 } else { 0 })
+                    continue
+                }
+            }
+            .ListResize => {
+                let k = if v[1].is_valid(i) { v[1].ints[i] } else { 0 }
+                if k < 0 { fail Error.new("Invalid Input Error: a list cannot have $k elements") }
+                count_out(k.to_u64(), e.text)?
+                c.bytes.push_bytes(s[0..cut.at[std.num.min(k.to_u64(), m)]])
+                want.clear()
+                if v.len() > 2 { put_elem(mut want, v[2], i) } else { want.push(TAG_NULL); for _ in 1..stride(item) { want.push(0) } }
+                for _ in m..std.num.max(k.to_u64(), m) { c.bytes.push_bytes(want); if c.bytes.len() > MAX_LISTS { check_size(c, e.text)? } }
+            }
+            .ListRepeat => {
+                let k = std.num.max(v[1].ints[i], 0)
+                if s.len() > 0 { count_out(k.to_u64().saturating_mul(m), e.text)?; for _ in 0..k { c.bytes.push_bytes(s); if c.bytes.len() > MAX_LISTS { check_size(c, e.text)? } } }
+            }
+            .ListSelect => {
+                let t = open_one(v[1], i)
+                for k in 0..t.len {
+                    if !t.arg().is_valid(k) { fail Error.new("Invalid Input Error: ${e.text}() cannot take NULL as a place") }
+                    let at = t.ints[k]
+                    if at < 1 || at > m.to_i64() { c.bytes.push(TAG_NULL); for _ in 1..stride(item) { c.bytes.push(0) } } else { c.bytes.push_bytes(cut.elem(s, at.to_u64() - 1)) }
+                }
+            }
+            // With nothing to go by it leaves out NULL.
+            .ListWhere if e.int == 1 => for k in 0..m { if s[cut.at[k]] != TAG_NULL { c.bytes.push_bytes(cut.elem(s, k)) } }
+            .ListWhere => {
+                let t = open_one(v[1], i)
+                for k in 0..t.len {
+                    if !t.arg().is_valid(k) { fail Error.new("Invalid Input Error: ${e.text}() cannot take NULL for true or false") }
+                    if t.bools[k] == 0 { continue }
+                    if k >= m { c.bytes.push(TAG_NULL); for _ in 1..stride(item) { c.bytes.push(0) } } else { c.bytes.push_bytes(cut.elem(s, k)) }
+                }
+            }
+            .ListFlat => for k in 0..m { let x = cut.elem(s, k); if !is_null_elem(x) { c.bytes.push_bytes(x[1..x.len() - 1]) } }
+            .ListJoin => {
+                let t = open_one(a, i)
+                let some = false
+                for k in 0..t.len {
+                    if !t.arg().is_valid(k) { continue }
+                    if some { c.bytes.push_bytes(v[1].text(i)) }
+                    some = true
+                    c.bytes.push_bytes(t.arg().text(k))
+                }
+                if !some && t.len > 0 { late_null(mut c, i) }
+            }
+            .ListMath => { c.floats.push(vector_math(e, open_one(a, i), open_one(v[1], i))?); continue }
+            _ => fail Error.new("Internal Error: ${e.text}() has no code")
+        }
+        if c.bytes.len() > MAX_LISTS { check_size(c, e.text)? }
+        c.offs.push(c.bytes.len().to_u32())
+    }
+    c
+}
+
+/// From here on the exact limit is worth looking at.
+const MAX_LISTS: u64 = 3900000000
+
+/// Makes row `i`, which is the last one so far, null.
+priv fn late_null(mut c: Column, i: u64) {
+    if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
+    c.valid[i] = 0
+}
+
+/// Row `i` of `c`, whose length is set already, becomes the element `s`.
+priv fn push_at(mut c: Column, i: u64, s: [u8]) {
+    let none = is_null_elem(s)
+    let one = Column.new(c.ty)
+    one.push_elem(s)
+    match c.ty { .Str | .List { .. } => c.push_text(one.arg().text(0)), .Float => c.floats.push(one.floats[0]), .Bool => c.bools.push(one.bools[0]), _ => c.ints.push(one.ints[0]) }
+    if none { late_null(mut c, i) }
+}
+
+priv fn open_one(a: Arg, i: u64) -> Column {
+    let c = Column.new(a.ty.item())
+    let s = a.text(i)
+    let at: u64 = 0
+    while at < s.len() { let end = elem_end(s, at, c.ty); c.push_elem(s[at..end]); at = end }
+    c
+}
+
+priv fn put_int_elem(mut out: Vec<u8>, x: i64) { out.push(TAG_VALUE); out.push_u64_be(x.to_u64() ^ 0x8000000000000000) }
+
+priv fn push_range(e: Expr, v: Vec<Arg>, i: u64, mut out: Vec<u8>) fails { Error } {
+    let from = v[0].ints[i]
+    let to = v[1].ints[i]
+    let step = v[2].ints[i]
+    let closed = e.int & 1 != 0
+    if e.int & 4 == 0 {
+        if step == 0 { return }
+        let n = count_steps(from, to, step, closed)
+        count_out(n, e.text)?
+        for k in 0..n { put_int_elem(mut out, from.wrapping_add(step.wrapping_mul(k.to_i64()))) }
+        return
+    }
+    if step == 0 { return }
+    let at = from
+    while if step > 0 { at < to } else { at > to } || (closed && at == to) {
+        put_int_elem(mut out, at)
+        let next = add_months(at.div_floor(DAY_US), step) * DAY_US + at.rem_floor(DAY_US)
+        if next == at { return }
+        at = next
+    }
+}
+
+/// Splits `s` at every `sep`, or into characters when that is empty. Without one it stays whole.
+priv fn split_text(s: [u8], sep: Arg, i: u64, mut out: Vec<u8>) {
+    let k: [u8] = if sep.is_valid(i) { sep.text(i) } else { [] }
+    let at: u64 = 0
+    if sep.is_valid(i) {
+        while at < s.len() {
+            if k.len() == 0 { let end = next_char(s, at); if end == s.len() { break }; put_text_elem(mut out, s[at..end]); at = end; continue }
+            let hit = if s.len() - at < k.len() { s.len() } else { std.bytes.find(s, at, s.len(), k) }
+            if hit >= s.len() { break }
+            put_text_elem(mut out, s[at..hit])
+            at = hit + k.len()
+        }
+    }
+    put_text_elem(mut out, s[at..])
+}
+
+pub fn put_text_elem(mut out: Vec<u8>, s: [u8]) { out.push(TAG_VALUE); put_escaped(mut out, s) }
+
+priv fn vector_math(e: Expr, a: Column, b: Column) -> f64 fails { Error } {
+    if a.len != b.len { fail Error.new("Invalid Input Error: ${e.text}() needs lists of the same length, not ${a.len} and ${b.len}") }
+    if holes(a.arg()) || holes(b.arg()) { fail Error.new("Invalid Input Error: ${e.text}() cannot take lists with NULL in them") }
+    let dot = 0.0
+    let far = 0.0
+    let p = 0.0
+    let q = 0.0
+    for i in 0..a.len {
+        let x = a.floats[i]
+        let y = b.floats[i]
+        dot += x * y
+        far += (x - y) * (x - y)
+        p += x * x
+        q += y * y
+    }
+    let like = std.num.clamp(dot / (p * q).sqrt(), -1.0, 1.0)
+    match e.int { 0 => far.sqrt(), 1 => like, 2 => 1.0 - like, 3 => dot, _ => -dot }
+}
+
+/// Runs an aggregate over the elements of each list.
+pub fn fold_lists(e: Expr, b: Batch) -> Column fails { Error } {
+    let own = eval_own(e.args[0], b)?
+    let a = pick(e.args[0], b, own)
+    let o = open_lists(a)
+    let g = Groups.new([.Int], [AggCol { kind: e.agg, input: o.vals.ty, ty: e.ty, arg: 0, sep: e.qual.clone(), q: e.float }])
+    let owner = Column { ty: .Int, len: o.vals.len, ints: [r.to_i64() for r in o.row] }
+    let at: u64 = 0
+    while at < o.vals.len {
+        let end = std.num.min(at + VEC, o.vals.len)
+        let x = o.vals.window(at, end)
+        g.add_rows([owner.window(at, end)], [x], [x], end - at, at)
+        at = end
+    }
+    let made = g.into_chunk()?
+    let place = Vec.filled<u32>(b.len, NO_ROW)
+    for i in 0..made.len { place[made.cols[0].ints[i].to_u64()] = i.to_u32() }
+    let c = gather_or_null(made.cols[1].arg(), place)
+    if c.offs.len() == 0 && c.ty.is_bytes() { c.offs.push(0) }
+    // Nothing at all still has a count.
+    if e.agg is .Count | .ApproxCount | .Entropy { for i in 0..b.len { if place[i] == NO_ROW && a.is_valid(i) { c.valid[i] = 1; if e.agg == .Entropy { c.floats[i] = 0.0 } else { c.ints[i] = 0 } } } }
+    c
+}
+
+/// list_transform() and list_filter(): `args[1]` is worked out once for each element, which it knows as
+/// parameter `index`, and its place as the one after that.
+pub fn map_lists(e: Expr, b: Batch) -> Column fails { Error } {
+    let own = eval_own(e.args[0], b)?
+    let a = pick(e.args[0], b, own)
+    let o = open_lists(a)
+    let body = e.args[1]
+    if o.vals.len == 0 { return Column { ty: e.ty, len: b.len, offs: Vec.filled<u32>(b.len + 1, 0), valid: a.valid.to_vec() } }
+    let place = Column { ty: .Int, len: o.vals.len }
+    for i in 0..o.row.len() { place.ints.push(if i > 0 && o.row[i] == o.row[i - 1] { place.ints[i - 1] + 1 } else { 1 }) }
+    let around = Surround.new(body, b, o.row)
+    let part = Batch { cols: args_of(around.cols), len: o.vals.len, seed: b.seed, params: around.args() }
+    part.params.push((e.index, o.vals.arg()))
+    part.params.push((e.index + 1, place.arg()))
+    if e.func == .ListMap {
+        let c = close_lists(eval(body, part)?.arg(), o.row, b.len, a.valid.to_vec())
+        check_size(c, e.text)?
+        return c
+    }
+    let sel = Vec.filled<u32>(part.len, 0)
+    sel.truncate(eval_filter(body, part, mut sel)?)
+    close_lists(gather(o.vals.arg(), sel).arg(), [o.row[i] for i in sel], b.len, a.valid.to_vec())
+}
+
+/// What an expression inside a list function reads from the rows around it, for rows `sel`.
+struct Surround { cols: Vec<Column>, ids: Vec<u64>, params: Vec<Column> }
+
+priv fn Surround.new(body: Expr, b: Batch, sel: [u32]) -> Surround {
+    let used = Vec.filled<bool>(b.cols.len(), false)
+    mark_used(body, mut used)
+    let r = Surround { cols: [], ids: [], params: [] }
+    for i in 0..b.cols.len() { r.cols.push(if used[i] { gather(b.cols[i], sel) } else { Column.new(b.cols[i].ty) }) }
+    for p in b.params { r.ids.push(p.0); r.params.push(gather(p.1, sel)) }
+    r
+}
+
+priv fn Surround.args(r: Surround) -> Vec<(u64, Arg)> from { r } {
+    let out: Vec<(u64, Arg)> = []
+    for i in 0..r.ids.len() { out.push((r.ids[i], r.params[i].arg())) }
+    out
+}
+
+priv fn mark_used(e: Expr, mut used: Vec<bool>) {
+    if e.op == .Col { used[e.index] = true }
+    for a in e.args { mark_used(a, mut used) }
+}
+
+/// list_reduce(): goes through all lists at the same time, one element of each per step. Parameter
+/// `index` is the value so far, and the ones after it are the element and its place.
+pub fn reduce_lists(e: Expr, b: Batch) -> Column fails { Error } {
+    let own = eval_own(e.args[0], b)?
+    let a = pick(e.args[0], b, own)
+    let o = open_lists(a)
+    let from = Vec.filled<u32>(b.len, 0)
+    let many = Vec.filled<u32>(b.len, 0)
+    for i in 0..o.row.len() { let r = o.row[i]; if many[r] == 0 { from[r] = i.to_u32() }; many[r] += 1 }
+    // The values so far, and which one belongs to each row.
+    let vals = Column.new(e.ty)
+    let place = Vec.filled<u32>(b.len, NO_ROW)
+    let seeded = e.args.len() > 2
+    if seeded { vals = eval(e.args[2], b)?; for i in 0..b.len { if a.is_valid(i) { place[i] = i.to_u32() } } }
+    else {
+        let sel: Vec<u32> = []
+        for i in 0..b.len {
+            if !a.is_valid(i) { continue }
+            if many[i] == 0 { fail Error.new("Invalid Input Error: ${e.text}() of an empty list needs a third argument to start with") }
+            place[i] = sel.len().to_u32()
+            sel.push(from[i])
+        }
+        vals = gather(o.vals.arg(), sel)
+    }
+    let k: u32 = if seeded { 0 } else { 1 }
+    loop {
+        let rows: Vec<u32> = [i.to_u32() for i in 0..b.len if many[i] > k]
+        if rows.len() == 0 { break }
+        let sofar = gather(vals.arg(), [place[r] for r in rows])
+        let next = gather(o.vals.arg(), [from[r] + k for r in rows])
+        let at = Column { ty: .Int, len: rows.len(), ints: Vec.filled<i64>(rows.len(), k.to_i64() + 1) }
+        let around = Surround.new(e.args[1], b, rows)
+        let part = Batch { cols: args_of(around.cols), len: rows.len(), seed: b.seed.wrapping_add(k.to_u64()), params: around.args() }
+        part.params.push((e.index, sofar.arg()))
+        part.params.push((e.index + 1, next.arg()))
+        part.params.push((e.index + 2, at.arg()))
+        let made = eval(e.args[1], part)?
+        // Values that no row needs any more are dropped now and then.
+        if vals.len > b.len * 4 + 1024 {
+            let live: Vec<u32> = []
+            for i in 0..b.len { if place[i] != NO_ROW { live.push(place[i]); place[i] = live.len().to_u32() - 1 } }
+            vals = gather(vals.arg(), live)
+        }
+        for i in 0..rows.len() { place[rows[i]] = (vals.len + i).to_u32() }
+        vals.append(made.arg())
+        k += 1
+    }
+    let c = gather_or_null(vals.arg(), place)
+    if c.offs.len() == 0 && c.ty.is_bytes() { c.offs.push(0) }
+    c
+}

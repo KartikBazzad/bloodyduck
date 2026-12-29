@@ -2,13 +2,19 @@ namespace bloodyduck
 
 /// Up to `VEC` rows flowing through a pipeline. Columns are borrowed.
 /// `seed` tells the batches of a statement apart, for random().
-pub struct Batch { pub cols: Vec<Arg>, pub len: u64, pub seed: u64 = 0 }
+/// `params` are the parameters of the lambdas around, by their numbers.
+pub struct Batch { pub cols: Vec<Arg>, pub len: u64, pub seed: u64 = 0, pub params: Vec<(u64, Arg)> = [] }
 
 /// Evaluates `e` for every row of `b` into a new column.
 pub fn eval(e: Expr, b: Batch) -> Column fails { Error } {
     match e.op {
         .Col => b.cols[e.index].to_column()
         .Const => splat(e, b.len)
+        .Param => {
+            for p in b.params { if p.0 == e.index { return p.1.to_column() } }
+            fail Error.new("Internal Error: parameter ${e.text} has no value")
+        }
+        .Unnest => fail misplaced()
         .Add | .Sub | .Mul | .Div | .IntDiv | .Mod => arith(e, b)?
         .Eq | .Ne | .Lt | .Le | .Gt | .Ge => compare(e, b)?
         .Distinct | .NotDistinct => distinct_from(e, b)?
@@ -78,6 +84,7 @@ pub fn splat(e: Expr, n: u64) -> Column {
         .Float => { c.floats = Vec.filled<f64>(n, e.float) }
         .Bool => { c.bools = Vec.filled<u8>(n, e.int.to_u8()) }
         .Str => { c.offs.push(0); for _ in 0..n { c.bytes.push_str(e.text); c.offs.push(c.bytes.len().to_u32()) } }
+        .List { .. } => { c.offs.push(0); for _ in 0..n { c.bytes.push_bytes(e.raw); c.offs.push(c.bytes.len().to_u32()) } }
         _ => { c.ints = Vec.filled<i64>(n, e.int) }
     }
     c
@@ -122,8 +129,8 @@ priv fn compare(e: Expr, b: Batch) -> Column fails { Error } {
                 .Lt | .Ge => lt_float(l.floats, y.float, flip, mut c.bools)
                 _ => gt_float(l.floats, y.float, flip, mut c.bools)
             }
-        } else if x.ty == .Str {
-            let k: [u8] = y.text
+        } else if x.ty.is_bytes() {
+            let k: [u8] = if x.ty == .Str { y.text } else { y.raw }
             if e.op is .Eq | .Ne { test_text(l, mut c.bools, { s => if std.bytes.eq(s, k) { 1u8 ^ flip } else { flip } }) }
             else { test_text(l, mut c.bools, { s => order_byte(std.bytes.cmp(s, k), e.op) ^ flip }) }
         } else {
@@ -144,7 +151,7 @@ priv fn compare(e: Expr, b: Batch) -> Column fails { Error } {
             .Lt | .Ge => lt_floats(l.floats, r.floats, flip, mut c.bools)
             _ => lt_floats(r.floats, l.floats, flip, mut c.bools)
         }
-        .Str => { for i in 0..b.len { c.bools[i] = order_byte(std.bytes.cmp(l.text(i), r.text(i)), e.op) ^ flip } }
+        .Str | .List { .. } => { for i in 0..b.len { c.bools[i] = order_byte(std.bytes.cmp(l.text(i), r.text(i)), e.op) ^ flip } }
         .Bool => { for i in 0..b.len { c.bools[i] = order_byte(l.bools[i].cmp(r.bools[i]), e.op) ^ flip } }
         _ => match e.op {
             .Eq | .Ne => eq_ints(l.ints, r.ints, flip, mut c.bools)
@@ -185,7 +192,7 @@ pub fn row_eq(l: Arg, i: u64, r: Arg, j: u64) -> bool {
     match l.ty {
         .Float => l.floats[i] == r.floats[j] || (l.floats[i].is_nan() && r.floats[j].is_nan())
         .Bool => l.bools[i] == r.bools[j]
-        .Str => std.bytes.eq(l.text(i), r.text(j))
+        .Str | .List { .. } => std.bytes.eq(l.text(i), r.text(j))
         _ => l.ints[i] == r.ints[j]
     }
 }
@@ -200,7 +207,7 @@ pub fn row_cmp(l: Arg, i: u64, r: Arg, j: u64) -> Ordering {
             else if x.is_nan() { if y.is_nan() { .Equal } else { .Greater } } else { .Less }
         }
         .Bool => l.bools[i].cmp(r.bools[j])
-        .Str => std.bytes.cmp(l.text(i), r.text(j))
+        .Str | .List { .. } => std.bytes.cmp(l.text(i), r.text(j))
         _ => l.ints[i].cmp(r.ints[j])
     }
 }
@@ -328,10 +335,19 @@ priv fn negate(e: Expr, b: Batch) -> Column fails { Error } {
     c
 }
 
-/// Rows `sel` of a batch, copied.
+/// Rows `sel` of a batch, copied: its columns and then its parameters.
 pub fn gather_batch(b: Batch, sel: [u32]) -> Vec<Column> {
     let out: Vec<Column> = []
-    for a in b.cols { out.push(gather(a, sel)) }
+    // A lambda gets the columns it does not read without their rows.
+    for a in b.cols { out.push(if a.len < b.len { Column.new(a.ty) } else { gather(a, sel) }) }
+    for p in b.params { out.push(gather(p.1, sel)) }
+    out
+}
+
+/// A batch like `b` with what `gather_batch` made of it.
+pub fn Batch.with(b: Batch, own: Vec<Column>, len: u64) -> Batch from { own } {
+    let out = Batch { cols: [], len, seed: b.seed }
+    for i in 0..own.len() { if i < b.cols.len() { out.cols.push(own[i].arg()) } else { out.params.push((b.params[i - b.cols.len()].0, own[i].arg())) } }
     out
 }
 
@@ -358,7 +374,7 @@ priv fn case_when(e: Expr, b: Batch) -> Column fails { Error } {
         if last && !e.flag { break }
         let all = left.len() == n
         let own: Vec<Column> = if all { [] } else { gather_batch(b, left) }
-        let part = Batch { cols: if all { b.cols.clone() } else { args_of(own) }, len: left.len(), seed: b.seed }
+        let part = if all { Batch { cols: b.cols.clone(), len: b.len, seed: b.seed, params: b.params.clone() } } else { b.with(own, left.len()) }
         if last {
             results.push(eval(e.args[e.args.len() - 1], part)?)
             for i in 0..left.len() { which[left[i]] = results.len().to_u32() - 1; place[left[i]] = i.to_u32() }
@@ -371,7 +387,7 @@ priv fn case_when(e: Expr, b: Batch) -> Column fails { Error } {
         if hits == part.len { results.push(eval(e.args[k * 2 + 1], part)?) }
         else {
             let sub = gather_batch(part, sel)
-            results.push(eval(e.args[k * 2 + 1], Batch { cols: args_of(sub), len: hits, seed: b.seed })?)
+            results.push(eval(e.args[k * 2 + 1], part.with(sub, hits))?)
         }
         let id = results.len().to_u32() - 1
         for i in 0..hits { which[left[sel[i]]] = id; place[left[sel[i]]] = i.to_u32() }
@@ -401,8 +417,8 @@ priv fn in_list(e: Expr, b: Batch) -> Column fails { Error } {
             for i in 0..b.len { if x[i] == want { c.bools[i] = 1 } }
             continue
         }
-        if a.ty == .Str && is_scalar(e.args[k]) {
-            let want: [u8] = e.args[k].text
+        if a.ty.is_bytes() && is_scalar(e.args[k]) {
+            let want: [u8] = if a.ty == .Str { e.args[k].text } else { e.args[k].raw }
             let m = Vec.filled<u8>(b.len, 0)
             test_text(a, mut m, { s => if std.bytes.eq(s, want) { 1 } else { 0 } })
             for i in 0..b.len { c.bools[i] = c.bools[i] | m[i] }
@@ -508,6 +524,7 @@ pub fn write_value(mut out: Vec<u8>, a: Arg, i: u64) {
         .Date => write_date(mut out, a.ints[i])
         .Time => write_time(mut out, a.ints[i])
         .Dec { w, s } => write_decimal(mut out, a.ints[i], w, s)
+        .List { .. } => write_list(mut out, a.text(i), a.ty)
     }
 }
 
@@ -583,6 +600,7 @@ pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
     if a.ty == to { return a.to_column() }
     if a.ty == .Null { return Column.nulls(to, a.len) }
     let n = a.len
+    if to.is_list() { return cast_to_list(a, to, soft)? }
     let c = Column { ty: to, len: n, valid: a.valid.to_vec() }
     if to == .Str {
         c.offs.push(0)
@@ -638,7 +656,7 @@ pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
     if a.ty == .Int && to == .Bool { for i in 0..n { c.bools[i] = if a.ints[i] != 0 { 1 } else { 0 } }; return c }
     if a.ty == .Date && to == .Time { for i in 0..n { c.ints[i] = a.ints[i].wrapping_mul(DAY_US) }; return c }
     if a.ty == .Time && to == .Date { for i in 0..n { c.ints[i] = a.ints[i].div_floor(DAY_US) }; return c }
-    fail Error.new("Conversion Error: cannot cast ${a.ty.name()} to ${to.name()}")
+    fail no_cast(a.ty, to)
 }
 
 test "LIKE handles wildcards and multi-byte characters" {

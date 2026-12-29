@@ -274,7 +274,7 @@ priv fn better(r: Ready, x: Arg, rows: [u32], max: bool, a: u32, b: u32) -> u32 
     if p < q { return a }
     if q < p { return b }
     // Of equals the first counts, which matters to arg_min and arg_max.
-    if x.ty != .Str { return std.num.min(a, b) }
+    if !x.ty.is_bytes() { return std.num.min(a, b) }
     let o = std.bytes.cmp(x.text(rows[a].to_u64()), x.text(rows[b].to_u64()))
     if o == .Equal { return std.num.min(a, b) }
     if (o == .Less) != max { a } else { b }

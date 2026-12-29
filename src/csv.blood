@@ -63,7 +63,7 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
             .Date => parse_date(s).is_some()
             .Time => parse_time(s).is_some()
             .Dec { .. } => parse_int_like(s, t).is_some()
-            .Str => true
+            .Str | .List { .. } => true
         }
         if ok { return if t == .Null { .Bool } else { t } }
         t = match t {
@@ -141,22 +141,31 @@ pub fn store(mut c: Column, d: [u8], cell: Cell, def: ColDef) fails { Error } {
     }
     match c.ty {
         .Str => {
-            if cell.escaped {
-                let v: Vec<u8> = []
-                let i: u64 = 0
-                while i < s.len() { v.push(s[i]); i += if s[i] == '"' { 2 } else { 1 } }
-                c.push_text(v)
-            } else { c.push_text(s) }
+            if cell.escaped { c.push_text(plain_cell(s)) } else { c.push_text(s) }
         }
         .Float => {
             let v: Option<f64> = try std.num.parse_f64_bytes(s)
             c.floats.push(v ?? fail bad_cell(s, def))
+        }
+        .List { .. } => {
+            let one = Column { ty: .Str, len: 1 }
+            if cell.escaped { one.push_text(plain_cell(s)) } else { one.push_text(s) }
+            let made = cast_to_list(one.arg(), c.ty, false) catch { Error { .. } => fail bad_cell(s, def) }
+            c.push_text(made.arg().text(0))
         }
         .Bool => c.bools.push(if parse_bool(s) ?? fail bad_cell(s, def) { 1 } else { 0 })
         _ => c.ints.push(parse_int_like(s, c.ty) ?? fail bad_cell(s, def))
     }
     if c.valid.len() > 0 { c.valid.push(1) }
     c.len += 1
+}
+
+/// A quoted cell with its doubled quotes undone.
+priv fn plain_cell(s: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() { v.push(s[i]); i += if s[i] == '"' { 2 } else { 1 } }
+    v
 }
 
 priv fn bad_cell(s: [u8], def: ColDef) -> Error {
@@ -191,7 +200,7 @@ priv fn push_csv(mut out: Vec<u8>, c: Chunk, delim: u8) {
             if k > 0 { out.push(delim) }
             let a = c.cols[k].arg()
             if a.ty == .Str { if a.is_valid(i) { quote(mut out, a.text(i), delim, true) } }
-            else { cell.clear(); write_value(mut cell, a, i); out.push_bytes(cell) }
+            else { cell.clear(); write_value(mut cell, a, i); if a.ty.is_list() { quote(mut out, cell, delim, false) } else { out.push_bytes(cell) } }
         }
         out.push('\n')
     }

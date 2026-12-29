@@ -241,7 +241,7 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             } else if s.query.len() > 0 {
                 let q = s.query[0].clone()
                 if s.empty { q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Sub, sub: [move q] }], limit: .Some(0) } }
-                let p = planned(db, q)?
+                let p = planned_table(db, q)?
                 t.cols = columns_of(p.fields)
                 if s.names.len() > t.cols.len() { fail bad("the query has ${t.cols.len()} columns but ${s.names.len()} names were given") }
                 for i in 0..s.names.len() { t.cols[i].name = s.names[i].clone() }
@@ -349,6 +349,7 @@ pub fn describe_plan(p: Plan, db: Db, depth: u64, trace: Trace, mut out: Vec<str
         }
         .UnionAll => "UNION ALL"
         .Window => "WINDOW ${p.exprs.len()} functions"
+        .Unnest => "UNNEST ${if p.join == .Left { "LEFT " } else { "" }}${std.text.join(exprs, ", ")}"
     }
     out.push("$pad$what  ${trace.note(p)}")
     for k in p.kids { describe_plan(k, db, depth + 1, trace, mut out) }

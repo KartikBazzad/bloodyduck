@@ -254,7 +254,7 @@ pub fn cost_of(chunks: Vec<Chunk>) -> u64 {
 /// Text as it is in memory, because it takes longer to make it small than to write it. Everything
 /// else has the format of the database file. Three counts, then offsets, text, codes and nulls.
 priv fn pack_temp(c: Column) -> Vec<u8> {
-    if c.ty != .Str { return pack(c) }
+    if !c.ty.is_bytes() { return pack(c) }
     // Rows of a column that was cut out of a larger one need only their own part of the text.
     let from = if c.offs.len() > 0 { c.offs[0].to_u64() } else { 0 }
     let to = if c.offs.len() > 0 { c.offs[c.offs.len() - 1].to_u64() } else { 0 }
@@ -271,8 +271,8 @@ priv fn pack_temp(c: Column) -> Vec<u8> {
 
 /// Undoes `pack_temp`, in the memory of an old column.
 priv fn unpack_temp(mut c: Column, d: [u8], ty: Type, len: u64) fails { Error } {
-    if ty != .Str { unpack_into(mut c, d, ty, len)?; return }
-    if c.ty != .Str { c = Column.new(.Str) }
+    if !ty.is_bytes() { unpack_into(mut c, d, ty, len)?; return }
+    if c.ty != ty { c = Column.new(ty) }
     c.len = len
     let offs = std.bytes.load_u64_le(d, 0)
     let codes = std.bytes.load_u64_le(d, 8)

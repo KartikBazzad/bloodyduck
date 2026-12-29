@@ -164,7 +164,7 @@ function setBusy(on) {
 }
 
 const cell = (tag, text, cls) => { const c = document.createElement(tag); c.textContent = text; if (cls) c.className = cls; return c; };
-const numeric = (type) => type === "BIGINT" || type === "DOUBLE" || type.startsWith("DECIMAL");
+const numeric = (type) => type === "BIGINT" || type === "DOUBLE" || (type.startsWith("DECIMAL") && !type.endsWith("]"));
 function show(out) {
   const box = $("answer");
   box.replaceChildren();

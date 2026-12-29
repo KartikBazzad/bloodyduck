@@ -5,6 +5,8 @@ namespace bloodyduck
 @derive(Copy, Eq)
 pub enum Op {
     Name, Star, Call, Subquery, Exists, InQuery
+    /// A parameter of a lambda; `index` says which.
+    Param
     /// `x > ANY (SELECT ...)`, with the operator in `text`.
     AnyQuery
     Col, Const
@@ -12,6 +14,8 @@ pub enum Op {
     Eq, Ne, Lt, Le, Gt, Ge, And, Or, Not
     IsNull, IsNotNull, Distinct, NotDistinct
     Like, ILike, InList, Case, Cast, Func, Agg, Window
+    /// `unnest(list)`: the row is repeated for each element.
+    Unnest
 }
 
 @derive(Copy, Eq)
@@ -49,6 +53,8 @@ pub struct Expr {
     pub qual: str = ""
     /// Name, function name or text constant.
     pub text: str = ""
+    /// List constant, see `nested.blood`.
+    pub raw: Vec<u8> = []
     /// Integer, boolean, date or timestamp constant.
     pub int: i64 = 0
     pub float: f64 = 0.0
@@ -96,6 +102,8 @@ pub struct From {
     /// Arguments with a name, as in `read_parquet('a', filename=true)`.
     pub opts: Vec<(str, Expr)> = []
     pub sub: Vec<Select> = []
+    /// WITH ORDINALITY: one more column, which numbers the rows.
+    pub counted: bool = false
     /// `sub` is the query of a view, which cannot see the names around it.
     pub closed: bool = false
     pub kids: Vec<From> = []

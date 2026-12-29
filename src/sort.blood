@@ -13,7 +13,7 @@ pub fn order_bits(a: Arg, i: u64) -> u64 {
             if b >> 63 == 1 { ~b } else { b | 0x8000000000000000 }
         }
         .Bool => a.bools[i].to_u64()
-        .Str => text_bits(a.text(i), 0)
+        .Str | .List { .. } => text_bits(a.text(i), 0)
         _ => a.ints[i].to_u64() ^ 0x8000000000000000
     }
 }
@@ -101,7 +101,7 @@ priv fn codes_of(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> (Vec<u64>, Vec<u
         if ty == .Float { break }
         let p = Packed { key: k, lo: std.i64.MAX, hi: std.i64.MIN, shift: 0, nulls: false }
         if ty == .Bool { p.ints = Vec.from_fn(n, { i => keys[k].bools[i].to_i64() }) }
-        if ty == .Str {
+        if ty.is_bytes() {
             let (start, most) = shared_start(keys[k], blocks)
             same = start
             if short_texts(keys[k], start, most, blocks) is .Some(v) { p.ints = move v } else { break }
@@ -150,7 +150,7 @@ priv fn codes_of(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> (Vec<u64>, Vec<u
             for i in 0..part.len() {
                 let bits: u64 = 0
                 if a.is_valid(from + i) {
-                    bits = if a.ty == .Str { text_bits(a.text(from + i), same) } else { order_bits(a, from + i) }
+                    bits = if a.ty.is_bytes() { text_bits(a.text(from + i), same) } else { order_bits(a, from + i) }
                     if desc { bits = ~bits }
                     if nulls { bits = (bits >> 1) | (if first { 0x8000000000000000 } else { 0 }) }
                 } else if !first { bits = std.u64.MAX }
@@ -163,7 +163,7 @@ priv fn codes_of(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> (Vec<u64>, Vec<u
     (move codes, move cuts)
 }
 
-priv fn holes(a: Arg) -> bool { for v in a.valid { if v == 0 { return true } }; false }
+pub fn holes(a: Arg) -> bool { for v in a.valid { if v == 0 { return true } }; false }
 
 /// Compares two rows whose codes are equal on the keys from `from` on.
 priv fn compare_rest(keys: [Arg], spec: [OrderBy], from: u64, i: u64, j: u64) -> Ordering {

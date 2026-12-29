@@ -115,7 +115,7 @@ pub fn pack(c: Column) -> Vec<u8> {
             if nulls { put_nums(mut out, fill_nulls(c.ints, c.valid)) } else { put_nums(mut out, c.ints) }
         }
         .Float => if nulls { pack_floats(mut out, fill_nulls(c.floats, c.valid), nulls) } else { pack_floats(mut out, c.floats, nulls) }
-        .Str => pack_text(mut out, c, nulls)
+        .Str | .List { .. } => pack_text(mut out, c, nulls)
     }
     if nulls { put_nums(mut out, Vec.from_fn(c.len, { i => if c.valid[i] != 0 { 1i64 } else { 0 } })) }
     out.push_u64_le(0)
@@ -217,7 +217,7 @@ priv fn fits(kind: u8, ty: Type) -> bool {
     match ty {
         .Bool | .Null => kind == K_BITS || kind == K_BOOL
         .Float => kind == K_FLOAT || kind == K_RAW || kind == K_SCALED
-        .Str => kind == K_WORDS || kind == K_CODES || kind == K_TEXT || kind == K_DICT
+        .Str | .List { .. } => kind == K_WORDS || kind == K_CODES || kind == K_TEXT || kind == K_DICT
         .Int | .Date | .Time | .Dec { .. } => kind == K_NUMS || kind == K_INT
     }
 }

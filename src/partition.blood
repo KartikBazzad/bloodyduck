@@ -57,7 +57,7 @@ priv fn same_value(a: Arg, i: u64, k: u64) -> bool {
     if !a.is_valid(i) { return true }
     match a.ty {
         .Null => true
-        .Str => (a.codes.len() > 0 && a.codes[i] == a.codes[k]) || std.bytes.eq(a.text(i), a.text(k))
+        .Str | .List { .. } => (a.codes.len() > 0 && a.codes[i] == a.codes[k]) || std.bytes.eq(a.text(i), a.text(k))
         .Float => a.floats[i].to_bits() == a.floats[k].to_bits()
         .Bool => a.bools[i] == a.bools[k]
         _ => a.ints[i] == a.ints[k]
@@ -91,6 +91,7 @@ pub fn copy_split(db: Db, q: Select, s: Stmt, parquet: bool) -> u64 needs { std.
     let c = Ctx {}
     let p = plan_select(mut c, db, q)?
     let fields = p.fields.clone()
+    if parquet { no_lists(fields)? }
     let by: Vec<u64> = []
     for n in s.split.by {
         let hits: Vec<u64> = [i for i in 0..fields.len() if same(fields[i].name, n)]
@@ -219,7 +220,7 @@ priv fn write_jobs(r: Rel, jobs: Vec<FileJob>, kept: Vec<u64>, s: Stmt, parquet:
         }
         let ids: Vec<u64> = Vec.from_fn(to - from, { i => from + i })
         let done: Vec<Result<bool, Error>> = std.tasks.par_map_dynamic(ids, 1, { i =>
-            let t = Table { name: "", cols: [ColDef { name: r.fields[k].name.clone(), ty: if r.fields[k].ty == .Null { .Int } else { r.fields[k].ty } } for k in kept] }
+            let t = Table { name: "", cols: [ColDef { name: r.fields[k].name.clone(), ty: r.fields[k].ty.stored() } for k in kept] }
             for x in jobs[i].rows {
                 let c = if r.chunks[x.chunk].in_temp() { held[loaded.get_cloned(x.chunk) ?? 0] } else { r.chunks[x.chunk] }
                 t.append_rows(c, kept, x.from, x.to)

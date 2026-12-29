@@ -93,7 +93,7 @@
     </figure>
     <div class="notes">
       <p>Money columns are DECIMAL(15,2) in both databases. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
-      <p>All 22 answers match DuckDB’s to the last digit. So do 1,687 edge-case queries, and more than 10,000 random ones, apart from DECIMAL results too long for 64 bits, which BloodyDuck refuses.</p>
+      <p>All 22 answers match DuckDB’s to the last digit. So do 1,982 edge-case queries, and more than 10,000 random ones, apart from DECIMAL results too long for 64 bits, which BloodyDuck refuses.</p>
     </div>
   </section>
 
@@ -153,8 +153,9 @@ group by all</code></pre>
           <li>Window functions with ROWS, RANGE and GROUPS frames</li>
           <li>Common table expressions, also recursive ones, and subqueries anywhere</li>
           <li>Medians, quantiles, string_agg and arg_max, each with FILTER, DISTINCT and ORDER BY</li>
-          <li>Over 200 functions, from dates to correlations</li>
+          <li>Over 250 functions, from dates to correlations</li>
           <li>Exact DECIMAL, next to BIGINT, DOUBLE, VARCHAR, BOOLEAN, DATE and TIMESTAMP</li>
+          <li>Lists, with unnest, lambdas and some 60 functions</li>
           <li>Regular expressions with DuckDB’s syntax, and no pattern that can make them hang</li>
           <li>Views, ALTER TABLE, temporary tables and RETURNING</li>
           <li>SUMMARIZE, for a first look at any table or file</li>
@@ -166,7 +167,7 @@ group by all</code></pre>
       <div>
         <h3>Not yet</h3>
         <ul>
-          <li>Lists, structs and JSON</li>
+          <li>Structs, JSON, and lists in Parquet files</li>
           <li>Time zones</li>
           <li>Indexes, and constraints other than NOT NULL</li>
           <li>DECIMAL values of more than about 18 digits. They are refused, never rounded behind your back</li>
