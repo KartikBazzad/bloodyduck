@@ -207,6 +207,13 @@ priv fn map_int(a: Arg, ty: Type, f: i64 -> i64) -> Column {
     c
 }
 
+/// The same with 128 bits. `f` gives None when the result has too many digits.
+pub fn map_big(a: Arg, ty: Type, name: str, f: Big -> Option<Big>) -> Column fails { Error } {
+    let c = Column { ty: ty.clone(), len: a.len, valid: a.valid.to_vec(), ints: Vec.filled<i64>(a.len, 0) }
+    for i in 0..a.len { if a.is_valid(i) { c.set_big(i, f(a.big(i)) ?? fail Error.new("Out of Range Error: overflow in $name() of ${a.full().name()}")) } }
+    c
+}
+
 /// A number from 0 up to 1 that depends on nothing but these three, so that no worker has to wait
 /// for another one to get the next.
 @overflow(wrap)
@@ -247,18 +254,30 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
     match e.func {
         .Abs => {
             if a.ty == .Float { return map_float(a, { x => x.abs() }) }
+            if a.ty.is_big() { return map_big(a, a.full(), "abs", { x => .Some(if x.hi < 0 { x.neg() } else { x }) })? }
             for i in 0..n { if a.ints[i] == std.i64.MIN { fail Error.new("Out of Range Error: overflow in abs of BIGINT") } }
             map_int(a, a.full(), { x => x.abs() })
         }
         .Round | .Floor | .Ceil if a.ty.is_dec() => {
             let s = a.ty.scale()
             if e.ty.kind() == a.ty { return a.to_column() }
+            // Digits before the point can be rounded away too: round(155.5, -1) is 160.
+            let places = if v.len() > 1 && n > 0 && v[1].is_valid(0) { std.num.max(v[1].ints[0], -38) } else { 0 }
+            let back = if places < 0 { (-places).to_u64() } else { 0 }
+            if a.ty.is_big() {
+                let to = e.ty.scale().to_u64()
+                let f = e.func
+                let c = map_big(a, e.ty, "round", { x =>
+                    if f == .Round { return if big_rescale(x, s.to_u64() + back, to) is .Some(y) { big_rescale(y, 0, back) } else { .None } }
+                    let (q, r) = x.div_rem(big_pow10(s.to_u64()))
+                    if f == .Floor && r.hi < 0 { q.add(Big.of(-1)) } else if f == .Ceil && r.hi >= 0 && r != Big.of(0) { q.add(Big.of(1)) } else { .Some(q) }
+                })?
+                if v.len() > 1 { c.valid = both_valid(a, v[1]) }
+                return c
+            }
             let m = pow10_or_max(s.to_u64())
             if e.func == .Floor { return map_int(a, e.ty, { x => x.div_floor(m) }) }
             if e.func == .Ceil { return map_int(a, e.ty, { x => -((-x).div_floor(m)) }) }
-            // Digits before the point can be rounded away too: round(155.5, -1) is 160.
-            let places = if v.len() > 1 && n > 0 && v[1].is_valid(0) { std.num.max(v[1].ints[0], -30) } else { 0 }
-            let back = if places < 0 { (-places).to_u64() } else { 0 }
             let c = Column { ty: e.ty.clone(), len: n, valid: if v.len() > 1 { both_valid(a, v[1]) } else { a.valid.to_vec() }, ints: Vec.filled<i64>(n, 0) }
             for i in 0..n {
                 let short = rescale(a.ints[i], s.to_u64() + back, e.ty.scale().to_u64()) ?? 0
@@ -291,7 +310,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
             let c = Column { ty: .Int, len: n, valid: a.valid.to_vec(), ints: Vec.filled<i64>(n, 0) }
             for i in 0..n {
                 c.ints[i] = if a.ty == .Float { if a.floats[i] > 0.0 { 1 } else if a.floats[i] < 0.0 { -1 } else { 0 } }
-                    else { if a.ints[i] > 0 { 1 } else if a.ints[i] < 0 { -1 } else { 0 } }
+                    else { match a.big(i).cmp(Big.of(0)) { .Greater => 1, .Less => -1, .Equal => 0 } }
             }
             c
         }

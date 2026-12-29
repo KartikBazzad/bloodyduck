@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory() as t:
     # Files from a later version are refused with a reason.
     later = bytearray(pathlib.Path(new).read_bytes())
     for slot in (0, 4096):
-        if later[slot]: later[slot : slot + 8] = b"BDUCK007"
+        if later[slot]: later[slot : slot + 8] = b"BDUCK008"
     pathlib.Path(f"{t}/later.bdb").write_bytes(later)
     p = subprocess.run([DUCK, f"{t}/later.bdb", "-c", "select 1"], capture_output=True, text=True)
     assert p.returncode == 1 and "newer version" in p.stderr, p
@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory() as t:
     assert formats(pathlib.Path(lists).read_bytes()) == {b"BDUCK002"}
     sql(lists, "create temp table x as select [1] l", "insert into p values (10)")
     assert formats(pathlib.Path(lists).read_bytes()) == {b"BDUCK002"}
-    sql(lists, "create table t as select range id, case when range % 7 = 0 then null else range(range % 5) end l, [['é', 'a' || range % 900], null] n, [range / 4, null]::decimal(30,2)[] d, [range % 2 = 0] b from range(130000)")
+    sql(lists, "create table t as select range id, case when range % 7 = 0 then null else range(range % 5) end l, [['é', 'a' || range % 900], null] n, [range / 4, null]::decimal(12,2)[] d, [range % 2 = 0] b from range(130000)")
     check = "select count(*), count(l), sum(list_sum(l)), sum(len(n)), max(n), max(d), count(distinct l), sum(list_sum(d)) from t"
     want = [["130000", "111428", "222859", "260000", '"[[é', ' a99]', ' NULL]"', '"[32499.75', ' NULL]"', "5", "2112483750.00"]]
     expect(sql(lists, check), want)
@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as t:
     structs = f"{t}/structs.bdb"
     sql(structs, "create table p as select range a from range(10)", "create temp table x as select {'a': 1} s", "insert into p values (10)")
     assert formats(pathlib.Path(structs).read_bytes()) == {b"BDUCK002"}
-    sql(structs, "create table t as select range id, case when range % 7 = 0 then null else {'n': range % 1000, 'My name': 'é' || range % 50, 'in': {'d': (range / 4)::decimal(30,2), 'l': [range % 3, null]}} end s, [{'k': range % 5}, null] l, (range, 'x') r from range(130000)")
+    sql(structs, "create table t as select range id, case when range % 7 = 0 then null else {'n': range % 1000, 'My name': 'é' || range % 50, 'in': {'d': (range / 4)::decimal(12,2), 'l': [range % 3, null]}} end s, [{'k': range % 5}, null] l, (range, 'x') r from range(130000)")
     check = "select count(*), count(s), sum(s.n), max(s.\"My name\"), sum(s['in'].d), sum(list_sum(s['in'].l)), sum(l[1].k), count(distinct l), max(r)::varchar <> '' , count(distinct s) from t"
     want = [["130000", "111428", "55658858", "é9", "1810695714.50", "111428", "260000", "5", "true", "111428"]]
     expect(sql(structs, check), want)
@@ -156,10 +156,27 @@ with tempfile.TemporaryDirectory() as t:
     assert formats(pathlib.Path(docs).read_bytes()) == {b"BDUCK002"}
     sql(docs, "create table c as select range id, to_json({'a': range % 300}) j, [to_json(range % 9)] l from range(5000)")
 
+    # And DECIMALs with more than 18 digits, whose values take 128 bits only where they have to.
+    long = f"{t}/long.bdb"
+    sql(long, "create table p as select range a from range(10)", "create temp table x as select 1::decimal(38,2) m")
+    assert formats(pathlib.Path(long).read_bytes()) == {b"BDUCK002"}
+    sql(long, "create table t as select range id, case when range % 7 = 0 then null else (range - 65000)::decimal(38,1) * 123456789012345678901.5 end::decimal(38,2) m, range::decimal(38,3) small, case when range < 100 then range else 1000000000000000000000000000000::decimal(38,0) + range end::decimal(38,0) some, [(range - 5)::decimal(38,2) * 1000000000000000000000, null] l, {'d': -range::decimal(38,0) * 99999999999999999999999} s from range(130000)")
+    check = "select count(*), count(m), sum(m), min(m), max(m), sum(small), min(some), max(some), max(l[1]), min(s.d), count(distinct m) from t"
+    want = [["130000", "111428", "-4585432057496543205759513.00", "-8024567829013456782918598.50", "8024567829013456782918598.50", "8449935000.000", "0", "1000000000000000000000000129999", "129994000000000000000000000.00", "-12999899999999999999999870001", "111428"]]
+    expect(sql(long, check), want)
+    assert b"BDUCK007" in formats(pathlib.Path(long).read_bytes())
+    sql(long, "update t set m = -m where id < 3", "delete from t where id >= 3", "insert into t values (9, 99999999999999999999999999999999999.99, 0, -5, [], null)", "alter table p add column z decimal(38,0) default 12345678901234567890123456789", "checkpoint")
+    expect(sql(long, "select id, m, some, l[1], s.d from t order by id"), [["0", "", "0", "-5000000000000000000000.00", "0"], ["1", "8024567829013456782918598.50", "1", "-4000000000000000000000.00", "-99999999999999999999999"],
+        ["2", "8024444372224444437239697.00", "2", "-3000000000000000000000.00", "-199999999999999999999998"], ["9", "99999999999999999999999999999999999.99", "-5", "", ""]])
+    expect(sql(long, "select sum(z) from p"), [["123456789012345678901234567890"]])
+    sql(long, "drop table t", "alter table p drop column z", "checkpoint", "checkpoint")
+    assert formats(pathlib.Path(long).read_bytes()) == {b"BDUCK002"}
+    sql(long, "create table c as select range id, range::decimal(38,0) * 1234567890123456789012 m, [range::decimal(30,2)] l from range(5000)")
+
     # A damaged block is reported, never returned as data.
     rnd, flips = random.Random(5), 0
     sql(new, "insert into t select t.* from t, range(20)")
-    for file, table in ((new, "t"), (new, "c"), (lists, "c"), (structs, "c"), (docs, "c"), (f"{t}/before.bdb", "t")):
+    for file, table in ((new, "t"), (new, "c"), (lists, "c"), (structs, "c"), (docs, "c"), (long, "c"), (f"{t}/before.bdb", "t")):
         if not pathlib.Path(file).exists(): shutil.copy(pathlib.Path(__file__).with_name("before-packing.bdb"), file)
         raw = pathlib.Path(file).read_bytes()
         for name, col, at, size in blocks(raw):

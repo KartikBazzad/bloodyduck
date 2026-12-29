@@ -205,7 +205,7 @@ pub fn in_value(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks
         let args: Vec<Expr> = [move x]
         for ch in rel.chunks { for i in 0..ch.len { args.push(const_of(ch.cols[0].window(i, i + 1))) } }
         if args.len() == 1 { return Expr.bool_const(false) }
-        let ty = common(args[0], args[1])?
+        let ty = comparable(args[0], args[1])?
         let out: Vec<Expr> = []
         for a in move args { out.push(if is_null_const(a) { null_const(.Null) } else { coerce(move a, ty)? }) }
         return fold(Expr { op: .InList, ty: .Bool, args: out })

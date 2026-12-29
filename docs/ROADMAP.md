@@ -4,32 +4,25 @@ What comes next, in order, and why. What works today is in the [SQL reference](S
 
 BloodyDuck answers all 22 TPC-H queries at about DuckDB's speed, there are programs to download for macOS and
 Linux, and most of the SQL people type every day works. Files larger than memory can be imported, changed and
-exported. Regular expressions work too, and so do lists, structs and JSON, also in files. Programs in
-[Python](PYTHON.md) and [C](C.md) can use all of it, and query their own DataFrames and Arrow tables.
+exported. Regular expressions work too, and so do lists, structs and JSON, also in files, and DECIMAL has all
+its 38 digits. Programs in [Python](PYTHON.md) and [C](C.md) can use all of it, and query their own DataFrames and
+Arrow tables.
 
 | | Step | Size | What you can do after it |
 |---|---|---|---|
-| 1 | [DECIMAL with 38 digits](#1-decimal-with-38-digits) | Medium | Exact sums and products of large numbers |
-| 2 | [Faster grouping](#2-faster-grouping) | Medium | TPC-H's Q1 and Q18 as fast as in DuckDB |
-| 3 | [The missing types](#3-the-missing-types) | Medium | Read every DataFrame and Parquet file, whatever is in it |
+| 1 | [Faster grouping](#1-faster-grouping) | Medium | TPC-H's Q1 and Q18 as fast as in DuckDB |
+| 2 | [The missing types](#2-the-missing-types) | Medium | Read every DataFrame and Parquet file, whatever is in it |
 
 Medium is about as much as transactions or reading many files.
 
-## 1. DECIMAL with 38 digits
-
-Sums already have 38 digits inside, but a result with more than 18 is refused. This is the difference to DuckDB that random tests
-find most often. Lists, structs and Arrow already have room for it.
-
-**Done when** the random tests against DuckDB need no exception for long DECIMAL values.
-
-## 2. Faster grouping
+## 1. Faster grouping
 
 On average a TPC-H query takes 1.05 times as long as in DuckDB. Q18 (1.8 times) and Q1 (1.4 times) are the worst, and both
-are about grouping.
+are about grouping. So is the largest gap for long DECIMALs: five million rows with a million different ones take 3.6 times as long.
 
 **Done when** neither takes more than 1.1 times as long.
 
-## 3. The missing types
+## 2. The missing types
 
 A DataFrame or a Parquet file with binary data, times without a date or intervals is refused today, and a map or a time zone
 becomes something simpler. These are the types `BLOB`, `TIME`, `INTERVAL`, `MAP` and `TIMESTAMP WITH TIME ZONE`.

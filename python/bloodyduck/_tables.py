@@ -139,6 +139,11 @@ def _plain(x):
     return None if x is None or (isinstance(x, float) and x != x) else x
 
 
+def _small(xs):
+    xs = [x for x in xs if x is not None]
+    return not xs or (min(xs) >= -(1 << 63) and max(xs) < 1 << 63)
+
+
 def _from_values(xs):
     xs = [_plain(x) for x in xs]
     kind = None
@@ -146,15 +151,12 @@ def _from_values(xs):
     kinds = {type(x) for x in xs}
     if kinds <= {str, type(None)}:
         kind = "VARCHAR" if str in kinds else None
-    elif kinds <= {int, type(None)}:
+    elif kinds <= {int, type(None)} and _small(xs):
         kind = "BIGINT"
     else:
         for x in xs:
             kind = _values._merge(kind, _values._written(x)[0])
-    try:
-        return _part(xs, kind)
-    except OverflowError:
-        raise Unfit("there is a number that is too large for a BIGINT") from None
+    return _part(xs, kind)
 
 
 # ---- numpy and pandas

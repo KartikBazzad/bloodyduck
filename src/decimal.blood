@@ -1,8 +1,15 @@
 namespace bloodyduck
 
 // DECIMAL(w, s) holds numbers of up to `w` digits, `s` of them after the point. A value is
-// stored as an integer, times 10^s, in the integer vector. DuckDB stores more than 18 digits in
-// 128 bits; here they must fit in 64, and a value that does not is an error, never rounded.
+// stored as an integer, times 10^s. Up to 18 digits that is the integer vector. With more digits a
+// column still uses it while all of its values fit, and else has 128 bits for each, see `Column`.
+
+/// A signed number of 128 bits.
+@derive(Copy, Eq)
+pub struct Big { pub hi: i64, pub lo: u64 }
+
+pub const BIG_MAX: Big = Big { hi: 9223372036854775807, lo: 18446744073709551615 }
+pub const BIG_MIN: Big = Big { hi: -9223372036854775808, lo: 0 }
 
 const POW10: [i64; 19] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000,
     1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000]
@@ -19,14 +26,15 @@ pub fn Kind.scale(k: Kind) -> u8 { if k is .Dec { s, .. } { s } else { 0 } }
 
 pub fn Kind.is_dec(k: Kind) -> bool { k is .Dec { .. } }
 
-/// Stored values with `w` digits lie strictly between minus this and this.
-pub fn dec_limit(w: u8) -> i64 { if w <= 18 { POW10[w] } else { std.i64.MAX } }
+/// Stored values with `w` digits, at most 18, lie strictly between minus this and this.
+pub fn dec_limit(w: u8) -> i64 { POW10[w] }
 
-pub fn dec_fits(v: i64, w: u8) -> bool { let m = dec_limit(w); v < m && v > -m }
+pub fn dec_fits(v: i64, w: u8) -> bool { if w > 18 { return true }; let m = POW10[w]; v < m && v > -m }
 
-/// The nearest DOUBLE. Long values are split first, as DuckDB does, so that no digit is lost early.
+/// The nearest DOUBLE, for up to 18 digits. Long values are split first, as DuckDB does, so that no
+/// digit is lost early.
 pub fn dec_to_f64(v: i64, s: u8) -> f64 {
-    if (v < 9007199254740992 && v > -9007199254740992) || s > 18 { return v.to_f64() / FPOW10[s] }
+    if v < 9007199254740992 && v > -9007199254740992 { return v.to_f64() / FPOW10[s] }
     let m = POW10[s]
     (v / m).to_f64() + (v % m).to_f64() / FPOW10[s]
 }
@@ -55,7 +63,7 @@ pub fn rescale(v: i64, from: u64, to: u64) -> Option<i64> {
 }
 
 /// Reads text such as `-12.345` or `1.5e3`, rounding digits past the scale.
-pub fn parse_decimal(s0: [u8], w: u8, s: u8) -> Option<i64> {
+pub fn parse_decimal(s0: [u8], w: u8, s: u8) -> Option<Big> {
     let t = trim_bytes(s0)
     let from: u64 = 0
     let end = t.len()
@@ -76,58 +84,299 @@ pub fn parse_decimal(s0: [u8], w: u8, s: u8) -> Option<i64> {
     if dot > end { dot = end }
     // How many stored digits the next digit is from the last one that is kept.
     let place = dot.to_i64() - from.to_i64() - 1 + exp + s.to_i64()
-    let v: i64 = 0
+    let v = Big.of(0)
     let up = false
     let any = false
     for i in from..end {
         if i == dot { continue }
         if t[i] < '0' || t[i] > '9' { return .None }
         any = true
-        if place >= 0 {
-            if v > 922337203685477579 { return .None }
-            v = v * 10 + (t[i] - '0').to_i64()
-        } else if place == -1 { up = t[i] >= '5' }
+        if place >= 0 { v = next_digit(v, (t[i] - '0').to_u64()) ?? return .None }
+        else if place == -1 { up = t[i] >= '5' }
         place -= 1
     }
     if !any { return .None }
-    while place >= 0 && v != 0 {
-        if v > 922337203685477579 { return .None }
-        v = v * 10
-        place -= 1
-    }
-    if up { v += 1 }
-    if !dec_fits(v, w) { return .None }
-    .Some(if neg { -v } else { v })
+    while place >= 0 && v != Big.of(0) { v = next_digit(v, 0) ?? return .None; place -= 1 }
+    if up { v = v.add(Big.of(1)) ?? return .None }
+    if !v.fits(w) { return .None }
+    .Some(if neg { v.neg() } else { v })
+}
+
+/// `v * 10 + d`, for a `v` that is not negative.
+@inline
+priv fn next_digit(v: Big, d: u64) -> Option<Big> {
+    if v.hi == 0 && v.lo < 1844674407370955161 { return .Some(Big { hi: 0, lo: v.lo * 10 + d }) }
+    if v.hi > 542101086242752217 { return .None }
+    let m = std.u64.mul_wide(v.lo, 10)
+    let (lo, up) = std.u64.add_carry(m.lo, d, 0)
+    .Some(Big { hi: v.hi * 10 + (m.hi + up).to_i64(), lo })
 }
 
 /// Writes every digit of the scale. Like DuckDB, no 0 before the point when the type has no room for one.
-pub fn write_decimal(mut out: Vec<u8>, v: i64, w: u8, s: u8) {
-    if s == 0 { out.push_i64(v); return }
-    if v < 0 { out.push('-') }
-    let u = v.unsigned_abs()
-    let rest = u
-    if s <= 18 {
-        let m = POW10[s].to_u64()
-        rest = u % m
-        if u >= m || w > s { out.push_i64((u / m).to_i64()) }
-    } else if w > s { out.push('0') }
-    out.push('.')
-    let k = s.to_u64()
-    while k > 0 {
-        k -= 1
-        out.push(if k > 18 { '0' } else { ((rest / POW10[k].to_u64()) % 10).to_u8() + '0' })
+pub fn write_decimal(mut out: Vec<u8>, v: i64, w: u8, s: u8) { write_big(mut out, Big.of(v), w, s) }
+
+pub fn write_big(mut out: Vec<u8>, v: Big, w: u8, s: u8) {
+    if v.hi < 0 { out.push('-') }
+    let u = v.size()
+    let digits: [u8; 40] = ['0'; 40]
+    let n: u64 = 0
+    let part = u.lo
+    let rest: u64 = 0
+    if u.hi != 0 { let (q, r) = cut_19(u); part = r; rest = q }
+    loop {
+        // Short numbers end early, and long ones have 19 digits in their lower part.
+        let k: u64 = 0
+        while part != 0 || (rest != 0 && k < 19) { digits[n] = (part % 10).to_u8() + '0'; part = part / 10; n += 1; k += 1 }
+        if rest == 0 { break }
+        part = rest
+        rest = 0
     }
+    let after = s.to_u64()
+    if n > after { while n > after { n -= 1; out.push(digits[n]) } } else if w > s || s == 0 { out.push('0') }
+    if s == 0 { return }
+    out.push('.')
+    let k = after
+    while k > 0 { k -= 1; out.push(digits[k]) }
+}
+
+/// A number of up to 38 digits without its last 19, and those.
+priv fn cut_19(u: std.u64.Wide) -> (u64, u64) { std.u64.div_rem_wide(u, 10000000000000000000) catch { _ => (0, 0) } }
+
+// ---------------------------------------------------------------- 128 bits
+
+@inline
+pub fn Big.of(v: i64) -> Big { Big { hi: v >> 63, lo: v.to_u64() } }
+
+/// Whether 64 bits are enough.
+@inline
+pub fn Big.is_small(b: Big) -> bool { b.hi == b.lo.to_i64() >> 63 }
+
+/// Without the sign.
+@overflow(wrap)
+pub fn Big.size(b: Big) -> std.u64.Wide {
+    if b.hi >= 0 { return std.u64.Wide { hi: b.hi.to_u64(), lo: b.lo } }
+    let lo = 0 - b.lo
+    std.u64.Wide { hi: ~b.hi.to_u64() + (if lo == 0 { 1 } else { 0 }), lo }
+}
+
+@overflow(wrap)
+pub fn Big.neg(b: Big) -> Big {
+    let lo = 0 - b.lo
+    Big { hi: ~b.hi + (if lo == 0 { 1 } else { 0 }), lo }
+}
+
+priv fn signed(u: std.u64.Wide, neg: bool) -> Big {
+    let b = Big { hi: u.hi.to_i64(), lo: u.lo }
+    if neg { b.neg() } else { b }
+}
+
+@inline
+pub fn Big.cmp(a: Big, b: Big) -> Ordering { if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.lo.cmp(b.lo) } }
+
+/// `10^n` for `n` up to 38.
+pub fn big_pow10(n: u64) -> Big {
+    if n <= 18 { return Big { hi: 0, lo: POW10[n].to_u64() } }
+    let m = std.u64.mul_wide(10000000000000000000, if n == 38 { 10000000000000000000 } else { POW10[n - 19].to_u64() })
+    Big { hi: m.hi.to_i64(), lo: m.lo }
+}
+
+/// Whether it has at most `w` digits.
+pub fn Big.fits(b: Big, w: u8) -> bool {
+    if w <= 18 { return b.is_small() && dec_fits(b.lo.to_i64(), w) }
+    let u = b.size()
+    let m = big_pow10(w.to_u64())
+    let top = m.hi.to_u64()
+    u.hi < top || (u.hi == top && u.lo < m.lo)
+}
+
+/// 10^38, which every result has to stay below.
+const TOP_HI: i64 = 5421010862427522170
+const TOP_LO: u64 = 687399551400673280
+
+@inline
+priv fn in_38(b: Big) -> bool {
+    if b.hi > -TOP_HI && b.hi < TOP_HI { return true }
+    b.fits(38)
+}
+
+/// None when the result needs more than 38 digits, like the functions below.
+@overflow(wrap)
+pub fn Big.add(a: Big, b: Big) -> Option<Big> {
+    let lo = a.lo + b.lo
+    let hi = a.hi + b.hi + (if lo < a.lo { 1 } else { 0 })
+    if ((a.hi ^ hi) & (b.hi ^ hi)) < 0 { return .None }
+    let r = Big { hi, lo }
+    if in_38(r) { .Some(r) } else { .None }
+}
+
+pub fn Big.sub(a: Big, b: Big) -> Option<Big> { a.add(b.neg()) }
+
+pub fn Big.mul(a: Big, b: Big) -> Option<Big> {
+    let x = a.size()
+    let y = b.size()
+    if x.hi != 0 && y.hi != 0 { return .None }
+    let low = std.u64.mul_wide(x.lo, y.lo)
+    if x.hi != 0 || y.hi != 0 {
+        let up = if x.hi != 0 { std.u64.mul_wide(x.hi, y.lo) } else { std.u64.mul_wide(y.hi, x.lo) }
+        if up.hi != 0 { return .None }
+        let (hi, over) = std.u64.add_carry(low.hi, up.lo, 0)
+        if over != 0 { return .None }
+        low.hi = hi
+    }
+    if low.hi >= 9223372036854775808 { return .None }
+    let r = signed(low, (a.hi < 0) != (b.hi < 0))
+    if in_38(r) { .Some(r) } else { .None }
+}
+
+/// The quotient without its fraction, and the rest, which has the sign of `a`. `b` is not 0.
+pub fn Big.div_rem(a: Big, b: Big) -> (Big, Big) {
+    let (q, r) = divide(a.size(), b.size())
+    (signed(q, (a.hi < 0) != (b.hi < 0)), signed(r, a.hi < 0))
+}
+
+@overflow(wrap)
+priv fn divide(x: std.u64.Wide, y: std.u64.Wide) -> (std.u64.Wide, std.u64.Wide) {
+    let none = std.u64.Wide { hi: 0, lo: 0 }
+    if y.hi == 0 {
+        if y.lo == 0 { return (none, none) }
+        let (q, r) = std.u64.div_rem_wide(std.u64.Wide { hi: x.hi % y.lo, lo: x.lo }, y.lo) catch { _ => (0u64, 0u64) }
+        return (std.u64.Wide { hi: x.hi / y.lo, lo: q }, std.u64.Wide { hi: 0, lo: r })
+    }
+    // The quotient has at most 64 bits, so take away one shifted divisor after the other.
+    if x.hi < y.hi { return (none, x) }
+    let shift = y.hi.leading_zeros() - x.hi.leading_zeros()
+    let q: u64 = 0
+    let r = x
+    loop {
+        let d = if shift == 0 { y } else { std.u64.Wide { hi: (y.hi << shift) | (y.lo >> (64 - shift)), lo: y.lo << shift } }
+        if r.hi > d.hi || (r.hi == d.hi && r.lo >= d.lo) {
+            let lo = r.lo - d.lo
+            r = std.u64.Wide { hi: r.hi - d.hi - (if lo > r.lo { 1 } else { 0 }), lo }
+            q = q | (1u64 << shift)
+        }
+        if shift == 0 { break }
+        shift -= 1
+    }
+    (std.u64.Wide { hi: 0, lo: q }, r)
+}
+
+/// Moves a value from `from` to `to` digits after the point, rounding halves away from zero.
+pub fn big_rescale(v: Big, from: u64, to: u64) -> Option<Big> {
+    if from == to || v == Big.of(0) { return .Some(v) }
+    if to > from { return if to - from > 38 { .None } else { v.mul(big_pow10(to - from)) } }
+    if from - to > 38 { return .Some(Big.of(0)) }
+    let m = big_pow10(from - to)
+    let (q, rest) = v.div_rem(m)
+    // Half of a power of ten is a whole number.
+    let half = big_half(m)
+    let far = signed(rest.size(), false)
+    if far.cmp(half) == .Less { return .Some(q) }
+    q.add(Big.of(if v.hi < 0 { -1 } else { 1 }))
+}
+
+priv fn big_half(m: Big) -> Big { Big { hi: m.hi >> 1, lo: (m.lo >> 1) | (m.hi.to_u64() << 63) } }
+
+/// The same, where a value too big becomes the biggest there is, for comparing.
+pub fn big_stretch(v: Big, by: u64) -> Big {
+    if by > 38 { return if v.hi < 0 { BIG_MIN } else if v == Big.of(0) { v } else { BIG_MAX } }
+    v.mul(big_pow10(by)) ?? (if v.hi < 0 { BIG_MIN } else { BIG_MAX })
+}
+
+/// The DOUBLE that DuckDB makes of it, which rounds in two steps.
+pub fn Big.to_f64(b: Big) -> f64 {
+    if b.hi == -1 { return -(~b.lo).to_f64() - 1.0 }
+    b.lo.to_f64() + b.hi.to_f64() * 18446744073709551616.0
+}
+
+/// None when it has too many digits or is not a number.
+pub fn big_of_f64(x: f64) -> Option<Big> {
+    if !(x > -1e38 && x < 1e38) { return .None }
+    // Both parts are exact, because the divisor is a power of two.
+    let size = x.abs()
+    let hi = (size / 18446744073709551616.0).floor()
+    .Some(signed(std.u64.Wide { hi: hi.to_u64(), lo: (size - hi * 18446744073709551616.0).to_u64() }, x < 0.0))
+}
+
+/// The nearest DOUBLE of a decimal with `s` digits after the point.
+pub fn big_to_f64(v: Big, s: u8) -> f64 {
+    if s == 0 || (v.is_small() && v.lo.to_i64() <= 9007199254740992 && v.lo.to_i64() >= -9007199254740992) { return v.to_f64() / FPOW10[s] }
+    let (q, r) = v.div_rem(big_pow10(s.to_u64()))
+    q.to_f64() + r.to_f64() / FPOW10[s]
+}
+
+// ---------------------------------------------------------------- columns
+
+/// Whether values can need 128 bits.
+@inline
+pub fn Type.is_big(t: Type) -> bool { t is .Dec { w, .. } && w > 18 }
+
+@inline
+pub fn Kind.is_big(k: Kind) -> bool { k is .Dec { w, .. } && w > 18 }
+
+/// Whether the values are in `bigs`.
+@inline
+pub fn Arg.has_bigs(a: Arg) -> bool { a.bigs.len() > 0 }
+
+@inline
+pub fn Arg.big(a: Arg, i: u64) -> Big { if a.bigs.len() > 0 { a.bigs[i] } else { Big.of(a.ints[i]) } }
+
+/// Gives every value 128 bits.
+pub fn Column.make_big(mut c: Column) {
+    if c.bigs.len() > 0 { return }
+    c.bigs = Vec.from_fn(c.ints.len(), { i => Big.of(c.ints[i]) })
+    c.ints = []
+}
+
+/// Adds to the values, and to nothing else.
+pub fn Column.push_big(mut c: Column, v: Big) {
+    if c.bigs.len() == 0 {
+        if v.is_small() { c.ints.push(v.lo.to_i64()); return }
+        c.make_big()
+    }
+    c.bigs.push(v)
+}
+
+pub fn Column.set_big(mut c: Column, i: u64, v: Big) {
+    if c.bigs.len() == 0 {
+        if v.is_small() { c.ints[i] = v.lo.to_i64(); return }
+        c.make_big()
+    }
+    c.bigs[i] = v
+}
+
+/// Goes back to 64 bits when that is enough for every value.
+pub fn Column.make_small(mut c: Column) {
+    if c.bigs.len() == 0 { return }
+    for b in c.bigs { if !b.is_small() { return } }
+    c.ints = Vec.from_fn(c.bigs.len(), { i => c.bigs[i].lo.to_i64() })
+    c.bigs = []
+}
+
+/// The code of a value for a sort: in the order of the values, but not always different for
+/// different ones. `drop` are the bits left out.
+@inline
+pub fn Big.code(b: Big, drop: u64) -> u64 {
+    let x = if drop == 0 { b.lo } else if drop >= 64 { (b.hi >> (drop - 64).to_i64()).to_u64() } else { (b.lo >> drop) | (b.hi.to_u64() << (64 - drop)) }
+    x ^ 0x8000000000000000
+}
+
+/// How many bits `Big.code` has to leave out for these values.
+pub fn big_drop(a: Arg) -> u64 {
+    let up: u64 = 0
+    let low: u64 = 0
+    for b in a.bigs { up = up | (b.hi ^ (b.hi >> 63)).to_u64(); low = low | (b.lo ^ b.hi.to_u64()) }
+    if up != 0 { 65 - up.leading_zeros() } else { low >> 63 }
 }
 
 test "decimals parse, round and print" {
-    assert parse_decimal(b"1.255", 10, 2) == .Some(126)
-    assert parse_decimal(b"-1.255", 10, 2) == .Some(-126)
-    assert parse_decimal(b" 1.5e2 ", 5, 1) == .Some(1500)
-    assert parse_decimal(b"1500e-3", 5, 1) == .Some(15)
-    assert parse_decimal(b".5", 3, 2) == .Some(50) && parse_decimal(b"5.", 3, 2) == .Some(500)
+    assert parse_decimal(b"1.255", 10, 2) == .Some(Big.of(126))
+    assert parse_decimal(b"-1.255", 10, 2) == .Some(Big.of(-126))
+    assert parse_decimal(b" 1.5e2 ", 5, 1) == .Some(Big.of(1500))
+    assert parse_decimal(b"1500e-3", 5, 1) == .Some(Big.of(15))
+    assert parse_decimal(b".5", 3, 2) == .Some(Big.of(50)) && parse_decimal(b"5.", 3, 2) == .Some(Big.of(500))
     assert parse_decimal(b"99.995", 4, 2).is_none() && parse_decimal(b"", 4, 2).is_none()
     assert parse_decimal(b"1.2.3", 9, 2).is_none() && parse_decimal(b"-", 9, 2).is_none() && parse_decimal(b"1x", 9, 2).is_none()
-    assert parse_decimal(b"99999999999999999999", 38, 0).is_none()
+    assert parse_decimal(b"99999999999999999999", 38, 0) == .Some(Big { hi: 5, lo: 7766279631452241919 }) && parse_decimal(b"99999999999999999999", 19, 0).is_none()
     let out: Vec<u8> = []
     write_decimal(mut out, -5, 4, 2)
     out.push(' ')
@@ -144,4 +393,48 @@ test "rescaling rounds halves away from zero and notices overflow" {
     assert rescale(7, 0, 3) == .Some(7000) && rescale(std.i64.MAX, 0, 1).is_none()
     assert rescale(6000000000000000000, 19, 0) == .Some(1) && rescale(std.i64.MAX, 30, 0) == .Some(0)
     assert rescale(999999999999999999, 18, 0) == .Some(1)
+}
+
+/// Reads a number and writes it again.
+priv fn again(v: str) -> str {
+    let out: Vec<u8> = []
+    write_big(mut out, parse_decimal(std.bytes.of_str(v), 38, 0) ?? Big.of(-7), 38, 0)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn num(v: str) -> Big { parse_decimal(std.bytes.of_str(v), 38, 0) ?? Big.of(-7) }
+
+test "128-bit numbers" {
+    for v in ["0", "-1", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "18446744073709551616", "-18446744073709551616", "10000000000000000000", "100000000000000000000000000000", "99999999999999999999999999999999999999", "-99999999999999999999999999999999999999"] { assert again(v) == v }
+    assert again("100000000000000000000000000000000000000") == "-7"
+    let most = num("99999999999999999999999999999999999999")
+    assert most.add(Big.of(1)).is_none() && most.add(most).is_none() && most.neg().add(most.neg()).is_none() && most.sub(most) == .Some(Big.of(0))
+    assert num("9999999999999999999").mul(num("9999999999999999999")) == .Some(num("99999999999999999980000000000000000001"))
+    assert num("10000000000000000000").mul(num("-10000000000000000000")).is_none()
+    assert num("100000000000000000000").mul(Big.of(-3)) == .Some(num("-300000000000000000000"))
+    let (q, r) = num("-99999999999999999999999999999999999999").div_rem(num("123456789012345678901234567"))
+    assert q == num("-810000007290") && r == num("-8190000001540000006569")
+    let (q2, r2) = most.div_rem(Big.of(7))
+    assert q2 == num("14285714285714285714285714285714285714") && r2 == Big.of(1)
+    for n in 0..38u64 { let v = "1${"0".repeat(n)}"; assert again(v) == v && big_pow10(n) == num(v) }
+    assert big_pow10(38) == Big { hi: TOP_HI, lo: TOP_LO }
+    assert big_rescale(num("12345678901234567890125"), 3, 2) == .Some(num("1234567890123456789013")) && big_rescale(num("-12345678901234567890125"), 3, 2) == .Some(num("-1234567890123456789013"))
+    assert big_rescale(num("49999999999999999999999999999999999999"), 38, 0) == .Some(Big.of(0)) && big_rescale(num("50000000000000000000000000000000000000"), 38, 0) == .Some(Big.of(1))
+    assert big_of_f64(-1e20) == .Some(num("-100000000000000000000")) && num("-100000000000000000000").to_f64() == -1e20 && big_of_f64(1e38).is_none() && big_of_f64(-700000.0) == .Some(Big.of(-700000))
+    assert big_to_f64(num("-12345678901234567890125"), 3) == -12345678901234567890.125
+    assert num("-5").cmp(num("3")) == .Less && most.cmp(num("5")) == .Greater && BIG_MIN.cmp(most.neg()) == .Less
+}
+
+test "a column takes 128 bits only when it has to" {
+    let c = Column.new(.Dec { w: 38, s: 0 })
+    c.push_big(Big.of(-5))
+    assert c.bigs.len() == 0 && c.ints[0] == -5
+    c.push_big(num("12345678901234567890"))
+    assert c.ints.len() == 0 && c.bigs.len() == 2 && c.bigs[0] == Big.of(-5)
+    c.len = 2
+    let drop = big_drop(c.arg())
+    assert drop == 1 && c.bigs[0].code(drop) < c.bigs[1].code(drop)
+    c.set_big(1, Big.of(3))
+    c.make_small()
+    assert c.bigs.len() == 0 && c.ints[1] == 3
 }

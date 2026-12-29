@@ -307,7 +307,7 @@ pub fn list_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
         return c
     }
     // These have a use for a NULL that is not the list.
-    c.valid = if f == .ListAny { [] } else if f is .ListAt | .ListIntersect { v[0].valid.to_vec() } else if f == .ListResize { both_valid(v[0], Arg { ty: .Int, of: [], len: n, ints: [], floats: [], bools: [], offs: [], bytes: [], valid: [], codes: [] }) } else { all_valid(v) }
+    c.valid = if f == .ListAny { [] } else if f is .ListAt | .ListIntersect { v[0].valid.to_vec() } else if f == .ListResize { both_valid(v[0], Arg { ty: .Int, of: [], len: n, ints: [], bigs: [], floats: [], bools: [], offs: [], bytes: [], valid: [], codes: [] }) } else { all_valid(v) }
     if f == .TextSplit { c.valid = v[0].valid.to_vec() }
     let a = v[0]
     let item = a.item()
@@ -317,7 +317,7 @@ pub fn list_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
     for i in 0..n {
         let ok = c.valid.len() == 0 || c.valid[i] != 0
         if !ok {
-            match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.offs.push(c.bytes.len().to_u32()), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.ints.push(0) }
+            match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.offs.push(c.bytes.len().to_u32()), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.push_big(Big.of(0)) }
             continue
         }
         if f == .ListRange { push_range(e, v, i, mut c.bytes)?; check_size(c, e.text)?; c.offs.push(c.bytes.len().to_u32()); continue }
@@ -492,7 +492,7 @@ priv fn push_at(mut c: Column, i: u64, s: [u8]) {
     let none = is_null_elem(s)
     let one = Column.new(c.ty)
     one.push_elem(s)
-    match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.push_text(one.arg().text(0)), .Float => c.floats.push(one.floats[0]), .Bool => c.bools.push(one.bools[0]), _ => c.ints.push(one.ints[0]) }
+    match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.push_text(one.arg().text(0)), .Float => c.floats.push(one.floats[0]), .Bool => c.bools.push(one.bools[0]), _ => c.push_big(one.arg().big(0)) }
     if none { late_null(mut c, i) }
 }
 

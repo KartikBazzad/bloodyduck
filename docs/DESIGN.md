@@ -27,6 +27,9 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
   numbers written with a point are DECIMAL, `/` gives DOUBLE, products add their scales, and sums
   widen to 38 digits. A constant in a comparison is rewritten to the column's scale when that is
   exact, so row groups can still be skipped.
+- **DECIMAL with more than 18 digits** may need 128 bits. A vector of such a column still holds 64-bit integers as long as
+  all its values fit, and has 128 bits for each only when one does not. Most columns declared `DECIMAL(38,2)`, and
+  most sums, therefore go through the fast code. These columns have no min/max.
 - **Columns:** one flat struct holding typed vectors plus a validity vector that is empty when
   nothing is null. Tables are split into row groups of 122,880 rows with min/max per column.
 - **Expressions:** a tree evaluated one vector (2,048 rows) at a time. Column references borrow
@@ -93,7 +96,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 ## Storage
 
 A database is one file, at format version `BDUCK002`, or `BDUCK003` if it has views or defaults, `BDUCK004` with
-lists, `BDUCK005` with structs and `BDUCK006` with JSON:
+lists, `BDUCK005` with structs, `BDUCK006` with JSON and `BDUCK007` with DECIMALs of more than 18 digits:
 
 ```text
 header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | catalog
@@ -115,7 +118,8 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
     every 1,024 values pick one of three shapes: plain values, differences from the value before,
     or runs, each at the exact number of bits its values need. Runs are used only when they are 8
     long on average, because short ones decode slowly. Values up to 32 bits wide are laid out in
-    lanes, so that one instruction unpacks several.
+    lanes, so that one instruction unpacks several. DECIMALs with 128 bits are two such series, the upper
+    halves and the lower ones.
   - **Doubles** are stored as whole numbers over a power of ten when that gives back the same
     bits, with a list of the exceptions, and otherwise as their bits.
   - **Text** uses a dictionary of whole texts when that is smaller. What is left, long and mostly
@@ -133,6 +137,7 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
   and this one refuses later formats by name. A file is only marked `BDUCK003` while it has a view or a default,
   so version 0.1 can open all others, and `BDUCK004` while a table has a list, which versions up to 0.3 refuse,
   `BDUCK005` while one has a struct, which 0.4 refuses as well, and `BDUCK006` while one has a column of JSON, which 0.5 refuses.
+  `BDUCK007` is for a table with a DECIMAL of more than 18 digits, of which 0.6 would read half.
 - **Locking:** one process can write, or several can read with `-readonly`.
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
@@ -274,11 +279,11 @@ dictionary tells the optimizer how many distinct texts there are.
 - **Reads** all page versions and encodings, with no compression, Snappy, Gzip,
   Zstandard or LZ4_RAW. Snappy and LZ4 are written here; the other two come from Blood's library.
 - **Refuses** binary, UUID, TIME, INTERVAL and half floats, but only when a query
-  uses them. Timestamps finer than a microsecond, decimals over 64 bits, Brotli and encrypted
+  uses them. Timestamps finer than a microsecond, Brotli and encrypted
   files are errors too.
 - **Changes** FLOAT to DOUBLE, and gives timestamps with a time zone in UTC.
 - **Writes** version 1 pages with Snappy, a dictionary where it is smaller, and min/max for
-  integers, dates, timestamps and decimals.
+  integers, dates, timestamps and decimals of up to 18 digits.
 - **Nested columns** are flat ones in a file, one for each leaf of the type. With each value come two small numbers:
   how much of the way down to it is there, and which of the lists around it goes on. `parquet_nested` puts the leaves
   back together in the bytes that [lists and structs](#lists-and-structs) are made of, and takes them apart for writing.
@@ -433,7 +438,7 @@ kinds of processor.
 | `tests/json_files.py` | JSON files in every layout, with odd white space, texts full of quotes and brackets, and types that differ from row to row, compared with DuckDB. Also options, files written here and there, files larger than the memory limit, and files damaged at random, which must be refused when DuckDB does. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
-| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 2,394 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |
+| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 2,446 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |
 | `tests/docs.py` | Runs every example in the guide, the reference and the pages for Python and C, compares the output that is shown, and checks that the reference names every function. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 

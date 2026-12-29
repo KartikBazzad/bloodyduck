@@ -45,6 +45,12 @@ static void values(void) {
     CHECK(!strcmp(bduck_text(q, 9, NULL), "{\"a\":1}") && !bduck_text(q, 1, NULL) && !bduck_text(q, 10, NULL) && !bduck_text(q, 99, NULL) && bduck_is_null(q, 99));
     CHECK(bduck_next(q) == 0 && bduck_next(q) == 0 && !*bduck_query_error(q));
     bduck_finish(q);
+    // DECIMALs beyond 64 bits: cut to what fits, as a whole number.
+    FINE(db, bduck_prepare(db, "select 12345678901234567890123.75, -12345678901234567890123.75, 9223372036854775807.99, -4611686018427387904.5, -0.00000000000000000000000000000000000005, 99999999999999999999999999999999999999", &q));
+    CHECK(bduck_next(q) == 1 && !strcmp(bduck_column_type(q, 0), "DECIMAL(25,2)"));
+    CHECK(bduck_int64(q, 0) == INT64_MAX && bduck_int64(q, 1) == INT64_MIN && bduck_int64(q, 2) == INT64_MAX && bduck_int64(q, 3) == -4611686018427387904 && bduck_int64(q, 4) == 0);
+    CHECK(bduck_double(q, 0) == 12345678901234567890123.75 && bduck_double(q, 1) == -12345678901234567890123.75 && bduck_double(q, 4) == -5e-38 && bduck_double(q, 5) == 1e38);
+    bduck_finish(q);
     bduck_close(db);
 }
 

@@ -12,6 +12,10 @@ pub struct AggCol {
     /// Integer sums are split so that they cannot overflow: low 32 bits here, the rest in `hi`.
     pub lo: Vec<i64> = []
     pub hi: Vec<i64> = []
+    /// Sums of DECIMALs that can need 128 bits: the upper 64 of each value here, and `lo` and `hi` have
+    /// the rest. `f` adds the same up as doubles, which tells when this has gone round. For the
+    /// smallest and largest of them `lo` has the lower 64 bits and `hi` the upper ones.
+    pub top: Vec<i64> = []
     pub f: Vec<f64> = []
     pub f2: Vec<f64> = []
     /// Covariances.
@@ -61,6 +65,10 @@ priv fn Groups.widen(mut g: Groups) {
         let from = a.count.len()
         for _ in from..n { a.count.push(0) }
         if a.input == .Float || a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop | .Avg { for _ in from..n { a.f.push(0.0) } }
+        if a.input.is_big() && a.kind is .Sum | .Avg {
+            for _ in from..n { a.top.push(0) }
+            if a.kind == .Sum { for _ in from..n { a.f.push(0.0) } }
+        }
         if a.kind is .VarSamp | .VarPop | .StdSamp | .StdPop { for _ in from..n { a.f2.push(0.0) } }
         if a.kind == .CovPop { for _ in from..n { a.pairs.push(Pair {}) }; continue }
         if a.input.is_bytes() || a.kind == .ApproxCount { for _ in from..n { a.text.push([]) } }
@@ -103,7 +111,7 @@ pub fn Groups.find(mut g: Groups, keys: [Arg], hashes: [u64], mut gid: [u32]) {
     if gid.len() < n { return }
     g.reserve(n)
     // One fixed-size key without nulls can be compared directly.
-    let exact = keys.len() == 1 && keys[0].ty.is_int_like() && keys[0].valid.len() == 0 && g.keys[0].valid.len() == 0
+    let exact = keys.len() == 1 && keys[0].ty.is_int_like() && keys[0].valid.len() == 0 && g.keys[0].valid.len() == 0 && !keys[0].has_bigs() && g.keys[0].bigs.len() == 0
     let mask = g.mask
     let step = g.step()
     let ints: [i64] = if exact { keys[0].ints } else { [] }
@@ -161,10 +169,13 @@ pub fn hash_keys(keys: [Arg], n: u64) -> Vec<u64> {
 /// which share a cache line, because stored keys often come in order.
 @overflow(wrap)
 priv fn group_hashes(keys: [Arg], n: u64) -> Vec<u64> {
-    if keys.len() != 1 || !keys[0].ty.is_int_like() || keys[0].ints.len() < n { return hash_keys(keys, n) }
+    if keys.len() != 1 || !keys[0].ty.is_int_like() || std.num.max(keys[0].ints.len(), keys[0].bigs.len()) < n { return hash_keys(keys, n) }
     let h = Vec.filled<u64>(n, 0)
-    let v: [i64] = keys[0].ints
-    for i in 0..n { let x = v[i].to_u64(); h[i] = mix(x >> 3) ^ (x & 7) }
+    if keys[0].has_bigs() { for i in 0..n { let b = keys[0].bigs[i]; h[i] = if b.is_small() { mix(b.lo >> 3) ^ (b.lo & 7) } else { hash_big(b) } } }
+    else {
+        let v: [i64] = keys[0].ints
+        for i in 0..n { let x = v[i].to_u64(); h[i] = mix(x >> 3) ^ (x & 7) }
+    }
     if keys[0].valid.len() == n { for i in 0..n { if keys[0].valid[i] == 0 { h[i] = NULL_HASH } } }
     h
 }
@@ -228,7 +239,7 @@ const FEW: u64 = 16
 priv fn AggCol.update_few(mut a: AggCol, x: Arg, gid: [u32], rows: [i64; 16]) -> bool {
     if a.distinct { return false }
     if a.kind != .CountStar {
-        if x.valid.len() > 0 { return false }
+        if x.valid.len() > 0 || x.has_bigs() { return false }
         if a.kind is .Sum | .Avg {
             if a.input != .Float {
                 let sums = sum_few_ints(x.ints, gid) ?? return false
@@ -300,7 +311,7 @@ pub fn AggCol.update(mut a: AggCol, x: Arg, gid: [u32], n: u64) {
         else { for g in gid[0..n] { a.count[g] += 1 } }
         return
     }
-    if !nulls && a.kind is .Sum | .Avg {
+    if !nulls && a.kind is .Sum | .Avg && !x.has_bigs() {
         if a.input == .Float {
             if gid.len() == 0 { a.f[0] += sum_floats(x.floats); a.count[0] += n.to_i64() }
             else { add_float_groups(x.floats, gid, mut a.f, mut a.count) }
@@ -364,6 +375,13 @@ pub fn AggCol.step(mut a: AggCol, x: Arg, i: u64, g: u64) {
         .CountStar | .Count => {}
         .Sum | .Avg => {
             if a.input == .Float { a.f[g] += x.floats[i] }
+            else if x.has_bigs() {
+                let v = x.bigs[i]
+                a.lo[g] = a.lo[g].wrapping_add((v.lo & 0xffffffff).to_i64())
+                a.hi[g] = a.hi[g].wrapping_add((v.lo >> 32).to_i64())
+                a.top[g] = a.top[g].wrapping_add(v.hi)
+                a.f[g] += v.hi.to_f64()
+            }
             else { a.lo[g] = a.lo[g].wrapping_add(x.ints[i] & 0xffffffff); a.hi[g] = a.hi[g].wrapping_add(x.ints[i] >> 32) }
         }
         .Product => a.f[g] = if first { x.floats[i] } else { a.f[g] * x.floats[i] }
@@ -379,18 +397,36 @@ pub fn AggCol.step(mut a: AggCol, x: Arg, i: u64, g: u64) {
                 .Str | .Json | .List { .. } | .Struct { .. } => {
                     if first || (a.kind != .First && std.bytes.cmp(x.text(i), a.text[g]) == want) { a.text[g] = x.text(i).to_vec() }
                 }
+                .Dec { w, .. } if w > 18 => {
+                    let v = x.big(i)
+                    if first || (a.kind != .First && v.cmp(a.best(g)) == want) { a.lo[g] = v.lo.to_i64(); a.hi[g] = v.hi }
+                }
                 .Bool => { let v = x.bools[i].to_i64(); if first || (a.kind != .First && v.cmp(a.lo[g]) == want) { a.lo[g] = v } }
                 _ => { let v = x.ints[i]; if first || (a.kind != .First && v.cmp(a.lo[g]) == want) { a.lo[g] = v } }
             }
         }
         _ => {
             // Welford's running variance.
-            let v = if a.input == .Float { x.floats[i] } else { x.ints[i].to_f64() }
+            let v = if a.input == .Float { x.floats[i] } else { x.big(i).to_f64() }
             let d = v - a.f[g]
             a.f[g] += d / a.count[g].to_f64()
             a.f2[g] += d * (v - a.f[g])
         }
     }
+}
+
+/// The smallest or largest value so far, where it can need 128 bits.
+@inline
+priv fn AggCol.best(a: AggCol, g: u64) -> Big { Big { hi: a.hi[g], lo: a.lo[g].to_u64() } }
+
+/// A sum with up to 38 digits, or None.
+@overflow(wrap)
+priv fn AggCol.total(a: AggCol, g: u64) -> Option<Big> {
+    // 2^126 is below 10^38, and the doubles are off by much less than what lies between them.
+    if a.f[g] > 9000000000000000000.0 || a.f[g] < -9000000000000000000.0 { return .None }
+    let mid = a.hi[g] + (a.lo[g] >> 32)
+    let b = Big { hi: a.top[g] + (mid >> 32), lo: (mid << 32).to_u64() | (a.lo[g] & 0xffffffff).to_u64() }
+    if b.fits(38) { .Some(b) } else { .None }
 }
 
 pub fn float_cmp(x: f64, y: f64) -> Ordering {
@@ -494,6 +530,7 @@ priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
             .Sum | .Avg => {
                 a.lo[g] = a.lo[g].wrapping_add(o.lo[i])
                 a.hi[g] = a.hi[g].wrapping_add(o.hi[i])
+                if a.top.len() > 0 { a.top[g] = a.top[g].wrapping_add(o.top[i]); a.f[g] += o.f[i] }
             }
             .Product => a.f[g] = if a.count[g] == 0 { o.f[i] } else { a.f[g] * o.f[i] }
             .BitAnd | .BitOr | .BitXor => a.lo[g] = if a.count[g] == 0 { o.lo[i] } else { join_bits(a.kind, a.lo[g], o.lo[i]) }
@@ -505,6 +542,7 @@ priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
                 match a.input {
                     .Float => { if first || (any && float_cmp(o.f[i], a.f[g]) == want) { a.f[g] = o.f[i] } }
                     .Str | .Json | .List { .. } | .Struct { .. } => { if first || (any && std.bytes.cmp(o.text[i], a.text[g]) == want) { a.text[g] = o.text[i].clone() } }
+                    .Dec { w, .. } if w > 18 => { if first || (any && o.best(i).cmp(a.best(g)) == want) { a.lo[g] = o.lo[i]; a.hi[g] = o.hi[i] } }
                     _ => { if first || (any && o.lo[i].cmp(a.lo[g]) == want) { a.lo[g] = o.lo[i] } }
                 }
             }
@@ -533,14 +571,19 @@ pub fn AggCol.finish(a: AggCol, kind: AggKind, g: u64, mut out: Column) fails { 
     match kind {
         .Sum => {
             if a.input == .Float { out.floats.push(a.f[g]) }
+            else if a.input.is_big() { out.push_big(a.total(g) ?? fail Error.new("Out of Range Error: the result of sum() does not fit in DECIMAL(38); cast the input to DOUBLE")) }
             else {
                 let hi = a.hi[g].wrapping_add(a.lo[g] >> 32)
-                if hi < -2147483648 || hi > 2147483647 { fail Error.new("Out of Range Error: sum() does not fit in ${if a.ty.is_dec() { "64 bits" } else { "BIGINT" }}; cast the input to DOUBLE") }
+                if hi < -2147483648 || hi > 2147483647 {
+                    // The sum of a DECIMAL always has 38 digits.
+                    if out.ty.is_big() { out.push_big(Big { hi: hi >> 32, lo: (hi << 32).to_u64() | (a.lo[g] & 0xffffffff).to_u64() }); return }
+                    fail Error.new("Out of Range Error: sum() does not fit in BIGINT; cast the input to DOUBLE")
+                }
                 out.ints.push((hi << 32) | (a.lo[g] & 0xffffffff))
             }
         }
         .Avg => {
-            let s = if a.input == .Float { a.f[g] } else { a.hi[g].to_f64() * 4294967296.0 + a.lo[g].to_f64() }
+            let s = if a.input == .Float { a.f[g] } else if a.input.is_big() { (a.total(g) ?? fail Error.new("Out of Range Error: the values that avg() adds up do not fit in DECIMAL(38); cast the input to DOUBLE")).to_f64() } else { a.hi[g].to_f64() * 4294967296.0 + a.lo[g].to_f64() }
             out.floats.push(if a.input is .Dec { s: digits, .. } { s / f64_pow10(digits) / n.to_f64() } else { s / n.to_f64() })
         }
         .CovPop => out.floats.push(a.pairs[g].s / n.to_f64())
@@ -552,6 +595,7 @@ pub fn AggCol.finish(a: AggCol, kind: AggKind, g: u64, mut out: Column) fails { 
             .Float => out.floats.push(a.f[g])
             .Str | .Json | .List { .. } | .Struct { .. } => out.push_text(a.text[g])
             .Bool => out.bools.push(a.lo[g].to_u8())
+            .Dec { w, .. } if w > 18 => out.push_big(a.best(g))
             _ => out.ints.push(a.lo[g])
         }
     }
@@ -573,7 +617,7 @@ pub fn Groups.size(g: Groups) -> u64 {
     let n = g.slots.len() * 8 + g.hashes.len() * 8
     for k in g.keys { n += k.size() }
     for a in g.aggs {
-        n += (a.count.len() + a.lo.len() + a.hi.len() + a.f.len() + a.f2.len() + a.pairs.len() * 4) * 8
+        n += (a.count.len() + a.lo.len() + a.hi.len() + a.top.len() + a.f.len() + a.f2.len() + a.pairs.len() * 4) * 8
         if a.text.len() > 0 {
             // Each text has its own allocation. Some of them stand for all.
             let step = a.text.len() / 64 + 1

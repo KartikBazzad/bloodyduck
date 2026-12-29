@@ -38,6 +38,7 @@ shareable extern service Arrow {
     fn valid(v: u64, from: u64, mut into: [u8]) -> u64 = "bduck_given_valid"
     /// The values from row `from` on. `ok` is what `valid` said, or empty without nulls.
     fn ints(v: u64, from: u64, ok: [u8], mut into: [i64]) -> u32 = "bduck_given_ints"
+    fn longs(v: u64, from: u64, ok: [u8], mut into: [i64]) -> u32 = "bduck_given_longs"
     fn reals(v: u64, from: u64, ok: [u8], mut into: [f64]) = "bduck_given_reals"
     fn bools(v: u64, from: u64, ok: [u8], mut into: [u8]) = "bduck_given_bools"
     fn codes(v: u64, from: u64, ok: [u8], mut into: [u32]) = "bduck_given_codes"
@@ -179,6 +180,13 @@ priv fn read_array(v: u64, from: u64, n: u64, ty: Type) -> Column needs { Arrow 
             match Arrow.ints(v, from, c.valid, mut c.ints) {
                 0 => {}
                 2 => fail Error.new("Not implemented: there are timestamps finer than a microsecond")
+                _ if ty.is_big() => {
+                    // Twice as many numbers, the lower half of each value first.
+                    let v2 = Vec.filled<i64>(n * 2, 0)
+                    if Arrow.longs(v, from, c.valid, mut v2) != 0 { fail Error.new("Out of Range Error: a value has more digits than ${ty.name()}") }
+                    c.ints = []
+                    c.bigs = Vec.from_fn(n, { i => Big { hi: v2[i * 2 + 1], lo: v2[i * 2].to_u64() } })
+                }
                 _ => fail Error.new("Out of Range Error: a value has more than the 64 bits that ${ty.name()} has room for")
             }
         }

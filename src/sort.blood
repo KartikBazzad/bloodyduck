@@ -23,6 +23,11 @@ pub fn order_bits(a: Arg, i: u64) -> u64 {
     }
 }
 
+/// Like `order_bits`, for columns that can have 128 bits: in the same order as the values, but two
+/// values can share a code unless `drop` is 0, see `big_drop`.
+@inline
+pub fn order_code(a: Arg, i: u64, drop: u64) -> u64 { if a.has_bigs() { a.bigs[i].code(drop) } else { order_bits(a, i) } }
+
 /// The eight bytes from `from`, padded with zeros, as a number that orders like the text.
 priv fn text_bits(s: [u8], from: u64) -> u64 {
     if from + 8 <= s.len() { return std.bytes.load_u64_be(s, from) }
@@ -103,7 +108,7 @@ priv fn codes_of(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> (Vec<u64>, Vec<u
     let same: u64 = 0
     for k in 0..keys.len() {
         let ty = keys[k].ty.clone()
-        if ty == .Float { break }
+        if ty == .Float || keys[k].has_bigs() { break }
         let p = Packed { key: k, lo: std.i64.MAX, hi: std.i64.MIN, shift: 0, nulls: false }
         if ty == .Bool { p.ints = Vec.from_fn(n, { i => keys[k].bools[i].to_i64() }) }
         if ty.is_bytes() {
@@ -152,10 +157,11 @@ priv fn codes_of(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> (Vec<u64>, Vec<u
             let desc = spec[tail].desc
             let first = spec[tail].nulls_first
             let nulls = holes(a)
+            let drop = big_drop(a)
             for i in 0..part.len() {
                 let bits: u64 = 0
                 if a.is_valid(from + i) {
-                    bits = if a.ty.is_bytes() { text_bits(a.text(from + i), same) } else { order_bits(a, from + i) }
+                    bits = if a.ty.is_bytes() { text_bits(a.text(from + i), same) } else { order_code(a, from + i, drop) }
                     if desc { bits = ~bits }
                     if nulls { bits = (bits >> 1) | (if first { 0x8000000000000000 } else { 0 }) }
                 } else if !first { bits = std.u64.MAX }

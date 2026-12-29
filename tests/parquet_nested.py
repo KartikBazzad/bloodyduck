@@ -16,7 +16,7 @@ cmp, must, struct, num = P.cmp, P.must, P.struct, P.num
 DUCK = ["duckdb", "-no-agent", "-csv", "-nullvalue", "", "-c"]
 
 ROWS = """select range id, case when range % 7 = 0 then null else [case when x % 3 = 0 then null else x * range end for x in range(range % 5)] end li,
-  case when range % 11 = 0 then null else {{'a': case when range % 4 = 0 then null else range end, 'b': 'k' || range % 9, 'd': (range / 8)::decimal(12,2), 'w': (range / 3)::decimal(30,4), 'f': range / 4::double,
+  case when range % 11 = 0 then null else {{'a': case when range % 4 = 0 then null else range end, 'b': 'k' || range % 9, 'd': (range / 8)::decimal(12,2), 'w': ((range - 9)::decimal(9,0) * 12345678901234567890.1234)::decimal(38,4), 'f': range / 4::double,
     't': timestamp '2020-01-01' + to_seconds(range), 'dt': date '2020-01-01' + (range % 50)::int, 'o': range % 2 = 0}} end s,
   [{{'k': range % 5, 'v': ['x' || range, null, 'y z, ''']}}, null, {{'k': null, 'v': []}}][:range % 4] ls,
   {{'l': [[range], [], null, [null, 3]][:range % 5], 'in': case when range % 3 = 0 then null else {{'p': case when range % 5 = 0 then null else {{'q': range}} end}} end}} deep,
@@ -41,7 +41,7 @@ def one(x):
 MADE = ["select {'element1': 1, 'element2': 'x'} r, [null] n, [] e, {'a': null} s, [[1, 2], [3]] ll, null z", "select [1] l, {'a': [1]} s where false", "select null::int[][] l, null::struct(a int, b varchar[]) s from range(5000)",
   "select range i, [range, null, 3]::smallint[] l from range(80)", "select range i, case when range < 4000 then [] else [range] end l, case when range < 4000 then null else {'a': range} end s from range(9000)",
   "select range i, [repeat('ab', range::int * 9), '', null] l from range(300)", "select 1 i, range(200000) l", "select range i, {'a': {'b': {'c': [{'d': [range]}]}}} s from range(3000)",
-  "select range i, {'big': (range * 77777)::decimal(38,3), 'small': (range % 90)::decimal(4,1), 'nan': 'nan'::double, 'inf': '-inf'::float} s from range(500)",
+  "select range i, {'big': ((range - 250)::decimal(9,0) * 98765432109876543210987.123)::decimal(38,3), 'small': (range % 90)::decimal(4,1), 'nan': 'nan'::double, 'inf': '-inf'::float} s from range(500)",
   "select range i, case when range % 7 = 0 then null else to_json({'a': range % 9, 'b': [null, 'x']}) end j, [to_json(range % 3), null] l, {'q': to_json('t' || range)} s from range(5000)",
   "select range % 3 i, list(range order by range) l, list({'k': range, 't': 'v' || range} order by range) s from range(10000) group by range % 3"]
 

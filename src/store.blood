@@ -9,6 +9,8 @@ const LIST_MAGIC: u64 = 3760558788664706114
 const STRUCT_MAGIC: u64 = 3832616382702634050
 /// And the JSON type with this one.
 const JSON_MAGIC: u64 = 3904673976740561986
+/// And DECIMALs beyond 64 bits, of which older programs would read one half.
+const LONG_MAGIC: u64 = 3976731570778489922
 const OLD_MAGIC: u64 = 3544386006550922306
 const SLOT: u64 = 4096
 /// Where the blocks begin, after the two header slots.
@@ -110,13 +112,13 @@ pub fn Db.read_image(mut db: Db, move map: std.ReadMap, name: str) -> Found fail
         let h = file[k * SLOT..k * SLOT + 48]
         let magic = std.bytes.load_u64_le(h, 0)
         // The last character counts up with the format.
-        if magic > JSON_MAGIC && magic & 0xffffffffffffff == MAGIC & 0xffffffffffffff { newer = true }
-        if (magic != MAGIC && magic != NEW_MAGIC && magic != LIST_MAGIC && magic != STRUCT_MAGIC && magic != JSON_MAGIC && magic != OLD_MAGIC) || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
+        if magic > LONG_MAGIC && magic & 0xffffffffffffff == MAGIC & 0xffffffffffffff { newer = true }
+        if (magic != MAGIC && magic != NEW_MAGIC && magic != LIST_MAGIC && magic != STRUCT_MAGIC && magic != JSON_MAGIC && magic != LONG_MAGIC && magic != OLD_MAGIC) || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
         let v = std.bytes.load_u64_le(h, 8)
         if v <= version { continue }
         version = v
         old = magic == OLD_MAGIC
-        more = magic == NEW_MAGIC || magic == LIST_MAGIC || magic == STRUCT_MAGIC || magic == JSON_MAGIC
+        more = magic == NEW_MAGIC || magic == LIST_MAGIC || magic == STRUCT_MAGIC || magic == JSON_MAGIC || magic == LONG_MAGIC
         at = std.bytes.load_u64_le(h, 16)
         len = std.bytes.load_u64_le(h, 24)
         crc = std.bytes.load_u64_le(h, 32)
@@ -479,6 +481,7 @@ priv fn next_type(d: [u8], mut at: u64) -> Type fails { Error } {
 
 /// The oldest format that can hold what is in the file, so that older versions can still open the rest.
 priv fn Db.magic(db: Db) -> u64 {
+    if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.has_big() }) }) { return LONG_MAGIC }
     if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.has_json() }) }) { return JSON_MAGIC }
     if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.has_struct() }) }) { return STRUCT_MAGIC }
     if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.is_list() }) }) { return LIST_MAGIC }

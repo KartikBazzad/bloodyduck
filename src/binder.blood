@@ -48,6 +48,7 @@ pub fn const_of(a: Arg) -> Expr {
         .Bool => { e.int = a.bools[0].to_i64() }
         .Str | .Json => { e.text = std.text.from_utf8_lossy(a.text(0)) }
         .List | .Struct => { e.raw = a.text(0).to_vec() }
+        .Dec => { return big_const(a.full(), a.big(0)) }
         _ => { e.int = a.ints[0] }
     }
     e
@@ -75,8 +76,18 @@ pub fn coerce(move e: Expr, ty: Type) -> Expr fails { Error } {
     made
 }
 
-/// The type two values are compared or combined in.
+/// The type two values are combined in. As in DuckDB, two DECIMALs that need more than 38 digits together
+/// keep all those before the point and lose some behind it.
 pub fn common(a: Expr, b: Expr) -> Type fails { Error } {
+    if a.ty is .Dec { w, s } && b.ty is .Dec { w: w2, s: s2 } {
+        let before = std.num.max(w - s, w2 - s2)
+        if before + std.num.max(s, s2) > 38 { return .Dec { w: 38, s: 38 - before } }
+    }
+    comparable(a, b)?
+}
+
+/// The type two values are compared in: a DECIMAL has the digits behind the point of both.
+pub fn comparable(a: Expr, b: Expr) -> Type fails { Error } {
     let x = a.ty
     let y = b.ty
     if x == y || y == .Null { return x.clone() }
@@ -148,9 +159,11 @@ priv fn dec_arith(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
 priv fn restate(e: Expr, ty: Type) -> Option<Expr> {
     let from = e.ty.scale().to_u64()
     let to = ty.scale().to_u64()
-    let v = rescale(e.int, from, to) ?? return .None
-    if rescale(v, to, from) != .Some(e.int) { return .None }
-    .Some(Expr { op: .Const, ty: ty.clone(), int: v })
+    let v = big_rescale(e.big(), from, to) ?? return .None
+    if big_rescale(v, to, from) != .Some(e.big()) { return .None }
+    // Where 64 bits are enough for every value, a constant has to have them too.
+    if !ty.is_big() && !v.is_small() { return .None }
+    .Some(big_const(ty, v))
 }
 
 /// Gives both sides of a comparison the same scale. A constant takes the other side's type if it
@@ -199,11 +212,11 @@ priv fn equal_type(a: Expr, b: Expr) -> Type fails { Error } {
         if a.op == .Const && a.ty == Type.Str.listed() { return b.ty.clone() }
         if b.op == .Const && b.ty == Type.Str.listed() { return a.ty.clone() }
     }
-    common(a, b)?
+    comparable(a, b)?
 }
 
 priv fn bind_compare(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
-    let ty = if op is .Eq | .Ne | .Distinct | .NotDistinct { equal_type(a, b)? } else { json_side(a, b) ?? common(a, b)? }
+    let ty = if op is .Eq | .Ne | .Distinct | .NotDistinct { equal_type(a, b)? } else { json_side(a, b) ?? comparable(a, b)? }
     let sides = if ty.is_dec() && exact(a.ty) && exact(b.ty) && !is_null_const(a) && !is_null_const(b) {
         align(if a.ty == .Bool { coerce(move a, .Int)? } else { move a }, if b.ty == .Bool { coerce(move b, .Int)? } else { move b })
     } else { (coerce(move a, ty)?, coerce(move b, ty)?) }
@@ -977,7 +990,7 @@ priv fn bind_edge(mut c: Ctx, db: Db, off: Expr, e: Expr, before: bool, s: Scope
     let op: Op = if before != e.order[0].desc { .Sub } else { .Add }
     let to = if is_interval(off) { add_interval(key.clone(), off, bind(mut c, db, off.args[0], s)?, if op == .Add { 1 } else { -1 })? }
         else { bind_arith(op, key.clone(), bind(mut c, db, off, s)?)? }
-    let ty = common(key, to)?
+    let ty = comparable(key, to)?
     out.args.push(coerce(move to, ty)?)
     out.args.push(coerce(move key, ty)?)
 }

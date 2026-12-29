@@ -519,7 +519,7 @@ priv fn add_hints(p: Plan, t: JoinTable, mut out: Vec<Hint>) {
     if p.null_eq || p.join is .Left | .Full | .Anti | .AntiNull | .Cross { return }
     if t.len > 2000000 || t.len.to_f64() * 2.0 > p.kids[0].est { return }
     for i in 0..t.keys.len() {
-        if p.lkeys[i].op == .Col && t.keys[i].ty.is_int_like() && t.keys[i].ty != .Null { out.push(make_hint(t.keys[i], p.lkeys[i].index)) }
+        if p.lkeys[i].op == .Col && t.keys[i].ty.is_int_like() && t.keys[i].ty != .Null && t.keys[i].bigs.len() == 0 { out.push(make_hint(t.keys[i], p.lkeys[i].index)) }
     }
 }
 
@@ -621,7 +621,7 @@ pub fn Pipe.stow(p: Pipe, move c: Chunk) -> Chunk needs { Spill } fails { Error 
 priv fn can_skip(p: Pipe, c: Chunk) -> bool {
     if p.stages.len() == 0 || c.stats.len() == 0 || p.stages[0].kind != .Filter { return false }
     for e in p.stages[0].exprs {
-        if e.args.len() != 2 || e.args[0].op != .Col || e.args[1].op != .Const || e.args[1].flag { continue }
+        if e.args.len() != 2 || e.args[0].op != .Col || e.args[1].op != .Const || e.args[1].flag || e.args[1].is_long() { continue }
         let st = c.stats[p.cols[e.args[0].index]]
         if !st.known { continue }
         let k = e.args[1].int
@@ -837,7 +837,7 @@ priv fn build(plan: Plan, move chunks: Vec<Chunk>) -> JoinTable needs { std.task
             }
         })
     }
-    let exact = keys.len() == 1 && keys[0].ty.is_int_like() && !plan.null_eq
+    let exact = keys.len() == 1 && keys[0].ty.is_int_like() && !plan.null_eq && keys[0].bigs.len() == 0
     let seen: Vec<std.sync.Atomic<u32>> = if keeps_build(plan.join) { Vec.zeroed_atomic_u32(c.len) } else { [] }
     JoinTable { len: c.len, cols: move c.cols, keys, hashes, heads, next, mask, exact, has_null, seen }
 }
@@ -872,6 +872,7 @@ priv fn probe(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, mut s: Sink) 
         }
     } else {
         let hashes = hash_keys(keys, b.len)
+        let exact = t.exact && !keys[0].has_bigs()
         for i in 0..b.len {
             let h = hashes[i]
             let r = t.heads[h & t.mask]
@@ -883,7 +884,7 @@ priv fn probe(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, mut s: Sink) 
             }
             while r != 0 {
                 let at = r.to_u64() - 1
-                if t.hashes[at] == h && (t.exact || keys_match(t.keys, at, keys, i)) {
+                if t.hashes[at] == h && (exact || keys_match(t.keys, at, keys, i)) {
                     if only_check { hit[i] = 1; break }
                     if only_mark { if t.seen[at].load(.Relaxed) == 0 { t.seen[at].store(1, .Relaxed) }; r = t.next[at].load(.Relaxed); continue }
                     ls.push(i.to_u32())

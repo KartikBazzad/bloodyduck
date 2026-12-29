@@ -842,6 +842,8 @@ static const struct ArrowArray *cell(bduck_query *q, int i) {
 
 int bduck_is_null(bduck_query *q, int i) { return cell(q, i) == NULL; }
 
+__extension__ typedef __int128 Big;
+
 // The value as both kinds of number.
 static void number(bduck_query *q, int i, int64_t *n, double *x) {
     *n = 0;
@@ -859,10 +861,13 @@ static void number(bduck_query *q, int i, int64_t *n, double *x) {
     } else if (!strncmp(f, "td", 2)) *n = ((const int32_t *)b)[q->row];
     else if (!strncmp(f, "ts", 2)) *n = ((const int64_t *)b)[q->row];
     else if (*f == 'd') {
-        int64_t v = ((const int64_t *)b)[q->row * 2], by = 1;
-        for (int s = atoi(strchr(f, ',') + 1); s > 0 && by < INT64_MAX / 10; s--) by *= 10;
-        *n = v / by;
-        *x = (double)v / (double)by;
+        const int64_t *half = (const int64_t *)b + q->row * 2;
+        Big v = (Big)half[1] << 64 | (uint64_t)half[0], by = 1;
+        for (int s = atoi(strchr(f, ',') + 1); s > 0; s--) by *= 10;
+        Big whole = v / by;
+        *n = whole > INT64_MAX ? INT64_MAX : whole < INT64_MIN ? INT64_MIN : (int64_t)whole;
+        // A short number is exact as a double, and of a long one only the end is rounded.
+        *x = v < 1LL << 53 && v > -(1LL << 53) ? (double)v / (double)by : (double)whole + (double)(v % by) / (double)by;
         return;
     }
     *x = (double)*n;

@@ -178,6 +178,8 @@ pub fn Type.is_struct(t: Type) -> bool { t is .Struct { .. } }
 pub fn Type.has_struct(t: Type) -> bool { t.is_struct() || (t.is_list() && t.item().has_struct()) }
 
 /// Whether there is JSON anywhere in it.
+/// Whether it is or holds a DECIMAL whose values may need 128 bits.
+pub fn Type.has_big(t: Type) -> bool { t.is_big() || (t.is_list() && t.item().has_big()) || (t.is_struct() && t.members().any({ m => m.ty.has_big() })) }
 pub fn Type.has_json(t: Type) -> bool { t == .Json || (t.is_list() && t.item().has_json()) || (t.is_struct() && t.members().any({ m => m.ty.has_json() })) }
 
 /// The type of what is in a list.
@@ -193,10 +195,12 @@ pub fn Type.stored(t: Type) -> Type { match t { .Null => .Int, .List { .. } => t
 pub fn Type.is_int_like(t: Type) -> bool { t is .Int | .Date | .Time | .Null | .Dec { .. } }
 
 /// One column of values. Only the vector for `ty` is used. An empty `valid` means no nulls.
+/// A DECIMAL with more than 18 digits has its values in `ints` or in `bigs`, and the other is empty.
 pub struct Column {
     pub ty: Type
     pub len: u64 = 0
     pub ints: Vec<i64> = []
+    pub bigs: Vec<Big> = []
     pub floats: Vec<f64> = []
     pub bools: Vec<u8> = []
     pub offs: Vec<u32> = []
@@ -216,6 +220,7 @@ pub struct Arg {
     pub of: [u8]
     pub len: u64
     pub ints: [i64]
+    pub bigs: [Big]
     pub floats: [f64]
     pub bools: [u8]
     pub offs: [u32]
@@ -225,7 +230,7 @@ pub struct Arg {
 }
 
 pub fn Column.arg(c: Column) -> Arg {
-    Arg { ty: c.ty.kind(), of: if c.ty is .List { of } { of } else if c.ty is .Struct { of } { of } else { c.bools[0..0] }, len: c.len, ints: c.ints, floats: c.floats, bools: c.bools, offs: c.offs, bytes: c.bytes, valid: c.valid, codes: c.codes }
+    Arg { ty: c.ty.kind(), of: if c.ty is .List { of } { of } else if c.ty is .Struct { of } { of } else { c.bools[0..0] }, len: c.len, ints: c.ints, bigs: c.bigs, floats: c.floats, bools: c.bools, offs: c.offs, bytes: c.bytes, valid: c.valid, codes: c.codes }
 }
 
 /// Rows `from..to` without copying.
@@ -235,6 +240,7 @@ pub fn Column.window(c: Column, from: u64, to: u64) -> Arg from { c } {
         of: if c.ty is .List { of } { of } else if c.ty is .Struct { of } { of } else { c.bools[0..0] }
         len: to - from
         ints: some_of(c.ints, from, to)
+        bigs: some_of(c.bigs, from, to)
         floats: some_of(c.floats, from, to)
         bools: some_of(c.bools, from, to)
         offs: if c.codes.len() == 0 { some_of(c.offs, from, to + 1) } else { c.offs }
@@ -250,6 +256,7 @@ pub fn Arg.slice(a: Arg, from: u64, to: u64) -> Arg from { a } {
         of: a.of
         len: to - from
         ints: some_of(a.ints, from, to)
+        bigs: some_of(a.bigs, from, to)
         floats: some_of(a.floats, from, to)
         bools: some_of(a.bools, from, to)
         offs: if a.codes.len() == 0 { some_of(a.offs, from, to + 1) } else { a.offs }
@@ -287,7 +294,7 @@ pub fn Arg.text(a: Arg, i: u64) -> [u8] {
 
 /// The distinct texts behind `codes`.
 pub fn Arg.dict(a: Arg) -> Arg from { a } {
-    Arg { ty: a.ty, of: a.of, len: a.offs.len() - 1, ints: a.ints, floats: a.floats, bools: a.bools, offs: a.offs, bytes: a.bytes, valid: a.valid[0..0], codes: a.codes[0..0] }
+    Arg { ty: a.ty, of: a.of, len: a.offs.len() - 1, ints: a.ints, bigs: a.bigs, floats: a.floats, bools: a.bools, offs: a.offs, bytes: a.bytes, valid: a.valid[0..0], codes: a.codes[0..0] }
 }
 
 /// Whether working on the dictionary is cheaper than working on the rows.
@@ -308,7 +315,7 @@ pub fn Column.push_from(mut c: Column, a: Arg, i: u64) {
         .Float => { c.floats.push(if ok { a.floats[i] } else { 0.0 }) }
         .Bool => { c.bools.push(if ok { a.bools[i] } else { 0 }) }
         .Str | .Json | .List { .. } | .Struct { .. } => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
-        _ => { c.ints.push(if ok { a.ints[i] } else { 0 }) }
+        _ => if c.bigs.len() == 0 && a.bigs.len() == 0 { c.ints.push(if ok { a.ints[i] } else { 0 }) } else { c.push_big(if ok { a.big(i) } else { Big.of(0) }) }
     }
     c.len += 1
 }

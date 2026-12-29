@@ -62,7 +62,7 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
             .Float => { let v: Option<f64> = try std.num.parse_f64_bytes(s); v.is_some() }
             .Date => parse_date(s).is_some()
             .Time => parse_time(s).is_some()
-            .Dec { .. } => parse_int_like(s, t).is_some()
+            .Dec { w, s: digits } => parse_decimal(s, w, digits).is_some()
             .Str | .Json | .List { .. } | .Struct { .. } => true
         }
         if ok { return if t == .Null { .Bool } else { t.clone() } }
@@ -155,6 +155,7 @@ pub fn store(mut c: Column, d: [u8], cell: Cell, def: ColDef) fails { Error } {
             c.push_text(made.arg().text(0))
         }
         .Bool => c.bools.push(if parse_bool(s) ?? fail bad_cell(s, def) { 1 } else { 0 })
+        .Dec { w, s: digits } if w > 18 => c.push_big(parse_decimal(s, w, digits) ?? fail bad_cell(s, def))
         _ => c.ints.push(parse_int_like(s, c.ty) ?? fail bad_cell(s, def))
     }
     if c.valid.len() > 0 { c.valid.push(1) }

@@ -96,10 +96,10 @@ KEYS = {
     "small": "(range * 7 + {k}) % {n}", "null": "case when range % 3 = 0 then null else range % {n} end", "text": "'v' || (range % {n})",
     "odd": "['a b', 'x/y', 'p=q', '100%', '', 'é', '日本', '__x', 'a.b', '+', null, '~', '01', '2024-01-01', ' lead'][(range + {k}) % 15 + 1]",
     "day": "date '2023-12-30' + (range % {n})::int", "time": "timestamp '2024-01-01 10:00:00.5' + interval (range % {n}) hour", "flag": "range % 3 = {k} % 3",
-    "dec": "((range % {n}) / 4)::decimal(9,2)", "float": "(range % {n}) / 4.0::double", "run": "range // 300", "none": "null::int",
+    "dec": "((range % {n}) / 4)::decimal(9,2)", "long": "((range % {n} - 1)::decimal(9,0) * 123456789012345678901.5)::decimal(38,1)", "float": "(range % {n}) / 4.0::double", "run": "range // 300", "none": "null::int",
 }
 COLS = {"i": "(range * 13 + {k})::bigint", "f": "case when range % 7 = 0 then null else range / 8.0::double end", "s": "case when range % 5 = 0 then null when range % 5 = 1 then '' else 'text ' || (range % 50) end",
-        "d": "date '2020-01-01' + (range % 900)::int", "b": "range % 2 = 0", "m": "((range * 3) % 1000)::decimal(12,3)", "id": "range::bigint"}
+        "d": "date '2020-01-01' + (range % 900)::int", "b": "range % 2 = 0", "m": "((range * 3) % 1000)::decimal(12,3)", "w": "((range * 7 - 900)::decimal(12,0) * 98765432109876543210.12)::decimal(38,2)", "id": "range::bigint"}
 
 def random_table(seed):
     R = random.Random(seed)

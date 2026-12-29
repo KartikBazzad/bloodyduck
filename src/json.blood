@@ -520,7 +520,9 @@ pub fn json_node(ty: Type) -> JsonNode {
 
 /// A value that is not a list or a struct. `Part` is a stretch of the input, and `Made` is in the buffer.
 @derive(Copy)
-priv enum Plain { Nothing, Whole { v: i64 }, Real { v: f64 }, Part { from: u64, to: u64 }, Made }
+priv enum Plain { Nothing, Whole { v: i64 }, Long { v: Big }, Real { v: f64 }, Part { from: u64, to: u64 }, Made }
+
+priv fn whole(v: Big) -> Plain { if v.is_small() { .Whole { v: v.lo.to_i64() } } else { .Long { v } } }
 
 priv fn no_fit(d: [u8], from: u64, to: u64, ty: Type) -> Error {
     let s = d[from..to]
@@ -573,7 +575,7 @@ priv fn JsonNode.read_plain(n: JsonNode, d: [u8], mut at: u64, mut buf: Vec<u8>,
                 if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { return .Whole { v: x.to_i64() } }
             }
             .Bool => return .Whole { v: if float_at(d, from, at) != 0.0 { 1 } else { 0 } }
-            .Dec { w, s } => if parse_decimal(d[from..at], w, s) is .Some(x) { return .Whole { v: x } }
+            .Dec { w, s } => if parse_decimal(d[from..at], w, s) is .Some(x) { return whole(x) }
             _ => {}
         }
     } else if c is 't' | 'f' {
@@ -582,7 +584,7 @@ priv fn JsonNode.read_plain(n: JsonNode, d: [u8], mut at: u64, mut buf: Vec<u8>,
         match n.kind {
             .Bool | .Int => return .Whole { v: if yes { 1 } else { 0 } }
             .Float => return .Real { v: if yes { 1.0 } else { 0.0 } }
-            .Dec { w, s } => if parse_decimal(if yes { b"1" } else { b"0" }, w, s) is .Some(x) { return .Whole { v: x } }
+            .Dec { w, s } => if parse_decimal(if yes { b"1" } else { b"0" }, w, s) is .Some(x) { return whole(x) }
             _ => {}
         }
     } else { at = json_end(d, at, 0)? }
@@ -596,6 +598,7 @@ priv fn plain_from_text(ty: Type, s: [u8]) -> Plain {
         .Float => { let v: Option<f64> = try std.num.parse_f64_bytes(trim_bytes(s)); if v is .Some(x) { .Real { v: x } } else { .Nothing } }
         .Bool => if parse_bool(s) is .Some(x) { .Whole { v: if x { 1 } else { 0 } } } else { .Nothing }
         .Time => { let zoned = false; if parse_zoned(trim_bytes(s), mut zoned) is .Some(x) { .Whole { v: x } } else { .Nothing } }
+        .Dec { w, s: digits } => if parse_decimal(s, w, digits) is .Some(x) { whole(x) } else { .Nothing }
         _ => if parse_int_like(s, ty) is .Some(x) { .Whole { v: x } } else { .Nothing }
     }
 }
@@ -613,7 +616,8 @@ pub fn JsonNode.read(n: JsonNode, d: [u8], mut at: u64, mut c: Column, mut buf: 
     }
     match n.read_plain(d, mut at, mut buf, way)? {
         .Nothing => { c.push_elem([TAG_NULL]); return }
-        .Whole { v } => if n.kind == .Bool { c.bools.push(v.to_u8()) } else { c.ints.push(v) }
+        .Whole { v } => if n.kind == .Bool { c.bools.push(v.to_u8()) } else if n.kind.is_big() { c.push_big(Big.of(v)) } else { c.ints.push(v) }
+        .Long { v } => c.push_big(v)
         .Real { v } => c.floats.push(v)
         .Part { from, to } => c.push_text(d[from..to])
         .Made => c.push_text(buf)
@@ -640,6 +644,7 @@ priv fn JsonNode.put(n: JsonNode, d: [u8], mut at: u64, mut out: Vec<u8>, mut bu
             else if n.kind is .Dec { w, .. } && w > 18 { out.push_u64_be((v >> 63).to_u64() ^ 0x8000000000000000); out.push_u64_be(v.to_u64()) }
             else { out.push_u64_be(v.to_u64() ^ 0x8000000000000000) }
         }
+        .Long { v } => { out.push_u64_be(v.hi.to_u64() ^ 0x8000000000000000); out.push_u64_be(v.lo) }
         .Real { v } => out.push_u64_be(float_order(v))
         .Part { from, to } => put_escaped(mut out, d[from..to])
         .Made => put_escaped(mut out, buf)

@@ -282,7 +282,7 @@ priv fn stat_of(m: Node, c: PqCol, d: [u8]) -> Stat {
 }
 
 priv fn bound(s: [u8], c: PqCol) -> Option<i64> {
-    if c.phys is P_BYTES | P_FIXED { return big_endian(s) }
+    if c.phys is P_BYTES | P_FIXED { let b = big_endian(s) ?? return .None; return if b.is_small() { .Some(b.lo.to_i64()) } else { .None } }
     if s.len() == 0 || s.len() != c.size || c.phys == P_I96 { return .None }
     let v = if c.phys == P_I32 { std.bytes.load_i32_le(s, 0).to_i64() } else { std.bytes.load_i64_le(s, 0) }
     match c.fix {
@@ -296,14 +296,14 @@ priv fn bound(s: [u8], c: PqCol) -> Option<i64> {
 
 /// A two's complement number of any length, if it fits.
 @overflow(wrap)
-priv fn big_endian(s: [u8]) -> Option<i64> {
+priv fn big_endian(s: [u8]) -> Option<Big> {
     if s.len() == 0 { return .None }
     let fill: u8 = if s[0] >= 128 { 255 } else { 0 }
     let from: u64 = 0
-    while s.len() - from > 8 { if s[from] != fill { return .None }; from += 1 }
-    let v: i64 = if fill == 255 { -1 } else { 0 }
-    for b in s[from..] { v = (v << 8) | b.to_i64() }
-    if (v < 0) != (fill == 255) { return .None }
+    while s.len() - from > 16 { if s[from] != fill { return .None }; from += 1 }
+    let v = Big.of(if fill == 255 { -1 } else { 0 })
+    for b in s[from..] { v = Big { hi: (v.hi << 8) | (v.lo >> 56).to_i64(), lo: (v.lo << 8) | b.to_u64() } }
+    if (v.hi < 0) != (fill == 255) { return .None }
     .Some(v)
 }
 
@@ -775,12 +775,16 @@ priv fn finish(c: PqCol, move r: Reading) -> Column fails { Error } {
             }
         }
         .Decimal => {
-            let v = Vec.filled<i64>(n, 0)
+            let v = Column { ty: c.ty.clone(), len: n, ints: Vec.filled<i64>(n, 0), valid: out.valid.clone() }
             let a = out.arg()
+            let w: u8 = if c.ty is .Dec { w, .. } { w } else { 0 }
             for i in 0..n {
-                if a.is_valid(i) { v[i] = big_endian(a.text(i)) ?? fail Error.new("Out of Range Error: a value in \"${c.name}\" needs more than 64 bits, which ${c.ty.name()} does not have here") }
+                if !a.is_valid(i) { continue }
+                let b = big_endian(a.text(i)) ?? Big.of(0)
+                if (w <= 18 && !b.is_small()) || (b == Big.of(0) && big_endian(a.text(i)).is_none()) || !b.fits(38) { fail Error.new("Out of Range Error: a value in \"${c.name}\" has more digits than ${c.ty.name()}") }
+                v.set_big(i, b)
             }
-            return Column { ty: c.ty.clone(), len: n, ints: v, valid: out.valid.clone() }
+            return v
         }
     }
     out.ty = c.ty.clone()

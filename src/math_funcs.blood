@@ -66,6 +66,19 @@ pub fn math_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
                 c.bools[i] = if yes { 1 } else { 0 }
             }
         }
+        .Dec { s: to, .. } if a.ty.is_big() => {
+            c.ints = Vec.filled<i64>(n, 0)
+            let from = a.ty.scale().to_i64()
+            for i in 0..n {
+                if c.valid.len() > 0 && c.valid[i] == 0 { continue }
+                let drop = from - std.num.max(if two { v[1].ints[i] } else { 0 }, -38)
+                if drop <= 0 { c.set_big(i, a.big(i)); continue }
+                if drop > 38 { continue }
+                // With places below zero the digits before the point come back as zeros.
+                let back = (drop - from + to.to_i64()).to_u64()
+                c.set_big(i, big_rescale(a.big(i).div_rem(big_pow10(drop.to_u64())).0, 0, back) ?? Big.of(0))
+            }
+        }
         _ => {
             c.ints = Vec.filled<i64>(n, 0)
             for i in 0..n {

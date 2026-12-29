@@ -114,9 +114,10 @@ def package():
     refused(E.InterfaceError, "text", con.execute, 5)
     refused(E.ProgrammingError, "zero", con.execute, "select '\0'")
     refused(E.ProgrammingError, "view", con.execute, "create view v as select ?", [1])
-    refused(E.DataError, "too large", con.execute, "select ?", [1 << 63])
+    refused(E.DataError, "38", con.execute, "select ?", [10**38])
+    check(con.execute("select ?, typeof(?), ?", [1 << 63, -(1 << 63) - 1, [5, 2**100]]).fetchone() == (Dec(1 << 63), "DECIMAL(19,0)", [Dec(5), Dec(2**100)]), "whole numbers beyond a BIGINT")
     refused(E.DataError, "bytes", con.execute, "select ?", [b"x"])
-    refused(E.DataError, "18", con.execute, "select ?", [Dec("1234567890.1234567890")])
+    refused(E.DataError, "38", con.execute, "select ?", [Dec("12345678901234567890.1234567890123456789")])
     refused(E.DataError, "both", con.execute, "select ?", [[1, "a"]])
     refused(E.DataError, "", con.execute, "select cast(? as int)", ["x"])
     refused(E.InterfaceError, "nothing was run", con.cursor().fetchall)
@@ -223,7 +224,7 @@ def text(r):
 
 def shape(r, deep=0):
     k = r.randrange(9 if deep < 3 else 7)
-    if k < 7: return ("bool", "int", "real", "text", "date", "time", ("dec", r.randrange(1, 19)))[k]
+    if k < 7: return ("bool", "int", "real", "text", "date", "time", ("dec", r.randrange(1, r.choice((19, 39)))))[k]
     if k == 7: return ("list", shape(r, deep + 1))
     names = list(dict.fromkeys(text(r) or "x" for _ in range(r.randrange(1, 4))))
     # Names that differ only in case are the same.
@@ -256,7 +257,7 @@ def fits(v):
     if not isinstance(v, list): return True
     try: t = bloodyduck._values._written(v)[0]
     except bloodyduck._values.Unfit: return False
-    def wide(t): return isinstance(t, tuple) and (t[1] > 18 if t[0] == "dec" else wide(t[1]) if t[0] == "list" else any(wide(x) for _, x in t[1]))
+    def wide(t): return isinstance(t, tuple) and (t[1] > 38 if t[0] == "dec" else wide(t[1]) if t[0] == "list" else any(wide(x) for _, x in t[1]))
     return not wide(t)
 
 def values(n, seed):
@@ -342,6 +343,12 @@ def query(job):
         if pandas:
             df = again().df()
             if df.shape != (len(rows), len(columns)): return f"{name}: df has the shape {df.shape}", 0
+            for i in range(len(columns)):
+                if df.dtypes.iloc[i] != "float64" or re.search(r"random", q): continue
+                close = lambda xs, ys: all(x == y or (x != x and y != y) or math.isclose(x, y, rel_tol=1e-12, abs_tol=1e-12) for x, y in zip(xs, ys))
+                want, got = [math.nan if x[i] is None else float(x[i]) for x in rows], df.iloc[:, i].tolist()
+                key = lambda x: (x != x, x)
+                if not close(want, got) and not close(sorted(want, key=key), sorted(got, key=key)): return f"{name}: df has another column {i}", 0
         return None, 0
     except Exception as e: return f"{name}: {type(e).__name__} {e}", 0
     finally: con.close()
@@ -438,7 +445,7 @@ def tables():
          "f": [Dec("1.5"), None, 2], "g": [T(2026, 1, 1, 12), None, D(1969, 12, 31)], "h": [True, None, False], "i": [None] * 3}
     con.register("d", d)
     types, got = con.execute("from d").types, con.execute("from d").fetchall()
-    check(types == ["BIGINT", "VARCHAR", "BIGINT[]", "STRUCT(x DATE)", "DOUBLE", "DECIMAL(18,1)", "TIMESTAMP", "BOOLEAN", "BIGINT"], f"types of a dict: {types}")
+    check(types == ["BIGINT", "VARCHAR", "BIGINT[]", "STRUCT(x DATE)", "DOUBLE", "DECIMAL(20,1)", "TIMESTAMP", "BOOLEAN", "BIGINT"], f"types of a dict: {types}")
     check(got == [(1, "x", [1, 2], {"x": D(2026, 1, 1)}, 0.5, Dec("1.5"), T(2026, 1, 1, 12), True, None), (2, None, None, None, 1.0, None, None, None, None), (None, "é", [], {"x": None}, None, Dec("2.0"), T(1969, 12, 31), False, None)], f"a dict: {got}")
     check(con.execute("select count(*), sum(a) from D").fetchone() == (3, 3), "the case of the name")
     # What says no
@@ -446,7 +453,10 @@ def tables():
     refused(E.DataError, "at least one column", con.register, "x", {})
     refused(E.DataError, 'column "b" has 1 rows', con.register, "x", {"a": [1, 2], "b": [1]})
     refused(E.DataError, 'column "a"', con.register, "x", {"a": [1, "x"]})
-    refused(E.DataError, "too large", con.register, "x", {"a": [1, 2**63]})
+    refused(E.DataError, "38", con.register, "x", {"a": [1, 10**38]})
+    con.register("x", {"a": [1, 2**63, None, -2**100], "b": [-2**63, 2**63 - 1, 0, None]})
+    check(con.execute("select *, typeof(a), typeof(b) from x").fetchall()[3] == (Dec(-2**100), None, "DECIMAL(31,0)", "BIGINT"), "whole numbers beyond a BIGINT in a dict")
+    con.unregister("x")
     refused(E.Error, '"x" does not exist', con.execute, "from x")
     con.unregister("nope")
     refused(E.Error, "which SQL cannot change", con.execute, "insert into d values (1)")
@@ -571,10 +581,11 @@ def arrows():
         got = [v for v, in con.execute("from x").fetchall()]
         check(alike(got, t.column(0).to_pylist()), f"there and back: {got} instead of {vs}")
     big = pa.table({"m": pa.array([[("k", 1), ("l", None)], None, []], pa.map_(pa.string(), pa.int64())), "f": pa.array([[1, 2], None, [3, None]], pa.list_(pa.int32(), 2)), "h": pa.array([0.5, None, -math.inf], pa.float16()),
-                    "n": pa.nulls(3), "nan": pa.array([math.nan, 1, None]), "d": pa.array(["b", "a", None]).dictionary_encode(), "di": pa.array([5, None, 5]).dictionary_encode(), "w": pa.array([Dec("1.25"), None, Dec("-0.01")], pa.decimal128(38, 2))})
+                    "n": pa.nulls(3), "nan": pa.array([math.nan, 1, None]), "d": pa.array(["b", "a", None]).dictionary_encode(), "di": pa.array([5, None, 5]).dictionary_encode(), "w": pa.array([Dec("1.25"), None, Dec("-0.01")], pa.decimal128(38, 2)),
+                    "x": pa.array([Dec("123456789012345678901234567890.25"), None, Dec("-99999999999999999999999999999999999.99")], pa.decimal256(38, 2))})
     con.register("x", pa.concat_tables([big, big])[1:5])
     got = con.execute("from x").fetchall()
-    check(str(got[2]) == str(([{"key": "k", "value": 1}, {"key": "l", "value": None}], [1, 2], 0.5, None, math.nan, "b", 5, Dec("1.25"))) and got[0] == (None, None, None, None, 1.0, "a", None, None) and got[3] == got[0], f"rare types: {got}")
+    check(str(got[2]) == str(([{"key": "k", "value": 1}, {"key": "l", "value": None}], [1, 2], 0.5, None, math.nan, "b", 5, Dec("1.25"), Dec("123456789012345678901234567890.25"))) and got[0] == (None, None, None, None, 1.0, "a", None, None, None) and got[3] == got[0], f"rare types: {got}")
     # Everything that hands out Arrow data
     t = pa.table({"a": list(range(100000)), "s": [str(i % 10) for i in range(100000)]})
     for x in (t, t.to_batches(1000)[3], pa.RecordBatchReader.from_batches(t.schema, t.to_batches(777)), con.execute("select 5 as a")):

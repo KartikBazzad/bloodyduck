@@ -126,7 +126,7 @@ priv fn match_nearby(p: Plan, near: Nearby, kept: Chunk, tight: bool) -> Chunk n
     let time = keys[last].arg()
     let there = near.times.arg()
     let nulls = any_nulls(keys)
-    let ints = time.ty.is_int_like() && there.ty.is_int_like()
+    let ints = time.ty.is_int_like() && there.ty.is_int_like() && !time.has_bigs() && !there.has_bigs()
     let later = p.near is .Ge | .Gt
     let strict = p.near is .Gt | .Lt
     for i in 0..c.len {

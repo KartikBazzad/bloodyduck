@@ -33,7 +33,7 @@ def files(tmp):
     for version in ("v1", "v2"):
         for codec in ("uncompressed", "snappy", "gzip", "zstd", "lz4_raw"):
             for n, group in ((1, 2048), (3000, 122880), (50000, 5000)):
-                rows = ROWS.format(int=R.choice(ints + ["uinteger", "utinyint"]), small=R.choice(smalls), float="double", dec=R.choice(["12,2", "9,2", "18,4", "25,3"]), n=n)
+                rows = ROWS.format(int=R.choice(ints + ["uinteger", "utinyint"]), small=R.choice(smalls), float="double", dec=R.choice(["12,2", "9,2", "18,4", "25,3", "38,17"]), n=n)
                 k += 1
                 yield f"{tmp}/{k}.parquet", rows, n, f"codec {codec}, parquet_version {version}, row_group_size {group}" + R.choice(["", ", dictionary_size_limit 100", ", dictionary_size_limit 1"]), f"{version} {codec} {n}"
 
@@ -64,7 +64,7 @@ def theirs(name, q, ours, path):
 # Results written here, which DuckDB must read as it computes them itself.
 MADE = ["select range i, 'x' || range % 9 s from range(5) where range > 9", "select null::bigint a, null::varchar b, null::double c, null::boolean d, null::date e, null::decimal(5,2) f from range(3000)",
   "select range i, case range % 6 when 0 then -0.0 when 1 then 'nan'::double when 2 then 'inf'::double when 3 then '-inf'::double when 4 then 1e-300 else 0.1 end f from range(1000)",
-  "select range i, ((range - 500) * 900719925474099)::decimal(38,1) w, ((range - 500) / 8.0)::decimal(9,3) n, ((range - 500) * 77777777)::decimal(18,0) m from range(1000)",
+  "select range i, ((range - 500) * 900719925474099)::decimal(38,1) w, case when range % 9 = 0 then null else ((range - 500)::decimal(6,0) * 170141183460469231731687303715884.10)::decimal(38,2) end x, case when range < 500 then range else -12345678901234567890123456789 end::decimal(29,0) y, ((range - 500) / 8.0)::decimal(9,3) n, ((range - 500) * 77777777)::decimal(18,0) m from range(1000)",
   "select range i, 'text ' || range * 7919 % 100003 u, 'k' || range % 40000 k, range % 7 = 0 b, case when range % 5000 < 4000 then 1 else range end r from range(300000)",
   "select range i, repeat('ab', range::int * 40) long from range(300)", "select 9223372036854775807 a, -9223372036854775807 - 1 b, date '0001-01-01' c, date '9999-12-31' d, timestamp '1900-02-28 01:02:03.456789' e",
   "select range i, case when range % 1000 < 992 then null else range end n, case when range % 16 < 8 then range end g from range(20000)"]

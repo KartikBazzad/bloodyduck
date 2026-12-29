@@ -92,7 +92,7 @@ pub fn put_array(a: Arg) needs { Taker } {
         .Date => Taker.shorts([x.to_i32() for x in a.ints])
         .Dec { .. } => {
             let wide: Vec<i64> = Vec.with_capacity(a.len * 2)
-            for x in a.ints { wide.push(x); wide.push(x >> 63) }
+            if a.has_bigs() { for x in a.bigs { wide.push(x.lo.to_i64()); wide.push(x.hi) } } else { for x in a.ints { wide.push(x); wide.push(x >> 63) } }
             Taker.longs(wide)
         }
         .Str | .Json => {

@@ -282,3 +282,30 @@ test "damaged blocks are refused or read, but never stop the program" {
         for ty in [Type.Int, Type.Str, Type.Float, Type.Bool] { let _ = read_anyway(bad, ty, 1 + noise(i + 3) % 40) }
     }
 }
+
+test "DECIMALs with 128 bits survive, and short ones come back into the same memory" {
+    for n in [1u64, 255, 2048, 3001] {
+        for nulls in [false, true] {
+            let c = Column.new(.Dec { w: 38, s: 2 })
+            for i in 0..n {
+                let small = Big.of((noise(i) & 1023).to_i64() - 512)
+                c.push_big(if i % 3 == 1 && n > 1 { small } else { Big { hi: (noise(i) >> 8).to_i64() - 36028797018963968, lo: noise(i + 7) } })
+            }
+            c.len = n
+            if nulls { c.valid = Vec.from_fn(n, { i => if i % 5 == 0 { 0u8 } else { 1 } }) }
+            assert c.bigs.len() == n
+            let b = pack(c)
+            let r = Column { ty: c.ty.clone(), len: 5, valid: [0, 1], ints: Vec.filled(4000, 9), bigs: Vec.filled(4000, Big.of(9)) }
+            unpack_into(mut r, b, c.ty, n)?
+            assert r.len == n && r.bigs.len() == n && r.ints.len() == 0
+            for i in 0..n { assert r.arg().big(i) == if c.arg().is_valid(i) { c.bigs[i] } else { Big.of(0) } }
+            // A type of 18 digits cannot have such a block, and a damaged one is an error.
+            let narrow = Column.new(.Dec { w: 18, s: 2 })
+            assert (try unpack_into(mut narrow, b, .Dec { w: 18, s: 2 }, n)).is_err()
+            assert (try unpack_into(mut narrow, b[0..b.len() / 2], c.ty, n)).is_err()
+            let short = Column { ty: c.ty.clone(), len: 3, ints: [1, 2, 3] }
+            unpack_into(mut r, pack(short), c.ty, 3)?
+            assert r.bigs.len() == 0 && r.arg().big(2) == Big.of(3)
+        }
+    }
+}

@@ -11,7 +11,6 @@ args, sys.argv = sys.argv[1:], [sys.argv[0], "none"]
 import importlib.util
 spec = importlib.util.spec_from_file_location("compare", pathlib.Path(__file__).with_name("compare.py"))
 cmp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cmp)
-EXP = re.compile(r"(\de)(?:\+|(-)0)(?=\d)")
 DUCK = ["duckdb", "-no-agent", "-csv", "-nullvalue", ""]
 
 def run(cmd, q, cwd):
@@ -27,8 +26,7 @@ def check(q, cwd, theirs=None, ours=[]):
     if a[0] and b[0]: return None
     if a[0] or b[0]: return f"only {'DuckDB' if a[0] else 'BloodyDuck'} can do it: {(a[2] or b[2])[:300]}"
     if names(a[1]) != names(b[1]): return f"columns {names(a[1])}, DuckDB {names(b[1])}"
-    # Doubles inside of lists and structs are compared as text, and we write 1e20 for 1e+20 and 1e-7 for 1e-07.
-    a, b = [cmp.rows(EXP.sub(lambda m: m[1] + (m[2] or ""), x[1])) for x in (a, b)]
+    a, b = cmp.rows(a[1]), cmp.rows(b[1])
     return cmp.differ(a, b, "order by" in q, False)
 
 FILES = {
@@ -258,7 +256,7 @@ def one_random(x):
 # ---------------------------------------------------------------- writing
 
 MADE = ["select range i, 'x' || range % 9 s from range(5) where range > 9", "select range id, case when range % 3 = 0 then null else 'é\"\\ ' || chr(10) || range end s, range / 8 f, range % 2 = 0 b from range(5000) order by id",
-  "select 1.50::decimal(9,2) a, -0.05::decimal(4,2) b, 7::decimal(5,0) c, 123456789012.125::decimal(38,3) d, date '2024-02-29' e, timestamp '2024-01-01 01:02:03.5' f, 0.1 g, 1e20::double h, -0.0::double i, null j",
+  "select 1.50::decimal(9,2) a, -0.05::decimal(4,2) b, 7::decimal(5,0) c, 123456789012.125::decimal(38,3) d, -12345678901234567890123456789.5::decimal(38,2) l, date '2024-02-29' e, timestamp '2024-01-01 01:02:03.5' f, 0.1 g, 1e20::double h, -0.0::double i, null j",
   "select range i, [range, null] l, {'a': range, 'b': ['x', null], 'c': {'d': null}} s, [{'k': range}] ls, [] e from range(300) order by i", "select 1 \"a\"\"b\", 2 \"c d\", 3 \"é\", 4 \"x\\y\"",
   "select '{\"a\": [1, 2.50]}'::json j, 'null'::json n, null::json z, ['1'::json] l", "select range i, {'a': range, 'd': null, 'e': [null]} s, null z from range(9) order by i", "select range i, repeat('ab', range::int * 9) t from range(300) order by i", "select 9223372036854775807 a, chr(1) || chr(9) || '/' b, '' c", "select range % 3 g, list(range order by range) l from range(10000) group by g order by g"]
 

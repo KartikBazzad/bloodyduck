@@ -439,6 +439,7 @@ priv fn text_quantiles(l: Listed, q: f64, n: u64) -> Column needs { std.tasks.Ta
 priv fn quantiles(l: Listed, ty: Type, want: AggCol, n: u64) -> Column {
     let starts = l.starts(n)
     let vals = l.vals.arg()
+    if vals.has_bigs() { return big_quantiles(l, want, starts, n) }
     let keys = Vec.filled<u64>(vals.len, 0)
     if l.gid.len() == 0 { for i in 0..vals.len { keys[i] = order_bits(vals, i) } }
     else {
@@ -457,6 +458,42 @@ priv fn quantiles(l: Listed, ty: Type, want: AggCol, n: u64) -> Column {
         push_between(mut out, ty, lo, if a == b { lo } else { nth_value(part, b) }, along)
     }
     out
+}
+
+/// The same with 128 bits.
+priv fn big_quantiles(l: Listed, want: AggCol, starts: Vec<u64>, n: u64) -> Column {
+    let all: Vec<Big> = l.vals.bigs.clone()
+    if l.gid.len() > 0 { let next = starts.clone(); for i in 0..all.len() { let g = l.gid[i].to_u64(); all[next[g]] = l.vals.bigs[i]; next[g] += 1 } }
+    let out = Column.new(want.ty)
+    for g in 0..n {
+        let m = starts[g + 1] - starts[g]
+        if m == 0 { out.push_from(Column.nulls(want.ty, 1).arg(), 0); continue }
+        let part: Vec<Big> = all[starts[g]..starts[g + 1]].to_vec()
+        std.slice.sort_unstable_by(mut part, { x, y => x.cmp(y) })
+        if out.valid.len() > 0 { out.valid.push(1) }
+        out.len += 1
+        if want.kind == .QuantDisc { out.push_big(part[disc_place(want.q, m)]); continue }
+        let (a, b, along) = cont_place(if want.kind == .Mad { 0.5 } else { want.q }, m)
+        let mid = big_between(part[a], part[b], along)
+        if want.kind == .Mad {
+            // The median of the distances to the median.
+            for v in mut part { let d = v.sub(mid) ?? BIG_MAX; v = if d.hi < 0 { d.neg() } else { d } }
+            std.slice.sort_unstable_by(mut part, { x, y => x.cmp(y) })
+            mid = big_between(part[a], part[b], along)
+        }
+        out.push_big(mid)
+    }
+    out
+}
+
+/// The value `d` of the way from `lo` to `hi`, rounded as DuckDB does.
+@overflow(wrap)
+pub fn big_between(lo: Big, hi: Big, d: f64) -> Big {
+    if lo == hi { return lo }
+    let less = lo.neg()
+    let low = hi.lo + less.lo
+    let gap = Big { hi: hi.hi + less.hi + (if low < hi.lo { 1 } else { 0 }), lo: low }
+    lo.add(big_of_f64((gap.to_f64() * d).trunc()) ?? Big.of(0)) ?? hi
 }
 
 /// Undoes `order_bits`.

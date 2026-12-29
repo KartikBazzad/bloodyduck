@@ -46,7 +46,7 @@ pub fn put_elem(mut out: Vec<u8>, a: Arg, i: u64) {
         .Bool => out.push(a.bools[i])
         .Float => out.push_u64_be(order_bits(a, i))
         _ => {
-            if wide { out.push_u64_be((a.ints[i] >> 63).to_u64() ^ 0x8000000000000000); out.push_u64_be(a.ints[i].to_u64()) }
+            if wide { let b = a.big(i); out.push_u64_be(b.hi.to_u64() ^ 0x8000000000000000); out.push_u64_be(b.lo) }
             else { out.push_u64_be(a.ints[i].to_u64() ^ 0x8000000000000000) }
         }
     }
@@ -102,7 +102,7 @@ pub fn Column.push_elem(mut c: Column, s: [u8]) {
     if s[0] == TAG_NULL {
         if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
         c.valid.push(0)
-        match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.push_text(b""), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.ints.push(0) }
+        match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.push_text(b""), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.push_big(Big.of(0)) }
         c.len += 1
         return
     }
@@ -123,7 +123,7 @@ pub fn Column.push_elem(mut c: Column, s: [u8]) {
         .Struct { .. } => c.push_text(s[1..])
         .Bool => c.bools.push(s[1])
         .Float => c.floats.push(from_order_bits(std.bytes.load_u64_be(s, 1)))
-        _ => c.ints.push(if s.len() == 17 { std.bytes.load_u64_be(s, 9).to_i64() } else { (std.bytes.load_u64_be(s, 1) ^ 0x8000000000000000).to_i64() })
+        _ => if s.len() == 17 { c.push_big(Big { hi: (std.bytes.load_u64_be(s, 1) ^ 0x8000000000000000).to_i64(), lo: std.bytes.load_u64_be(s, 9) }) } else { c.ints.push((std.bytes.load_u64_be(s, 1) ^ 0x8000000000000000).to_i64()) }
     }
     c.len += 1
 }

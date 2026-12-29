@@ -60,7 +60,7 @@ priv fn same_value(a: Arg, i: u64, k: u64) -> bool {
         .Str | .Json | .List { .. } | .Struct { .. } => (a.codes.len() > 0 && a.codes[i] == a.codes[k]) || std.bytes.eq(a.text(i), a.text(k))
         .Float => a.floats[i].to_bits() == a.floats[k].to_bits()
         .Bool => a.bools[i] == a.bools[k]
-        _ => a.ints[i] == a.ints[k]
+        _ => if a.has_bigs() { a.bigs[i] == a.bigs[k] } else { a.ints[i] == a.ints[k] }
     }
 }
 

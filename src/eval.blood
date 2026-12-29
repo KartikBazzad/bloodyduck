@@ -85,9 +85,23 @@ pub fn splat(e: Expr, n: u64) -> Column {
         .Bool => { c.bools = Vec.filled<u8>(n, e.int.to_u8()) }
         .Str | .Json => { c.offs.push(0); for _ in 0..n { c.bytes.push_str(e.text); c.offs.push(c.bytes.len().to_u32()) } }
         .List { .. } | .Struct { .. } => { c.offs.push(0); for _ in 0..n { c.bytes.push_bytes(e.raw); c.offs.push(c.bytes.len().to_u32()) } }
+        _ if e.is_long() => { let v = e.big(); c.bigs = Vec.from_fn(n, { _ => v }) }
         _ => { c.ints = Vec.filled<i64>(n, e.int) }
     }
     c
+}
+
+/// Whether a constant is a DECIMAL that needs more than 64 bits, which are in `raw`.
+@inline
+pub fn Expr.is_long(e: Expr) -> bool { e.ty.is_big() && e.raw.len() == 16 }
+
+/// The digits of a DECIMAL constant, or a whole number.
+pub fn Expr.big(e: Expr) -> Big { if e.is_long() { Big { hi: std.bytes.load_u64_le(e.raw, 8).to_i64(), lo: std.bytes.load_u64_le(e.raw, 0) } } else { Big.of(e.int) } }
+
+pub fn big_const(ty: Type, v: Big) -> Expr {
+    let e = Expr { op: .Const, ty: ty.clone() }
+    if v.is_small() { e.int = v.lo.to_i64() } else { e.raw.push_u64_le(v.lo); e.raw.push_u64_le(v.hi.to_u64()) }
+    e
 }
 
 pub fn both_valid(l: Arg, r: Arg) -> Vec<u8> {
@@ -133,6 +147,9 @@ priv fn compare(e: Expr, b: Batch) -> Column fails { Error } {
             let k: [u8] = if x.ty is .Str | .Json { y.text } else { y.raw }
             if e.op is .Eq | .Ne { test_text(l, mut c.bools, { s => if std.bytes.eq(s, k) { 1u8 ^ flip } else { flip } }) }
             else { test_text(l, mut c.bools, { s => order_byte(std.bytes.cmp(s, k), e.op) ^ flip }) }
+        } else if l.has_bigs() || y.is_long() {
+            let k = y.big()
+            for i in 0..b.len { c.bools[i] = order_byte(l.big(i).cmp(k), e.op) ^ flip }
         } else {
             match e.op {
                 .Eq | .Ne => eq_int(l.ints, y.int, flip, mut c.bools)
@@ -153,6 +170,7 @@ priv fn compare(e: Expr, b: Batch) -> Column fails { Error } {
         }
         .Str | .Json | .List { .. } | .Struct { .. } => { for i in 0..b.len { c.bools[i] = order_byte(std.bytes.cmp(l.text(i), r.text(i)), e.op) ^ flip } }
         .Bool => { for i in 0..b.len { c.bools[i] = order_byte(l.bools[i].cmp(r.bools[i]), e.op) ^ flip } }
+        _ if l.has_bigs() || r.has_bigs() => { for i in 0..b.len { c.bools[i] = order_byte(l.big(i).cmp(r.big(i)), e.op) ^ flip } }
         _ => match e.op {
             .Eq | .Ne => eq_ints(l.ints, r.ints, flip, mut c.bools)
             .Lt | .Ge => lt_ints(l.ints, r.ints, flip, mut c.bools)
@@ -193,7 +211,7 @@ pub fn row_eq(l: Arg, i: u64, r: Arg, j: u64) -> bool {
         .Float => l.floats[i] == r.floats[j] || (l.floats[i].is_nan() && r.floats[j].is_nan())
         .Bool => l.bools[i] == r.bools[j]
         .Str | .Json | .List { .. } | .Struct { .. } => std.bytes.eq(l.text(i), r.text(j))
-        _ => l.ints[i] == r.ints[j]
+        _ => if l.bigs.len() == 0 && r.bigs.len() == 0 { l.ints[i] == r.ints[j] } else { l.big(i) == r.big(j) }
     }
 }
 
@@ -208,7 +226,7 @@ pub fn row_cmp(l: Arg, i: u64, r: Arg, j: u64) -> Ordering {
         }
         .Bool => l.bools[i].cmp(r.bools[j])
         .Str | .Json | .List { .. } | .Struct { .. } => std.bytes.cmp(l.text(i), r.text(j))
-        _ => l.ints[i].cmp(r.ints[j])
+        _ => if l.bigs.len() == 0 && r.bigs.len() == 0 { l.ints[i].cmp(r.ints[j]) } else { l.big(i).cmp(r.big(j)) }
     }
 }
 
@@ -241,7 +259,7 @@ priv fn logic(e: Expr, b: Batch) -> Column fails { Error } {
 priv fn out_of_range(op: Op, ty: Type) -> Error {
     let w = match op { .Add => "addition", .Sub => "subtraction", .Mul => "multiplication", _ => "arithmetic" }
     if ty is .Dec { w: 18, .. } { return Error.new("Out of Range Error: overflow in $w of DECIMAL(18); cast an operand to a wider DECIMAL") }
-    if ty.is_dec() { return Error.new("Out of Range Error: overflow in $w of ${ty.name()}: its digits must fit in 64 bits here") }
+    if ty.is_dec() { return Error.new("Out of Range Error: overflow in $w of DECIMAL(38)${if op == .Mul { "; cast an operand to a DECIMAL with a smaller scale" } else { "" }}") }
     Error.new("Out of Range Error: overflow in $w of BIGINT")
 }
 
@@ -272,6 +290,7 @@ priv fn arith(e: Expr, b: Batch) -> Column fails { Error } {
         }
         return c
     }
+    if l.has_bigs() || r.has_bigs() { big_rows(e.op, l, r, mut c)?; return c }
     c.ints = Vec.filled<i64>(n, 0)
     match e.op {
         .Add => { if add_ints(l.ints, r.ints, mut c.ints) < 0 { checked_rows(e.op, l, r, mut c)? } }
@@ -306,6 +325,7 @@ priv fn zero_division() -> Error { Error.new("Invalid Input Error: division by z
 
 /// The slow path: one checked operation per row, ignoring nulls.
 priv fn checked_rows(op: Op, l: Arg, r: Arg, mut c: Column) fails { Error } {
+    if c.ty.is_big() { big_rows(op, l, r, mut c)?; return }
     for i in 0..c.len {
         if c.valid.len() > 0 && c.valid[i] == 0 { c.ints[i] = 0; continue }
         let x = l.ints[i]
@@ -320,6 +340,25 @@ priv fn checked_rows(op: Op, l: Arg, r: Arg, mut c: Column) fails { Error } {
     }
 }
 
+/// Arithmetic with 128 bits.
+priv fn big_rows(op: Op, l: Arg, r: Arg, mut c: Column) fails { Error } {
+    let zero = Big.of(0)
+    c.ints = []
+    c.bigs = Vec.from_fn(c.len, { _ => zero })
+    for i in 0..c.len {
+        if c.valid.len() > 0 && c.valid[i] == 0 { continue }
+        let x = l.big(i)
+        let y = r.big(i)
+        c.bigs[i] = match op {
+            .Add => x.add(y) ?? fail out_of_range(op, c.ty)
+            .Sub => x.sub(y) ?? fail out_of_range(op, c.ty)
+            .Mul => x.mul(y) ?? fail out_of_range(op, c.ty)
+            _ => { if y == zero { fail zero_division() }; x.div_rem(y).1 }
+        }
+    }
+    c.make_small()
+}
+
 pub fn clear_valid(mut c: Column, i: u64) {
     if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
     c.valid[i] = 0
@@ -328,7 +367,10 @@ pub fn clear_valid(mut c: Column, i: u64) {
 priv fn negate(e: Expr, b: Batch) -> Column fails { Error } {
     let c = eval(e.args[0], b)?
     if c.ty == .Float { for i in 0..c.len { c.floats[i] = -c.floats[i] }; return c }
+    for v in mut c.bigs { v = v.neg() }
+    if c.bigs.len() > 0 { return c }
     for i in 0..c.len {
+        if c.ints[i] == std.i64.MIN && c.ty.is_big() { c.make_big(); for v in mut c.bigs { v = v.neg() }; return c }
         if c.ints[i] == std.i64.MIN { fail Error.new("Out of Range Error: overflow in negation of BIGINT") }
         c.ints[i] = -c.ints[i]
     }
@@ -413,6 +455,11 @@ priv fn in_list(e: Expr, b: Batch) -> Column fails { Error } {
     for k in 1..e.args.len() {
         if e.args[k].ty == .Null { saw_null = true; continue }
         if a.ty.is_int_like() && is_scalar(e.args[k]) {
+            if a.has_bigs() || e.args[k].is_long() {
+                let want = e.args[k].big()
+                for i in 0..b.len { if a.big(i) == want { c.bools[i] = 1 } }
+                continue
+            }
             let want = e.args[k].int
             let x: [i64] = a.ints
             for i in 0..b.len { if x[i] == want { c.bools[i] = 1 } }
@@ -510,6 +557,16 @@ pub fn write_float(mut out: Vec<u8>, x: f64) {
     if x.is_infinite() { out.push_str(if x > 0.0 { "inf" } else { "-inf" }); return }
     let s = ""
     s.push_f64_shortest(x)
+    if (try s.find("e")) is .Ok(k) {
+        // The exponent has a sign and two digits: 1e+22 and 1e-07.
+        let down = s[k + 1..].starts_with("-")
+        let digits = s[k + (if down { 2 } else { 1 })..]
+        out.push_str(s[..k + 1])
+        out.push(if down { '-' } else { '+' })
+        if digits.len() == 1 { out.push('0') }
+        out.push_str(digits)
+        return
+    }
     out.push_str(s)
     if !s.contains(".") && !s.contains("e") { out.push_str(".0") }
 }
@@ -525,7 +582,7 @@ pub fn write_value(mut out: Vec<u8>, a: Arg, i: u64) {
         .Str | .Json => out.push_bytes(a.text(i))
         .Date => write_date(mut out, a.ints[i])
         .Time => write_time(mut out, a.ints[i])
-        .Dec { w, s } => write_decimal(mut out, a.ints[i], w, s)
+        .Dec { w, s } => write_big(mut out, a.big(i), w, s)
         .List => write_list(mut out, a.text(i), a.of)
         .Struct => write_struct(mut out, a.text(i), a.of)
     }
@@ -539,7 +596,8 @@ pub fn trim_bytes(s: [u8]) -> [u8] {
     s[from..to]
 }
 
-/// Parses text into the integer vector's form of `ty`.
+/// Parses text into the integer vector's form of `ty`. For DECIMALs with more than 18 digits there is
+/// `parse_decimal`.
 pub fn parse_int_like(s0: [u8], ty: Type) -> Option<i64> {
     let s = trim_bytes(s0)
     match ty {
@@ -552,7 +610,7 @@ pub fn parse_int_like(s0: [u8], ty: Type) -> Option<i64> {
         }
         .Date => parse_date(s)
         .Time => parse_time(s)
-        .Dec { w, s: digits } => parse_decimal(s, w, digits)
+        .Dec { w, s: digits } => if parse_decimal(s, w, digits) is .Some(v) && v.is_small() { .Some(v.lo.to_i64()) } else { .None }
         _ => .None
     }
 }
@@ -567,9 +625,13 @@ pub fn parse_bool(s0: [u8]) -> Option<bool> {
 /// A DECIMAL or BIGINT with more digits after the point. Values too big for that become the biggest
 /// there is, which still compares correctly with every value that does fit.
 priv fn stretched(a: Arg, to: Type) -> Column {
-    let c = Column { ty: to.clone(), len: a.len, valid: a.valid.to_vec(), ints: Vec.filled<i64>(a.len, 0) }
-    let m = pow10_or_max(to.scale().to_u64() - a.ty.scale().to_u64())
-    for i in 0..a.len { c.ints[i] = a.ints[i].saturating_mul(m) }
+    let c = Column { ty: to.clone(), len: a.len, valid: a.valid.to_vec() }
+    let by = to.scale().to_u64() - a.ty.scale().to_u64()
+    if !a.has_bigs() && by <= 18 {
+        let m = pow10_or_max(by)
+        if all_within(a.ints, std.i64.MAX / m) { c.ints = Vec.from_fn(a.len, { i => a.ints[i].wrapping_mul(m) }); return c }
+    }
+    c.bigs = Vec.from_fn(a.len, { i => big_stretch(a.big(i), by) })
     c
 }
 
@@ -579,19 +641,19 @@ priv fn cast_decimal(a: Arg, w: u8, s: u8, soft: bool) -> Column fails { Error }
     let c = Column { ty: .Dec { w, s }, len: n, valid: a.valid.to_vec(), ints: Vec.filled<i64>(n, 0) }
     let from = a.ty.scale().to_u64()
     let to = s.to_u64()
-    let limit = dec_limit(w)
-    let top = if w <= 18 { limit.to_f64() } else { 9223372036854774784.0 }
     for i in 0..n {
         if !a.is_valid(i) { continue }
-        let v: Option<i64> = if a.ty == .Float {
-            let x = (a.floats[i] * f64_pow10(s)).round()
-            if x > -top && x < top { .Some(x.to_i64()) } else { .None }
-        } else { rescale(if a.ty == .Bool { a.bools[i].to_i64() } else { a.ints[i] }, from, to) }
-        if v is .Some(x) && x < limit && x > -limit { c.ints[i] = x; continue }
+        if a.ty != .Float && !a.has_bigs() {
+            let v = rescale(if a.ty == .Bool { a.bools[i].to_i64() } else { a.ints[i] }, from, to)
+            if v is .Some(x) && dec_fits(x, w) { c.set_big(i, Big.of(x)); continue }
+        }
+        // Only a wide type can hold what did not fit in 64 bits.
+        let v: Option<Big> = if a.ty == .Float { big_of_f64((a.floats[i] * f64_pow10(s)).round()) } else if w > 18 || a.has_bigs() { big_rescale(if a.ty == .Bool { Big.of(a.bools[i].to_i64()) } else { a.big(i) }, from, to) } else { .None }
+        if v is .Some(x) && x.fits(w) { c.set_big(i, x); continue }
         if !soft {
             let shown: Vec<u8> = []
             write_value(mut shown, a, i)
-            fail Error.new("Conversion Error: ${std.text.from_utf8_lossy(shown)} is out of range for ${c.ty.name()}${if w > 18 { ": its digits must fit in 64 bits here" } else { "" }}")
+            fail Error.new("Conversion Error: ${std.text.from_utf8_lossy(shown)} is out of range for ${c.ty.name()}")
         }
         clear_valid(mut c, i)
     }
@@ -629,6 +691,8 @@ pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
                 if v is .Some(x) { c.floats[i] = x } else { ok = false }
             } else if to == .Bool {
                 if parse_bool(s) is .Some(x) { c.bools[i] = if x { 1 } else { 0 } } else { ok = false }
+            } else if to is .Dec { w, s: digits } && w > 18 {
+                if parse_decimal(s, w, digits) is .Some(x) { c.set_big(i, x) } else { ok = false }
             } else if parse_int_like(s, to) is .Some(x) { c.ints[i] = x } else { ok = false }
             if !ok {
                 if !soft { fail Error.new("Conversion Error: could not convert '${std.text.from_utf8_lossy(s)}' to ${to.name()}") }
@@ -640,9 +704,27 @@ pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
     if to is .Dec { w, s } && a.ty is .Int | .Float | .Bool | .Dec { .. } { return cast_decimal(a, w, s, soft)? }
     if a.ty is .Dec { s, .. } {
         match to {
-            .Float => { for i in 0..n { c.floats[i] = dec_to_f64(a.ints[i], s) }; return c }
-            .Int => { for i in 0..n { c.ints[i] = rescale(a.ints[i], s.to_u64(), 0) ?? 0 }; return c }
-            .Bool => { for i in 0..n { c.bools[i] = if a.ints[i] != 0 { 1 } else { 0 } }; return c }
+            .Float => {
+                if a.ty.is_big() { for i in 0..n { c.floats[i] = big_to_f64(a.big(i), s) } }
+                else { for i in 0..n { c.floats[i] = dec_to_f64(a.ints[i], s) } }
+                return c
+            }
+            .Int => {
+                if !a.has_bigs() { for i in 0..n { c.ints[i] = rescale(a.ints[i], s.to_u64(), 0) ?? 0 }; return c }
+                for i in 0..n {
+                    if !a.is_valid(i) { continue }
+                    let v = big_rescale(a.big(i), s.to_u64(), 0) ?? Big.of(0)
+                    if v.is_small() { c.ints[i] = v.lo.to_i64() }
+                    else if soft { clear_valid(mut c, i) }
+                    else {
+                        let shown: Vec<u8> = []
+                        write_value(mut shown, a, i)
+                        fail Error.new("Conversion Error: ${std.text.from_utf8_lossy(shown)} is out of range for BIGINT")
+                    }
+                }
+                return c
+            }
+            .Bool => { for i in 0..n { c.bools[i] = if a.big(i) != Big.of(0) { 1 } else { 0 } }; return c }
             _ => {}
         }
     }

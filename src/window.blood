@@ -29,6 +29,9 @@ priv struct Ready {
     count: Vec<u32> = []
     lo: Vec<i64> = []
     hi: Vec<i64> = []
+    /// The rest of sums with 128 bits, see `AggCol.top`.
+    top: Vec<i64> = []
+    far: Vec<f64> = []
     /// Values at sorted places, and results over 16, 256, 4,096 ... of them.
     floats: Vec<f64> = []
     ok: Vec<u8> = []
@@ -40,6 +43,8 @@ priv struct Ready {
     /// For RANGE offsets: the keys at sorted places, as numbers that go up.
     keys: Vec<u64> = []
     keys_hi: Vec<u64> = []
+    /// All of the keys in order, when some have 128 bits.
+    marks: Vec<Big> = []
     /// For `window_lists.blood`. Quantiles: rows in order of value, and the rank of each place.
     /// Mode: a number for the value at each place, and how many there are.
     sorted: Vec<u32> = []
@@ -274,8 +279,8 @@ priv fn better(r: Ready, x: Arg, rows: [u32], max: bool, a: u32, b: u32) -> u32 
     if p < q { return a }
     if q < p { return b }
     // Of equals the first counts, which matters to arg_min and arg_max.
-    if !x.ty.is_bytes() { return std.num.min(a, b) }
-    let o = std.bytes.cmp(x.text(rows[a].to_u64()), x.text(rows[b].to_u64()))
+    if !x.ty.is_bytes() && !x.has_bigs() { return std.num.min(a, b) }
+    let o = row_cmp(x, rows[a].to_u64(), x, rows[b].to_u64())
     if o == .Equal { return std.num.min(a, b) }
     if (o == .Less) != max { a } else { b }
 }
@@ -326,8 +331,13 @@ priv fn prepare(k: Call, c: Chunk, pl: Places, blocks: Vec<u64>) -> Ready needs 
             }
         }
     } else {
-        if f.lo_at != NONE { r.keys = range_keys(k, c, pl, f.lo_at + 1, blocks) }
-        if f.hi_at != NONE { if f.lo_at != NONE && k.args[f.lo_at + 1] == k.args[f.hi_at + 1] { r.keys_hi = [] } else { r.keys_hi = range_keys(k, c, pl, f.hi_at + 1, blocks) } }
+        let ends: Vec<u64> = [at for at in [f.lo_at, f.hi_at] if at != NONE]
+        if ends.any({ at => c.cols[k.args[at]].bigs.len() > 0 || c.cols[k.args[at + 1]].bigs.len() > 0 }) {
+            for at in ends { let v = c.cols[k.args[at + 1]].arg(); for i in 0..n { r.marks.push(v.big(i)) } }
+            std.slice.sort_unstable_by(mut r.marks, { x, y => x.cmp(y) })
+        }
+        if f.lo_at != NONE { r.keys = range_keys(k, c, pl, r.marks, f.lo_at + 1, blocks) }
+        if f.hi_at != NONE { if f.lo_at != NONE && k.args[f.lo_at + 1] == k.args[f.hi_at + 1] { r.keys_hi = [] } else { r.keys_hi = range_keys(k, c, pl, r.marks, f.hi_at + 1, blocks) } }
     }
     if k.kind == .Ntile {
         let v = c.cols[k.args[0]].arg()
@@ -345,8 +355,10 @@ priv fn prepare(k: Call, c: Chunk, pl: Places, blocks: Vec<u64>) -> Ready needs 
     if k.kind is .Count | .First && !nulls { return r }
     let extremes = k.kind is .Min | .Max | .ArgMin | .ArgMax
     let largest = k.kind is .Max | .ArgMax
+    let drop = big_drop(x)
     let exact = k.kind is .Sum | .Avg && x.ty != .Float
     let floats = is_spread(k.kind) || (k.kind is .Sum | .Avg && !exact)
+    if exact && x.has_bigs() { long_sums(x, pl.rows, mut r); return r }
     let lanes = std.tasks.par_map_dynamic(blocks, 1, { b =>
         let from = b * BLOCK
         let to = std.num.min(from + BLOCK, n)
@@ -354,7 +366,7 @@ priv fn prepare(k: Call, c: Chunk, pl: Places, blocks: Vec<u64>) -> Ready needs 
         let l = Lane {}
         if nulls { l.ok = Vec.from_fn(to - from, { i => if x.is_valid(rows[i].to_u64()) && (!by_key || other.is_valid(rows[i].to_u64())) { 1 } else { 0 } }) }
         if floats { l.f = if x.ty == .Float { Vec.from_fn(to - from, { i => x.floats[rows[i]] }) } else { Vec.from_fn(to - from, { i => x.ints[rows[i]].to_f64() }) } }
-        if extremes { l.bits = Vec.from_fn(to - from, { i => let v = order_bits(x, rows[i].to_u64()); if largest { ~v } else { v } }) }
+        if extremes { l.bits = Vec.from_fn(to - from, { i => let v = order_code(x, rows[i].to_u64(), drop); if largest { ~v } else { v } }) }
         if nulls && (exact || k.kind == .Count) {
             let have: u32 = 0
             l.n = Vec.with_capacity<u32>(to - from)
@@ -444,15 +456,46 @@ priv fn prepare(k: Call, c: Chunk, pl: Places, blocks: Vec<u64>) -> Ready needs 
     r
 }
 
+/// Totals of numbers with 128 bits before each place, in parts as in `AggCol`.
+@overflow(wrap)
+priv fn long_sums(x: Arg, rows: [u32], mut r: Ready) {
+    let (n, lo, hi, top, far) = (0u32, 0i64, 0i64, 0i64, 0.0f64)
+    for i in 0..rows.len() + 1 {
+        if x.valid.len() > 0 { r.count.push(n) }
+        r.lo.push(lo)
+        r.hi.push(hi)
+        r.top.push(top)
+        r.far.push(far)
+        if i == rows.len() || !x.is_valid(rows[i].to_u64()) { continue }
+        let v = x.bigs[rows[i]]
+        n += 1
+        lo += (v.lo & 0xffffffff).to_i64()
+        hi += (v.lo >> 32).to_i64()
+        top += v.hi
+        far += v.hi.to_f64()
+    }
+}
+
 /// Keys at sorted places as numbers that go up, whichever way the window is ordered.
-priv fn range_keys(k: Call, c: Chunk, pl: Places, arg: u64, blocks: Vec<u64>) -> Vec<u64> needs { std.tasks.Tasks } {
+priv fn range_keys(k: Call, c: Chunk, pl: Places, marks: [Big], arg: u64, blocks: Vec<u64>) -> Vec<u64> needs { std.tasks.Tasks } {
     let a = c.cols[k.args[arg]].arg()
     let desc = k.order[0].1
     let parts = std.tasks.par_map_dynamic(blocks, 1, { b =>
         let from = b * BLOCK
-        Vec.from_fn(std.num.min(BLOCK, c.len - from), { i => let v = order_bits(a, pl.rows[from + i].to_u64()); if desc { ~v } else { v } })
+        Vec.from_fn(std.num.min(BLOCK, c.len - from), { i => let v = mark_of(marks, a, pl.rows[from + i].to_u64()); if desc { ~v } else { v } })
     })
     join_parts(parts)
+}
+
+/// A key as a number. Of 128 bits only the place among all keys is left: how many are below it, twice,
+/// and one more when it is one of them.
+priv fn mark_of(marks: [Big], a: Arg, i: u64) -> u64 {
+    if marks.len() == 0 { return order_bits(a, i) }
+    let v = a.big(i)
+    let l: u64 = 0
+    let h = marks.len()
+    while l < h { let mid = (l + h) / 2; if marks[mid].cmp(v) == .Less { l = mid + 1 } else { h = mid } }
+    l * 2 + (if l < marks.len() && marks[l] == v { 1 } else { 0 })
 }
 
 /// The first place in `lo..hi` whose key is not below `key`, or with `past` is above it.
@@ -548,7 +591,7 @@ priv fn frames(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64) -> (
                     // Rows without a key have only each other.
                     if blank { lo = a.g0 }
                     else {
-                        lo = seek(r.keys, v0, v1, reach(off_lo, row, r.keys[i], desc, before)?, false, hint_lo)
+                        lo = seek(r.keys, v0, v1, reach(r.marks, off_lo, row, r.keys[i], desc, before)?, false, hint_lo)
                         hint_lo = lo
                     }
                 } else if f.unit == .Rows {
@@ -571,7 +614,7 @@ priv fn frames(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64) -> (
                 if ranged {
                     if blank { hi = a.g1 }
                     else {
-                        hi = seek(keys_hi, v0, v1, reach(off_hi, row, keys_hi[i], desc, before)?, true, hint_hi)
+                        hi = seek(keys_hi, v0, v1, reach(r.marks, off_hi, row, keys_hi[i], desc, before)?, true, hint_hi)
                         hint_hi = hi
                     }
                 } else if f.unit == .Rows {
@@ -592,9 +635,9 @@ priv fn frames(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64) -> (
 }
 
 /// The furthest key of a RANGE frame, checked to lie on the right side of the row's own.
-priv fn reach(off: Arg, row: u64, own: u64, desc: bool, before: bool) -> u64 fails { Error } {
+priv fn reach(marks: [Big], off: Arg, row: u64, own: u64, desc: bool, before: bool) -> u64 fails { Error } {
     if !off.is_valid(row) { fail Error.new("Invalid Input Error: the offset of a window frame cannot be NULL") }
-    let v = order_bits(off, row)
+    let v = mark_of(marks, off, row)
     if desc { v = ~v }
     if (if before { v > own } else { v < own }) { fail Error.new("Invalid Input Error: the offset of a window frame cannot be negative") }
     v
@@ -701,13 +744,14 @@ priv fn block_values(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64
     if is_bits(k.kind) { return bit_values(k, c, pl, los, his) }
     if keeps_list(k.kind) || k.kind == .Product { return list_values(k, c, pl, r, los, his)? }
     if r.lo.len() > 0 {
-        let a = AggCol { kind: k.kind, input: x.full(), ty: k.ty.clone(), count: [0], lo: [0], hi: [0] }
+        let a = AggCol { kind: k.kind, input: x.full(), ty: k.ty.clone(), count: [0], lo: [0], hi: [0], top: [0], f: [0.0] }
         for i in 0..n {
             let lo = los[i].to_u64()
             let hi = his[i].to_u64()
             a.count[0] = if r.count.len() > 0 { (r.count[hi] - r.count[lo]).to_i64() } else { (hi - lo).to_i64() }
             a.lo[0] = r.lo[hi] - r.lo[lo]
             a.hi[0] = r.hi[hi] - r.hi[lo]
+            if r.top.len() > 0 { a.top[0] = r.top[hi] - r.top[lo]; a.f[0] = r.far[hi] - r.far[lo] }
             a.finish(k.kind, 0, mut out)?
         }
         return out

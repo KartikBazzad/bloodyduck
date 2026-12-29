@@ -170,7 +170,7 @@ NULL. `PIVOT` finds the columns by itself, or takes them from `IN (...)`. Both `
 |---|---|---|
 | `BIGINT` | `INT`, `INTEGER`, `SMALLINT`, `TINYINT` and others | Whole numbers of 64 bits. All smaller names mean this one |
 | `DOUBLE` | `FLOAT`, `REAL` | Floating point of 64 bits |
-| `DECIMAL(w, s)` | `NUMERIC` | Exact numbers with `s` digits after the point, about 18 digits in all |
+| `DECIMAL(w, s)` | `NUMERIC` | Exact numbers of up to 38 digits, `s` of them after the point |
 | `VARCHAR` | `TEXT`, `STRING` | UTF-8 text |
 | `BOOLEAN` | `BOOL` | `true` or `false` |
 | `DATE` | | `date '2024-03-01'` |
@@ -565,8 +565,7 @@ which may be columns. `QUALIFY` filters by the result.
 
 - **Every whole number is a BIGINT.** Where DuckDB's answer depends on a smaller type, as in
   `bit_count(-1)` or `typeof(1)`, or needs 128 bits, as in `factorial(21)`, ours differs or is an error.
-- **DECIMAL has about 18 digits**, not 38. More can be declared, but a result that does not fit is an error,
-  never rounded. A written number that does not fit is read as DOUBLE.
+- **Whole numbers beyond BIGINT** that you write down are `DECIMAL(n,0)`, where DuckDB has HUGEINT, and hold the same digits.
 - **`list_distinct`** keeps the order of the list. DuckDB's result comes in any order.
 - **`[]` on its own** makes a column of BIGINT[] in a new table. DuckDB's cannot hold values.
 - **`-0.0` in a list or struct** becomes `0.0`.

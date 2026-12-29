@@ -152,8 +152,8 @@ con.unregister("weights")
 - **SQL cannot change it.** `create table birds as from df` makes a table that it can, and that is saved.
 - **The index of a pandas DataFrame** is not part of the table. `df.reset_index()` makes it a column.
 - **NaN in a pandas DataFrame** is `NULL`, as pandas means it. In an Arrow or polars table NaN stays NaN.
-- **Whole numbers** of all sizes become `BIGINT`, and categories become `VARCHAR`. Timestamps with a time zone become `TIMESTAMP` in UTC.
-- **Refused, with the name of the column:** binary data, times without a date, intervals, columns with values of different kinds, numbers that need more than 64 bits, and
+- **Whole numbers** of all sizes become `BIGINT`, or `DECIMAL` where a Python number is too large for that, and categories become `VARCHAR`. Timestamps with a time zone become `TIMESTAMP` in UTC.
+- **Refused, with the name of the column:** binary data, times without a date, intervals, columns with values of different kinds, numbers with more than 38 digits, and
   timestamps finer than a microsecond, which `df.t.astype("datetime64[us]")` cuts off.
 - **A `RecordBatchReader` can only be read once.** `register()` takes all of it out, so then many queries can read it.
 
@@ -220,7 +220,7 @@ Ctrl-C stops a query, and the database is as good as before. From another thread
 
 ## What is missing
 
-- **Types:** what the [SQL reference](SQL.md#not-supported) lists. DECIMAL values can have 18 digits, and Python has no dates
+- **Types:** what the [SQL reference](SQL.md#not-supported) lists. Python has no dates
   before the year 1 or after 9999, so cast those to VARCHAR in the query.
 - **Your own functions** in Python, called from SQL.
 - **Windows, and Macs with Intel processors.**

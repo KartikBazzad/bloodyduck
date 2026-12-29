@@ -283,6 +283,32 @@ uint32_t bduck_given_ints(uint64_t at, uint64_t from, const uint8_t *ok, size_t 
     return bad;
 }
 
+// DECIMALs with 128 bits, the lower half of each first. `twice` is twice the number of rows. Returns 1
+// when a value has more bits.
+uint32_t bduck_given_longs(uint64_t at, uint64_t from, const uint8_t *ok, size_t oks, int64_t *out, size_t twice) {
+    const View *v = of(at);
+    int64_t row = v->at + (int64_t)from;
+    uint32_t bad = 0;
+    for (size_t i = 0; i < twice / 2; i++) {
+        const View *x = v;
+        int64_t k = row + (int64_t)i;
+        out[i * 2] = out[i * 2 + 1] = 0;
+        if (!HAS) continue;
+        if (v->dict) { x = v->dict; k = x->at + index_of(v, k); }
+        if (x->layout == DEC128 || x->layout == DEC256) {
+            int words = x->layout == DEC128 ? 2 : 4;
+            const int64_t *y = (const int64_t *)x->a->buffers[1] + k * words;
+            out[i * 2] = y[0];
+            out[i * 2 + 1] = y[1];
+            for (int j = 2; j < words; j++) if (y[j] != y[1] >> 63) bad = 1;
+        } else {
+            bad |= bduck_given_ints((uint64_t)(uintptr_t)x, (uint64_t)(k - x->at), NULL, 0, &out[i * 2], 1);
+            out[i * 2 + 1] = out[i * 2] >> 63;
+        }
+    }
+    return bad;
+}
+
 static double half(uint16_t h) {
     int e = h >> 10 & 31, m = h & 1023;
     double x = e == 31 ? (m ? __builtin_nan("") : __builtin_inf()) : __builtin_ldexp(e ? m + 1024 : m, (e ? e : 1) - 25);

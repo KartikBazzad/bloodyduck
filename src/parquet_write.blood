@@ -48,6 +48,8 @@ priv fn put_int(mut out: Vec<u8>, v: i64, phys: i64) {
     }
 }
 
+priv fn put_big(mut out: Vec<u8>, v: Big) { out.push_u64_be(v.hi.to_u64()); out.push_u64_be(v.lo) }
+
 /// Packs `codes[from..to]`, `width` bits each, filling up the last group of eight.
 priv fn put_bits(mut out: Vec<u8>, codes: [u32], from: u64, to: u64, width: u64) {
     if to == from { return }
@@ -111,7 +113,7 @@ priv fn distinct(a: Arg) -> Option<Distinct> {
     let out = Distinct { rows: [], codes: Vec.with_capacity<u32>(a.len) }
     for i in 0..a.len {
         if !a.is_valid(i) { continue }
-        let h = match a.ty { .Str | .Json => hash_bytes(a.text(i)), .Float => mix(std.f64.to_bits(a.floats[i])), _ => mix(a.ints[i].to_u64()) } & 131071
+        let h = match a.ty { .Str | .Json => hash_bytes(a.text(i)), .Float => mix(std.f64.to_bits(a.floats[i])), .Dec { w, .. } if w > 18 => hash_big(a.big(i)), _ => mix(a.ints[i].to_u64()) } & 131071
         loop {
             let at = slots[h]
             if at == 0 {
@@ -123,7 +125,7 @@ priv fn distinct(a: Arg) -> Option<Distinct> {
             }
             let k = out.rows[at.to_u64() - 1]
             // Doubles are compared as bits, so that -0.0 and NaN survive.
-            let hit = match a.ty { .Str | .Json => std.bytes.eq(a.text(k), a.text(i)), .Float => std.f64.to_bits(a.floats[k]) == std.f64.to_bits(a.floats[i]), _ => a.ints[k] == a.ints[i] }
+            let hit = match a.ty { .Str | .Json => std.bytes.eq(a.text(k), a.text(i)), .Float => std.f64.to_bits(a.floats[k]) == std.f64.to_bits(a.floats[i]), _ => if a.has_bigs() { a.bigs[k] == a.bigs[i] } else { a.ints[k] == a.ints[i] } }
             if hit { out.codes.push(at - 1); break }
             h = (h + 1) & 131071
         }
@@ -136,6 +138,7 @@ priv fn put_value(mut out: Vec<u8>, a: Arg, i: u64, phys: i64) {
     match a.ty {
         .Str | .Json => { let s = a.text(i); out.push_u32_le(s.len().to_u32()); out.push_bytes(s) }
         .Float => out.push_u64_le(std.f64.to_bits(a.floats[i]))
+        .Dec { w, .. } if w > 18 => put_big(mut out, a.big(i))
         _ => put_int(mut out, a.ints[i], phys)
     }
 }

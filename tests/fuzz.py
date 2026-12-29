@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider|lists|structs|json]"""
+"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider|lists|structs|json|long]
+`long` gives the DECIMALs up to 38 digits, also after another part, as in windows+long."""
 import csv, pathlib, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 sys.argv, args = [sys.argv[0], "none"], sys.argv[1:]
@@ -11,6 +12,8 @@ cmp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cmp)
 COUNT, SEED = int(args[0]) if args else 1000, int(args[1]) if len(args) > 1 else 1
 R = random.Random(SEED)
 PART = args[2] if len(args) > 2 else ""
+LONG = PART.endswith("long")
+if LONG: PART = PART[:-4].rstrip("+")
 WINDOWS = PART == "windows"
 TABLES = {"small": 40, "mid": 5000, "wide": 200000}
 SETUP = "".join(f"""create table {t} as select range as id,
@@ -24,6 +27,14 @@ SETUP = "".join(f"""create table {t} as select range as id,
   cast(((range * 911) % 2001 - 1000) / 1000.0 as decimal(4,3)) as r
 from range({n});
 """ for t, n in TABLES.items())
+
+if LONG:
+    # Some row groups have only short values, and the others have both.
+    for old, new in ((r"case when range % 17 = 2 then null else cast.*? end as m", "case when range % 17 = 2 then null when range % 5 = 0 or range < {n} * 0.65 then cast(((range * 7873) % 2000000 - 700000) / 100.0 as decimal(38,2)) else cast(((range * 7873) % 200 - 70)::decimal(38,2) * 123456789012345678901.07 as decimal(38,2)) end as m"),
+                     (r"cast\(\(\(range \* 911\).*? as r", "cast(case when range % 9 < 7 then cast((range * 911) % 2001 - 1000 as decimal(24,3)) * 0.001 else cast((range * 911) % 201 - 100 as decimal(24,3)) * 1000000000000000000.001 end as decimal(24,3)) as r")):
+        sizes = iter(TABLES.values())
+        SETUP = re.sub(old, lambda m: new.replace("{n}", str(next(sizes))), SETUP)
+        assert not list(sizes), old
 
 if PART == "lists": SETUP += """create table deep as select id, i, j, f, s, d, b, m, r, case when id % 13 = 0 then null else [case when x % 4 = 3 then null else (id * x * 7919) % 11 - 3 end for x in range(id % 7)] end li,
   [s, 'q''r' || i, upper(s), 'a, b'][:id % 5] ls, [f, j / 4.0::double, null][:(id % 5) - 1] lf, case when id % 17 = 1 then null else [m, m + 1, null, m][:id % 6] end lm, [d, null, date '2021-01-01'][:id % 4] ld from mid;
@@ -323,8 +334,7 @@ with tempfile.TemporaryDirectory() as tmp:
         b, eb, cb = cmp.theirs_ro(theirs, q)
         if "blood trap" in ea: print(f"FAIL {SEED}/{i}: crashed: {ea[:300]}\n     {q}", flush=True); return "bad"
         if ca and cb: return "both"
-        # DuckDB has 128 bits for a DECIMAL and we have 64.
-        if "Not implemented" in ea or "64 bits" in ea or "add an explicit CAST" in ea: return "refused"
+        if "Not implemented" in ea or "add an explicit CAST" in ea: return "refused"
         if ca or cb: print(f"FAIL {SEED}/{i}: {'ours: ' + ea if ca else 'only DuckDB fails: ' + eb.splitlines()[0]}\n     {q}", flush=True); return "bad"
         d = cmp.differ(cmp.rows(a), cmp.rows(b), q.endswith("-- ordered"))
         if d: print(f"FAIL {SEED}/{i}: {d}\n     {q}", flush=True); return "bad"

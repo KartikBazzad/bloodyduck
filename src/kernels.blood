@@ -204,6 +204,7 @@ pub fn hash_column(a: Arg, first: bool, mut out: [u64]) {
             for i in 0..n { out[i] = join_hash(out[i], mix((f[i] + 0.0).to_bits()), first) }
         }
         .Bool => { for i in 0..n { out[i] = join_hash(out[i], mix(a.bools[i].to_u64()), first) } }
+        _ if a.bigs.len() > 0 => { for i in 0..n { out[i] = join_hash(out[i], hash_big(a.bigs[i]), first) } }
         _ => {
             let v: [i64] = a.ints
             if v.len() != n { return }
@@ -216,6 +217,10 @@ pub fn hash_column(a: Arg, first: bool, mut out: [u64]) {
         for i in 0..n { if a.valid[i] == 0 { out[i] = if first { NULL_HASH } else { join_hash(old[i], NULL_HASH, false) } } }
     }
 }
+
+/// The same as for 64 bits when those are enough, because one batch can have a value both ways.
+@inline
+pub fn hash_big(b: Big) -> u64 { if b.is_small() { mix(b.lo) } else { mix(b.lo ^ mix(b.hi.to_u64())) } }
 
 @inline
 @overflow(wrap)
@@ -252,6 +257,7 @@ pub fn gather(a: Arg, sel: [u32]) -> Column {
                 c.offs.push(c.bytes.len().to_u32())
             }
         }
+        _ if a.bigs.len() > 0 => { c.bigs = Vec.from_fn(n, { i => a.bigs[sel[i]] }) }
         _ => {
             c.ints = Vec.filled<i64>(n, 0)
             let out = c.ints.view_of_mut()
@@ -320,6 +326,11 @@ pub fn Column.append(mut c: Column, a: Arg) {
             c.bytes.push_bytes(a.bytes[from.to_u64()..a.offs[a.len].to_u64()])
             c.offs.reserve(a.len)
             for i in 1..a.len + 1 { c.offs.push(a.offs[i] - from + base) }
+        }
+        _ if a.bigs.len() > 0 || c.bigs.len() > 0 => {
+            c.make_big()
+            c.bigs.reserve(a.len)
+            for i in 0..a.len { c.bigs.push(a.big(i)) }
         }
         _ => { c.ints.reserve(a.len); for x in a.ints { c.ints.push(x) } }
     }

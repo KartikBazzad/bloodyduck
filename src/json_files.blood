@@ -203,7 +203,7 @@ priv fn drop_row(mut c: Column, n: u64) {
         .Str | .Json | .List { .. } | .Struct { .. } => { let _ = c.offs.try_pop(); c.bytes.truncate(c.offs[c.offs.len() - 1].to_u64()) }
         .Float => { let _ = c.floats.try_pop() }
         .Bool => { let _ = c.bools.try_pop() }
-        _ => { let _ = c.ints.try_pop() }
+        _ => { let _ = c.ints.try_pop(); let _ = c.bigs.try_pop() }
     }
 }
 

@@ -11,7 +11,7 @@ from ._library import C
 
 _EPOCH = datetime.datetime(1970, 1, 1)
 _DAY = datetime.date(1970, 1, 1).toordinal()
-_DIGITS = 18  # What a DECIMAL has room for.
+_DIGITS = 38  # What a DECIMAL has room for.
 EXACT = decimal.Context(prec=80)
 
 
@@ -59,7 +59,7 @@ def _merge(a, b):
         if x[0] == "dec" and y == "DOUBLE":
             return "DOUBLE"
         if x[0] == "dec" and y == "BIGINT":
-            return ("dec", 18, x[2])
+            return ("dec", min(max(x[1] - x[2], 19) + x[2], _DIGITS), x[2])
     if a[0] == b[0] == "dec":
         scale = max(a[2], b[2])
         return ("dec", max(a[1] - a[2], b[1] - b[2]) + scale, scale)
@@ -102,7 +102,10 @@ def _written(v):
         return "BOOLEAN", "true" if v else "false"
     if isinstance(v, int):
         if not -(1 << 63) <= v < 1 << 63:
-            raise Unfit(f"{v} is too large for a BIGINT")
+            # As in SQL, where such a number is a DECIMAL.
+            if abs(v) >= 10**_DIGITS:
+                raise Unfit(f"{v} has more digits than the {_DIGITS} that a DECIMAL has room for")
+            return ("dec", len(str(abs(int(v)))), 0), str(int(v))
         return "BIGINT", str(int(v))
     if isinstance(v, float):
         return "DOUBLE", repr(float(v))
@@ -217,7 +220,12 @@ def column(a, s):
     elif f[0] == "d":
         scale = -int(f.split(",")[1])
         exact = decimal.Context(prec=40)
-        out = [decimal.Decimal(x).scaleb(scale, exact) for x in memoryview(ctypes.string_at(a.buffers[1], n * 16)).cast("q")[::2].tolist()]
+        raw = memoryview(ctypes.string_at(a.buffers[1], n * 16))
+        whole = raw.cast("q")[::2].tolist()
+        if int(f[2:].split(",")[0]) > 18:
+            # The upper half has the sign.
+            whole = [x << 64 | y for x, y in zip(raw.cast("q")[1::2].tolist(), raw.cast("Q")[::2].tolist())]
+        out = [decimal.Decimal(x).scaleb(scale, exact) for x in whole]
     elif f == "+l":
         ends = memoryview(ctypes.string_at(a.buffers[1], (n + 1) * 4)).cast("i").tolist()
         items = column(a.children[0].contents, s.children[0].contents)

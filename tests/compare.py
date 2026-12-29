@@ -29,8 +29,12 @@ def theirs_ro(db, sql):
 def rows(text):
     return list(csv.reader(io.StringIO(text)))[1:]
 
+LONG = re.compile(r"-?[0-9]*\.?[0-9]*")
+
 def same_cell(a, b):
     if a == b: return True
+    # A number with more digits than a double can show is a DECIMAL, and exact.
+    if any(LONG.fullmatch(x) and len(x.strip("-0.").replace(".", "")) > 18 for x in (a, b)) and not ("e" in a or "e" in b): return False
     # Booleans and empty lists print alike; numbers may differ in the last digits.
     try: x, y = float(a), float(b)
     except ValueError: return False

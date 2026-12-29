@@ -37,7 +37,13 @@ def _array(a, s, np):
         return x
     if f[0] == "d":
         # As in DuckDB, a DECIMAL is a float here. fetchall() and arrow() are exact.
-        x = np.frombuffer(ctypes.string_at(a.buffers[1], n * 16), dtype=np.int64)[::2] / 10.0 ** int(f.split(",")[1])
+        w, scale = f[2:].split(",")
+        low, high = np.frombuffer(ctypes.string_at(a.buffers[1], n * 16), dtype=np.int64).reshape(-1, 2).T
+        x = low.astype(np.float64)
+        if int(w) > 18:
+            # What needs more than 64 bits has the rest of them in the upper half.
+            x = np.where(high == low >> 63, x, high * 2.0**64 + low.astype(np.uint64))
+        x = x / 10.0 ** int(scale)
         if ok is not None:
             x[~ok] = np.nan
         return x

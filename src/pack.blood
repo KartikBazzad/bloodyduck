@@ -17,6 +17,8 @@ const K_FLOAT: u8 = 8
 const K_BITS: u8 = 9
 const K_WORDS: u8 = 10
 const K_CODES: u8 = 11
+/// DECIMALs with 128 bits: the upper halves and then the lower ones.
+const K_LONG: u8 = 12
 
 // Files up to BDUCK001 have these instead, which are only read. Integers and scaled doubles hold an
 // i64 base followed by unsigned offsets of `width` bytes, the second byte of the block.
@@ -110,6 +112,12 @@ pub fn pack(c: Column) -> Vec<u8> {
     match c.ty {
         .Null => { head(mut out, K_BITS, nulls, 0); put_nums(mut out, Vec.filled<i64>(c.len, 0)) }
         .Bool => { head(mut out, K_BITS, nulls, 0); put_nums(mut out, Vec.from_fn(c.len, { i => if c.bools[i] != 0 { 1i64 } else { 0 } })) }
+        .Dec { .. } if c.bigs.len() > 0 => {
+            let v = if nulls { fill_nulls(c.bigs, c.valid) } else { c.bigs.clone() }
+            head(mut out, K_LONG, nulls, 0)
+            put_nums(mut out, [b.hi for b in v])
+            put_nums(mut out, [b.lo.to_i64() for b in v])
+        }
         .Int | .Date | .Time | .Dec { .. } => {
             head(mut out, K_NUMS, nulls, 0)
             if nulls { put_nums(mut out, fill_nulls(c.ints, c.valid)) } else { put_nums(mut out, c.ints) }
@@ -218,7 +226,7 @@ priv fn fits(kind: u8, ty: Type) -> bool {
         .Bool | .Null => kind == K_BITS || kind == K_BOOL
         .Float => kind == K_FLOAT || kind == K_RAW || kind == K_SCALED
         .Str | .Json | .List { .. } | .Struct { .. } => kind == K_WORDS || kind == K_CODES || kind == K_TEXT || kind == K_DICT
-        .Int | .Date | .Time | .Dec { .. } => kind == K_NUMS || kind == K_INT
+        .Int | .Date | .Time | .Dec { .. } => kind == K_NUMS || kind == K_INT || (kind == K_LONG && ty.is_big())
     }
 }
 
@@ -236,7 +244,17 @@ pub fn unpack_into(mut c: Column, d: [u8], ty: Type, len: u64) fails { Error } {
     c.len = len
     let width = d[1]
     let at: u64 = 8
+    if c.bigs.len() > 0 { c.bigs = [] }
     match d[0] {
+        K_LONG => {
+            // One in the memory of the numbers, and the other in new memory.
+            make_room(mut c.ints, len, 1)
+            get_nums(d, mut at, mut c.ints)?
+            let low = Vec.filled<i64>(len, 0)
+            get_nums(d, mut at, mut low)?
+            c.bigs = Vec.from_fn(len, { i => Big { hi: c.ints[i], lo: low[i].to_u64() } })
+            c.ints = []
+        }
         K_NUMS => { make_room(mut c.ints, len, 1); get_nums(d, mut at, mut c.ints)? }
         K_FLOAT => { make_room(mut c.floats, len, 1.0); get_floats(d, mut at, mut c.floats)? }
         K_BITS => { make_room(mut c.bools, len, 1); get_nums_as(d, mut at, mut c.bools, { x => x.to_u8() })? }
@@ -288,6 +306,7 @@ pub fn unpack_into(mut c: Column, d: [u8], ty: Type, len: u64) fails { Error } {
         make_room(mut c.valid, len, 1)
         get_nums_as(d, mut at, mut c.valid, { x => x.to_u8() & 1 })?
         for i in 0..c.ints.len() { c.ints[i] = c.ints[i] & -(c.valid[i].to_i64()) }
+        for i in 0..c.bigs.len() { if c.valid[i] == 0 { c.bigs[i] = Big.of(0) } }
         for i in 0..c.floats.len() { if c.valid[i] == 0 { c.floats[i] = 0.0 } }
     } else if d[2] != 0 {
         if at + (len + 7) / 8 > d.len() { fail broken() }

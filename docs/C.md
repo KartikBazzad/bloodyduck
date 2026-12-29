@@ -106,5 +106,5 @@ bduck_unregister(db, "birds");
 - **The stream** is read to its end and released at once, also when something is wrong with it.
 - **For one query only,** `bduck_missing()` says which tables a prepared query reads and the database does not have, and `bduck_bind_table()`
   fills them in. This is how the Python package finds variables.
-- **Types:** all whole numbers, floating point numbers, booleans, text, dates, timestamps, decimals whose digits fit into 64 bits, lists, structs, maps (as lists of
+- **Types:** all whole numbers, floating point numbers, booleans, text, dates, timestamps, decimals of up to 38 digits, lists, structs, maps (as lists of
   structs with `key` and `value`), and dictionaries of all but lists and structs.

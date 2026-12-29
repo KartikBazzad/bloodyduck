@@ -100,14 +100,8 @@ pub fn put_json(mut out: Vec<u8>, a: Arg, i: u64, numbers: bool) {
         .Json => out.push_bytes(a.text(i))
         .List => write_json_list(mut out, a.text(i), a.of, numbers)
         .Struct => write_json_struct(mut out, a.text(i), a.of, numbers)
-        .Dec { s, .. } if numbers => {
-            let from = out.len()
-            write_value(mut out, a, i)
-            if s > 0 {
-                while out.len() > from && out[out.len() - 1] == '0' { let _ = out.try_pop() }
-                if out[out.len() - 1] == '.' { out.push('0') }
-            }
-        }
+        // DuckDB turns what a DOUBLE can hold into one, and writes all digits of the rest.
+        .Dec { w, s } if numbers => if w <= 15 { json_float(mut out, dec_to_f64(a.ints[i], s)) } else { write_big(mut out, a.big(i), if w == s { w + 1 } else { w }, s) }
         // These have nothing in them that needs a backslash.
         _ => { out.push('"'); write_value(mut out, a, i); out.push('"') }
     }

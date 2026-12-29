@@ -231,6 +231,12 @@ priv fn list_values(k: Call, c: Chunk, pl: Places, r: Ready, los: Vec<u32>, his:
             if same { out.push_from(out.window(i - 1, i).to_column().arg(), 0); continue }
             if s.n == 0 { out.push_from(blank.arg(), 0); continue }
             let (a, b, along) = cont_place(q, s.n)
+            if x.has_bigs() {
+                if out.valid.len() > 0 { out.valid.push(1) }
+                out.len += 1
+                out.push_big(big_between(x.bigs[r.sorted[s.nth(a)]], x.bigs[r.sorted[s.nth(b)]], along))
+                continue
+            }
             let lo = order_bits(x, r.sorted[s.nth(a)].to_u64())
             push_between(mut out, x.full(), lo, if a == b { lo } else { order_bits(x, r.sorted[s.nth(b)].to_u64()) }, along)
         } else if same { sel.push(sel[i - 1]) }

@@ -1202,6 +1202,8 @@ priv fn number(s: str) -> Expr fails { Error } {
     if !s.contains(".") && !s.contains("e") && !s.contains("E") {
         let n: Option<i64> = try std.num.parse_i64(s)
         if n is .Some(v) { return Expr.int_const(v) }
+        // Up to 38 digits are kept, as in the HUGEINT that DuckDB makes of them.
+        if parse_decimal(std.bytes.of_str(s), 38, 0) is .Some(v) { return big_const(.Dec { w: std.num.min(s.len(), 38).to_u8(), s: 0 }, v) }
     }
     if s.contains(".") && !s.contains("e") && !s.contains("E") {
         let w: u64 = 0
@@ -1209,7 +1211,7 @@ priv fn number(s: str) -> Expr fails { Error } {
         let point = false
         for i in 0..s.len() { let c = s.byte(i); if c == '.' { point = true } else if c != '-' { w += 1; if point { after += 1 } } }
         if w > 0 && w <= 38 && parse_decimal(s, 38, after.to_u8()) is .Some(v) {
-            return Expr { op: .Const, ty: .Dec { w: w.to_u8(), s: after.to_u8() }, int: v }
+            return big_const(.Dec { w: w.to_u8(), s: after.to_u8() }, v)
         }
     }
     let f = std.num.parse_f64(s) catch { _ => fail Error.new("Parser Error: \"$s\" is not a number") }

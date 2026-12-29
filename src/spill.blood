@@ -206,7 +206,7 @@ pub layer Spill.None: Spill {
 // ---------------------------------------------------------------- chunks
 
 /// About how many bytes of memory a column takes.
-pub fn Column.size(c: Column) -> u64 { c.ints.len() * 8 + c.floats.len() * 8 + c.bools.len() + c.offs.len() * 4 + c.bytes.len() + c.valid.len() + c.codes.len() * 4 }
+pub fn Column.size(c: Column) -> u64 { c.ints.len() * 8 + c.bigs.len() * 16 + c.floats.len() * 8 + c.bools.len() + c.offs.len() * 4 + c.bytes.len() + c.valid.len() + c.codes.len() * 4 }
 
 /// What sorting or hashing needs for each row besides its values.
 const ROW_COST: u64 = 24
