@@ -188,3 +188,5 @@ select 0.5::double = any(l) from (values ([null,0.5::double]),([0.5::double,null
 select x = any(l) from (values ([null,0.5::double], 0.5::double),([0.5::double,null],0.5),([0.25::double,0.5::double,null],null)) t(l,x);
 select 0.5::double = any(list_concat(list_filter(l, lambda e: e < null), l)) from (select [0.5::double, null] l);
 select id, 5 > all(l), 5 <= any(l), 5 > all(null::int[]) from (values (1, null::int[]), (2,[1]),(3,[null]),(4,[null,1]),(5,[]),(6,[9,null])) t(id,l) order by id;
+select [1] + [2, null], [1] + null::int[], a + [7] from t where id < 5 order by id;
+select null::int[] + null::int[] a, null::int[] + [1] b, [1] + null f, null + [1] h;

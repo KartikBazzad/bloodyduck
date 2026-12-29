@@ -97,7 +97,7 @@ pub fn Db.link(mut db: Db, key: FileArgs, at: u64, paths: Vec<str>, folders: Fol
     let used: Vec<u64> = [i for i in 0..paths.len() if i == 0 || keep[i]]
     let from = db.open_files([paths[i].clone() for i in used], paths.len() > 1)?
     let all = db.links.view_linear()
-    let heads: Vec<Head> = [Head { path: paths[used[i]].clone(), cols: [ColDef { name: c.name.clone(), ty: c.ty } for c in all[from[i]].pq.cols], at: used[i] } for i in 0..used.len()]
+    let heads: Vec<Head> = [Head { path: paths[used[i]].clone(), cols: [ColDef { name: c.name.clone(), ty: c.ty.clone() } for c in all[from[i]].pq.cols], at: used[i] } for i in 0..used.len()]
     let set = unite(key, heads, folders, false, db.named)?
     for i in 0..from.len() { set.parts[i].link = from[i] }
     if !keep[0] { set.parts = [set.parts[i].clone() for i in 1..set.parts.len()] }

@@ -246,3 +246,19 @@ select count(*) from gaps where i not in (select i from gaps where i is null or 
 select count(*) from gaps where i not in (select i from gaps where i > 100) and i in (select y from b);
 -- check
 select count(*) from gaps where i not in (select i from gaps) and i in (select y from b);
+create table one as select 1 x; select * from (one);
+create table one as select 1 x; select * from ((one));
+create table one as select 1 x; select * from (one cross join one b);
+create table one as select 1 x; select * from ((one cross join one b));
+create table one as select 1 x; select * from ((one cross join one b) join one c on one.x = c.x);
+create table one as select 1 x; select * from (((one cross join one b)) join one c on one.x = c.x);
+create table one as select 1 x; select * from (((select 1 y)));
+create table one as select 1 x; select * from (((select 1 y) union select 2)) order by 1;
+create table one as select 1 x; select * from (((select 1 y) t cross join one));
+create table one as select 1 x; select * from ((((select 1 y) union select (2)+1) union all select 7)) order by 1;
+create table one as select 1 x; select * from ((select 1 y) order by y);
+create table one as select 1 x; select * from ((select 1 y) t join one on t.y = one.x);
+create table one as select 1 x; select t.y, one.x from ((select 1 y) as t left join (one) on t.y = one.x), ((values (5)) v(z) cross join one b);
+create table one as select 1 x; select * from ((one left join one b on one.x = b.x) left join (one c join one d on c.x = d.x) on b.x = d.x);
+create table one as select 1 x; select * from ((values (1), (2)) limit 1);
+create table one as select 1 x; select * from ((one));

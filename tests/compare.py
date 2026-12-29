@@ -67,6 +67,7 @@ def check(name, sql, ours_db=None, theirs_db=None, may_fail=False):
     ordered = "order by" in sql.lower().rsplit(")", 1)[-1]
     a, ea, ca = ours(ours_db, sql)
     b, eb, cb = theirs_ro(theirs_db, sql) if theirs_db else theirs(None, sql)
+    if "blood trap" in ea: print(f"FAIL {name}: crashed: {ea[:300]}"); return False
     if ca and cb:
         if not may_fail: print(f'FAIL {name}: both fail: {ea} / {eb.splitlines()[0]}'); return False
         if show_errors: print(f'     {name}: {ea}')

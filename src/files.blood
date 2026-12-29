@@ -168,7 +168,7 @@ priv fn folder_values(path: str) -> Vec<(str, str)> {
 priv fn value_as(text: str, ty: Type) -> Option<i64> {
     let raw = std.bytes.of_str(text)
     let v = parse_int_like(raw, ty) ?? return .None
-    let c = Column { ty, len: 1, ints: [v] }
+    let c = Column { ty: ty.clone(), len: 1, ints: [v] }
     let back: Vec<u8> = []
     write_value(mut back, c.arg(), 0)
     if std.bytes.eq(back, raw) { .Some(v) } else { .None }
@@ -182,10 +182,10 @@ priv fn typed_values(texts: Vec<Option<str>>) -> (Type, Vec<Expr>) {
         for t in texts {
             match t {
                 .None => out.push(null_const(ty))
-                .Some(s) => { let v = value_as(s, ty) ?? break; out.push(Expr { op: .Const, ty, int: v }) }
+                .Some(s) => { let v = value_as(s, ty) ?? break; out.push(Expr { op: .Const, ty: ty.clone(), int: v }) }
             }
         }
-        if out.len() == texts.len() && texts.any({ t => t.is_some() }) { return (ty, out) }
+        if out.len() == texts.len() && texts.any({ t => t.is_some() }) { return (ty.clone(), out) }
     }
     (.Str, [match t { .None => null_const(.Str), .Some(s) => Expr.str_const(s.clone()) } for t in texts])
 }
@@ -193,12 +193,12 @@ priv fn typed_values(texts: Vec<Option<str>>) -> (Type, Vec<Expr>) {
 // ---------------------------------------------------------------- one table from many files
 
 /// The type that holds the values of both.
-pub fn wider(a: Type, b: Type) -> Type { common(Expr { op: .Col, ty: a }, Expr { op: .Col, ty: b }) catch { Error { .. } => .Str } }
+pub fn wider(a: Type, b: Type) -> Type { common(Expr { op: .Col, ty: a.clone() }, Expr { op: .Col, ty: b.clone() }) catch { Error { .. } => .Str } }
 
 /// Lines up the columns of files. The first file says which columns there are; the types are its
 /// own too, unless `widen` is set. `virt` adds the column `filename` for queries that name it.
 pub fn unite(key: FileArgs, heads: Vec<Head>, folders: Folders, widen: bool, virt: bool) -> FileSet fails { Error } {
-    let cols: Vec<SetCol> = [SetCol { name: c.name.clone(), ty: c.ty } for c in heads[0].cols]
+    let cols: Vec<SetCol> = [SetCol { name: c.name.clone(), ty: c.ty.clone() } for c in heads[0].cols]
     let own = cols.len()
     let parts: Vec<SetPart> = []
     for k in 0..heads.len() {
@@ -210,7 +210,7 @@ pub fn unite(key: FileArgs, heads: Vec<Head>, folders: Folders, widen: bool, vir
             if at[i] != NONE { continue }
             for j in 0..h.len() { if same(h[j].name, cols[i].name) && !at.contains(j) { at[i] = j; break } }
         }
-        if key.union { for j in 0..h.len() { if !at.contains(j) { at.push(j); cols.push(SetCol { name: h[j].name.clone(), ty: h[j].ty }) } } }
+        if key.union { for j in 0..h.len() { if !at.contains(j) { at.push(j); cols.push(SetCol { name: h[j].name.clone(), ty: h[j].ty.clone() }) } } }
         for i in 0..cols.len() {
             if at[i] == NONE {
                 if !key.union { fail Error.new("Invalid Input Error: column \"${cols[i].name}\" is in \"${heads[0].path}\" but not in \"${heads[k].path}\"; use union_by_name=true to fill it with NULL") }
@@ -235,9 +235,9 @@ pub fn unite(key: FileArgs, heads: Vec<Head>, folders: Folders, widen: bool, vir
     for i in 0..folders.keys.len() {
         let name = folders.keys[i]
         let at = cols.find_index({ c => same(c.name, name) }) ?? cols.len()
-        if at == cols.len() { cols.push(SetCol { name: name.clone(), ty: folders.types[i] }) }
+        if at == cols.len() { cols.push(SetCol { name: name.clone(), ty: folders.types[i].clone() }) }
         else if key.filename.len() > 0 && same(cols[at].name, key.filename) { fail bad("the folders already have a column \"$name\"; choose another name with filename='...'") }
-        else { cols[at].ty = folders.types[i]; cols[at].virt = false }
+        else { cols[at].ty = folders.types[i].clone(); cols[at].virt = false }
         for k in 0..parts.len() { parts[k].fix(at, folders.values[i][heads[k].at].clone()) }
     }
     // The column that is only there by name goes last.
@@ -295,7 +295,7 @@ pub fn FileSet.load(s: FileSet, links: [Link], part: u64, group: u64, col: u64) 
     let p = s.parts[part]
     let l = links[p.link]
     let from = p.cols[col]
-    let ty = s.cols[col].ty
+    let ty = s.cols[col].ty.clone()
     let n = l.pq.groups[group].len
     if from == NONE { return Column.nulls(ty, n) }
     if from >= FIXED { return fixed_column(p.fixed[from - FIXED], n) }

@@ -45,6 +45,7 @@ names = [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+) => FuncInfo', 
 names += [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+) => \.Some\(', (ROOT / "src/binder.blood").read_text(), re.M) for n in re.findall(r'"(\w+)"', m)]
 names += [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+) => \.Some\("', (ROOT / "src/stats.blood").read_text(), re.M) for n in re.findall(r'"(\w+)"', m)]
 names += [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+)(?: if [^=]*== "\w+")? => ListInfo', (ROOT / "src/list_funcs.blood").read_text(), re.M) for n in re.findall(r'"(\w+)"', m)]
+names += re.findall(r'"(\w+)"', re.search(r'fn is_struct_func.*?\n}', (ROOT / "src/structs.blood").read_text(), re.S)[0])
 # The reference says once that `array_` can stand for `list_`.
 names = [n for n in names if n != "list_to_string" and not (n.startswith("array_") and "list_" + n[6:] in names)]
 missing = [n for n in names if not re.search(rf"\b{n}\b", known)]

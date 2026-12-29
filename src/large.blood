@@ -45,7 +45,7 @@ pub fn Sink.take_for(mut s: Sink, p: Pipe, x: Scatter, b: Batch) needs { Spill }
     for i in 0..own.len() { vals.push(pick(x.emit[i], b, own[i])) }
     let from: [Arg] = if x.emit.len() > 0 { vals } else { b.cols }
     if s.cur.len() == 0 {
-        for a in from { s.cur.push(Column.new(a.ty)) }
+        for a in from { s.cur.push(a.blank()) }
         if x.place { s.cur.push(Column.new(.Int)) }
     }
     for i in 0..from.len() { s.cur[i].append(from[i]) }
@@ -89,7 +89,7 @@ pub fn Sink.spread(mut s: Sink, p: Pipe, x: Scatter) needs { Spill } fails { Err
     for k in 0..x.bins {
         let sel = rows.view_of()[starts[k]..starts[k + 1]]
         if sel.len() == 0 { continue }
-        if s.bins[k].cols.len() == 0 { for a in b.cols { s.bins[k].cols.push(Column.new(a.ty)) } }
+        if s.bins[k].cols.len() == 0 { for a in b.cols { s.bins[k].cols.push(a.blank()) } }
         let size: u64 = 0
         for i in 0..b.cols.len() {
             let part = gather(b.cols[i], sel)
@@ -152,7 +152,7 @@ priv fn rows_plan(move fields: Vec<Field>, move rows: Vec<Chunk>) -> Plan {
     Plan { kind: .Rows, cols: Vec.from_fn(fields.len(), { i => i }), fields, rows, est: n.to_f64(), once: true }
 }
 
-priv fn nth(i: u64, ty: Type) -> Expr { Expr { op: .Col, ty, index: i } }
+priv fn nth(i: u64, ty: Type) -> Expr { Expr { op: .Col, ty: ty.clone(), index: i } }
 
 /// The fields with one more, for the place of each row.
 priv fn placed(fields: Vec<Field>) -> Vec<Field> {
@@ -217,7 +217,7 @@ priv fn cuts_for(p: Plan, rows: Vec<Chunk>, bins: u64) -> Cuts needs { std.tasks
     let picks: Vec<u64> = Vec.from_fn(from, { i => i * rows.len() / from })
     let fields = p.kids[0].fields.clone()
     let got: Vec<Result<Vec<Column>, Error>> = std.tasks.par_map_dynamic(picks, 1, { k => try sample_keys(p, rows[k], k, each, fields) })
-    let spec: Vec<SortBy> = [SortBy { ty: o.expr.ty, desc: o.desc, nulls_first: o.nulls_first } for o in p.sort]
+    let spec: Vec<SortBy> = [SortBy { ty: o.expr.ty.clone(), desc: o.desc, nulls_first: o.nulls_first } for o in p.sort]
     spec.push(SortBy { ty: .Int })
     let all: Vec<Column> = [Column.new(o.ty) for o in spec]
     for g in got { match g { .Ok(cols) => { for i in 0..cols.len() { all[i].append(cols[i].arg()) } }, .Err(e) => fail Error.new(e.msg.clone()) } }
@@ -321,7 +321,7 @@ pub fn agg_scatter(p: Plan, bins: u64) -> Scatter {
 /// The columns that `agg_scatter` makes.
 priv fn agg_fields(p: Plan) -> Vec<Field> {
     let out: Vec<Field> = []
-    for i in 0..p.exprs.len() { out.push(Field { id: i, name: "", ty: p.exprs[i].ty }) }
+    for i in 0..p.exprs.len() { out.push(Field { id: i, name: "", ty: p.exprs[i].ty.clone() }) }
     out
 }
 

@@ -1,3 +1,3 @@
 #!/bin/sh
-# wasm-ld that accepts the page's imported function. Override the linker with WASM_LD.
-exec "${WASM_LD:-/opt/homebrew/opt/lld@22/bin/wasm-ld}" --allow-undefined "$@"
+# wasm-ld that accepts the page's imported function, and gives the engine as much stack as a program has. Override the linker with WASM_LD.
+exec "${WASM_LD:-/opt/homebrew/opt/lld@22/bin/wasm-ld}" --allow-undefined "$@" -z stack-size=8388608

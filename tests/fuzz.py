@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider|lists]"""
+"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider|lists|structs]"""
 import pathlib, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 sys.argv, args = [sys.argv[0], "none"], sys.argv[1:]
@@ -27,6 +27,10 @@ from range({n});
 if PART == "lists": SETUP += """create table deep as select id, i, j, f, s, d, b, m, r, case when id % 13 = 0 then null else [case when x % 4 = 3 then null else (id * x * 7919) % 11 - 3 end for x in range(id % 7)] end li,
   [s, 'q''r' || i, upper(s), 'a, b'][:id % 5] ls, [f, j / 4.0::double, null][:(id % 5) - 1] lf, case when id % 17 = 1 then null else [m, m + 1, null, m][:id % 6] end lm, [d, null, date '2021-01-01'][:id % 4] ld from mid;
 create table deeper as select id, i, li, [li, [id % 3, null], null, []][:id % 5] ll from deep;"""
+
+if PART == "structs": SETUP += """create table recs as select id, i, j, f, s, d, b, m, r, case when id % 11 = 4 then null else {'n': i, 't': s, 'd': d} end p,
+  {'x': m, 'y': f, 'in': case when id % 7 = 2 then null else {'a': j % 5, 'b': left(s, 2)} end} q, case when id % 13 = 0 then null else [{'k': i, 'v': s}, null, {'k': j % 9, 'v': 'q''r, ' || i}][:id % 5] end l,
+  {'l': case when id % 9 <> 5 then range(id % 4) end, 'S p': [s, null][:id % 3]} w, row(b, r) u from mid;"""
 
 INTS, STRS = ["id", "i", "j"], ["s"]
 def num(a, depth=0):
@@ -215,7 +219,39 @@ def lists():
     if k < .92: return f"select a.id, list({R.choice(['a.i', 'a.s', 'a.m'])}) over (partition by a.b order by a.id rows between {R.randint(0, 5)} preceding and {R.choice(['current row', '2 following'])}) w, lag({c()}) over (order by a.id) v from {t} where a.id < 700"
     if k < .96: return f"select a.ll, a.ll[{R.choice(['1', '-1', '2'])}], flatten(a.ll), len(a.ll), list_sort(a.ll), a.ll::varchar, unnest(a.ll) from deeper a where a.id < 500"
     return f"select {R.choice(['distinct ', ''])}{c()} from {t}{where} {R.choice(['union', 'except', 'intersect'])} select {c()} from deep a where a.id % 3 = 0".replace(chr(0), "")
+RECS = {"p": ["n", "t", "d"], "q": ["x", "y", "in"], "w": ["l", '"S p"']}
+def arec(a, k, depth=0):
+    """A struct of the same kind as the column `k`."""
+    if depth > 1 or R.random() < .4: return f"{a}.{k}"
+    x = lambda: arec(a, k, depth + 1)
+    same = [lambda: f"coalesce({x()}, {x()})", lambda: f"case when {cond(a, 3)} then {x()} else {x()} end", lambda: f"(select max({k}) from recs c where c.id = {a}.id)"]
+    if k == "p": same += [lambda: f"{{'n': {R.choice(['i', 'j', 'id', '3'])}, 't': {text(a)}, 'd': {a}.d}}", lambda: f"struct_update({x()}, n := {a}.{R.choice(INTS)})", lambda: f"struct_update({x()}, t := {text(a)})", lambda: f"struct_pack(d := null, t := {a}.s, n := {a}.id % 4)",
+        lambda: f"{x()}::varchar::struct(n bigint, t varchar, d date)", lambda: f"list_max([{x()}, {x()}])", lambda: f"[{x()}, {x()}][{R.choice(['1', '2', '-1'])}]"]
+    if k == "q": same += [lambda: f"{{'x': {a}.m, 'y': {a}.f, 'in': {{'a': {a}.i % 5, 'b': {a}.s}}}}", lambda: f"struct_update({x()}, y := {R.choice(['0.5::double', a + '.f'])})"]
+    return R.choice(same)()
+def from_rec(a):
+    k = R.choice(list(RECS)); g = R.choice(RECS[k]); x = lambda: arec(a, k)
+    some = [lambda: f"({x()}).{g}", lambda: f"{a}.{k}.{g}", lambda: f"{x()}['{g.strip(chr(34))}']", x, lambda: f"{x()}::varchar", lambda: f"{x()} {R.choice(['=', '<', '>', '<=', '>=', '<>', 'is distinct from', 'is not distinct from'])} {x()}", lambda: f"{x()} is null", lambda: f"struct_extract({x()}, '{g.strip(chr(34))}')",
+        lambda: f"struct_insert({x()}, new := {a}.{R.choice('ijmr')})", lambda: f"{x()} in ({x()}, {x()})", lambda: f"list_contains([{x()}, {x()}], {x()})", lambda: f"{{'k': {x()}, 'o': {a}.{R.choice('ijs')}}}", lambda: f"list_sort([{x()}, {x()}, {x()}]{R.choice(['', ", 'desc'", ", 'asc', 'nulls first'"])})",
+        lambda: f"greatest({x()}, {x()})", lambda: f"({x()} = {x()}) is null", lambda: f"({a}.i, {a}.s) {R.choice(['<', '=', '>=', '<>'])} ({R.choice(['3', 'null', a + '.j'])}, {R.choice(['chr(107)', a + '.s'])})",
+        lambda: f"list_transform({a}.l, lambda e: e.{R.choice('kv')})", lambda: f"list_filter({a}.l, lambda e: e.k {R.choice(['<', '>', 'is distinct from'])} {a}.j)", lambda: f"{a}.l[{R.choice(['1', '2', '-1'])}].{R.choice('kv')}", lambda: f"[{{'e': e, 'm': {a}.m}} for e in {a}.w.l]", lambda: f"list_sort({a}.l)", lambda: f"{a}.q.in.{R.choice('ab')}",
+        lambda: f"len({a}.w.l)", lambda: f"{a}.u[1]", lambda: f"({a}.i, {a}.s) {R.choice(['in', 'not in'])} ((3, 'k3'), (1, null))", lambda: f"({a}.id, {a}.b) {R.choice(['in', 'not in'])} (select c.id, c.b from small c where c.i {R.choice(['> 1', 'is not null', '< 0'])})"]
+    return R.choice(some)()
+def structs():
+    t, k = "recs a", R.random()
+    c = lambda: "a." + R.choice(["p", "q", "w", "u", "l", "q.in"])
+    where = R.choice(["", f" where {cond('a', 2)}", f" where a.p.n {R.choice(['<', '>', '='])} {R.choice(['a.i', 'a.j', '5', 'a.q.in.a'])}", " where a.id < 400", f" where {arec('a', 'p')} {R.choice(['<', '>', '=', '<>'])} {arec('a', 'p')}", f" where (a.i, a.s) {R.choice(['in', 'not in'])} (select c.i, c.s from small c where c.i is not null{R.choice(['', ' and c.s is not null'])})"])
+    if k < .5: return f"select a.id, {from_rec('a')} x, {from_rec('a')} y from {t}{where}"
+    if k < .6: g = R.choice([c(), "a.p.n", "a.q.in", "(a.b, a.s)"]); return f"select {g}, count(*), min({c()}), max({c()}), count(distinct {c()}), first(a.p.t order by a.id) from {t}{where} group by 1"
+    if k < .7: return f"select a.id from {t}{where} order by {c()}{R.choice(['', ' desc'])}{R.choice(['', ' nulls first'])}, {c()}, a.id -- ordered"
+    if k < .8: return f"select a.id, {R.choice(['unnest(a.l) z', 'unnest(a.p)', 'unnest(a.l, recursive := true)', 'unnest(a.q, recursive := true)', 'a.p.*', 'unnest(a.q)', 'unnest([a.p, a.p], recursive := true)', 'unnest(a.w)'])} from {t}{where}"
+    if k < .86: x = R.choice(["p", "q", "w", "u", "l"]); return f"select count(*), sum(a.id) from {t} {R.choice(['join', 'left join', 'semi join', 'full join'])} (select * from recs where id < 900) c on {R.choice([f'a.{x} = c.{x}', '(a.i, a.s) = (c.i, c.s)', 'a.p.n = c.q.in.a and a.p.t = c.p.t'])}"
+    if k < .91: return f"select a.id, lag({c()}) over (order by a.id) v, max(a.p) over (partition by a.b order by a.id rows between {R.randint(0, 5)} preceding and current row) w from {t} where a.id < 700"
+    if k < .95: return f"select a.b g, list(a.{R.choice(['p', 'q.in', 'u'])} order by a.id), arg_max(a.p, a.id), max(a.p).n from {t}{where} group by 1"
+    x = R.choice(["p", "q", "w", "u", "l"])
+    return f"select {R.choice(['distinct ', ''])}a.{x} from {t}{where} {R.choice(['union', 'except', 'intersect', 'union all'])} select a.{x} from recs a where a.id % 3 = 0"
 def query():
+    if PART == "structs": return structs()
     if PART == "lists": return lists()
     if PART == "sorts": return sort()
     if PART == "wider": return wider()
@@ -255,6 +291,7 @@ with tempfile.TemporaryDirectory() as tmp:
         i, q = p
         a, ea, ca = cmp.ours(ours, q)
         b, eb, cb = cmp.theirs_ro(theirs, q)
+        if "blood trap" in ea: print(f"FAIL {SEED}/{i}: crashed: {ea[:300]}\n     {q}", flush=True); return "bad"
         if ca and cb: return "both"
         # DuckDB has 128 bits for a DECIMAL and we have 64.
         if "Not implemented" in ea or "64 bits" in ea or "add an explicit CAST" in ea: return "refused"

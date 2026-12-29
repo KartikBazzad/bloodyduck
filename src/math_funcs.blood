@@ -15,7 +15,7 @@ pub fn all_valid(v: Vec<Arg>) -> Vec<u8> {
 priv fn range_error(what: str) -> Error { Error.new("Out of Range Error: $what") }
 
 pub fn math_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
-    let c = Column { ty: e.ty, len: n, valid: all_valid(v) }
+    let c = Column { ty: e.ty.clone(), len: n, valid: all_valid(v) }
     let a = v[0]
     let two = v.len() > 1
     match e.ty {

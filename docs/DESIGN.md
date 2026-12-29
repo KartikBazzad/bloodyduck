@@ -76,7 +76,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `spill` `large` | The temporary file, and what to do when an operator does not fit |
 | `text_funcs` `date_funcs` `math_funcs` `dates` `decimal` | Functions and number formats |
 | `catalog` `store` `pack` `codec` `words` `txn` | Tables, the database file, its encodings, transactions |
-| `nested` `list_funcs` | [Lists](#lists) and their functions |
+| `nested` `list_funcs` `structs` | [Lists and structs](#lists-and-structs) and their functions |
 | `regex` `pattern` `automaton` `unicode` | [Regular expressions](#regular-expressions) |
 | `load` | Rows on their way into a table, and out of memory |
 | `parquet` `csv` `texts` `files` | Reading other files, one or many |
@@ -126,7 +126,8 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
   rewrites the whole file, through a temporary one like compaction, because blocks of both formats
   behind an old header would be misread by an older program. Older programs refuse the new format,
   and this one refuses later formats by name. A file is only marked `BDUCK003` while it has a view or a default,
-  so version 0.1 can open all others, and `BDUCK004` while a table has a list, which versions up to 0.3 refuse.
+  so version 0.1 can open all others, and `BDUCK004` while a table has a list, which versions up to 0.3 refuse,
+  and `BDUCK005` while one has a struct, which 0.4 refuses as well.
 - **Locking:** one process can write, or several can read with `-readonly`.
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
@@ -337,7 +338,7 @@ clang compile, and `zig cc` links. The x86-64 build needs a processor with AVX2.
 
 The memory limit is 60% of the machine's memory. In a container it is 60% of what the container may use.
 
-## Lists
+## Lists and structs
 
 A list is stored as bytes, in the same columns as text, and written so that comparing the bytes compares the lists. Each
 element is a tag for a value or NULL, and then the value: numbers with the most significant byte first and the sign
@@ -352,6 +353,13 @@ expression. What it reads from around the list is repeated for each element.
 no join is needed. A subquery over `unnest` runs once for each different list, like any other
 [subquery](#subqueries).
 
+A struct is written the same way: its fields one after the other, each with its tag, without names or an end, since both
+follow from the type. The type itself is a few bytes too, which say what is inside. The code that walks over values reads
+them, so no list or struct needs a tree of objects. Taking one field out steps over the
+ones before it without decoding them.
+
+`(a, b) IN (SELECT x, y ...)` never makes structs. It is a join on two keys.
+
 ## How it is tested
 
 `python3 tests/all.py` runs everything below. GitHub runs it for every push, on macOS and on Linux with both
@@ -362,9 +370,9 @@ kinds of processor.
 | `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a commit, a compaction, a large import and the upgrade of an old file, 16 ways each. Failed writes and syncs too, two in a row, followed by a power cut. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
-| `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, `lists` list columns, their functions, lambdas and `unnest`, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
+| `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, `lists` list columns, their functions, lambdas and `unnest`, `structs` the same for structs, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
-| `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, that a file several times the size of it can be read, imported, changed and exported, and what is left when any of that cannot be written. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
+| `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, that a file several times the size of it can be read, imported, changed and exported, and what is left when any of that cannot be written. And that deep nesting and long chains never run out of stack. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/regex.py` | Random patterns, options and texts, with patterns as constants and out of a column, compared with DuckDB. Also that what DuckDB refuses is refused. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |

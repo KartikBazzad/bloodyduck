@@ -1,0 +1,388 @@
+namespace bloodyduck
+
+// A struct is kept as the bytes of its fields, each written like an element of a list, see
+// `nested.blood`. So it compares field by field, with NULL last, and needs nothing of its own for
+// sorting, grouping, joining and storing. The names of the fields are only in the type.
+
+/// Where the fields that start at `at` end. `of` is what `Type.Struct` has.
+pub fn fields_end(s: [u8], at: u64, of: [u8]) -> u64 {
+    let f: u64 = 0
+    let i = at
+    while f < of.len() {
+        f += 2 + std.bytes.load_u16_le(of, f).to_u64()
+        i = elem_end(s, i, of[f..])
+        f = shape_end(of, f)
+    }
+    i
+}
+
+/// Field `k` of the struct `s`, tag and all.
+priv fn field_at(s: [u8], of: [u8], k: u64) -> (u64, u64) {
+    let f: u64 = 0
+    let i: u64 = 0
+    for _ in 0..k {
+        f += 2 + std.bytes.load_u16_le(of, f).to_u64()
+        i = elem_end(s, i, of[f..])
+        f = shape_end(of, f)
+    }
+    f += 2 + std.bytes.load_u16_le(of, f).to_u64()
+    (i, elem_end(s, i, of[f..]))
+}
+
+/// Field `k` of every struct in `a`, as a column of type `ty`. A null struct has null fields.
+pub fn take_field(a: Arg, k: u64, ty: Type) -> Column {
+    let c = Column.new(ty)
+    if ty.is_bytes() { c.offs = Vec.with_capacity<u32>(a.len + 1); c.offs.push(0) }
+    for i in 0..a.len {
+        if !a.is_valid(i) { c.push_elem([TAG_NULL]); continue }
+        let s = a.text(i)
+        let (from, to) = field_at(s, a.of, k)
+        c.push_elem(s[from..to])
+    }
+    c
+}
+
+/// All fields as columns.
+pub fn open_structs(a: Arg) -> Vec<Column> {
+    let ms = a.full().members()
+    let out: Vec<Column> = [Column.new(m.ty) for m in ms]
+    for i in 0..a.len {
+        if !a.is_valid(i) { for k in 0..ms.len() { out[k].push_elem([TAG_NULL]) }; continue }
+        let s = a.text(i)
+        let f: u64 = 0
+        let at: u64 = 0
+        for k in 0..ms.len() {
+            f += 2 + std.bytes.load_u16_le(a.of, f).to_u64()
+            let end = elem_end(s, at, a.of[f..])
+            out[k].push_elem(s[at..end])
+            at = end
+            f = shape_end(a.of, f)
+        }
+    }
+    out
+}
+
+/// Structs of type `ty` out of their fields, null where `valid` says so.
+pub fn close_structs(fields: Vec<Arg>, ty: Type, n: u64, move valid: Vec<u8>) -> Column {
+    let c = Column { ty: ty.clone(), len: n, valid, offs: Vec.with_capacity<u32>(n + 1) }
+    c.offs.push(0)
+    for i in 0..n {
+        if c.valid.len() == 0 || c.valid[i] != 0 { for f in fields { put_elem(mut c.bytes, f, i) } }
+        c.offs.push(c.bytes.len().to_u32())
+    }
+    c
+}
+
+/// The place of a field, whatever the case of its name.
+pub fn member_at(ms: Vec<Member>, name: str) -> Option<u64> { ms.find_index({ m => same(m.name, name) }) }
+
+pub fn is_named(ms: Vec<Member>) -> bool { ms.len() == 0 || ms[0].name.len() > 0 }
+
+/// For each field of `to` where it comes from, or `NONE`. Fields without names go by their place.
+pub fn match_members(from: Type, to: Type) -> Vec<u64> fails { Error } {
+    let a = from.members()
+    let b = to.members()
+    if !is_named(a) || !is_named(b) {
+        if a.len() != b.len() { fail Error.new("Binder Error: ${from.name()} and ${to.name()} have different numbers of fields") }
+        return Vec.from_fn(a.len(), { i => i })
+    }
+    let out: Vec<u64> = [member_at(a, m.name) ?? NONE for m in b]
+    if b.len() > 0 && out.all({ k => k == NONE }) { fail Error.new("Binder Error: ${from.name()} and ${to.name()} have no field in common") }
+    out
+}
+
+/// A struct or text as structs of type `to`.
+pub fn cast_to_struct(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
+    let want = to.members()
+    if a.ty == .Struct {
+        let from = match_members(a.full(), to)?
+        let have = open_structs(a)
+        let made: Vec<Column> = []
+        for k in 0..want.len() { made.push(if from[k] == NONE { Column.nulls(want[k].ty, a.len) } else { cast(have[from[k]].arg(), want[k].ty, soft)? }) }
+        return close_structs([m.arg() for m in made], to, a.len, a.valid.to_vec())
+    }
+    if a.ty != .Str { fail no_cast(a.full(), to) }
+    let valid = a.valid.to_vec()
+    let parts: Vec<Column> = [Column { ty: .Str, offs: [0] } for _ in want]
+    for i in 0..a.len {
+        let ok = a.is_valid(i)
+        if ok && !split_struct(a.text(i), i, want, mut parts) {
+            if !soft { fail Error.new("Conversion Error: could not convert '${std.text.from_utf8_lossy(a.text(i))}' to ${to.name()}") }
+            if valid.len() == 0 { valid = Vec.filled<u8>(a.len, 1) }
+            valid[i] = 0
+        }
+        // What the text does not have is NULL.
+        for k in 0..parts.len() { if parts[k].len <= i { parts[k].push_text_or_null(b"", true) } }
+    }
+    let made: Vec<Column> = []
+    for k in 0..want.len() { made.push(cast(parts[k].arg(), want[k].ty, soft)?) }
+    close_structs([m.arg() for m in made], to, a.len, move valid)
+}
+
+/// Reads `{'a': 1, b: x}` or `(1, x)` into a row of `out`, which has a column for each field.
+priv fn split_struct(s0: [u8], row: u64, want: Vec<Member>, mut out: Vec<Column>) -> bool {
+    let s = trim_bytes(s0)
+    if s.len() < 2 { return false }
+    let named = s[0] == '{' && s[s.len() - 1] == '}'
+    if !named && !(s[0] == '(' && s[s.len() - 1] == ')') { return false }
+    let inner = s[1..s.len() - 1]
+    if trim_bytes(inner).len() == 0 { return named || want.len() == 0 }
+    let i: u64 = 0
+    let seen: u64 = 0
+    let text: Vec<u8> = []
+    let quoted = false
+    loop {
+        let k = seen
+        if named {
+            if !scan_value(inner, mut i, b":", mut text, mut quoted) || i >= inner.len() { return false }
+            i += 1
+            let name = std.text.from_utf8_lossy(text)
+            k = want.find_index({ m => m.name == name }) ?? return false
+        }
+        if !scan_value(inner, mut i, b",", mut text, mut quoted) || k >= want.len() || out[k].len > row { return false }
+        out[k].push_text_or_null(text, is_null_word(text, quoted))
+        seen += 1
+        if i >= inner.len() { return named || seen == want.len() }
+        i += 1
+    }
+}
+
+/// Appends a struct as DuckDB shows it: `{'a': 1, 'b': x}`, or `(1, x)` without names.
+pub fn write_struct(mut out: Vec<u8>, s: [u8], of: [u8]) {
+    let ms = Type.Struct { of: of.to_vec() }.members()
+    let named = is_named(ms)
+    let cell: Vec<u8> = []
+    out.push(if named { '{' } else { '(' })
+    let f: u64 = 0
+    let at: u64 = 0
+    for k in 0..ms.len() {
+        if k > 0 { out.push_str(", ") }
+        f += 2 + std.bytes.load_u16_le(of, f).to_u64()
+        let end = elem_end(s, at, of[f..])
+        if named {
+            out.push('\'')
+            for c in std.bytes.of_str(ms[k].name) { if c == '\'' || c == '\\' { out.push('\\') }; out.push(c) }
+            out.push_str("': ")
+        }
+        write_elem(mut out, s[at..end], ms[k].ty, mut cell)
+        at = end
+        f = shape_end(of, f)
+    }
+    out.push(if named { '}' } else { ')' })
+}
+
+/// Appends a struct as JSON. Without names it is an array.
+pub fn write_json_struct(mut out: Vec<u8>, s: [u8], of: [u8]) {
+    let ms = Type.Struct { of: of.to_vec() }.members()
+    let named = is_named(ms)
+    out.push(if named { '{' } else { '[' })
+    let f: u64 = 0
+    let at: u64 = 0
+    for k in 0..ms.len() {
+        if k > 0 { out.push(',') }
+        f += 2 + std.bytes.load_u16_le(of, f).to_u64()
+        let end = elem_end(s, at, of[f..])
+        if named { json_text(mut out, std.bytes.of_str(ms[k].name)); out.push(':') }
+        let c = Column.new(ms[k].ty)
+        c.push_elem(s[at..end])
+        write_json(mut out, c.arg(), 0)
+        at = end
+        f = shape_end(of, f)
+    }
+    out.push(if named { '}' } else { ']' })
+}
+
+// ---------------------------------------------------------------- binding
+
+/// Fails if a struct cannot have one more field with this name.
+pub fn check_member(ms: Vec<Member>, name: str) fails { Error } {
+    if name.len() == 0 || name.len() > 65535 { fail Error.new("Binder Error: the fields of a struct need names of 1 to 65535 bytes") }
+    if member_at(ms, name).is_some() { fail Error.new("Binder Error: a struct cannot have two fields with the name \"$name\"") }
+}
+
+/// The type that two structs are combined in: the fields of both.
+pub fn common_struct(x: Type, y: Type) -> Type fails { Error } {
+    let a = x.members()
+    let b = y.members()
+    if !is_named(a) || !is_named(b) {
+        if a.len() != b.len() { fail Error.new("Binder Error: cannot combine ${x.name()} with ${y.name()}, which has another number of fields") }
+        let out: Vec<Member> = []
+        for i in 0..a.len() { out.push(Member { name: if is_named(a) { a[i].name.clone() } else { b[i].name.clone() }, ty: both_types(a[i].ty, b[i].ty)? }) }
+        return struct_of(out)
+    }
+    let out: Vec<Member> = []
+    for m in a { out.push(Member { name: m.name.clone(), ty: if member_at(b, m.name) is .Some(k) { both_types(m.ty, b[k].ty)? } else { m.ty.clone() } }) }
+    for m in b { if member_at(a, m.name).is_none() { out.push(Member { name: m.name.clone(), ty: m.ty.clone() }) } }
+    struct_of(out)
+}
+
+priv fn both_types(a: Type, b: Type) -> Type fails { Error } { common(Expr { op: .Col, ty: a.clone() }, Expr { op: .Col, ty: b.clone() })? }
+
+/// A struct of these values. Without names it is a row.
+pub fn make_struct(args: Vec<Expr>, names: Vec<str>) -> Expr fails { Error } {
+    let ms: Vec<Member> = []
+    for i in 0..args.len() {
+        if names.len() > 0 { check_member(ms, names[i])? }
+        ms.push(Member { name: if names.len() > 0 { names[i].clone() } else { "" }, ty: args[i].ty.clone() })
+    }
+    fold(Expr { op: .Func, func: .StructPack, ty: struct_of(ms), text: if names.len() > 0 { "struct_pack" } else { "row" }, args: args.clone() })
+}
+
+/// Field `k` of `x`.
+pub fn get_field(x: Expr, k: u64) -> Expr {
+    let ty = x.ty.members()[k].ty.clone()
+    // No need to put together what is taken apart at once.
+    if x.op == .Func && x.func == .StructPack && !is_random(x) { return x.args[k].clone() }
+    fold(Expr { op: .Func, func: .StructGet, ty, int: k.to_i64(), args: [x.clone()], text: "struct_extract" })
+}
+
+/// `x.name`.
+pub fn field_of(x: Expr, name: str) -> Expr fails { Error } {
+    let ms = x.ty.members()
+    if !x.ty.is_struct() || !is_named(ms) { fail Error.new("Binder Error: ${x.ty.name()} has no fields with names, so \"$name\" cannot be taken out of it") }
+    let k = member_at(ms, name) ?? fail Error.new("Binder Error: the struct has no field \"$name\"; it has ${std.text.join([m.name.clone() for m in ms], ", ")}")
+    get_field(x, k)
+}
+
+/// The columns of table `name` as one struct.
+pub fn whole_row(fields: [Field], name: str) -> Option<Expr> {
+    let args: Vec<Expr> = []
+    let names: Vec<str> = []
+    for f in fields { if !f.virt && same(f.qual, name) { args.push(f.col()); names.push(f.name.clone()) } }
+    if args.len() == 0 { return .None }
+    let made = make_struct(args, names) catch { Error { .. } => return .None }
+    .Some(move made)
+}
+
+priv fn wrong(name: str, what: str) -> Error { Error.new("Binder Error: $name() takes $what") }
+
+pub fn is_struct_func(name: str) -> bool {
+    one_of(name, ["struct_pack", "row", "struct_extract", "struct_extract_at", "struct_insert", "struct_update", "struct_concat", "struct_keys", "struct_values", "struct_contains", "struct_has", "struct_position", "struct_indexof"])
+}
+
+/// Binds a function about structs, if `name` is one for these arguments. `names` has the names that
+/// were given with `:=`.
+pub fn bind_struct(name: str, args: Vec<Expr>, names: Vec<str>) -> Option<Expr> fails { Error } {
+    let n = args.len()
+    if name == "row" {
+        if names.any({ x => x.len() > 0 }) { fail wrong(name, "values without names") }
+        if n == 0 { fail Error.new("Not implemented: a struct without fields") }
+        return .Some(make_struct(args, [])?)
+    }
+    if name == "struct_pack" {
+        if n == 0 || names.any({ x => x.len() == 0 }) { fail wrong(name, "values with names, as in struct_pack(a := 1)") }
+        return .Some(make_struct(args, names)?)
+    }
+    if name == LIST_GET && !(n == 2 && args[0].ty.is_struct()) { return .None }
+    if n == 0 { fail wrong(name, "a struct") }
+    if args[0].ty == .Null { return .Some(null_const(.Null)) }
+    if !args[0].ty.is_struct() { fail Error.new("Binder Error: $name() needs a struct, not ${args[0].ty.name()}") }
+    let s = args[0]
+    let ms = s.ty.members()
+    let named = is_named(ms)
+    match name {
+        "struct_extract" | "struct_extract_at" | "array_extract" => {
+            if n != 2 { fail wrong(name, "a struct and a field") }
+            let k = args[1]
+            if k.op != .Const || is_null_const(k) || !(k.ty is .Int | .Str) { fail Error.new("Binder Error: the field of a struct must be a constant, as in s['a']") }
+            if k.ty == .Str { return .Some(field_of(s, k.text)?) }
+            if named && name != "struct_extract_at" { fail Error.new("Binder Error: the fields of this struct have names; take them with s.${ms[0].name} or struct_extract_at()") }
+            if k.int < 1 || k.int > ms.len().to_i64() { fail Error.new("Binder Error: the struct has ${ms.len()} field${if ms.len() == 1 { "" } else { "s" }}, so there is no field ${k.int}") }
+            .Some(get_field(s, (k.int - 1).to_u64()))
+        }
+        "struct_insert" | "struct_update" => {
+            if n < 2 || names[0].len() > 0 { fail wrong(name, "a struct, and then values with names, as in $name(s, a := 1)") }
+            for i in 1..n { if names[i].len() == 0 { fail wrong(name, "a struct, and then values with names, as in $name(s, a := 1)") } }
+            if !named { fail wrong(name, "a struct whose fields have names") }
+            let vals = [get_field(s, k) for k in 0..ms.len()]
+            let all = [m.name.clone() for m in ms]
+            for i in 1..n {
+                let at: Option<u64> = if name == "struct_update" { member_at(ms, names[i]) } else { .None }
+                if at is .Some(k) { vals[k] = args[i].clone() } else { vals.push(args[i].clone()); all.push(names[i].clone()) }
+            }
+            .Some(make_struct(vals, all)?)
+        }
+        "struct_concat" => {
+            let vals: Vec<Expr> = []
+            let all: Vec<str> = []
+            for a in args {
+                if a.ty == .Null { continue }
+                let own = a.ty.members()
+                if !a.ty.is_struct() || is_named(own) != named { fail wrong(name, "structs that all have names for their fields, or all have none") }
+                for k in 0..own.len() { vals.push(get_field(a, k)); if named { all.push(own[k].name.clone()) } }
+            }
+            .Some(make_struct(vals, all)?)
+        }
+        "struct_keys" => {
+            if n != 1 || !named { fail wrong(name, "a struct whose fields have names") }
+            let keys = bind_list("list_value", [Expr.str_const(m.name.clone()) for m in ms])? ?? return .None
+            if s.op == .Const && !is_null_const(s) { return .Some(keys) }
+            .Some(Expr { op: .Case, ty: keys.ty.clone(), flag: true, args: [Expr { op: .IsNull, ty: .Bool, args: [s.clone()] }, null_const(keys.ty), keys.clone()] })
+        }
+        "struct_values" => {
+            if n != 1 { fail wrong(name, "a struct") }
+            .Some(coerce(s.clone(), struct_of([Member { name: "", ty: m.ty.clone() } for m in ms]))?)
+        }
+        _ => {
+            if n != 2 || named { fail wrong(name, "a struct without names, and a value") }
+            let l = bind_list("list_value", [get_field(s, k) for k in 0..ms.len()])? ?? return .None
+            bind_list(if name.ends_with("contains") || name.ends_with("has") { "list_contains" } else { "list_position" }, [l.clone(), args[1].clone()])?
+        }
+    }
+}
+
+priv fn as_struct(s: str, ty: Type) -> str {
+    let c = Column { ty: .Str }
+    c.push_text(s)
+    c.len = 1
+    match try cast(c.arg(), ty, false) {
+        .Err(e) => e.msg.clone()
+        .Ok(l) => { let out: Vec<u8> = []; write_struct(mut out, l.arg().text(0), l.arg().of); std.text.from_utf8_lossy(out) }
+    }
+}
+
+test "structs are read and written as text" {
+    let pair = struct_of([Member { name: "a", ty: .Int }, Member { name: "b c", ty: .Str }])
+    assert pair.name() == "STRUCT(a BIGINT, \"b c\" VARCHAR)" && pair.listed().name() == "STRUCT(a BIGINT, \"b c\" VARCHAR)[]"
+    assert as_struct("{'a': 1, 'b c': x y}", pair) == "{'a': 1, 'b c': x y}"
+    assert as_struct(" { b c : null , a: 5 } ", pair) == "{'a': 5, 'b c': NULL}"
+    assert as_struct("{}", pair) == "{'a': NULL, 'b c': NULL}"
+    assert as_struct("{a: 1, z: 2}", pair).starts_with("Conversion Error") && as_struct("{a: 1", pair).starts_with("Conversion Error") && as_struct("{a: x}", pair).starts_with("Conversion Error")
+    let deep = struct_of([Member { name: "s", ty: pair }, Member { name: "l", ty: Type.Int.listed() }])
+    assert as_struct("{'s': {'a': 1, 'b c': 'q, }'}, 'l': [1, 2]}", deep) == "{'s': {'a': 1, 'b c': 'q, }'}, 'l': [1, 2]}"
+    let row = struct_of([Member { name: "", ty: .Int }, Member { name: "", ty: .Bool }])
+    assert as_struct("(7, true)", row) == "(7, true)"
+}
+
+/// A type read from a damaged file must not be believed.
+test "the description of a type is checked" {
+    let ty = struct_of([Member { name: "a", ty: .Int }, Member { name: "b", ty: Type.Str.listed() }, Member { name: "c", ty: struct_of([Member { name: "d", ty: .Dec { w: 30, s: 3 } }]) }])
+    let shape = ty.shape()
+    assert shape_ok(shape, 0) && type_of_shape(shape) == ty
+    for n in 0..shape.len() { assert !shape_ok(shape[0..n], 0) }
+    for i in 0..shape.len() {
+        for bit in 0..8 {
+            let bad = shape.clone()
+            bad[i] = bad[i] ^ (1 << bit).to_u8()
+            // Either it is refused, or it is another type that can be described again.
+            if shape_ok(bad, 0) { assert type_of_shape(bad).shape() == bad }
+        }
+    }
+}
+
+/// The order of the bytes has to be the order of the structs.
+test "structs sort as their fields do" {
+    let ty = struct_of([Member { name: "a", ty: .Int }, Member { name: "b", ty: .Str }])
+    let last: Vec<u8> = []
+    let k: u64 = 0
+    for s in ["{a: -5, b: z}", "{a: 0, b: ''}", "{a: 0, b: a}", "{a: 0, b: a b}", "{a: 0, b: ab}", "{a: 0}", "{a: 7, b: a}", "{b: a}", "{}"] {
+        let c = Column { ty: .Str }
+        c.push_text(s)
+        c.len = 1
+        let made = cast(c.arg(), ty, false)?
+        let now = made.arg().text(0).to_vec()
+        assert k == 0 || std.bytes.cmp(last, now) == .Less
+        last = move now
+        k += 1
+    }
+}

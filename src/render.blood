@@ -83,7 +83,8 @@ priv fn push_json(mut out: Vec<u8>, fields: Vec<Field>, c: Chunk, first: bool) {
 /// One value as JSON.
 pub fn write_json(mut out: Vec<u8>, a: Arg, i: u64) {
     if !a.is_valid(i) || a.ty == .Null { out.push_str("null"); return }
-    if a.ty.is_list() { write_json_list(mut out, a.text(i), a.ty); return }
+    if a.ty == .List { write_json_list(mut out, a.text(i), a.of); return }
+    if a.ty == .Struct { write_json_struct(mut out, a.text(i), a.of); return }
     // DECIMAL is written as text, as DuckDB does: a reader may only have DOUBLEs.
     let bare = a.ty is .Int | .Bool || (a.ty == .Float && a.floats[i].is_finite())
     if bare { write_value(mut out, a, i); return }

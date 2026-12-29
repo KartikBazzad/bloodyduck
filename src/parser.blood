@@ -1,6 +1,6 @@
 namespace bloodyduck
 
-pub struct Parser { pub toks: Vec<Tok>, pub i: u64 = 0, pub src: str = "" }
+pub struct Parser { pub toks: Vec<Tok>, pub i: u64 = 0, pub src: str = "", pub deep: u64 = 0, pub nest: u64 = 0 }
 
 /// Words that end an expression or table, so they cannot be a bare alias.
 const RESERVED: [str; 44] = [
@@ -395,6 +395,21 @@ pub fn Parser.type_name(mut p: Parser) -> Type fails { Error } {
 priv fn Parser.plain_type(mut p: Parser) -> Type fails { Error } {
     let w = p.ident()?.lower()
     if one_of(w, ["decimal", "numeric", "dec"]) { return p.decimal_type()? }
+    if one_of(w, ["struct", "row", "tuple"]) && p.eat("(") {
+        // STRUCT(a INTEGER, b VARCHAR) and TUPLE(INTEGER, VARCHAR)
+        let ms: Vec<Member> = []
+        p.deep += 1
+        if p.deep > 50 { fail Error.new("Parser Error: a type cannot be more than 50 deep") }
+        loop {
+            let name = if w == "tuple" { "" } else { p.ident()? }
+            if w != "tuple" { check_member(ms, name)? }
+            ms.push(Member { name, ty: p.type_name()? })
+            if !p.eat(",") { break }
+        }
+        p.deep -= 1
+        p.need(")")?
+        return struct_of(ms)
+    }
     let ty: Type = match_type(w) ?? .Null
     if ty == .Null { fail Error.new("Not implemented: type ${w.upper()} is not supported") }
     if w == "double" { let _ = p.eat("precision") }
@@ -431,6 +446,7 @@ pub fn match_type(w: str) -> Option<Type> {
 
 /// A full query: WITH, set operations, ORDER BY and LIMIT.
 pub fn Parser.select(mut p: Parser) -> Select fails { Error } {
+    p.enter()?
     let ctes: Vec<Cte> = []
     if p.eat("with") {
         let recursive = p.eat("recursive")
@@ -455,6 +471,7 @@ pub fn Parser.select(mut p: Parser) -> Select fails { Error } {
             else { break }
         let by_name = op is .Union | .UnionAll && p.eat2("by", "name")
         if s.order.len() > 0 || s.is_cut() { s = wrap(move s) }
+        if s.arms.len() == 1000 { fail Error.new("Parser Error: UNION, EXCEPT and INTERSECT cannot join more than 1000 queries; use VALUES for many rows") }
         s.arms.push(Arm { op, sel: p.core()?, by_name })
     }
     if p.is("order") || p.is("limit") || p.is("offset") {
@@ -469,6 +486,7 @@ pub fn Parser.select(mut p: Parser) -> Select fails { Error } {
     }
     if s.ctes.len() > 0 && ctes.len() > 0 { s = wrap(move s) }
     if ctes.len() > 0 { s.ctes = move ctes }
+    p.nest -= 1
     s
 }
 
@@ -629,6 +647,7 @@ pub fn Parser.key_sets(mut p: Parser, mut plain: bool) -> Vec<Vec<Expr>> fails {
 /// `(a, b)`, `()` or one expression.
 pub fn Parser.tuple_or_expr(mut p: Parser) -> Vec<Expr> fails { Error } {
     let from = p.i
+    let nest = p.nest
     if p.eat("(") {
         if p.eat(")") { return [] }
         let xs: Option<Vec<Expr>> = try p.expr_list()
@@ -638,6 +657,7 @@ pub fn Parser.tuple_or_expr(mut p: Parser) -> Vec<Expr> fails { Error } {
             if t.kind is .End | .Word || p.is(",") || p.is(")") || p.is(";") { return list.clone() }
         }
         p.i = from
+        p.nest = nest
     }
     [p.expr()?]
 }
@@ -691,18 +711,42 @@ pub fn Parser.joined(mut p: Parser) -> From fails { Error } {
     left
 }
 
+/// Whether the bracket here begins a query, as in `((SELECT 1) UNION SELECT 2)`, and not a join, as in
+/// `((SELECT 1) t JOIN u ON ...)`.
+priv fn Parser.is_wrapped_query(p: Parser) -> bool {
+    let open: u64 = 0
+    while p.is_at(open, "(") { open += 1 }
+    if open == 0 || !["select", "with", "values", "from", "describe", "summarize", "pivot", "unpivot"].any({ w => p.is_at(open, w) }) { return false }
+    let deep = open
+    let i = open
+    while open > 0 && p.i + i < p.toks.len() {
+        if p.is_at(i, "(") { deep += 1 }
+        if p.is_at(i, ")") {
+            if deep == open {
+                if ![")", "union", "except", "intersect", "order", "limit", "offset"].any({ w => p.is_at(i + 1, w) }) { return false }
+                open -= 1
+            }
+            deep -= 1
+        }
+        i += 1
+    }
+    true
+}
+
 pub fn Parser.table(mut p: Parser) -> From fails { Error } {
     let f = From { kind: .Table }
     let file = ""
     if p.is("lateral") && p.is_at(1, "(") { p.i += 1 }
     if p.eat("(") {
         let about = (p.is("describe") || p.is("summarize") || p.is("pivot") || p.is("unpivot")) && !p.is_at(1, ")") && !p.is_at(1, ",") && !p.is_at(1, "join")
-        if p.is_query() || p.is("(") || about {
+        if p.is_query() || p.is_wrapped_query() || about {
             f.kind = .Sub
             f.sub.push(p.select()?)
             p.need(")")?
         } else {
+            p.enter()?
             let inner = p.joined()?
+            p.nest -= 1
             p.need(")")?
             return inner
         }
@@ -774,20 +818,56 @@ priv fn stem(path: str) -> str {
     path[from..to].clone()
 }
 
+/// How many brackets, calls or subqueries can be inside each other. Each level takes stack, here and later.
+const MAX_NEST: u64 = 100
+/// How many operations can hang on each other without brackets, as in `1 + 1 + ...`.
+const MAX_CHAIN: u64 = 200
+
+priv fn Parser.enter(mut p: Parser) fails { Error } {
+    p.nest += 1
+    if p.nest > MAX_NEST { fail Error.new("Parser Error: brackets, calls and subqueries cannot be more than $MAX_NEST deep") }
+}
+
+/// Whether some branch of `e` has more than `left` steps.
+priv fn taller(e: Expr, left: u64) -> bool { left == 0 || e.args.any({ a => a.args.len() > 0 && taller(a, left - 1) }) }
+
+/// `terms` joined by AND or OR. A long chain becomes a flat tree, so that thousands of terms do not make a deep one.
+priv fn join_terms(op: Op, terms: [Expr]) -> Expr {
+    if terms.len() == 1 { return terms[0].clone() }
+    // The usual few stay as they were written.
+    let cut = if terms.len() <= 8 { terms.len() - 1 } else { terms.len() / 2 }
+    Expr.bin(op, join_terms(op, terms[0..cut]), join_terms(op, terms[cut..terms.len()]))
+}
+
 pub fn Parser.expr(mut p: Parser) -> Expr fails { Error } {
+    p.enter()?
     let a = p.and_expr()?
-    while p.eat("or") { a = Expr.bin(.Or, move a, p.and_expr()?) }
+    if p.is("or") {
+        let terms: Vec<Expr> = [move a]
+        while p.eat("or") { terms.push(p.and_expr()?) }
+        a = join_terms(.Or, terms)
+    }
+    if taller(a, MAX_CHAIN) { fail Error.new("Parser Error: an expression cannot have more than $MAX_CHAIN operations that depend on each other") }
+    p.nest -= 1
     a
 }
 
 pub fn Parser.and_expr(mut p: Parser) -> Expr fails { Error } {
     let a = p.not_expr()?
-    while p.eat("and") { a = Expr.bin(.And, move a, p.not_expr()?) }
-    a
+    if !p.is("and") { return a }
+    let terms: Vec<Expr> = [move a]
+    while p.eat("and") { terms.push(p.not_expr()?) }
+    join_terms(.And, terms)
 }
 
 pub fn Parser.not_expr(mut p: Parser) -> Expr fails { Error } {
-    if p.is("not") && !p.is_at(1, "exists") { p.i += 1; return Expr.un(.Not, p.not_expr()?) }
+    if p.is("not") && !p.is_at(1, "exists") {
+        p.i += 1
+        p.enter()?
+        let x = p.not_expr()?
+        p.nest -= 1
+        return Expr.un(.Not, move x)
+    }
     p.comparison()?
 }
 
@@ -933,17 +1013,26 @@ pub fn Parser.unary(mut p: Parser) -> Expr fails { Error } {
             p.i += 1
             return p.casts(number("-$n")?)?
         }
-        return Expr.un(.Neg, p.unary()?)
+        return Expr.un(.Neg, p.sign()?)
     }
-    if p.eat("+") { return p.unary()? }
-    if p.eat("~") { return Expr { op: .Call, text: "~", args: [p.unary()?] } }
+    if p.eat("+") { return p.sign()? }
+    if p.eat("~") { return Expr { op: .Call, text: "~", args: [p.sign()?] } }
     let a = p.primary()?
     p.casts(move a)?
+}
+
+/// What comes after a sign, which may be another one.
+priv fn Parser.sign(mut p: Parser) -> Expr fails { Error } {
+    p.enter()?
+    let x = p.unary()?
+    p.nest -= 1
+    x
 }
 
 pub fn Parser.casts(mut p: Parser, move a: Expr) -> Expr fails { Error } {
     let e = move a
     loop {
+        if p.is(".") && p.toks[p.i + 1].kind is .Word | .Quoted { p.i += 1; e = Expr { op: .Call, text: FIELD, qual: p.ident()?, args: [move e] }; continue }
         if p.eat("::") { e = Expr { op: .Cast, ty: p.type_name()?, args: [move e] }; continue }
         if !p.eat("[") { break }
         // l[2], l[2:3] and l[1:9:2]. `-` stands for an end that is left out.
@@ -962,6 +1051,38 @@ pub fn Parser.casts(mut p: Parser, move a: Expr) -> Expr fails { Error } {
 /// What `x[1]` and `x[1:2]` are calls of.
 pub const LIST_GET: str = "array_extract"
 pub const LIST_SLICE: str = "array_slice"
+/// What `x.name` is a call of, with the name in `qual`.
+pub const FIELD: str = "field ."
+/// What `name := x` is a call of, with the name in `qual`.
+pub const NAMED: str = "name :="
+
+/// `{'a': 1, b: 2}`, after the first brace.
+priv fn Parser.struct_items(mut p: Parser) -> Expr fails { Error } {
+    let e = Expr { op: .Call, text: "struct_pack" }
+    if p.is("}") { fail Error.new("Not implemented: a struct without fields") }
+    loop {
+        let name = if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? }
+        p.need(":")?
+        e.args.push(Expr { op: .Call, text: NAMED, qual: name, args: [p.expr()?] })
+        if !p.eat(",") { break }
+    }
+    p.need("}")?
+    e
+}
+
+/// The arguments of a call, which may have names.
+priv fn Parser.call_args(mut p: Parser) -> Vec<Expr> fails { Error } {
+    let out: Vec<Expr> = []
+    loop {
+        if p.toks[p.i].kind is .Word | .Quoted && (p.is_at(1, ":=") || p.is_at(1, "=>")) {
+            let name = p.ident()?
+            p.i += 1
+            out.push(Expr { op: .Call, text: NAMED, qual: name, args: [p.expr()?] })
+        } else { out.push(p.expr()?) }
+        if !p.eat(",") { break }
+    }
+    out
+}
 
 /// What is in the brackets of `[1, 2]`, after the first one.
 priv fn Parser.list_items(mut p: Parser) -> Expr fails { Error } {
@@ -1032,6 +1153,7 @@ pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
     if kind == .Text { return Expr.str_const(p.text()?) }
     if p.eat("*") { return p.star("")? }
     if p.eat("[") { return p.list_items()? }
+    if p.eat("{") { return p.struct_items()? }
     if p.eat("(") {
         if p.is_query() {
             let q = p.select()?
@@ -1039,6 +1161,13 @@ pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
             return Expr { op: .Subquery, sub: [move q] }
         }
         let e = p.expr()?
+        if p.eat(",") {
+            // (a, b) is a struct without names.
+            let row = Expr { op: .Call, text: "row", args: [move e] }
+            row.args.append_move(p.expr_list()?)
+            p.need(")")?
+            return row
+        }
         p.need(")")?
         return e
     }
@@ -1231,7 +1360,7 @@ pub fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
         p.need(")")?
         return e
     }
-    if !p.is(")") { e.args = p.expr_list()? }
+    if !p.is(")") { e.args = p.call_args()? }
     // TRIM(LEADING a FROM b)
     if one_of(e.text, ["trim", "ltrim", "rtrim"]) && e.args.len() == 1 && p.eat("from") { e.args = [p.expr()?, e.args[0].clone()] }
     // SUBSTRING(x FROM a FOR b)

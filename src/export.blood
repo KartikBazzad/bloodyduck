@@ -70,7 +70,7 @@ pub fn at_once() -> u64 needs { Spill } { if Spill.room() == NONE { 256000000 } 
 
 /// Fails for columns that cannot go in a Parquet file.
 pub fn no_lists(fields: Vec<Field>) fails { Error } {
-    for f in fields { if f.ty.is_list() { fail Error.new("Not implemented: writing lists to Parquet; cast \"${f.name}\" to VARCHAR, or write CSV") } }
+    for f in fields { if f.ty.is_list() || f.ty.is_struct() { fail Error.new("Not implemented: writing ${if f.ty.is_list() { "lists" } else { "structs" }} to Parquet; cast \"${f.name}\" to VARCHAR, or write CSV") } }
 }
 
 /// Runs a query and writes its rows to a file. Returns how many there were.

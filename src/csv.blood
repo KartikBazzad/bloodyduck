@@ -54,7 +54,7 @@ priv fn guess_delim(d: [u8]) -> u8 {
 
 /// The narrowest type that fits, given the type so far.
 priv fn fit(ty: Type, s: [u8]) -> Type {
-    let t = ty
+    let t = ty.clone()
     loop {
         let ok = match t {
             .Null | .Bool => { let w = std.text.from_utf8_lossy(s).lower(); w == "true" || w == "false" }
@@ -63,10 +63,10 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
             .Date => parse_date(s).is_some()
             .Time => parse_time(s).is_some()
             .Dec { .. } => parse_int_like(s, t).is_some()
-            .Str | .List { .. } => true
+            .Str | .List { .. } | .Struct { .. } => true
         }
-        if ok { return if t == .Null { .Bool } else { t } }
-        t = match t {
+        if ok { return if t == .Null { .Bool } else { t.clone() } }
+        let next: Type = match t {
             // Once a type has matched something, only a compatible widening may follow.
             .Null => .Int
             .Int => if ty == .Null { .Date } else { .Float }
@@ -75,6 +75,7 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
             .Time => if ty == .Null { .Float } else { .Str }
             _ => .Str
         }
+        t = move next
     }
 }
 
@@ -111,7 +112,7 @@ pub fn look(d: [u8], header: Option<bool>, delim: Option<u8>, want: Vec<ColDef>)
         for i in 0..width {
             if !header && first[i].to > first[i].from { types[i] = fit(types[i], d[first[i].from..first[i].to]) }
             // A column without any values can be of any type.
-            cols.push(ColDef { name: if header && names[i].len() > 0 { names[i].clone() } else { "column$i" }, ty: types[i] })
+            cols.push(ColDef { name: if header && names[i].len() > 0 { names[i].clone() } else { "column$i" }, ty: types[i].clone() })
         }
     }
     Look { cols, header, delim, from: if header { body } else { start }, first: names, end: at, width: if seen > 0 { (at - body).to_f64() / seen.to_f64() } else { std.num.max(at - start, 1).to_f64() } }
@@ -147,10 +148,10 @@ pub fn store(mut c: Column, d: [u8], cell: Cell, def: ColDef) fails { Error } {
             let v: Option<f64> = try std.num.parse_f64_bytes(s)
             c.floats.push(v ?? fail bad_cell(s, def))
         }
-        .List { .. } => {
+        .List { .. } | .Struct { .. } => {
             let one = Column { ty: .Str, len: 1 }
             if cell.escaped { one.push_text(plain_cell(s)) } else { one.push_text(s) }
-            let made = cast_to_list(one.arg(), c.ty, false) catch { Error { .. } => fail bad_cell(s, def) }
+            let made = cast(one.arg(), c.ty, false) catch { Error { .. } => fail bad_cell(s, def) }
             c.push_text(made.arg().text(0))
         }
         .Bool => c.bools.push(if parse_bool(s) ?? fail bad_cell(s, def) { 1 } else { 0 })
@@ -200,7 +201,7 @@ priv fn push_csv(mut out: Vec<u8>, c: Chunk, delim: u8) {
             if k > 0 { out.push(delim) }
             let a = c.cols[k].arg()
             if a.ty == .Str { if a.is_valid(i) { quote(mut out, a.text(i), delim, true) } }
-            else { cell.clear(); write_value(mut cell, a, i); if a.ty.is_list() { quote(mut out, cell, delim, false) } else { out.push_bytes(cell) } }
+            else { cell.clear(); write_value(mut cell, a, i); if a.ty is .List | .Struct { quote(mut out, cell, delim, false) } else { out.push_bytes(cell) } }
         }
         out.push('\n')
     }

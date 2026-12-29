@@ -18,7 +18,7 @@ pub struct Fit {
 pub fn fitting(db: Db, t: Table, to: Vec<u64>, fields: Vec<Field>) -> Fit needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if fields.len() != to.len() { fail bad("table \"${t.name}\" needs ${to.len()} values but ${fields.len()} were given") }
     for i in 0..to.len() {
-        let ty = t.cols[to[i]].ty
+        let ty = t.cols[to[i]].ty.clone()
         if !can_store(fields[i].ty, ty) { fail bad("column \"${t.cols[to[i]].name}\" is ${ty.name()} but the value is ${fields[i].ty.name()}; add an explicit CAST") }
     }
     let f = Fit { name: t.name.clone(), cols: t.cols.clone(), from: [to.find_index({ x => x == i }) for i in 0..t.cols.len()], fill: [] }

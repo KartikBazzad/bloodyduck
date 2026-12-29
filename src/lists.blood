@@ -111,7 +111,7 @@ priv fn mask_nulls(mut ok: Vec<u8>, x: Arg) {
 priv fn AggCol.collect_all(mut a: AggCol, x: Arg, keys: Vec<Arg>, gid: [u32], n: u64, pos: u64, sel: Vec<u32>) {
     if a.tallies() {
         if a.tally.len() == 0 {
-            let types: Vec<Type> = if gid.len() > 0 { [.Int, a.input] } else { [a.input] }
+            let types: Vec<Type> = if gid.len() > 0 { [.Int, a.input.clone()] } else { [a.input.clone()] }
             a.tally.push(Tally { pairs: Groups.new(types, []), by: [Column.new(o.ty) for o in a.order] })
         }
         if grow_over(a, a.tally[0].pairs.keys[a.tally[0].pairs.keys.len() - 1], x) { a.full = true; return }
@@ -292,7 +292,7 @@ pub fn AggCol.merge_rows(mut a: AggCol, o: AggCol, ids: [u32], to: [u32], rank: 
     if o.tally.len() == 0 { return }
     let t = o.tally[0]
     let wide = t.pairs.keys.len() > 1
-    if a.tally.len() == 0 { a.tally.push(Tally { pairs: Groups.new([k.ty for k in t.pairs.keys], []), by: [Column.new(x.ty) for x in a.order] }) }
+    if a.tally.len() == 0 { a.tally.push(Tally { pairs: Groups.new([k.ty.clone() for k in t.pairs.keys], []), by: [Column.new(x.ty) for x in a.order] }) }
     let m = std.mem.take(mut a.tally)
     let total = if all { t.pairs.n } else { rows.len() }
     let at: u64 = 0
@@ -398,7 +398,7 @@ priv fn joined_text(l: Listed, order: Vec<SortBy>, sep: str, ty: Type, n: u64) -
     let rows = l.sorted(args_of(l.by), order, starts)
     let vals = l.vals.arg()
     if l.vals.bytes.len() + sep.len() * l.vals.len > FULL { fail Error.new("Out of Range Error: ${if ty == .Str { "string_agg" } else { "list" }}() makes more than 4 GB at once") }
-    let out = Column { ty, len: n, offs: [0] }
+    let out = Column { ty: ty.clone(), len: n, offs: [0] }
     out.bytes.reserve(l.vals.bytes.len() + sep.len() * l.vals.len)
     for g in 0..n {
         for i in starts[g]..starts[g + 1] {
@@ -431,7 +431,7 @@ priv fn is_down(q: f64) -> bool { q.to_bits() >> 63 == 1 }
 
 priv fn text_quantiles(l: Listed, q: f64, n: u64) -> Column needs { std.tasks.Tasks } {
     let starts = l.starts(n)
-    let rows = l.sorted([l.vals.arg()], [SortBy { ty: l.vals.ty }], starts)
+    let rows = l.sorted([l.vals.arg()], [SortBy { ty: l.vals.ty.clone() }], starts)
     let sel: Vec<u32> = Vec.from_fn(n, { g => if starts[g] == starts[g + 1] { NO_ROW } else { rows[starts[g] + disc_place(q, starts[g + 1] - starts[g])] } })
     gather_or_null(l.vals.arg(), sel)
 }

@@ -26,6 +26,9 @@ def blocks(raw):
             kind = take("<B")[0]
             if kind == 8: _, kind = take("<BB")
             if kind == 7: take("<BB")
+            if kind == 9:
+                size, = take("<I")
+                at += size
             take("<B")
         for _ in range(*take("<Q")):
             take("<Q")
@@ -97,7 +100,7 @@ with tempfile.TemporaryDirectory() as t:
     # Files from a later version are refused with a reason.
     later = bytearray(pathlib.Path(new).read_bytes())
     for slot in (0, 4096):
-        if later[slot]: later[slot : slot + 8] = b"BDUCK005"
+        if later[slot]: later[slot : slot + 8] = b"BDUCK006"
     pathlib.Path(f"{t}/later.bdb").write_bytes(later)
     p = subprocess.run([DUCK, f"{t}/later.bdb", "-c", "select 1"], capture_output=True, text=True)
     assert p.returncode == 1 and "newer version" in p.stderr, p
@@ -121,10 +124,27 @@ with tempfile.TemporaryDirectory() as t:
     assert formats(pathlib.Path(lists).read_bytes()) == {b"BDUCK002"}
     sql(lists, "create table c as select range id, [range % 300, null] l, ['x' || range % 50] s from range(5000)")
 
+    # So do structs.
+    structs = f"{t}/structs.bdb"
+    sql(structs, "create table p as select range a from range(10)", "create temp table x as select {'a': 1} s", "insert into p values (10)")
+    assert formats(pathlib.Path(structs).read_bytes()) == {b"BDUCK002"}
+    sql(structs, "create table t as select range id, case when range % 7 = 0 then null else {'n': range % 1000, 'My name': 'é' || range % 50, 'in': {'d': (range / 4)::decimal(30,2), 'l': [range % 3, null]}} end s, [{'k': range % 5}, null] l, (range, 'x') r from range(130000)")
+    check = "select count(*), count(s), sum(s.n), max(s.\"My name\"), sum(s['in'].d), sum(list_sum(s['in'].l)), sum(l[1].k), count(distinct l), max(r)::varchar <> '' , count(distinct s) from t"
+    want = [["130000", "111428", "55658858", "é9", "1810695714.50", "111428", "260000", "5", "true", "111428"]]
+    expect(sql(structs, check), want)
+    assert b"BDUCK005" in formats(pathlib.Path(structs).read_bytes())
+    sql(structs, "update t set s = struct_update(s, n := 5) where id < 3", "delete from t where id >= 3", "insert into t values (9, {'n': 1, 'My name': null, 'in': null}, [], null)", "checkpoint")
+    expect(sql(structs, "select id, s.n, s.\"My name\", s['in'].d, len(l), r is null from t order by id"), [["0", "5", "", "", "2", "false"], ["1", "5", "é1", "0.25", "2", "false"], ["2", "5", "é2", "0.50", "2", "false"], ["9", "1", "", "", "0", "true"]])
+    sql(structs, "alter table p add column z struct(a int[], b varchar) default {'a': [1, 2], 'b': 'x'}")
+    expect(sql(structs, "select count(*), sum(len(z.a)), min(z.b) from p"), [["11", "22", "x"]])
+    sql(structs, "drop table t", "alter table p drop column z", "checkpoint", "checkpoint")
+    assert formats(pathlib.Path(structs).read_bytes()) == {b"BDUCK002"}
+    sql(structs, "create table c as select range id, {'a': range % 300, 'b': 'x' || range % 50} s, [{'q': range}] l from range(5000)")
+
     # A damaged block is reported, never returned as data.
     rnd, flips = random.Random(5), 0
     sql(new, "insert into t select t.* from t, range(20)")
-    for file, table in ((new, "t"), (new, "c"), (lists, "c"), (f"{t}/before.bdb", "t")):
+    for file, table in ((new, "t"), (new, "c"), (lists, "c"), (structs, "c"), (f"{t}/before.bdb", "t")):
         if not pathlib.Path(file).exists(): shutil.copy(pathlib.Path(__file__).with_name("before-packing.bdb"), file)
         raw = pathlib.Path(file).read_bytes()
         for name, col, at, size in blocks(raw):

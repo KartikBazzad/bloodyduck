@@ -51,7 +51,7 @@ priv fn run_rounds(mut c: Ctx, db: Db, s: Cte) -> Plan needs { std.tasks.Tasks, 
     if s.cols.len() > p.fields.len() { fail bad("\"${s.name}\" has ${p.fields.len()} columns but ${s.cols.len()} names were given") }
     let fields = p.fields.clone()
     for f in mut fields { f.ty = f.ty.stored(); f.ndv = 1000.0 }
-    let types: Vec<Type> = [f.ty for f in fields]
+    let types: Vec<Type> = [f.ty.clone() for f in fields]
     p = retype(mut c, move p, types)?
     let seen = Groups.new(types, [])
     let distinct = arm.op == .Union
@@ -82,15 +82,19 @@ priv fn run_rounds(mut c: Ctx, db: Db, s: Cte) -> Plan needs { std.tasks.Tasks, 
 priv fn unseen(mut seen: Groups, chunks: Vec<Chunk>) -> Vec<Chunk> {
     let out: Vec<Chunk> = []
     for ch in chunks {
-        let keys: Vec<Arg> = []
-        for x in ch.cols { keys.push(x.arg()) }
-        let ids = Vec.filled<u32>(ch.len, 0)
-        // Groups are numbered as they are found, so a new row has the next number.
-        let next = seen.n
-        seen.find(keys, hash_keys(keys, ch.len), mut ids)
-        let rows: Vec<u32> = []
-        for i in 0..ch.len { if ids[i].to_u64() == next { rows.push(i.to_u32()); next += 1 } }
-        if rows.len() > 0 { out.push(Chunk { len: rows.len(), cols: [gather(k, rows) for k in keys] }) }
+        let n = keep_unseen(mut seen, ch)
+        if n.len > 0 { out.push(move n) }
     }
     out
+}
+
+priv fn keep_unseen(mut seen: Groups, ch: Chunk) -> Chunk {
+    let keys: Vec<Arg> = Vec.from_fn(ch.cols.len(), { i => ch.cols[i].arg() })
+    let ids = Vec.filled<u32>(ch.len, 0)
+    // Groups are numbered as they are found, so a new row has the next number.
+    let next = seen.n
+    seen.find(keys, hash_keys(keys, ch.len), mut ids)
+    let rows: Vec<u32> = []
+    for i in 0..ch.len { if ids[i].to_u64() == next { rows.push(i.to_u32()); next += 1 } }
+    Chunk { len: rows.len(), cols: [gather(k, rows) for k in keys] }
 }

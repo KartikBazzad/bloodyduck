@@ -80,7 +80,7 @@ priv fn text_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folder
         if key.header.is_none() && looks[head].header && !l.header && l.first.len() > 0 && l.first.all({ n => looks[head].cols.any({ c => same(c.name, n) }) }) { looks[k] = look(files[k].map.view_of(), .Some(true), key.delim, want)? }
     }
     let set = if want.len() > 0 {
-        FileSet { key: key.clone(), cols: [SetCol { name: c.name.clone(), ty: c.ty } for c in want], parts: [SetPart { cols: Vec.from_fn(want.len(), { i => i }) } for _ in from] }
+        FileSet { key: key.clone(), cols: [SetCol { name: c.name.clone(), ty: c.ty.clone() } for c in want], parts: [SetPart { cols: Vec.from_fn(want.len(), { i => i }) } for _ in from] }
     } else { unite(key, [Head { path: files[k].path.clone(), cols: looks[k].cols.clone(), at: k } for k in from], folders, true, virt)? }
     for c in mut set.cols { if c.ty == .Null { c.ty = .Str } }
     let out = TextSet { at: NONE, set, guessed: want.len() == 0 }
@@ -90,7 +90,7 @@ priv fn text_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folder
     for i in 0..from.len() {
         let k = from[i]
         // Each column is read as the type it has in the set.
-        for j in 0..looks[k].cols.len() { for c in 0..out.set.cols.len() { if out.set.parts[i].cols[c] == j { looks[k].cols[j].ty = out.set.cols[c].ty } } }
+        for j in 0..looks[k].cols.len() { for c in 0..out.set.cols.len() { if out.set.parts[i].cols[c] == j { looks[k].cols[j].ty = out.set.cols[c].ty.clone() } } }
         out.files.push(first + k)
         out.looks.push(looks[k].clone())
         if !keep[k] { continue }
@@ -108,7 +108,7 @@ priv fn text_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folder
 /// The records of a file as a plan. `ids` numbers its fields.
 pub fn TextSet.plan(s: TextSet, at: u64, ids: Vec<u64>) -> Plan {
     let p = Plan { kind: .Rows, est: 0.0 }
-    for i in 0..s.set.cols.len() { let d = s.set.cols[i]; p.fields.push(Field { id: ids[i], name: d.name.clone(), ty: d.ty, virt: d.virt }) }
+    for i in 0..s.set.cols.len() { let d = s.set.cols[i]; p.fields.push(Field { id: ids[i], name: d.name.clone(), ty: d.ty.clone(), virt: d.virt }) }
     for i in 0..s.parts.len() { p.rows.push(Chunk { len: s.parts[i].est, cols: [], places: [Place { at, size: i, crc: 0, id: TEXT }] }) }
     for c in p.rows { p.est += c.len.to_f64() }
     p.est = std.num.max(p.est, 1.0)

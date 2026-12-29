@@ -2,45 +2,51 @@ namespace bloodyduck
 
 // A list is kept as bytes, in the same columns as text, and written so that comparing the bytes
 // compares the lists: element by element, NULL last, and a list before the longer ones it starts.
-// Storing, sorting, grouping, joining and DISTINCT therefore need nothing of their own for lists.
+// Storing, sorting, grouping, joining and DISTINCT therefore need nothing of their own for lists. A
+// struct is written as a list of its fields, which have types of their own, see `structs.blood`.
 //
 // Each element is a tag, 1 for a value and 2 for NULL, and then the value:
 //   numbers, dates  8 bytes, the most significant first and the sign flipped; DOUBLE as the bits
 //                   that sort; a DECIMAL of more than 18 digits as 16 bytes; BOOLEAN as 1 byte
 //   text            its bytes, with 0 written as 1 1 and 1 as 1 2, and a 0 after them
 //   a list          its elements, and a 0 after them
+//   a struct        its fields, each like an element
 // NULL is padded with zeros where values have a fixed size, so element `i` can be found directly.
 
 pub const TAG_VALUE: u8 = 1
 pub const TAG_NULL: u8 = 2
 
-/// Bytes of an element with its tag, or 0 when they differ in size.
+/// Bytes of an element with its tag, or 0 when they differ in size. `of` is its type, see `Type.shape`.
 @inline
-pub fn stride(ty: Type) -> u64 {
-    match ty {
-        .Str | .List { .. } => 0
-        .Bool => 2
-        .Null => 1
-        .Dec { w, .. } => if w > 18 { 17 } else { 9 }
+pub fn stride(of: [u8]) -> u64 {
+    if of.len() == 0 { return 1 }
+    match of[0] {
+        S_TEXT | S_LIST | S_STRUCT => 0
+        S_BOOL => 2
+        S_NULL => 1
+        S_DECIMAL => if of[1] > 18 { 17 } else { 9 }
         _ => 9
     }
 }
 
 /// Adds row `i` of `a` to the list in `out`.
 pub fn put_elem(mut out: Vec<u8>, a: Arg, i: u64) {
+    let wide = a.ty is .Dec { w, .. } && w > 18
     if !a.is_valid(i) || a.ty == .Null {
         out.push(TAG_NULL)
-        for _ in 1..stride(a.ty) { out.push(0) }
+        let pad: u64 = match a.ty { .Str | .List | .Struct | .Null => 0, .Bool => 1, _ => if wide { 16 } else { 8 } }
+        for _ in 0..pad { out.push(0) }
         return
     }
     out.push(TAG_VALUE)
     match a.ty {
         .Str => put_escaped(mut out, a.text(i))
-        .List { .. } => { out.push_bytes(a.text(i)); out.push(0) }
+        .List => { out.push_bytes(a.text(i)); out.push(0) }
+        .Struct => out.push_bytes(a.text(i))
         .Bool => out.push(a.bools[i])
         .Float => out.push_u64_be(order_bits(a, i))
         _ => {
-            if stride(a.ty) == 17 { out.push_u64_be((a.ints[i] >> 63).to_u64() ^ 0x8000000000000000); out.push_u64_be(a.ints[i].to_u64()) }
+            if wide { out.push_u64_be((a.ints[i] >> 63).to_u64() ^ 0x8000000000000000); out.push_u64_be(a.ints[i].to_u64()) }
             else { out.push_u64_be(a.ints[i].to_u64() ^ 0x8000000000000000) }
         }
     }
@@ -52,32 +58,32 @@ pub fn put_escaped(mut out: Vec<u8>, s: [u8]) {
     out.push(0)
 }
 
-/// Where the element at `at` ends.
-pub fn elem_end(s: [u8], at: u64, ty: Type) -> u64 {
-    let n = stride(ty)
+/// Where the element at `at` ends. `of` is its type.
+pub fn elem_end(s: [u8], at: u64, of: [u8]) -> u64 {
+    let n = stride(of)
     if n > 0 { return at + n }
     if s[at] == TAG_NULL { return at + 1 }
     let i = at + 1
-    if ty == .Str { while s[i] != 0 { i += 1 }; return i + 1 }
-    let inner = ty.item()
-    while s[i] != 0 { i = elem_end(s, i, inner) }
+    if of[0] == S_TEXT { while s[i] != 0 { i += 1 }; return i + 1 }
+    if of[0] == S_STRUCT { return fields_end(s, i, of[5..shape_end(of, 0)]) }
+    while s[i] != 0 { i = elem_end(s, i, of[1..]) }
     i + 1
 }
 
-/// Where each element of a list starts, and where the last one ends. `ty` is what is in the list.
-pub fn cut_list(s: [u8], ty: Type, mut at: Vec<u64>) {
+/// Where each element of a list starts, and where the last one ends. `of` is what is in the list.
+pub fn cut_list(s: [u8], of: [u8], mut at: Vec<u64>) {
     at.clear()
     let i: u64 = 0
-    while i < s.len() { at.push(i); i = elem_end(s, i, ty) }
+    while i < s.len() { at.push(i); i = elem_end(s, i, of) }
     at.push(i)
 }
 
-pub fn list_len(s: [u8], ty: Type) -> u64 {
-    let n = stride(ty)
+pub fn list_len(s: [u8], of: [u8]) -> u64 {
+    let n = stride(of)
     if n > 0 { return s.len() / n }
     let i: u64 = 0
     let k: u64 = 0
-    while i < s.len() { i = elem_end(s, i, ty); k += 1 }
+    while i < s.len() { i = elem_end(s, i, of); k += 1 }
     k
 }
 
@@ -89,7 +95,7 @@ pub fn Column.push_elem(mut c: Column, s: [u8]) {
     if s[0] == TAG_NULL {
         if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
         c.valid.push(0)
-        match c.ty { .Str | .List { .. } => c.push_text(b""), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.ints.push(0) }
+        match c.ty { .Str | .List { .. } | .Struct { .. } => c.push_text(b""), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.ints.push(0) }
         c.len += 1
         return
     }
@@ -107,6 +113,7 @@ pub fn Column.push_elem(mut c: Column, s: [u8]) {
             }
         }
         .List { .. } => c.push_text(s[1..s.len() - 1])
+        .Struct { .. } => c.push_text(s[1..])
         .Bool => c.bools.push(s[1])
         .Float => c.floats.push(from_order_bits(std.bytes.load_u64_be(s, 1)))
         _ => c.ints.push(if s.len() == 17 { std.bytes.load_u64_be(s, 9).to_i64() } else { (std.bytes.load_u64_be(s, 1) ^ 0x8000000000000000).to_i64() })
@@ -123,7 +130,7 @@ pub fn from_order_bits(b: u64) -> f64 {
 pub struct Opened { pub vals: Column, pub row: Vec<u32> }
 
 pub fn open_lists(a: Arg) -> Opened {
-    let ty = a.ty.item()
+    let ty = a.item()
     let o = Opened { vals: Column.new(ty), row: [] }
     if ty.is_bytes() { o.vals.offs.push(0) }
     for i in 0..a.len {
@@ -131,7 +138,7 @@ pub fn open_lists(a: Arg) -> Opened {
         let s = a.text(i)
         let at: u64 = 0
         while at < s.len() {
-            let end = elem_end(s, at, ty)
+            let end = elem_end(s, at, a.of)
             o.vals.push_elem(s[at..end])
             o.row.push(i.to_u32())
             at = end
@@ -142,7 +149,7 @@ pub fn open_lists(a: Arg) -> Opened {
 
 /// Undoes `open_lists`: a list for each of the `n` rows, null where `valid` says so.
 pub fn close_lists(vals: Arg, row: Vec<u32>, n: u64, move valid: Vec<u8>) -> Column {
-    let c = Column { ty: vals.ty.listed(), len: n, valid, offs: [0] }
+    let c = Column { ty: vals.full().listed(), len: n, valid, offs: [0] }
     let k: u64 = 0
     for i in 0..n {
         while k < row.len() && row[k].to_u64() == i { put_elem(mut c.bytes, vals, k); k += 1 }
@@ -157,7 +164,7 @@ pub fn check_size(c: Column, name: str) fails { Error } { if c.bytes.len() > 400
 // ---------------------------------------------------------------- as text
 
 /// Text inside a list is put in quotes when it could be read as something else.
-priv fn put_quoted(mut out: Vec<u8>, s: [u8]) {
+pub fn put_quoted(mut out: Vec<u8>, s: [u8]) {
     let plain = s.len() > 0 && s[0] > ' ' && s[s.len() - 1] > ' ' && !(s.len() == 4 && std.text.from_utf8_lossy(s).lower() == "null")
     for c in s { if c is '\'' | '"' | '\\' | ',' | '[' | ']' | '{' | '}' | '(' | ')' | ':' | '=' { plain = false; break } }
     if plain { out.push_bytes(s); return }
@@ -167,35 +174,36 @@ priv fn put_quoted(mut out: Vec<u8>, s: [u8]) {
 }
 
 /// Appends a list as DuckDB shows it: `[1, NULL, 'a, b']`.
-pub fn write_list(mut out: Vec<u8>, s: [u8], ty: Type) {
-    let item = ty.item()
+pub fn write_list(mut out: Vec<u8>, s: [u8], of: [u8]) {
+    let item = type_of_shape(of)
     let cell: Vec<u8> = []
     out.push('[')
     let at: u64 = 0
     while at < s.len() {
         if at > 0 { out.push_str(", ") }
-        let end = elem_end(s, at, item)
-        if s[at] == TAG_NULL { out.push_str("NULL") }
-        else if item.is_list() { write_list(mut out, s[at + 1..end - 1], item) }
-        else {
-            let c = Column.new(item)
-            c.push_elem(s[at..end])
-            if item is .Str | .Time { cell.clear(); write_value(mut cell, c.arg(), 0); put_quoted(mut out, cell) }
-            else { write_value(mut out, c.arg(), 0) }
-        }
+        let end = elem_end(s, at, of)
+        write_elem(mut out, s[at..end], item, mut cell)
         at = end
     }
     out.push(']')
 }
 
+/// Appends the element `s` as text inside a list or a struct.
+pub fn write_elem(mut out: Vec<u8>, s: [u8], ty: Type, mut cell: Vec<u8>) {
+    if s[0] == TAG_NULL { out.push_str("NULL"); return }
+    let c = Column.new(ty)
+    c.push_elem(s)
+    if ty is .Str | .Time { cell.clear(); write_value(mut cell, c.arg(), 0); put_quoted(mut out, cell) } else { write_value(mut out, c.arg(), 0) }
+}
+
 /// Appends a list as JSON.
-pub fn write_json_list(mut out: Vec<u8>, s: [u8], ty: Type) {
-    let item = ty.item()
+pub fn write_json_list(mut out: Vec<u8>, s: [u8], of: [u8]) {
+    let item = type_of_shape(of)
     out.push('[')
     let at: u64 = 0
     while at < s.len() {
         if at > 0 { out.push(',') }
-        let end = elem_end(s, at, item)
+        let end = elem_end(s, at, of)
         let c = Column.new(item)
         c.push_elem(s[at..end])
         write_json(mut out, c.arg(), 0)
@@ -204,49 +212,65 @@ pub fn write_json_list(mut out: Vec<u8>, s: [u8], ty: Type) {
     out.push(']')
 }
 
-/// Splits the text of a list into its elements: `none` marks those that are NULL. False when it is not one.
+/// One value of the text of a list or struct, from `i` on, which ends up at what follows it: one of `ends`
+/// or the end. False when it cannot be read.
+pub fn scan_value(s: [u8], mut i: u64, ends: [u8], mut text: Vec<u8>, mut quoted: bool) -> bool {
+    let end = s.len()
+    text.clear()
+    while i < end && s[i] <= ' ' { i += 1 }
+    quoted = i < end && (s[i] == '"' || s[i] == '\'')
+    let from = i
+    if quoted {
+        let q = s[i]
+        i += 1
+        while i < end && s[i] != q { if s[i] == '\\' && i + 1 < end { i += 1 }; text.push(s[i]); i += 1 }
+        if i >= end { return false }
+        i += 1
+        while i < end && s[i] <= ' ' { i += 1 }
+        return i == end || is_one(s[i], ends)
+    }
+    let q: u8 = 0
+    let deep: u64 = 0
+    while i < end {
+        let c = s[i]
+        if q != 0 { if c == '\\' && i + 1 < end { i += 1 } else if c == q { q = 0 } }
+        else if deep > 0 && (c == '"' || c == '\'') { q = c }
+        else if deep == 0 && is_one(c, ends) { break }
+        else if c == '[' || c == '{' || c == '(' { deep += 1 }
+        else if c == ']' || c == '}' || c == ')' { if deep == 0 { return false }; deep -= 1 }
+        i += 1
+    }
+    if deep > 0 || q != 0 { return false }
+    text.push_bytes(trim_bytes(s[from..i]))
+    true
+}
+
+priv fn is_one(c: u8, of: [u8]) -> bool { for x in of { if x == c { return true } } else { false } }
+
+/// NULL without quotes around it.
+pub fn is_null_word(text: Vec<u8>, quoted: bool) -> bool { !quoted && text.len() == 4 && std.text.from_utf8_lossy(text).lower() == "null" }
+
+/// Appends a text, or a null row.
+pub fn Column.push_text_or_null(mut c: Column, text: [u8], none: bool) {
+    if none && c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
+    if none || c.valid.len() > 0 { c.valid.push(if none { 0 } else { 1 }) }
+    if none { c.push_text(b"") } else { c.push_text(text) }
+    c.len += 1
+}
+
+/// Splits the text of a list into its elements. False when it is not one.
 priv fn split_list(s0: [u8], mut out: Column) -> bool {
     let s = trim_bytes(s0)
     if s.len() < 2 || s[0] != '[' || s[s.len() - 1] != ']' { return false }
-    let end = s.len() - 1
-    let i: u64 = 1
-    while i < end && s[i] <= ' ' { i += 1 }
-    if i == end { return true }
+    let inner = s[1..s.len() - 1]
+    if trim_bytes(inner).len() == 0 { return true }
+    let i: u64 = 0
+    let text: Vec<u8> = []
+    let quoted = false
     loop {
-        while i < end && s[i] <= ' ' { i += 1 }
-        let quoted = i < end && (s[i] == '"' || s[i] == '\'')
-        let text: Vec<u8> = []
-        let from = i
-        let deep: u64 = 0
-        if quoted {
-            let q = s[i]
-            i += 1
-            while i < end && s[i] != q { if s[i] == '\\' && i + 1 < end { i += 1 }; text.push(s[i]); i += 1 }
-            if i >= end { return false }
-            i += 1
-            while i < end && s[i] <= ' ' { i += 1 }
-            if i < end && s[i] != ',' { return false }
-        } else {
-            let q: u8 = 0
-            while i < end {
-                let c = s[i]
-                if q != 0 { if c == '\\' && i + 1 < end { i += 1 } else if c == q { q = 0 } }
-                else if deep > 0 && (c == '"' || c == '\'') { q = c }
-                else if c == '[' || c == '{' || c == '(' { deep += 1 }
-                else if c == ']' || c == '}' || c == ')' { if deep == 0 { return false }; deep -= 1 }
-                else if c == ',' && deep == 0 { break }
-                i += 1
-            }
-            if deep > 0 || q != 0 { return false }
-            text = trim_bytes(s[from..i]).to_vec()
-        }
-        let none = !quoted && text.len() == 4 && std.text.from_utf8_lossy(text).lower() == "null"
-        if none && out.valid.len() == 0 { out.valid = Vec.filled<u8>(out.len, 1) }
-        if none || out.valid.len() > 0 { out.valid.push(if none { 0 } else { 1 }) }
-        if none { text.clear() }
-        out.push_text(text)
-        out.len += 1
-        if i >= end { return true }
+        if !scan_value(inner, mut i, b",", mut text, mut quoted) { return false }
+        out.push_text_or_null(text, is_null_word(text, quoted))
+        if i >= inner.len() { return true }
         i += 1
     }
 }
@@ -254,13 +278,14 @@ priv fn split_list(s0: [u8], mut out: Column) -> bool {
 /// A list or text as lists of type `to`.
 pub fn cast_to_list(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
     let item = to.item()
-    if a.ty.is_list() {
-        if a.ty.item() != .Null && a.ty.item().is_list() != item.is_list() && a.ty.item() != .Str && item != .Str { fail no_cast(a.ty, to) }
+    if a.ty == .List {
+        let from = a.item()
+        if from != .Null && (from.is_list() != item.is_list() || from.is_struct() != item.is_struct()) && from != .Str && item != .Str { fail no_cast(a.full(), to) }
         let o = open_lists(a)
         let vals = cast(o.vals.arg(), item, soft)?
         return close_lists(vals.arg(), o.row, a.len, a.valid.to_vec())
     }
-    if a.ty != .Str { fail no_cast(a.ty, to) }
+    if a.ty != .Str { fail no_cast(a.full(), to) }
     let valid = a.valid.to_vec()
     let parts = Column { ty: .Str, offs: [0] }
     let row: Vec<u32> = []
@@ -289,7 +314,7 @@ priv fn shown(s: str, ty: Type) -> str {
     let made = try cast_to_list(c.arg(), ty, false)
     match made {
         .Err(e) => e.msg.clone()
-        .Ok(l) => { let out: Vec<u8> = []; write_list(mut out, l.arg().text(0), ty); std.text.from_utf8_lossy(out) }
+        .Ok(l) => { let out: Vec<u8> = []; write_list(mut out, l.arg().text(0), l.arg().of); std.text.from_utf8_lossy(out) }
     }
 }
 
@@ -348,5 +373,5 @@ test "text with the bytes 0 and 1 survives in a list" {
     let l = close_lists(c.arg(), [0, 0, 0], 1, [])
     let o = open_lists(l.arg())
     assert o.vals.len == 3 && std.bytes.eq(o.vals.bytes, c.bytes) && o.row.len() == 3
-    assert list_len(l.arg().text(0), .Str) == 3
+    assert list_len(l.arg().text(0), l.arg().of) == 3
 }

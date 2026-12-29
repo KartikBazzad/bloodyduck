@@ -204,7 +204,7 @@ priv fn bucket(size: i64, us: i64) -> i64 {
 priv fn too_far(what: str) -> Error { Error.new("Out of Range Error: overflow in $what") }
 
 pub fn date_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
-    let c = Column { ty: e.ty, len: n, valid: all_valid(v) }
+    let c = Column { ty: e.ty.clone(), len: n, valid: all_valid(v) }
     let ok = c.valid.clone()
     let a = v[0]
     match e.func {

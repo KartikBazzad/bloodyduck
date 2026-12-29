@@ -57,7 +57,7 @@ priv fn same_value(a: Arg, i: u64, k: u64) -> bool {
     if !a.is_valid(i) { return true }
     match a.ty {
         .Null => true
-        .Str | .List { .. } => (a.codes.len() > 0 && a.codes[i] == a.codes[k]) || std.bytes.eq(a.text(i), a.text(k))
+        .Str | .List { .. } | .Struct { .. } => (a.codes.len() > 0 && a.codes[i] == a.codes[k]) || std.bytes.eq(a.text(i), a.text(k))
         .Float => a.floats[i].to_bits() == a.floats[k].to_bits()
         .Bool => a.bools[i] == a.bools[k]
         _ => a.ints[i] == a.ints[k]
@@ -229,7 +229,7 @@ priv fn write_jobs(r: Rel, jobs: Vec<FileJob>, kept: Vec<u64>, s: Stmt, parquet:
             try {
             let bytes = if parquet { write_parquet(t)? } else {
                 let Table { cols, groups, .. } = move t
-                write_csv(Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty } for d in cols], chunks: groups }, s.header ?? true, s.delim ?? ',')?
+                write_csv(Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty.clone() } for d in cols], chunks: groups }, s.header ?? true, s.delim ?? ',')?
             }
             Files.write(jobs[i].path, bytes)?
             }

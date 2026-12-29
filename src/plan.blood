@@ -36,7 +36,6 @@ pub struct AggCall {
 }
 
 /// An ORDER BY key at position `at` of a list of expressions.
-@derive(Copy)
 pub struct SortBy { pub at: u64 = 0, pub ty: Type, pub desc: bool = false, pub nulls_first: bool = false }
 
 pub struct Plan {
@@ -76,7 +75,7 @@ pub struct Plan {
     pub tag: u64 = NONE
 }
 
-pub fn Field.col(f: Field) -> Expr { Expr { op: .Col, ty: f.ty, index: f.id, text: f.name.clone() } }
+pub fn Field.col(f: Field) -> Expr { Expr { op: .Col, ty: f.ty.clone(), index: f.id, text: f.name.clone() } }
 
 pub fn has_id(fields: [Field], id: u64) -> bool {
     for f in fields { if f.id == id { return true } }

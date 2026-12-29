@@ -29,3 +29,6 @@ select * from a full join (select 'x' k) q using (k);
 select * from a natural join b on a.k = b.k;
 -- check
 select q.k from a full join b using (k);
+select * from ((a);
+select * from ();
+select * from (((;

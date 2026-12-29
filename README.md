@@ -23,13 +23,13 @@ Later versions will read the database files of this one.
 - **Reads files where they are.** Parquet and CSV, one file or thousands, with `year=2024` folders as
   columns. It writes such folders too.
 - **Speaks a lot of SQL.** Every kind of join, window functions with all frames, subqueries
-  anywhere, recursion, `PIVOT`, `ASOF` joins, regular expressions, views, exact DECIMAL, and over 200 functions. See the [SQL reference](docs/SQL.md).
+  anywhere, recursion, `PIVOT`, `ASOF` joins, regular expressions, lists, structs, views, exact DECIMAL, and over 200 functions. See the [SQL reference](docs/SQL.md).
 - **Works past the end of memory.** Files of any size go in and out, and sorts, joins, groups and
   windows move to a temporary file when they have to.
 - **Keeps data safe.** Transactions, checksums on every block, and saves that survive a crash or a
   power cut.
 - **Has a real shell**, with line editing, history and Tab completion.
-- **Runs in a web page**, as 2.6 MB of WebAssembly.
+- **Runs in a web page**, as 2.9 MB of WebAssembly.
 
 ## Start
 
@@ -79,7 +79,7 @@ On average, by geometric mean, a query takes 1.05 times as long as in DuckDB. It
 
 ## Not there yet
 
-Structs, JSON, lists in Parquet files, constraints other than `NOT NULL`, time zones, and DECIMAL
+JSON, lists and structs in Parquet files, maps, constraints other than `NOT NULL`, time zones, and DECIMAL
 values of more than about 18 digits. [The whole list](docs/SQL.md#not-supported) has the details, and the [roadmap](docs/ROADMAP.md) what comes next.
 BloodyDuck refuses what it cannot do, and never rounds behind your back.
 
@@ -97,9 +97,9 @@ blood build bloodyduck.main -o bin/bloodyduck
 |---|---|
 | `python3 tests/all.py` | All of these |
 | `blood test` | Units, storage formats and simulated power cuts |
-| `python3 tests/compare.py sql` | 1,982 edge cases of SQL against DuckDB |
+| `python3 tests/compare.py sql` | 2,283 edge cases of SQL against DuckDB |
 | `python3 tests/compare.py tpch` | The 22 TPC-H answers |
-| `python3 tests/fuzz.py 1500 1` | Random queries; add `windows`, `sorts` or `wider` for more of those |
+| `python3 tests/fuzz.py 1500 1` | Random queries; add `windows`, `sorts`, `wider`, `lists` or `structs` for more of those |
 | `python3 tests/files.py` | Many files as one table |
 | `python3 tests/partition.py` | Writing folders with `PARTITION_BY` |
 | `python3 tests/parquet.py` | Parquet in every encoding, and damaged files |

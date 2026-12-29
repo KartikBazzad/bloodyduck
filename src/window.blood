@@ -61,7 +61,7 @@ pub fn windows(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks
     let at: Vec<u64> = []
     let calls: Vec<Call> = []
     for w in p.exprs {
-        let k = Call { kind: w.agg, ty: w.ty, frame: w.frame, args: [], part: [], order: [] }
+        let k = Call { kind: w.agg, ty: w.ty.clone(), frame: w.frame, args: [], part: [], order: [] }
         for e in w.args { k.args.push(place(mut c, mut seen, mut at, e)?) }
         for e in w.part { let x = place(mut c, mut seen, mut at, e)?; if !k.part.contains(x) { k.part.push(x) } }
         for o in w.order { k.order.push((place(mut c, mut seen, mut at, o.expr)?, o.desc, o.nulls_first)) }
@@ -701,7 +701,7 @@ priv fn block_values(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64
     if is_bits(k.kind) { return bit_values(k, c, pl, los, his) }
     if keeps_list(k.kind) || k.kind == .Product { return list_values(k, c, pl, r, los, his)? }
     if r.lo.len() > 0 {
-        let a = AggCol { kind: k.kind, input: x.ty, ty: k.ty, count: [0], lo: [0], hi: [0] }
+        let a = AggCol { kind: k.kind, input: x.full(), ty: k.ty.clone(), count: [0], lo: [0], hi: [0] }
         for i in 0..n {
             let lo = los[i].to_u64()
             let hi = his[i].to_u64()
@@ -744,7 +744,7 @@ priv fn block_values(k: Call, c: Chunk, pl: Places, r: Ready, from: u64, to: u64
         else { m = r.total(l, h, spread); lo = l; hi = h }
         all[i] = m
     }
-    let a = AggCol { kind: k.kind, input: .Float, ty: k.ty, count: [0], f: [0.0], f2: [0.0] }
+    let a = AggCol { kind: k.kind, input: .Float, ty: k.ty.clone(), count: [0], f: [0.0], f2: [0.0] }
     for v in all {
         a.count[0] = v.n
         a.f[0] = v.a

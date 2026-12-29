@@ -93,7 +93,7 @@ priv fn sort_nearby(p: Plan, move chunks: Vec<Chunk>) -> Nearby needs { std.task
         heads.push(i.to_u32())
     }
     starts.push(order.len().to_u32())
-    let groups = Groups.new([p.rkeys[k].ty for k in 0..last], [])
+    let groups = Groups.new([p.rkeys[k].ty.clone() for k in 0..last], [])
     if last > 0 && heads.len() > 0 {
         let few: Vec<Column> = [gather(args[k], heads) for k in 0..last]
         let ids = Vec.filled<u32>(heads.len(), 0)

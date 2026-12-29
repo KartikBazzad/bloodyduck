@@ -282,7 +282,7 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     }
     let chunks: [Chunk] = if ready || linked { own } else if cur.kind == .Scan { db.tables[cur.table].groups } else { cur.rows }
     let cols: Vec<u64> = if ready || linked { Vec.from_fn(cur.fields.len(), { i => i }) } else { cur.cols.clone() }
-    let types: Vec<Type> = if linked { [] } else if !ready && cur.kind == .Scan { [db.tables[cur.table].cols[c].ty for c in cols] } else { [f.ty for f in cur.fields] }
+    let types: Vec<Type> = if linked { [] } else if !ready && cur.kind == .Scan { [db.tables[cur.table].cols[c].ty.clone() for c in cols] } else { [f.ty.clone() for f in cur.fields] }
     let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
     if left != NONE { width = std.num.min(width, std.num.max(left / 8 / (GROUP_ROWS * 8 * (cols.len() + 1)), 2)) }
     let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, csvs: db.csvs, texts: db.texts.view_linear(), from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: ready || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace }
@@ -945,7 +945,7 @@ priv fn forward(p: Pipe, plan: Plan, st: u64, joined: u64, b: Batch, ls: Vec<u32
     if whole { for i in 0..ls.len() { if ls[i].to_u64() != i { whole = false; break } } }
     let own: Vec<Column> = []
     for c in plan.cols {
-        if c < b.cols.len() { own.push(if whole { Column.new(b.cols[c].ty) } else { gather(b.cols[c], ls) }) }
+        if c < b.cols.len() { own.push(if whole { b.cols[c].blank() } else { gather(b.cols[c], ls) }) }
         else { own.push(gather_or_null(t.cols[c - b.cols.len()].arg(), rs)) }
     }
     let cols: Vec<Arg> = []
@@ -988,7 +988,7 @@ priv fn consume(p: Pipe, b: Batch, mut s: Sink) needs { Spill } fails { Error } 
         return
     }
     if p.goal.scatter is .Some(x) { s.take_for(p, x, b)?; return }
-    if s.cur.len() == 0 { for a in b.cols { s.cur.push(Column.new(a.ty)) } }
+    if s.cur.len() == 0 { for a in b.cols { s.cur.push(a.blank()) } }
     for i in 0..b.cols.len() { s.cur[i].append(b.cols[i]) }
     s.len += b.len
     if p.goal.top is .Some(t) { if s.len > std.num.max(p.goal.top_rows * 4, 16384) { s.keep_top(t, p.goal.top_rows)? }; return }
@@ -1038,7 +1038,7 @@ pub fn sorted(p: Plan, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.
 
 priv fn new_groups(a: Plan) -> Groups {
     let types: Vec<Type> = []
-    for i in 0..a.nkeys { types.push(a.exprs[i].ty) }
+    for i in 0..a.nkeys { types.push(a.exprs[i].ty.clone()) }
     let aggs: Vec<AggCol> = []
     for x in a.aggs {
         let same = NONE
@@ -1050,7 +1050,7 @@ priv fn new_groups(a: Plan) -> Groups {
             for i in 0..aggs.len() { if a.aggs[i].kind is .QuantCont | .QuantDisc && a.aggs[i].distinct == x.distinct && a.aggs[i].arg == x.arg { same = i; break } }
         }
         let input: Type = if x.arg == NONE { .Int } else { a.exprs[x.arg].ty }
-        aggs.push(AggCol { kind: x.kind, input, ty: x.ty, distinct: x.distinct, same, arg: x.arg, cond: x.cond, order: x.order.clone(), sep: x.sep.clone(), q: x.q })
+        aggs.push(AggCol { kind: x.kind, input, ty: x.ty.clone(), distinct: x.distinct, same, arg: x.arg, cond: x.cond, order: x.order.clone(), sep: x.sep.clone(), q: x.q })
     }
     Groups.new(types, aggs)
 }

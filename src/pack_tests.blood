@@ -28,7 +28,7 @@ priv fn check_nums(v: Vec<i64>) -> Vec<u8> fails { Error } {
 priv fn check_column(c: Column) -> Vec<u8> fails { Error } {
     let b = pack(c)
     // Into memory that held something else, as the executor does.
-    let r = Column { ty: c.ty, len: 5, valid: [0, 1] }
+    let r = Column { ty: c.ty.clone(), len: 5, valid: [0, 1] }
     match c.ty {
         .Str => { r.offs = [0, 3]; r.bytes = [9, 9, 9]; r.codes = [3, 3, 3] }
         .Float => r.floats = Vec.filled(4000, 9.5)

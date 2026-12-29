@@ -35,26 +35,26 @@ priv fn find_field(fields: [Field], qual: str, name: str) -> Option<Field> fails
     if hit == NONE { .None } else { .Some(fields[hit].clone()) }
 }
 
-pub fn null_const(ty: Type) -> Expr { Expr { op: .Const, ty, flag: ty != .Null } }
+pub fn null_const(ty: Type) -> Expr { Expr { op: .Const, ty: ty.clone(), flag: ty != .Null } }
 
 pub fn is_null_const(e: Expr) -> bool { e.op == .Const && (e.ty == .Null || e.flag) }
 
 /// Reads row 0 of a column as a constant.
 pub fn const_of(a: Arg) -> Expr {
-    if a.len == 0 || !a.is_valid(0) { return null_const(a.ty) }
-    let e = Expr { op: .Const, ty: a.ty }
+    if a.len == 0 || !a.is_valid(0) { return null_const(a.full()) }
+    let e = Expr { op: .Const, ty: a.full() }
     match a.ty {
         .Float => { e.float = a.floats[0] }
         .Bool => { e.int = a.bools[0].to_i64() }
         .Str => { e.text = std.text.from_utf8_lossy(a.text(0)) }
-        .List { .. } => { e.raw = a.text(0).to_vec() }
+        .List | .Struct => { e.raw = a.text(0).to_vec() }
         _ => { e.int = a.ints[0] }
     }
     e
 }
 
 /// Evaluates an expression with only constant inputs.
-priv fn fold(move e: Expr) -> Expr {
+pub fn fold(move e: Expr) -> Expr {
     if e.op is .Const | .Col | .Agg | .Window || is_random(e) { return e }
     for a in e.args { if a.op != .Const { return e } }
     // An error belongs to the row that causes it, so leave failing expressions for run time.
@@ -69,7 +69,7 @@ pub fn coerce(move e: Expr, ty: Type) -> Expr fails { Error } {
     if e.ty == ty { return e }
     if is_null_const(e) { return null_const(ty) }
     let is_const = e.op == .Const
-    let made = Expr { op: .Cast, ty, args: [move e] }
+    let made = Expr { op: .Cast, ty: ty.clone(), args: [move e] }
     // A bad literal is reported now, not when the first row arrives.
     if is_const { return const_of(eval(made, Batch { cols: [], len: 1 })?.arg()) }
     made
@@ -79,8 +79,8 @@ pub fn coerce(move e: Expr, ty: Type) -> Expr fails { Error } {
 pub fn common(a: Expr, b: Expr) -> Type fails { Error } {
     let x = a.ty
     let y = b.ty
-    if x == y || y == .Null { return x }
-    if x == .Null { return y }
+    if x == y || y == .Null { return x.clone() }
+    if x == .Null { return y.clone() }
     if x is .Int | .Float && y is .Int | .Float { return .Float }
     if x.is_dec() || y.is_dec() {
         if x == .Float || y == .Float { return .Float }
@@ -91,16 +91,17 @@ pub fn common(a: Expr, b: Expr) -> Type fails { Error } {
         }
     }
     if x is .Date | .Time && y is .Date | .Time { return .Time }
-    if x == .Str && a.op == .Const { return y }
-    if y == .Str && b.op == .Const { return x }
+    if x == .Str && a.op == .Const { return y.clone() }
+    if y == .Str && b.op == .Const { return x.clone() }
     if x.is_list() && y.is_list() {
         let p = x.item()
         let q = y.item()
         if (p == .Str) != (q == .Str) && p != .Null && q != .Null { fail bad("cannot combine ${x.name()} with ${y.name()}; add an explicit CAST") }
         return common(Expr { op: .Col, ty: p }, Expr { op: .Col, ty: q })?.listed()
     }
-    if x == .Bool && y is .Int | .Float { return y }
-    if y == .Bool && x is .Int | .Float { return x }
+    if x.is_struct() && y.is_struct() { return common_struct(x, y)? }
+    if x == .Bool && y is .Int | .Float { return y.clone() }
+    if y == .Bool && x is .Int | .Float { return x.clone() }
     fail bad("cannot combine ${x.name()} with ${y.name()}; add an explicit CAST")
 }
 
@@ -148,7 +149,7 @@ priv fn restate(e: Expr, ty: Type) -> Option<Expr> {
     let to = ty.scale().to_u64()
     let v = rescale(e.int, from, to) ?? return .None
     if rescale(v, to, from) != .Some(e.int) { return .None }
-    .Some(Expr { op: .Const, ty, int: v })
+    .Some(Expr { op: .Const, ty: ty.clone(), int: v })
 }
 
 /// Gives both sides of a comparison the same scale. A constant takes the other side's type if it
@@ -183,11 +184,11 @@ priv fn narrow_dates(move l: Expr, move r: Expr) -> (Expr, Expr) {
 /// The type for `=` and IN, where a text can also stand for a value of the other type, so that
 /// `month = 1` finds the text `01`. `<` does not do that, as `'10' < 9` would surprise.
 priv fn equal_type(a: Expr, b: Expr) -> Type fails { Error } {
-    if a.ty == .Str && b.ty != .Null { return b.ty }
-    if b.ty == .Str && a.ty != .Null { return a.ty }
+    if a.ty == .Str && b.ty != .Null { return b.ty.clone() }
+    if b.ty == .Str && a.ty != .Null { return a.ty.clone() }
     if a.ty.is_list() && b.ty.is_list() {
-        if a.op == .Const && a.ty == Type.Str.listed() { return b.ty }
-        if b.op == .Const && b.ty == Type.Str.listed() { return a.ty }
+        if a.op == .Const && a.ty == Type.Str.listed() { return b.ty.clone() }
+        if b.op == .Const && b.ty == Type.Str.listed() { return a.ty.clone() }
     }
     common(a, b)?
 }
@@ -244,6 +245,7 @@ priv fn bind_arith(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
         if op == .Sub && a.ty == .Date && (b.ty == .Date || (b.ty == .Str && b.op == .Const)) { return fold(Expr { op, ty: .Int, args: [move a, coerce(move b, .Date)?] }) }
         fail bad("no arithmetic between ${a.ty.name()} and ${b.ty.name()}; use INTERVAL or date_diff")
     }
+    if a.ty.is_list() || b.ty.is_list() || a.ty.is_struct() || b.ty.is_struct() { fail bad("no arithmetic between ${a.ty.name()} and ${b.ty.name()}") }
     let ty = common(a, b)?
     if ty.is_dec() {
         if exact(a.ty) && exact(b.ty) && !(op is .Div | .IntDiv) {
@@ -341,9 +343,17 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
         .Name => {
             if e.qual.len() == 0 { for i in 0..s.params.len() {
                 let k = s.params.len() - 1 - i
-                if same(s.params[k].name, e.text) { return Expr { op: .Param, ty: s.params[k].ty, index: k, text: e.text.clone() } }
+                if same(s.params[k].name, e.text) { return Expr { op: .Param, ty: s.params[k].ty.clone(), index: k, text: e.text.clone() } }
             } }
             if find_field(s.fields, e.qual, e.text)? is .Some(f) { return f.col() }
+            if e.qual.len() > 0 {
+                // `s.a` can be the field `a` of a parameter or column `s`.
+                for i in 0..s.params.len() {
+                    let k = s.params.len() - 1 - i
+                    if same(s.params[k].name, e.qual) { return field_of(Expr { op: .Param, ty: s.params[k].ty.clone(), index: k, text: e.qual.clone() }, e.text)? }
+                }
+                if find_field(s.fields, "", e.qual)? is .Some(f) { return field_of(f.col(), e.text)? }
+            }
             if e.qual.len() == 0 {
                 for i in 0..s.items.len() {
                     if s.items[i].alias.len() > 0 && same(s.items[i].alias, e.text) {
@@ -354,8 +364,12 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
                     }
                 }
             }
+            if e.qual.len() == 0 && whole_row(s.fields, e.text) is .Some(x) { return x.clone() }
             for k in 0..c.outer.len() {
-                if find_field(c.outer[c.outer.len() - 1 - k], e.qual, e.text)? is .Some(f) { return f.col() }
+                let at = c.outer.len() - 1 - k
+                if find_field(c.outer[at], e.qual, e.text)? is .Some(f) { return f.col() }
+                if e.qual.len() > 0 { if find_field(c.outer[at], "", e.qual)? is .Some(f) { return field_of(f.col(), e.text)? } }
+                else if whole_row(c.outer[at], e.text) is .Some(x) { return x.clone() }
             }
             if e.qual.len() == 0 && clock_value(db, e.text) is .Some(x) { return x.clone() }
             let near: Vec<str> = []
@@ -380,12 +394,13 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
             if is_interval(e.args[0]) && e.op == .Add { return add_interval(bind(mut c, db, e.args[1], s)?, e.args[0], bind(mut c, db, e.args[0].args[0], s)?, 1)? }
             let l = bind(mut c, db, e.args[0], s)?
             let r = bind(mut c, db, e.args[1], s)?
+            if e.op == .Add && (l.ty.is_list() && (r.ty.is_list() || r.ty == .Null) || l.ty == .Null && r.ty.is_list()) { return join_lists("+", [move l, move r], false)? }
             bind_arith(e.op, move l, move r)?
         }
         .Neg => {
             let x = bind(mut c, db, e.args[0], s)?
             if !(x.ty is .Int | .Float | .Null | .Dec { .. }) { fail bad("cannot negate ${x.ty.name()}") }
-            let ty: Type = if x.ty == .Null { .Int } else { x.ty }
+            let ty: Type = if x.ty == .Null { .Int } else { x.ty.clone() }
             fold(Expr { op: .Neg, ty, args: [coerce(move x, ty)?] })
         }
         .Concat => {
@@ -405,7 +420,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
         }
         .InList => {
             let args = bind_all(mut c, db, e.args, s)?
-            let ty = args[0].ty
+            let ty = args[0].ty.clone()
             for i in 1..args.len() { ty = equal_type(Expr { op: args[0].op, ty, int: args[0].int }, args[i])? }
             let out: Vec<Expr> = []
             for a in move args { out.push(if is_null_const(a) { null_const(.Null) } else { coerce(move a, ty)? }) }
@@ -414,11 +429,12 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
         .Case => {
             let args = bind_all(mut c, db, e.args, s)?
             let pairs = if e.flag { (args.len() - 1) / 2 } else { args.len() / 2 }
-            let seed = null_const(.Null)
+            // The fields of structs come in the order that ELSE has them.
+            let seed = if e.flag && args[args.len() - 1].ty.has_struct() { args[args.len() - 1].clone() } else { null_const(.Null) }
             for i in 0..args.len() {
                 if i >= pairs * 2 || i % 2 == 1 { let ty = common(seed, args[i])?; seed = if ty == args[i].ty { args[i].clone() } else { Expr { op: .Name, ty } } }
             }
-            let ty: Type = if seed.ty == .Null { .Int } else { seed.ty }
+            let ty: Type = if seed.ty == .Null { .Int } else { seed.ty.clone() }
             let out: Vec<Expr> = []
             let i: u64 = 0
             for a in move args {
@@ -432,7 +448,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
             if x.ty == e.ty { return x }
             if is_null_const(x) { return null_const(e.ty) }
             if !e.flag && x.op == .Const { return coerce(move x, e.ty)? }
-            Expr { op: .Cast, ty: e.ty, args: [move x], flag: e.flag }
+            Expr { op: .Cast, ty: e.ty.clone(), args: [move x], flag: e.flag }
         }
         .Call => bind_call(mut c, db, e, s)?
         .Window => { if as_formula(e)? is .Some(x) { return bind(mut c, db, x, s)? }; bind_window(mut c, db, e, s)? }
@@ -504,6 +520,22 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     if form.len() > 0 { fail bad("${e.text}() $form") }
     if lambda_kind(e.text) is .Some(f) { return bind_lambda(mut c, db, e, f, s)? }
     if folded_name(e.text) is .Some(name) { let args = bind_all(mut c, db, e.args, s)?; return bind_fold(e.text, name, mut c, db, args)? }
+    if e.text == FIELD {
+        // `main.t.a` is column `a` of table `t`.
+        if e.args[0].op == .Name && same(e.args[0].qual, "main") && find_field(s.fields, e.args[0].text, e.qual)? is .Some(f) { return f.col() }
+        return field_of(bind(mut c, db, e.args[0], s)?, e.qual)?
+    }
+    if is_struct_func(e.text) || (e.text == LIST_GET && e.args.len() == 2) {
+        let names: Vec<str> = []
+        let args: Vec<Expr> = []
+        for a in e.args {
+            let named = a.op == .Call && a.text == NAMED
+            names.push(if named { a.qual.clone() } else { "" })
+            args.push(bind(mut c, db, if named { a.args[0] } else { a }, s)?)
+        }
+        if bind_struct(e.text, args, names)? is .Some(x) { return x.clone() }
+    }
+    if e.text == NAMED { fail bad("only struct_pack(), struct_insert() and struct_update() take arguments with names such as ${e.qual} := ...") }
     if e.text == "concat" && e.args.len() > 0 {
         let args = bind_all(mut c, db, e.args, s)?
         if args.any({ a => a.ty.is_list() }) { return join_lists(e.text, args, false)? }
@@ -547,7 +579,7 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     if info.func == .NullIf {
         // Compared like any two values, but the result keeps the type of the first.
         used_twice(args[0])?
-        let ty: Type = if args[0].ty == .Null { .Int } else { args[0].ty }
+        let ty: Type = if args[0].ty == .Null { .Int } else { args[0].ty.clone() }
         return fold(Expr { op: .Func, func: .NullIf, ty, args: [coerce(args[0].clone(), ty)?, bind_compare(.Eq, args[0].clone(), args[1].clone())?] })
     }
     let want: Vec<Type> = []
@@ -556,23 +588,23 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
         .Abs | .Floor | .Ceil | .Sign | .Round | .Trunc if args[0].ty.is_dec() => {
             let w = dec_shape(args[0]).0.to_u8()
             let digits = args[0].ty.scale()
-            want = [args[0].ty, .Int]
-            ty = match info.func { .Sign => .Int, .Abs => args[0].ty, _ => .Dec { w, s: 0 } }
+            want = [args[0].ty.clone(), .Int]
+            ty = match info.func { .Sign => .Int, .Abs => args[0].ty.clone(), _ => .Dec { w, s: 0 } }
             if args.len() == 2 {
                 if args[1].op != .Const { fail bad("${e.text}() of a DECIMAL needs a constant number of digits; cast the value to DOUBLE to use a column") }
                 let n = coerce(args[1].clone(), .Int)?.int
-                if n >= digits.to_i64() { ty = args[0].ty } else if n > 0 { ty = .Dec { w, s: n.to_u8() } }
+                if n >= digits.to_i64() { ty = args[0].ty.clone() } else if n > 0 { ty = .Dec { w, s: n.to_u8() } }
             }
         }
-        .Abs | .Floor | .Ceil | .Sign => { ty = if args[0].ty == .Float { .Float } else { .Int }; want.push(ty); if info.func == .Sign { ty = .Int } }
-        .Round => { ty = if args[0].ty is .Int | .Bool && args.len() == 1 { .Int } else { .Float }; want = [ty, .Int] }
-        .Trunc => { ty = if args[0].ty == .Float { .Float } else { .Int }; want = [ty, .Int] }
+        .Abs | .Floor | .Ceil | .Sign => { ty = if args[0].ty == .Float { .Float } else { .Int }; want.push(ty.clone()); if info.func == .Sign { ty = .Int } }
+        .Round => { ty = if args[0].ty is .Int | .Bool && args.len() == 1 { .Int } else { .Float }; want = [ty.clone(), .Int] }
+        .Trunc => { ty = if args[0].ty == .Float { .Float } else { .Int }; want = [ty.clone(), .Int] }
         .Sqrt | .Ln | .Log10 | .Log2 | .Exp | .Pow => { ty = .Float; want = [.Float, .Float] }
         .Greatest | .Least | .Coalesce => {
             let seed = args[0].clone()
             for i in 1..args.len() { let t = common(seed, args[i])?; seed = if t == seed.ty { move seed } else { Expr { op: args[i].op, ty: t } } }
-            ty = if seed.ty == .Null { .Int } else { seed.ty }
-            for _ in args { want.push(ty) }
+            ty = if seed.ty == .Null { .Int } else { seed.ty.clone() }
+            for _ in args { want.push(ty.clone()) }
         }
         .Lower | .Upper | .Trim | .LTrim | .RTrim | .Reverse => { ty = .Str; want = [.Str] }
         .Length => { want = [.Str] }
@@ -624,19 +656,19 @@ priv fn bind_lambda(mut c: Ctx, db: Db, e: Expr, f: Func, s: Scope) -> Expr need
     let out = Expr { op: .Func, func: f, index: at, text: e.text.clone() }
     loop {
         let inner = Scope { fields: s.fields.clone(), items: s.items.clone(), subqueries: false, params: s.params.clone() }
-        if need == 2 { inner.params.push(Field { id: 0, name: names[0].clone(), ty: item }) }
-        inner.params.push(Field { id: 0, name: names[need - 1].clone(), ty: item })
+        if need == 2 { inner.params.push(Field { id: 0, name: names[0].clone(), ty: item.clone() }) }
+        inner.params.push(Field { id: 0, name: names[need - 1].clone(), ty: item.clone() })
         // Its place is there even without a name, so that the numbers of inner lambdas do not depend on it.
         inner.params.push(Field { id: 0, name: if names.len() > need { names[need].clone() } else { "" }, ty: .Int })
         let body = bind(mut c, db, e.args[1].args[0], inner)?
         if contains_op(body, .Window) { fail bad("window functions cannot be inside a lambda") }
         if contains_op(body, .Unnest) { fail bad("unnest() cannot be inside a lambda") }
-        if f == .ListFilter { out.args = [move l, boolean(move body, "the lambda of ${e.text}()")?]; out.ty = out.args[0].ty; break }
+        if f == .ListFilter { out.args = [move l, boolean(move body, "the lambda of ${e.text}()")?]; out.ty = out.args[0].ty.clone(); break }
         if f == .ListMap { out.ty = body.ty.listed(); out.args = [move l, move body]; break }
         // The values so far and the elements have one type, which the lambda may widen.
-        let ty = common(Expr { op: .Col, ty: item }, Expr { op: .Col, ty: body.ty })?
+        let ty = common(Expr { op: .Col, ty: item.clone() }, Expr { op: .Col, ty: body.ty.clone() })?
         if ty != item { item = ty; continue }
-        out.ty = ty
+        out.ty = ty.clone()
         out.args = [coerce(move l, ty.listed())?, coerce(move body, ty)?]
         if seed.len() > 0 { out.args.push(coerce(seed[0].clone(), ty)?) }
         break
@@ -670,7 +702,7 @@ priv fn bind_fold(name: str, agg: str, mut c: Ctx, db: Db, args: Vec<Expr>) -> E
     let a = bind_agg(mut c, db, call, kind, Scope { fields: [Field { id: 0, name: "x", ty: l.ty.item() }], subqueries: false })?
     let x = a.args[0].clone()
     if a.order.len() > 0 || !(x.op == .Col || (x.op == .Cast && x.args[0].op == .Col)) { fail Error.new("Not implemented: $agg() over the elements of a list") }
-    let out = Expr { op: .Func, func: .ListFold, agg: a.agg, ty: a.ty, args: [coerce(move l, x.ty.listed())?], text: name.clone() }
+    let out = Expr { op: .Func, func: .ListFold, agg: a.agg, ty: a.ty.clone(), args: [coerce(move l, x.ty.listed())?], text: name.clone() }
     if a.args.len() > 1 { out.qual = a.args[1].text.clone(); out.float = a.args[1].float }
     fold(move out)
 }
@@ -698,14 +730,14 @@ priv fn bind_bucket(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.t
     let (months, us) = interval_size(e.args[0].args[1].text)?
     if count.op != .Const || is_null_const(count) { fail bad("the interval of time_bucket() must be a constant") }
     if count.int <= 0 || count.int > std.i64.MAX / 4 / std.num.max(us, 1) || count.int > 1000000000 && months > 0 { fail bad("the interval of time_bucket() must be greater than zero and not too long") }
-    fold(Expr { op: .Func, func: .TimeBucket, ty: x.ty, int: if months > 0 { -months * count.int } else { us * count.int }, args: [coerce(x.clone(), .Time)?], text: e.text.clone() })
+    fold(Expr { op: .Func, func: .TimeBucket, ty: x.ty.clone(), int: if months > 0 { -months * count.int } else { us * count.int }, args: [coerce(x.clone(), .Time)?], text: e.text.clone() })
 }
 
 /// Functions whose types come from a table, and those that pick a kernel by their arguments.
 priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fails { Error } {
     let f = info.func
     let letters = info.args
-    let out = info.out
+    let out = info.out.clone()
     let int: i64 = 0
     let own = args.clone()
     match f {
@@ -745,7 +777,7 @@ priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fail
         if is_null_const(made[1]) { return .Some(null_const(out)) }
         check_format(made[1].text, f == .Strptime)?
     }
-    .Some(fold(Expr { op: .Func, func: f, ty: out, int, args: made, text: name.clone() }))
+    .Some(fold(Expr { op: .Func, func: f, ty: out.clone(), int, args: made, text: name.clone() }))
 }
 
 priv fn date_call(f: Func, p: Part, move x: Expr, ty: Type) -> Expr fails { Error } {
@@ -809,7 +841,7 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
             if one_of(e.text, ["list", "array_agg"]) {
                 // Lists of one element, joined.
                 x = list_one(move x)
-                out.ty = x.ty
+                out.ty = x.ty.clone()
                 out.args.push(Expr.str_const(""))
                 out.order = move order
             } else {
@@ -857,7 +889,7 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
     for w in move cond {
         if kind is .FirstRow | .LastRow { out.part.push(move w); continue }
         if x.ty == .Null { x = coerce(move x, .Int)? }
-        x = Expr { op: .Case, ty: x.ty, args: [move w, move x] }
+        x = Expr { op: .Case, ty: x.ty.clone(), args: [move w, move x] }
     }
     let rest = std.mem.replace(mut out.args, [move x])
     out.args.append_move(move rest)
@@ -902,14 +934,14 @@ priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.t
             }
             _ => if n > 0 { fail bad("${e.text}() takes no arguments") }
         }
-        out.ty = match k { .RowNumber | .Rank | .DenseRank | .Ntile => .Int, .PercentRank | .CumeDist => .Float, _ => out.args[0].ty }
+        out.ty = match k { .RowNumber | .Rank | .DenseRank | .Ntile => .Int, .PercentRank | .CumeDist => .Float, _ => out.args[0].ty.clone() }
     } else if match_agg(if one_of(e.text, ["count_if", "countif"]) && own > 0 { "sum" } else { e.text }) is .Some(k) {
         let call = Expr { op: .Call, text: e.text.clone(), args: all.to_vec(), int: 1 }
         if one_of(e.text, ["count_if", "countif"]) { call = counted_if(call) }
         let a = bind_agg(mut c, db, call, k, s)?
         if parts.order.len() > 0 && a.order.len() > (if k is .ArgMin | .ArgMax { 1 } else { 0 }) { fail Error.new("Not implemented: ORDER BY inside ${e.text}() as a window function") }
         out.agg = a.agg
-        out.ty = a.ty
+        out.ty = a.ty.clone()
         out.args = move a.args
         for o in a.order { out.args.push(o.expr.clone()) }
     } else { fail Error.new("Catalog Error: window function \"${e.text}\" does not exist") }
@@ -969,7 +1001,7 @@ priv fn scan(mut c: Ctx, t: Table, at: u64, alias: str) -> Plan {
             if all && most > 0 { ndv = std.num.min(ndv, most.to_f64()) }
         }
         ndv = range_ndv(t.groups, i, ndv)
-        p.fields.push(Field { id: c.id(), name: t.cols[i].name.clone(), qual: alias.clone(), ty: t.cols[i].ty, ndv })
+        p.fields.push(Field { id: c.id(), name: t.cols[i].name.clone(), qual: alias.clone(), ty: t.cols[i].ty.clone(), ndv })
         p.cols.push(i)
     }
     p
@@ -1114,7 +1146,7 @@ pub fn wanted_files(db: Db, u: FileUse, key: FileArgs, paths: Vec<str>, folders:
     let fields: Vec<Field> = []
     let row: Vec<Column> = []
     for i in 0..folders.keys.len() {
-        fields.push(Field { id: i, name: folders.keys[i].clone(), qual: alias.clone(), ty: folders.types[i] })
+        fields.push(Field { id: i, name: folders.keys[i].clone(), qual: alias.clone(), ty: folders.types[i].clone() })
         let c = Column.new(folders.types[i])
         for v in folders.values[i] { c.push_from(fixed_column(v, 1).arg(), 0) }
         row.push(move c)
@@ -1146,7 +1178,7 @@ pub fn wanted_files(db: Db, u: FileUse, key: FileArgs, paths: Vec<str>, folders:
 /// Distinct values of a column of a set, as far as the footers of the files tell.
 priv fn set_ndv(db: Db, s: FileSet, col: u64, rows: f64) -> f64 {
     let links = db.links.view_linear()
-    let ty = s.cols[col].ty
+    let ty = s.cols[col].ty.clone()
     if s.parts.any({ p => p.cols[col] >= FIXED && p.cols[col] != NONE }) {
         let seen: Vec<Expr> = []
         for p in s.parts { if p.cols[col] != NONE && seen.len() < 100 { let e = p.fixed[p.cols[col] - FIXED]; if !seen.any({ x => expr_eq(x, e) }) { seen.push(e.clone()) } } }
@@ -1196,7 +1228,7 @@ priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Ta
         for x in s.parts { for g in db.links.view_linear()[x.link].pq.groups { rows += g.len } }
         p.est = std.num.max(rows, 1).to_f64()
         for i in 0..s.cols.len() {
-            p.fields.push(Field { id: c.id(), name: s.cols[i].name.clone(), ty: s.cols[i].ty, ndv: set_ndv(db, s, i, p.est), virt: s.cols[i].virt })
+            p.fields.push(Field { id: c.id(), name: s.cols[i].name.clone(), ty: s.cols[i].ty.clone(), ndv: set_ndv(db, s, i, p.est), virt: s.cols[i].virt })
             p.cols.push(i)
         }
         return p
@@ -1380,9 +1412,9 @@ priv fn collect_own(mut c: Ctx, db: Db, f: From, mut rels: Vec<Plan>, mut conds:
         hide(mut rr, r.id)
         if f.join is .Right | .Full {
             hide(mut lr, l.id)
-            let ty = if f.join == .Right { r.ty } else { common(l.col(), r.col())? }
-            let e = if f.join == .Right { r.col() } else { Expr { op: .Func, func: .Coalesce, ty, args: [coerce(l.col(), ty)?, coerce(r.col(), ty)?] } }
-            shared.push((l.id, Field { id: c.id(), name: l.name.clone(), ty, ndv: if f.join == .Right { r.ndv } else { l.ndv + r.ndv } }, move e))
+            let ty = if f.join == .Right { r.ty.clone() } else { common(l.col(), r.col())? }
+            let e = if f.join == .Right { r.col() } else { Expr { op: .Func, func: .Coalesce, ty: ty.clone(), args: [coerce(l.col(), ty)?, coerce(r.col(), ty)?] } }
+            shared.push((l.id, Field { id: c.id(), name: l.name.clone(), ty: ty.clone(), ndv: if f.join == .Right { r.ndv } else { l.ndv + r.ndv } }, move e))
         }
     }
     let fields = all_fields(lr)
@@ -1491,6 +1523,7 @@ priv fn all_pending(ps: Vec<Pending>) -> Vec<Field> {
 
 pub fn item_name(it: Item) -> str {
     if it.alias.len() > 0 { return it.alias.clone() }
+    if it.expr.op == .Call && it.expr.text == FIELD { return it.expr.qual.clone() }
     show_expr(it.expr)
 }
 
@@ -1503,6 +1536,9 @@ priv fn show_list(xs: Vec<Expr>) -> str {
 pub fn show_expr(e: Expr) -> str {
     match e.op {
         .Name => e.text.clone()
+        .Call if e.text == FIELD => "(${show_expr(e.args[0])}).${e.qual}"
+        .Call if e.text == NAMED => "${quoted(e.qual)} := ${show_expr(e.args[0])}"
+        .Call if e.text == "row" => "(${show_list(e.args)})"
         .Col | .Param => e.text.clone()
         .Star => "*"
         .Const => { let v: Vec<u8> = []; let k = splat(e, 1); write_value(mut v, k.arg(), 0); if is_null_const(e) { "NULL" } else if e.ty == .Str { "'${std.text.from_utf8_lossy(v)}'" } else { std.text.from_utf8_lossy(v) } }
@@ -1556,7 +1592,7 @@ priv fn op_text(op: Op) -> str {
 priv fn extract(mut c: Ctx, mut e: Expr, op: Op, mut found: Vec<Expr>, mut fields: Vec<Field>) {
     if e.op == op {
         for i in 0..found.len() { if expr_eq(found[i], e) { e = fields[i].col(); return } }
-        let f = Field { id: c.id(), name: show_expr(e), ty: e.ty }
+        let f = Field { id: c.id(), name: show_expr(e), ty: e.ty.clone() }
         let col = f.col()
         found.push(std.mem.replace(mut e, move col))
         fields.push(move f)
@@ -1577,7 +1613,7 @@ priv fn use_groups(mut e: Expr, keys: [Expr], fields: [Field]) {
 }
 
 /// Replaces each of `from` with the one in the same place of `to`.
-priv fn put_exprs(mut e: Expr, from: [Expr], to: [Expr]) {
+pub fn put_exprs(mut e: Expr, from: [Expr], to: [Expr]) {
     if e.op == .Agg { return }
     for i in 0..from.len() { if expr_eq(from[i], e) { e = to[i].clone(); return } }
     for i in 0..e.args.len() { put_exprs(mut e.args[i], from, to) }
@@ -1588,6 +1624,35 @@ priv fn check_grouped(e: Expr, fields: [Field]) fails { Error } {
     for a in e.args { check_grouped(a, fields)? }
     for a in e.part { check_grouped(a, fields)? }
     for o in e.order { check_grouped(o.expr, fields)? }
+}
+
+/// `unnest(s)` of a struct gives a column for each field, and so do the structs inside for `depth` levels.
+priv fn spread_struct(x: Expr, ty: Type, depth: u64, mut out: Vec<Item>) {
+    let ms = ty.members()
+    for i in 0..ms.len() {
+        let y = Expr { op: .Call, text: "struct_extract_at", args: [x.clone(), Expr.int_const(i.to_i64() + 1)] }
+        if depth > 1 && ms[i].ty.is_struct() { spread_struct(y, ms[i].ty, depth - 1, mut out) }
+        else { out.push(Item { expr: move y, alias: if ms[i].name.len() > 0 { ms[i].name.clone() } else { "element${i + 1}" } }) }
+    }
+}
+
+priv fn spread_structs(mut c: Ctx, db: Db, items: Vec<Item>, fields: [Field]) -> Vec<Item> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let out: Vec<Item> = []
+    for it in items {
+        let e = it.expr
+        if e.op == .Call && one_of(e.text, ["unnest", "unlist"]) && e.args.len() > 0 && !has_query(e.args[0]) {
+            let ty = bind(mut c, db, e.args[0], Scope { fields: fields.to_vec() })?.ty
+            if ty.has_struct() {
+                let depth = if e.args.len() > 1 { depth_of(mut c, db, e.args[1].text, e.args[1].args[0])? } else { 1 }
+                if ty.is_struct() { spread_struct(e.args[0], ty, depth, mut out); continue }
+                let levels: u64 = 0
+                while ty.is_list() && levels < depth { ty = ty.item(); levels += 1 }
+                if ty.is_struct() && levels < depth { spread_struct(e, ty, depth - levels, mut out); continue }
+            }
+        }
+        out.push(it.clone())
+    }
+    out
 }
 
 priv fn expand_items(q: Select, fields: [Field]) -> Vec<Item> fails { Error } {
@@ -1615,15 +1680,21 @@ pub fn star_items(star: Expr, fields: [Field]) -> Vec<Item> fails { Error } {
     let found = false
     let used: Vec<bool> = Vec.filled(star.args.len(), false)
     let gone: Vec<bool> = Vec.filled(star.part.len(), false)
-    for f in fields {
-        if f.virt { continue }
-        if star.qual.len() > 0 { if !same(f.qual, star.qual) { continue } } else if f.hidden { continue }
+    // Without such a table, `s.*` are the fields of a struct.
+    let inside: Vec<Item> = []
+    if star.qual.len() > 0 && !fields.any({ f => !f.virt && same(f.qual, star.qual) }) {
+        if find_field(fields, "", star.qual)? is .Some(f) && f.ty.is_struct() { spread_struct(f.col(), f.ty, 1, mut inside) }
+    }
+    if inside.len() == 0 { for f in fields { if !f.virt && (if star.qual.len() > 0 { same(f.qual, star.qual) } else { !f.hidden }) { inside.push(Item { expr: f.col(), alias: f.name.clone() }) } } }
+    for own in inside {
+        let f = Field { id: 0, name: own.alias.clone(), qual: star.qual.clone(), ty: .Null }
+        if own.expr.op == .Col { for g in fields { if g.id == own.expr.index { f.qual = g.qual.clone(); break } } }
         found = true
         let drop = false
         for i in 0..star.part.len() { if same(star.part[i].text, f.name) && (star.part[i].qual.len() == 0 || same(star.part[i].qual, f.qual)) { gone[i] = true; drop = true } }
         if drop || !star_takes(star, f.name)? { continue }
         // Bound already: the id says which column it is, even when names repeat.
-        let x = Item { expr: f.col(), alias: f.name.clone() }
+        let x = own.clone()
         for i in 0..star.args.len() {
             if !same(star.args[i].qual, f.name) { continue }
             used[i] = true
@@ -1684,7 +1755,7 @@ priv fn plan_values(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tas
     for k in 0..width {
         let seed = null_const(.Null)
         for r in grid { let t = common(seed, r[k])?; seed = Expr { op: r[k].op, ty: t, int: r[k].int } }
-        let ty = seed.ty
+        let ty = seed.ty.clone()
         let col = Column.new(ty)
         for r in grid { col.append(splat(coerce(r[k].clone(), ty)?, 1).arg()) }
         cols.push(move col)
@@ -1741,7 +1812,7 @@ priv fn by_name(mut c: Ctx, move p: Plan, names: Vec<str>) -> Plan {
         let at = p.fields.find_index({ f => same(f.name, n) })
         out.exprs.push(if at is .Some(i) { p.fields[i].col() } else { null_const(.Null) })
         let f = Field { id: c.id(), name: n.clone(), ty: .Null }
-        if at is .Some(i) { f.ty = p.fields[i].ty; f.ndv = p.fields[i].ndv }
+        if at is .Some(i) { f.ty = p.fields[i].ty.clone(); f.ndv = p.fields[i].ndv }
         out.fields.push(move f)
     }
     out.kids.push(move p)
@@ -1751,7 +1822,7 @@ priv fn by_name(mut c: Ctx, move p: Plan, names: Vec<str>) -> Plan {
 /// The type of a column that comes from both sides of a set operation. Text takes everything.
 priv fn united_type(a: Type, b: Type) -> Type fails { Error } {
     if a == .Str || b == .Str { return .Str }
-    common(Expr { op: .Name, ty: a }, Expr { op: .Name, ty: b })?
+    common(Expr { op: .Name, ty: a.clone() }, Expr { op: .Name, ty: b.clone() })?
 }
 
 priv fn check_names(fields: [Field]) fails { Error } {
@@ -1822,7 +1893,7 @@ pub fn retype(mut c: Ctx, move p: Plan, types: Vec<Type>) -> Plan fails { Error 
         out.exprs.push(coerce(p.fields[i].col(), types[i])?)
         let g = p.fields[i].clone()
         g.id = c.id()
-        g.ty = types[i]
+        g.ty = types[i].clone()
         out.fields.push(move g)
     }
     out.kids.push(move p)
@@ -1839,7 +1910,7 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
     }
     let src = plan_source(mut c, db, q)?
     let p = src.0.clone()
-    let items = expand_items(q, src.1)?
+    let items = spread_structs(mut c, db, expand_items(q, src.1)?, src.1)?
     let held = std.mem.take(mut c.pending)
     let scope = Scope { fields: src.1.clone(), items: q.items.clone() }
 
@@ -1931,7 +2002,7 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
     }
     if has_agg {
         let a = Plan { kind: .Agg }
-        for k in keys { a.fields.push(Field { id: c.id(), name: show_expr(k), ty: k.ty }) }
+        for k in keys { a.fields.push(Field { id: c.id(), name: show_expr(k), ty: k.ty.clone() }) }
         a.exprs = keys.clone()
         a.nkeys = a.exprs.len()
         for i in 0..outs.len() { use_groups(mut outs[i], keys, a.fields) }
@@ -1956,8 +2027,8 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
         for x in calls {
             if x.agg == .Grouping { continue }
             if reads_any(x, around) && !reads_any(x, p.fields) { fail bad("${show_expr(x)} reads only columns of the enclosing query, so it would have to be worked out there") }
-            let call = AggCall { kind: x.agg, arg: if x.args.len() > 0 { arg_place(mut a, x.args[0]) } else { NONE }, distinct: x.flag, ty: x.ty }
-            for o in x.order { call.order.push(SortBy { at: arg_place(mut a, o.expr), ty: o.expr.ty, desc: o.desc, nulls_first: o.nulls_first }) }
+            let call = AggCall { kind: x.agg, arg: if x.args.len() > 0 { arg_place(mut a, x.args[0]) } else { NONE }, distinct: x.flag, ty: x.ty.clone() }
+            for o in x.order { call.order.push(SortBy { at: arg_place(mut a, o.expr), ty: o.expr.ty.clone(), desc: o.desc, nulls_first: o.nulls_first }) }
             if x.part.len() > 0 { call.cond = arg_place(mut a, x.part[0]) }
             if x.args.len() > 1 { call.sep = x.args[1].text.clone(); call.q = x.args[1].float }
             a.aggs.push(move call)
@@ -2010,7 +2081,7 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
     for i in 0..outs.len() {
         let ndv = 1000.0
         if outs[i].op == .Col { for f in p.fields { if f.id == outs[i].index { ndv = f.ndv } } }
-        proj.fields.push(Field { id: c.id(), name: if i < visible { names[i].clone() } else { "" }, ty: outs[i].ty, ndv })
+        proj.fields.push(Field { id: c.id(), name: if i < visible { names[i].clone() } else { "" }, ty: outs[i].ty.clone(), ndv })
     }
     proj.exprs = move outs
     proj.kids.push(move p)
@@ -2054,7 +2125,7 @@ priv fn grouping_sets(mut c: Ctx, db: Db, move a: Plan, sets: Vec<Vec<u64>>, mar
         // The rows are made once, with nothing but what the aggregates read.
         let kid = a.kids.try_pop() ?? Plan { kind: .Rows }
         let made: Vec<Field> = []
-        for e in a.exprs { made.push(Field { id: c.id(), name: show_expr(e), ty: e.ty }) }
+        for e in a.exprs { made.push(Field { id: c.id(), name: show_expr(e), ty: e.ty.clone() }) }
         let r = execute_shared(Plan { kind: .Project, exprs: a.exprs.clone(), fields: made.clone(), est: kid.est, kids: [move kid] }, db)?
         let est = r.rows().to_f64()
         let Rel { chunks, .. } = move r

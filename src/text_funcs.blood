@@ -93,7 +93,7 @@ priv fn jaccard(a: [u8], b: [u8]) -> f64 fails { Error } {
 
 pub fn text_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
     if e.func == .ConcatWs { return concat_ws(v, n)? }
-    let c = Column { ty: e.ty, len: n, valid: all_valid(v) }
+    let c = Column { ty: e.ty.clone(), len: n, valid: all_valid(v) }
     let a = v[0]
     if e.ty == .Str { c.offs.push(0) }
     for i in 0..n {

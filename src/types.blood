@@ -10,16 +10,28 @@ pub struct Error { pub msg: str }
 
 pub fn Error.new(move msg: str) -> Error { Error { msg } }
 
-@derive(Copy, Eq)
+/// What a column holds. Lists and structs are bytes, see `nested.blood`.
+@derive(Eq)
 pub enum Type {
     Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 }
-    /// Lists of `of`, `deep` times over: INTEGER[][] has 2. See `nested.blood`.
-    List { of: Elem, deep: u8 }
+    /// `of` is the type of the elements, written as `Type.shape` does.
+    List { of: Vec<u8> }
+    /// `of` are its fields, each with the length of its name in 2 bytes, the name, and the type. The
+    /// fields of `row(1, 2)` have empty names.
+    Struct { of: Vec<u8> }
 }
 
-/// What is in a list, at the bottom of it.
+/// One field of a struct.
+pub struct Member { pub name: str, pub ty: Type }
+
+/// A type without what is inside it, which is all that most loops over values need.
 @derive(Copy, Eq)
-pub enum Elem { Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 } }
+pub enum Kind { Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 }, List, Struct }
+
+@inline
+pub fn Type.kind(t: Type) -> Kind {
+    match t { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s }, .List { .. } => .List, .Struct { .. } => .Struct }
+}
 
 pub fn Type.name(t: Type) -> str {
     match t {
@@ -31,44 +43,142 @@ pub fn Type.name(t: Type) -> str {
         .Date => "DATE"
         .Time => "TIMESTAMP"
         .Dec { w, s } => "DECIMAL($w,$s)"
-        .List { of, deep } => "${if of == .Null { "\"NULL\"" } else { of.ty().name() }}${"[]".repeat(deep.to_u64())}"
+        .List { .. } => "${inner_name(t.item())}[]"
+        .Struct { .. } => {
+            let ms = t.members()
+            let named = ms.len() == 0 || ms[0].name.len() > 0
+            "${if named { "STRUCT" } else { "TUPLE" }}(${std.text.join([if named { "${field_name(m.name)} ${inner_name(m.ty)}" } else { inner_name(m.ty) } for m in ms], ", ")})"
+        }
+    }
+}
+
+/// The name of a type inside another.
+priv fn inner_name(t: Type) -> str { if t == .Null { "\"NULL\"" } else { t.name() } }
+
+/// Writes a type as bytes: one for its kind, and then what is inside it.
+pub fn Type.shape(t: Type) -> Vec<u8> {
+    match t {
+        .Null => [0]
+        .Bool => [1]
+        .Int => [2]
+        .Float => [3]
+        .Str => [4]
+        .Date => [5]
+        .Time => [6]
+        .Dec { w, s } => [7, w, s]
+        .List { of } => { let out: Vec<u8> = [S_LIST]; out.push_bytes(of); out }
+        // The size comes first, to get past it in one step.
+        .Struct { of } => { let out: Vec<u8> = [S_STRUCT]; out.push_u32_le(of.len().to_u32()); out.push_bytes(of); out }
+    }
+}
+
+// How `Type.shape` starts, where the kind matters elsewhere.
+pub const S_NULL: u8 = 0
+pub const S_BOOL: u8 = 1
+pub const S_TEXT: u8 = 4
+pub const S_DECIMAL: u8 = 7
+pub const S_LIST: u8 = 8
+pub const S_STRUCT: u8 = 9
+
+/// Where the type that starts at `at` ends.
+pub fn shape_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    while s[i] == S_LIST { i += 1 }
+    if s[i] == S_STRUCT { i + 5 + std.bytes.load_u32_le(s, i + 1).to_u64() } else if s[i] == S_DECIMAL { i + 3 } else { i + 1 }
+}
+
+/// The fields of a struct.
+pub fn Type.members(t: Type) -> Vec<Member> {
+    let out: Vec<Member> = []
+    if t is .Struct { of } {
+        let i: u64 = 0
+        while i < of.len() {
+            let from = i + 2
+            i = from + std.bytes.load_u16_le(of, i).to_u64()
+            let end = shape_end(of, i)
+            out.push(Member { name: std.text.from_utf8_lossy(of[from..i]), ty: type_of_shape(of[i..end]) })
+            i = end
+        }
+    }
+    out
+}
+
+/// The struct with these fields.
+pub fn struct_of(ms: Vec<Member>) -> Type {
+    let of: Vec<u8> = []
+    for m in ms { of.push_u16_le(m.name.len().to_u16()); of.push_str(m.name); of.push_bytes(m.ty.shape()) }
+    .Struct { of }
+}
+
+/// Whether what a file says is a type is one. `deep` guards against running out of stack.
+pub fn shape_ok(s: [u8], deep: u64) -> bool {
+    if s.len() == 0 || deep > 200 { return false }
+    match s[0] {
+        S_DECIMAL => s.len() == 3 && s[1] >= 1 && s[1] <= 38 && s[2] <= s[1]
+        S_LIST => shape_ok(s[1..], deep + 1)
+        S_STRUCT => {
+            if s.len() < 5 || s.len() != 5 + std.bytes.load_u32_le(s, 1).to_u64() { return false }
+            let i: u64 = 5
+            while i < s.len() {
+                if i + 2 > s.len() { return false }
+                i += 2 + std.bytes.load_u16_le(s, i).to_u64()
+                // The end of a type can only be asked for if it is inside.
+                let k = i
+                while k < s.len() && s[k] == S_LIST { k += 1 }
+                if k >= s.len() || (s[k] == S_STRUCT && k + 5 > s.len()) { return false }
+                let end = shape_end(s, i)
+                if end > s.len() || !shape_ok(s[i..end], deep + 1) { return false }
+                i = end
+            }
+            true
+        }
+        _ => s.len() == 1 && s[0] < S_DECIMAL
+    }
+}
+
+/// The type that starts at the front of `s`.
+pub fn type_of_shape(s: [u8]) -> Type {
+    match s[0] {
+        1 => .Bool
+        2 => .Int
+        3 => .Float
+        4 => .Str
+        5 => .Date
+        6 => .Time
+        7 => .Dec { w: s[1], s: s[2] }
+        S_LIST => .List { of: s[1..shape_end(s, 0)].to_vec() }
+        S_STRUCT => .Struct { of: s[5..shape_end(s, 0)].to_vec() }
+        _ => .Null
     }
 }
 
 /// Types stored as bytes that sort and compare as they are.
 @inline
-pub fn Type.is_bytes(t: Type) -> bool { t is .Str | .List { .. } }
+pub fn Kind.is_bytes(k: Kind) -> bool { k is .Str | .List | .Struct }
 
+@inline
+pub fn Type.is_bytes(t: Type) -> bool { t is .Str | .List { .. } | .Struct { .. } }
+
+@inline
 pub fn Type.is_list(t: Type) -> bool { t is .List { .. } }
 
-pub fn Elem.ty(e: Elem) -> Type {
-    match e { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s } }
-}
+@inline
+pub fn Kind.is_int_like(k: Kind) -> bool { k is .Int | .Date | .Time | .Null | .Dec { .. } }
+
+@inline
+pub fn Type.is_struct(t: Type) -> bool { t is .Struct { .. } }
+
+/// Whether it is a struct, or a list of them.
+pub fn Type.has_struct(t: Type) -> bool { t.is_struct() || (t.is_list() && t.item().has_struct()) }
 
 /// The type of what is in a list.
-pub fn Type.item(t: Type) -> Type {
-    match t { .List { of, deep } => if deep <= 1 { of.ty() } else { .List { of, deep: deep - 1 } }, _ => .Null }
-}
+pub fn Type.item(t: Type) -> Type { match t { .List { of } => type_of_shape(of), _ => .Null } }
 
 /// The type of a list of `t`.
-pub fn Type.listed(t: Type) -> Type {
-    match t {
-        .List { of, deep } => .List { of, deep: deep + 1 }
-        .Null => .List { of: .Null, deep: 1 }
-        .Bool => .List { of: .Bool, deep: 1 }
-        .Int => .List { of: .Int, deep: 1 }
-        .Float => .List { of: .Float, deep: 1 }
-        .Str => .List { of: .Str, deep: 1 }
-        .Date => .List { of: .Date, deep: 1 }
-        .Time => .List { of: .Time, deep: 1 }
-        .Dec { w, s } => .List { of: .Dec { w, s }, deep: 1 }
-    }
-}
+pub fn Type.listed(t: Type) -> Type { .List { of: t.shape() } }
 
 /// The type of a column in a table for values of type `t`. Nothing but NULL says nothing about it.
-pub fn Type.stored(t: Type) -> Type {
-    match t { .Null => .Int, .List { of, deep } => if of == .Null { .List { of: .Int, deep } } else { t }, _ => t }
-}
+pub fn Type.stored(t: Type) -> Type { match t { .Null => .Int, .List { .. } => t.item().stored().listed(), .Struct { .. } => struct_of([Member { name: m.name.clone(), ty: m.ty.stored() } for m in t.members()]), _ => t.clone() } }
 
 /// Types stored in the integer vector.
 pub fn Type.is_int_like(t: Type) -> bool { t is .Int | .Date | .Time | .Null | .Dec { .. } }
@@ -87,12 +197,14 @@ pub struct Column {
     pub codes: Vec<u32> = []
 }
 
-pub fn Column.new(ty: Type) -> Column { Column { ty } }
+pub fn Column.new(ty: Type) -> Column { Column { ty: ty.clone() } }
 
-/// A borrowed window onto a column. `base` is where row 0 sits in the string offsets.
+/// A borrowed window onto a column.
 @derive(Copy)
 pub struct Arg {
-    pub ty: Type
+    pub ty: Kind
+    /// What is inside a list or a struct, as in `Type`.
+    pub of: [u8]
     pub len: u64
     pub ints: [i64]
     pub floats: [f64]
@@ -104,34 +216,56 @@ pub struct Arg {
 }
 
 pub fn Column.arg(c: Column) -> Arg {
-    Arg { ty: c.ty, len: c.len, ints: c.ints, floats: c.floats, bools: c.bools, offs: c.offs, bytes: c.bytes, valid: c.valid, codes: c.codes }
+    Arg { ty: c.ty.kind(), of: if c.ty is .List { of } { of } else if c.ty is .Struct { of } { of } else { c.bools[0..0] }, len: c.len, ints: c.ints, floats: c.floats, bools: c.bools, offs: c.offs, bytes: c.bytes, valid: c.valid, codes: c.codes }
 }
 
 /// Rows `from..to` without copying.
-pub fn Column.window(c: Column, from: u64, to: u64) -> Arg {
-    let whole = c.arg()
-    whole.slice(from, to)
-}
-
-pub fn Arg.slice(a: Arg, from: u64, to: u64) -> Arg {
-    let i: [i64] = a.ints
-    let f: [f64] = a.floats
-    let b: [u8] = a.bools
-    let o: [u32] = a.offs
-    let v: [u8] = a.valid
-    let k: [u32] = a.codes
+pub fn Column.window(c: Column, from: u64, to: u64) -> Arg from { c } {
     Arg {
-        ty: a.ty
+        ty: c.ty.kind()
+        of: if c.ty is .List { of } { of } else if c.ty is .Struct { of } { of } else { c.bools[0..0] }
         len: to - from
-        ints: if i.len() > 0 { i[from..to] } else { i }
-        floats: if f.len() > 0 { f[from..to] } else { f }
-        bools: if b.len() > 0 { b[from..to] } else { b }
-        offs: if o.len() > 0 && k.len() == 0 { o[from..to + 1] } else { o }
-        bytes: a.bytes
-        valid: if v.len() > 0 { v[from..to] } else { v }
-        codes: if k.len() > 0 { k[from..to] } else { k }
+        ints: some_of(c.ints, from, to)
+        floats: some_of(c.floats, from, to)
+        bools: some_of(c.bools, from, to)
+        offs: if c.codes.len() == 0 { some_of(c.offs, from, to + 1) } else { c.offs }
+        bytes: c.bytes
+        valid: some_of(c.valid, from, to)
+        codes: some_of(c.codes, from, to)
     }
 }
+
+pub fn Arg.slice(a: Arg, from: u64, to: u64) -> Arg from { a } {
+    Arg {
+        ty: a.ty
+        of: a.of
+        len: to - from
+        ints: some_of(a.ints, from, to)
+        floats: some_of(a.floats, from, to)
+        bools: some_of(a.bools, from, to)
+        offs: if a.codes.len() == 0 { some_of(a.offs, from, to + 1) } else { a.offs }
+        bytes: a.bytes
+        valid: some_of(a.valid, from, to)
+        codes: some_of(a.codes, from, to)
+    }
+}
+
+/// The type of what is in lists.
+pub fn Arg.item(a: Arg) -> Type { if a.ty == .List { type_of_shape(a.of) } else { .Null } }
+
+/// An empty column of the same type.
+pub fn Arg.blank(a: Arg) -> Column { Column { ty: a.full() } }
+
+/// The type of the column behind it.
+pub fn Arg.full(a: Arg) -> Type { a.ty.whole(a.of) }
+
+pub fn Kind.whole(k: Kind, of: [u8]) -> Type {
+    match k { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s }, .List => .List { of: of.to_vec() }, .Struct => .Struct { of: of.to_vec() } }
+}
+
+/// The part of a vector that is not used stays empty.
+@inline
+priv fn some_of<T>(s: [T], from: u64, to: u64) -> [T] from { s } { if s.len() > 0 { s[from..to] } else { s } }
 
 @inline
 pub fn Arg.is_valid(a: Arg, i: u64) -> bool { a.valid.len() == 0 || a.valid[i] != 0 }
@@ -144,7 +278,7 @@ pub fn Arg.text(a: Arg, i: u64) -> [u8] {
 
 /// The distinct texts behind `codes`.
 pub fn Arg.dict(a: Arg) -> Arg from { a } {
-    Arg { ty: a.ty, len: a.offs.len() - 1, ints: a.ints, floats: a.floats, bools: a.bools, offs: a.offs, bytes: a.bytes, valid: a.valid[0..0], codes: a.codes[0..0] }
+    Arg { ty: a.ty, of: a.of, len: a.offs.len() - 1, ints: a.ints, floats: a.floats, bools: a.bools, offs: a.offs, bytes: a.bytes, valid: a.valid[0..0], codes: a.codes[0..0] }
 }
 
 /// Whether working on the dictionary is cheaper than working on the rows.
@@ -164,7 +298,7 @@ pub fn Column.push_from(mut c: Column, a: Arg, i: u64) {
     match c.ty {
         .Float => { c.floats.push(if ok { a.floats[i] } else { 0.0 }) }
         .Bool => { c.bools.push(if ok { a.bools[i] } else { 0 }) }
-        .Str | .List { .. } => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
+        .Str | .List { .. } | .Struct { .. } => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
         _ => { c.ints.push(if ok { a.ints[i] } else { 0 }) }
     }
     c.len += 1

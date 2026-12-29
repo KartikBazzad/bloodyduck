@@ -30,6 +30,13 @@ priv fn Table.find_column(t: Table, name: str) -> Option<u64> { t.cols.find_inde
 
 priv fn can_store(from: Type, to: Type) -> bool {
     if from.is_list() && to.is_list() { return can_store(from.item(), to.item()) }
+    if from.is_struct() && to.is_struct() {
+        let at = match_members(from, to) catch { Error { .. } => return false }
+        let a = from.members()
+        let b = to.members()
+        for i in 0..b.len() { if at[i] != NONE && !can_store(a[at[i]].ty, b[i].ty) { return false } }
+        return true
+    }
     from == to || from is .Null | .Str || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time && to is .Date | .Time) || to == .Str
 }
 
@@ -66,7 +73,7 @@ pub fn planned(db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill 
 pub fn planned_table(db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let c = Ctx {}
     let p = plan_select(mut c, db, q)?
-    if !p.fields.any({ f => f.ty.is_list() && f.ty.stored() != f.ty }) { return p }
+    if !p.fields.any({ f => f.ty != .Null && f.ty.stored() != f.ty }) { return p }
     let types: Vec<Type> = [f.ty.stored() for f in p.fields]
     retype(mut c, move p, types)?
 }
@@ -83,7 +90,7 @@ pub fn insert(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Sp
         let to = pick_columns(t, s.names)?
         let q = s.query[0].clone()
         for r in mut q.rows { for i in 0..r.len() {
-            if i < to.len() && is_default(r[i]) { r[i] = Expr { op: .Cast, ty: t.cols[to[i]].ty, args: [default_expr(t.cols[to[i]])?] } }
+            if i < to.len() && is_default(r[i]) { r[i] = Expr { op: .Cast, ty: t.cols[to[i]].ty.clone(), args: [default_expr(t.cols[to[i]])?] } }
         } }
         let p = planned(db, q)?
         return add_rows(mut db, at, s, to, move p)?
@@ -131,7 +138,7 @@ priv fn returned(db: Db, at: u64, s: Stmt, move chunks: Vec<Chunk>) -> Rel needs
     let c = Ctx {}
     let name = if s.alias.len() > 0 { s.alias.clone() } else { db.tables[at].name.clone() }
     let fields: Vec<Field> = []
-    for d in db.tables[at].cols { fields.push(Field { id: c.id(), name: d.name.clone(), ty: d.ty }) }
+    for d in db.tables[at].cols { fields.push(Field { id: c.id(), name: d.name.clone(), ty: d.ty.clone() }) }
     c.ctes.push(Cte { name: name.clone(), cols: [], sel: Select {}, uses: 2, done: [plan_of_rows(fields, move chunks)] })
     let p = plan_select(mut c, db, Select { items: s.returning.clone(), from: [From { kind: .Table, name }] })?
     if has_step(p, .Agg) || has_step(p, .Window) { fail bad("RETURNING cannot have aggregates or window functions") }
@@ -150,7 +157,7 @@ priv fn split_rows(db: Db, r: Rel, want: bool) -> Vec<Chunk> needs { std.tasks.T
     let p = Plan { kind: .Project, est: kept.est }
     for i in 0..fields.len() - 1 {
         p.exprs.push(fields[i].col())
-        p.fields.push(Field { id: fields.len() + 1 + i, name: fields[i].name.clone(), ty: fields[i].ty })
+        p.fields.push(Field { id: fields.len() + 1 + i, name: fields[i].name.clone(), ty: fields[i].ty.clone() })
     }
     p.kids.push(move kept)
     let Rel { chunks, .. } = execute(move p, db)?
@@ -181,9 +188,9 @@ pub fn rewrite(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, S
             let e = Expr.name(own.clone(), t.cols[i].name.clone())
             if targets.find_index({ x => x == i }) is .Some(k) {
                 let to = if is_default(s.exprs[k]) && t.find_column("default").is_none() { default_expr(t.cols[i])? } else { s.exprs[k].clone() }
-                let made = Expr { op: .Cast, ty: t.cols[i].ty, args: [move to] }
+                let made = Expr { op: .Cast, ty: t.cols[i].ty.clone(), args: [move to] }
                 // The condition is worked out once, as a column of its own, if it has to be the same everywhere.
-                e = Expr { op: .Case, ty: t.cols[i].ty, flag: true, args: [if once { Expr.name("", MARK.clone()) } else { hit.clone() }, move made, move e] }
+                e = Expr { op: .Case, ty: t.cols[i].ty.clone(), flag: true, args: [if once { Expr.name("", MARK.clone()) } else { hit.clone() }, move made, move e] }
             }
             q.items.push(Item { expr: move e, alias: t.cols[i].name.clone() })
         }
@@ -290,13 +297,13 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
             d.not_null = true
         }
         _ => {
-            d.ty = s.cols[0].ty
+            d.ty = s.cols[0].ty.clone()
             let t = Table { name: name.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp }
             t.cols[i] = d.clone()
             let q = Select { from: [From { kind: .Table, name: name.clone() }] }
             for k in 0..t.cols.len() {
                 let e = Expr.name("", t.cols[k].name.clone())
-                if k == i { e = Expr { op: .Cast, ty: d.ty, args: [if s.exprs.len() > 0 { s.exprs[0].clone() } else { move e }] } }
+                if k == i { e = Expr { op: .Cast, ty: d.ty.clone(), args: [if s.exprs.len() > 0 { s.exprs[0].clone() } else { move e }] } }
                 q.items.push(Item { expr: move e, alias: t.cols[k].name.clone() })
             }
             let p = planned(db, q)?

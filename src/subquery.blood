@@ -90,12 +90,12 @@ pub fn scalar_subquery(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { 
         if exprs.len() == 1 { return out }
         let cond = exprs[1].clone()
         for i in 2..exprs.len() { cond = Expr { op: .And, ty: .Bool, args: [move cond, exprs[i].clone()] } }
-        return Expr { op: .Case, ty: out.ty, args: [move cond, move out] }
+        return Expr { op: .Case, ty: out.ty.clone(), args: [move cond, move out] }
     }
     let single = one_row(p)
     let x = p.fields[0].col()
     if x.ty == .Null { x = coerce(move x, .Int)? }
-    let a = Plan { kind: .Agg, est: 1.0, aggs: [AggCall { kind: .FirstRow, arg: 0, ty: x.ty }], fields: [Field { id: c.id(), name: p.fields[0].name.clone(), ty: x.ty }] }
+    let a = Plan { kind: .Agg, est: 1.0, aggs: [AggCall { kind: .FirstRow, arg: 0, ty: x.ty.clone() }], fields: [Field { id: c.id(), name: p.fields[0].name.clone(), ty: x.ty.clone() }] }
     if !single {
         a.aggs.push(AggCall { kind: .CountStar, arg: NONE, ty: .Int })
         a.fields.push(Field { id: c.id(), name: "rows", ty: .Int })
@@ -104,7 +104,7 @@ pub fn scalar_subquery(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { 
     a.kids.push(move p)
     let vals = pend(mut c, db, move a, true)?
     if single { return vals[0].clone() }
-    Expr { op: .Func, func: .OnlyRow, ty: vals[0].ty, text: "only_row", args: move vals }
+    Expr { op: .Func, func: .OnlyRow, ty: vals[0].ty.clone(), text: "only_row", args: move vals }
 }
 
 /// The aggregate without keys that `p` is about, and `exprs` over its columns. What follows are
@@ -146,7 +146,7 @@ priv fn on_nothing(k: AggKind, move x: Expr) -> Expr {
         .Entropy => Expr { op: .Const, ty: .Float }
         _ => return x
     }
-    Expr { op: .Func, func: .Coalesce, ty: x.ty, text: "coalesce", args: [move x, move zero] }
+    Expr { op: .Func, func: .Coalesce, ty: x.ty.clone(), text: "coalesce", args: [move x, move zero] }
 }
 
 /// The columns of the aggregate `a`, which has no keys: known values, or those of a join.
@@ -199,7 +199,7 @@ pub fn exists_value(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { std
 pub fn in_value(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let x = bind(mut c, db, e.args[0], s)?
     let (p, open) = plan_inside(mut c, db, e.sub[0], s)?
-    if p.fields.len() != 1 { fail bad("a subquery after IN must return one column") }
+    if p.fields.len() != 1 { return row_in(mut c, db, s, row_matches(x, p.fields)?, move p, open)? }
     if !open {
         let rel = execute(move p, db)?
         let args: Vec<Expr> = [move x]
@@ -219,6 +219,55 @@ pub fn in_value(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks
     three_ways(more_than(found[0].clone(), Expr.int_const(0)), move x, all[0], all[1])
 }
 
+/// What has to hold for `x` to be the row that a query with several columns returns.
+priv fn row_matches(x: Expr, fields: Vec<Field>) -> Vec<Expr> fails { Error } {
+    let ms = x.ty.members()
+    if ms.len() != fields.len() || is_named(ms) { fail bad("a subquery after IN must return ${if ms.len() > 1 && !is_named(ms) { "${ms.len()} columns" } else { "one column" }}, not ${fields.len()}") }
+    let out: Vec<Expr> = []
+    for k in 0..ms.len() { out.push(bind_compare(.Eq, get_field(x, k), fields[k].col())?) }
+    out
+}
+
+priv fn every_one(es: Vec<Expr>) -> Expr {
+    let out = es[0].clone()
+    for i in 1..es.len() { out = fold(Expr { op: .And, ty: .Bool, args: [move out, es[i].clone()] }) }
+    out
+}
+
+/// `(a, b) IN (SELECT x, y ...)` as a value. NULL when a row could be equal, if only its nulls were known.
+priv fn row_in(mut c: Ctx, db: Db, s: Scope, eqs: Vec<Expr>, move p: Plan, open: bool) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if !open {
+        let rel = execute(p.clone(), db)?
+        let n: u64 = 0
+        for ch in rel.chunks { n += ch.len }
+        // A few rows are quicker to compare with one by one.
+        if n <= 100 || !s.subqueries {
+            if n > 1000 { fail Error.new("Not implemented: IN with several columns and more than 1000 rows here; use it in WHERE") }
+            let out = Expr.bool_const(false)
+            for ch in rel.chunks { for i in 0..ch.len {
+                let row = every_one(eqs)
+                for k in 0..p.fields.len() { put_exprs(mut row, [p.fields[k].col()], [const_of(ch.cols[k].window(i, i + 1))]) }
+                out = fold(Expr { op: .Or, ty: .Bool, args: [move out, refold(row)] })
+            } }
+            return out
+        }
+    }
+    need_place(s)?
+    let hit = every_one(eqs)
+    let equal = Plan { kind: .Filter, exprs: [hit.clone()], fields: p.fields.clone(), est: p.est, kids: [p.clone()] }
+    let maybe = Plan { kind: .Filter, exprs: [Expr { op: .IsNull, ty: .Bool, args: [move hit] }], fields: p.fields.clone(), est: p.est, kids: [move p] }
+    let found = pend(mut c, db, count_rows(mut c, move equal, []), true)?
+    let unsure = pend(mut c, db, count_rows(mut c, move maybe, []), true)?
+    Expr { op: .Case, ty: .Bool, flag: true, args: [more_than(found[0].clone(), Expr.int_const(0)), Expr.bool_const(true), more_than(unsure[0].clone(), Expr.int_const(0)), null_const(.Bool), Expr.bool_const(false)] }
+}
+
+/// Works out what is constant now that a constant has taken the place of a column.
+priv fn refold(e: Expr) -> Expr {
+    let out = e.clone()
+    for i in 0..out.args.len() { out.args[i] = refold(e.args[i]) }
+    fold(move out)
+}
+
 /// `x > ANY (SELECT ...)`: comparing with the smallest or the largest value is enough.
 pub fn any_value(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let x = bind(mut c, db, e.args[0], s)?
@@ -227,11 +276,11 @@ pub fn any_value(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.task
     if open { need_place(s)? }
     let y = p.fields[0].col()
     if y.ty == .Null { y = coerce(move y, .Int)? }
-    let ty = y.ty
+    let ty = y.ty.clone()
     let a = count_rows(mut c, move p, [move y])
     for k in [AggKind.Min, AggKind.Max] {
-        a.aggs.push(AggCall { kind: k, arg: 0, ty })
-        a.fields.push(Field { id: c.id(), name: "edge", ty })
+        a.aggs.push(AggCall { kind: k, arg: 0, ty: ty.clone() })
+        a.fields.push(Field { id: c.id(), name: "edge", ty: ty.clone() })
     }
     let v = pend(mut c, db, move a, open)?
     let op: Op = match e.text { "<>" => .Ne, "<" => .Lt, "<=" => .Le, ">" => .Gt, _ => .Ge }
@@ -266,7 +315,12 @@ pub fn bind_membership(mut c: Ctx, db: Db, e: Expr, negated: bool, s: Scope) nee
     }
     let x = bind(mut c, db, e.args[0], s)?
     let (p, open) = plan_inside(mut c, db, q, s)?
-    if p.fields.len() != 1 { fail bad("a subquery after IN must return one column") }
+    if p.fields.len() != 1 {
+        let eqs = row_matches(x, p.fields)?
+        if !negated { c.pending.push(Pending { plan: move p, conds: eqs, kind: .Semi }); return }
+        c.pending.push(Pending { plan: move p, conds: [Expr { op: .Distinct, ty: .Bool, args: [every_one(eqs), Expr.bool_const(false)] }], kind: .Anti })
+        return
+    }
     let hit = bind_compare(.Eq, move x, p.fields[0].col())?
     if !negated { c.pending.push(Pending { plan: move p, conds: [move hit], kind: .Semi }); return }
     if !open { c.pending.push(Pending { plan: move p, conds: [move hit], kind: .AntiNull }); return }
@@ -392,7 +446,7 @@ priv fn unlink(mut c: Ctx, p: Plan, out: [Field], loose: bool) -> Option<(Plan, 
                 if l.op != .Eq { return .None }
                 let k: u64 = if covered(l.args[0], kid.fields) { 0 } else { 1 }
                 if !covered(l.args[k], kid.fields) || !reads_any(l.args[k], kid.fields) || reads_any(l.args[1 - k], kid.fields) { return .None }
-                let f = Field { id: c.id(), name: show_expr(l.args[k]), ty: l.args[k].ty }
+                let f = Field { id: c.id(), name: show_expr(l.args[k]), ty: l.args[k].ty.clone() }
                 keys.push(std.mem.replace(mut l.args[k], f.col()))
                 fields.push(move f)
             }

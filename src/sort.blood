@@ -13,7 +13,7 @@ pub fn order_bits(a: Arg, i: u64) -> u64 {
             if b >> 63 == 1 { ~b } else { b | 0x8000000000000000 }
         }
         .Bool => a.bools[i].to_u64()
-        .Str | .List { .. } => text_bits(a.text(i), 0)
+        .Str | .List { .. } | .Struct { .. } => text_bits(a.text(i), 0)
         _ => a.ints[i].to_u64() ^ 0x8000000000000000
     }
 }
@@ -97,7 +97,7 @@ priv fn codes_of(keys: Vec<Arg>, spec: Vec<OrderBy>, n: u64) -> (Vec<u64>, Vec<u
     // Bytes to leave out of the text key that comes after the packed ones.
     let same: u64 = 0
     for k in 0..keys.len() {
-        let ty = keys[k].ty
+        let ty = keys[k].ty.clone()
         if ty == .Float { break }
         let p = Packed { key: k, lo: std.i64.MAX, hi: std.i64.MIN, shift: 0, nulls: false }
         if ty == .Bool { p.ints = Vec.from_fn(n, { i => keys[k].bools[i].to_i64() }) }

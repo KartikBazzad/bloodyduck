@@ -28,3 +28,5 @@ select count(*) from a where not exists (select 1 from b where b.i = a.i and b.i
 select count(*) from (select id, i from a where i not in (select i from b where i is null)) x where i in (select j from c where k < 9);
 -- check
 select count(*) from a where i not in (select i from b where i = 3) and i in (select j from c) and i is not null;
+create table n as select range a, case when range = 1 then null else 9 end b from range(4); select a, a in (b, 7), a not in (b, 0), a in (b, null), a in (b, a) from n order by a;
+create table n as select range::varchar a, case when range = 1 then null else '9' end b from range(4); select a from n where a not in (b, '7') order by a;

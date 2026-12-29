@@ -11,6 +11,7 @@ the order it is written. For the details of the language, see the [SQL reference
 - [Totals and tables for reading](#totals-and-tables-for-reading)
 - [Matching by the nearest time](#matching-by-the-nearest-time)
 - [Lists in a column](#lists-in-a-column)
+- [Values that belong together](#values-that-belong-together)
 - [Files](#files)
 - [Many files as one table](#many-files-as-one-table)
 - [Views and changing tables](#views-and-changing-tables)
@@ -280,6 +281,57 @@ order by id;
 ```
 
 The [reference](SQL.md#lists) has all of them.
+
+## Values that belong together
+
+A struct keeps several values in one column, each with a name. That suits data that comes in groups, such as a
+place with its two coordinates:
+
+```sql
+create table nests (id bigint, place struct(name varchar, lat double, lon double), eggs struct(day date, n int)[]);
+insert into nests values
+  (1, {'name': 'North pond', 'lat': 52.52, 'lon': 13.4}, [{'day': '2024-04-02', 'n': 1}, {'day': '2024-04-05', 'n': 4}]),
+  (2, {'name': 'Reeds', 'lat': 52.5, 'lon': 13.38}, [{'day': '2024-04-03', 'n': 2}]);
+select id, place.name, eggs[-1].n as eggs, eggs[1].day as first from nests where place.lat > 52 order by id;
+```
+
+```text
+┌────────┬────────────┬────────┬────────────┐
+│ id     │ name       │ eggs   │ first      │
+│ bigint │ varchar    │ bigint │ date       │
+├────────┼────────────┼────────┼────────────┤
+│      1 │ North pond │      4 │ 2024-04-02 │
+│      2 │ Reeds      │      2 │ 2024-04-03 │
+└────────┴────────────┴────────┴────────────┘
+2 rows
+```
+
+`unnest()` opens a list of structs. With `recursive := true` each field becomes a column:
+
+```sql
+select id, unnest(eggs, recursive := true) from nests;
+```
+
+```text
+┌────────┬────────────┬────────┐
+│ id     │ day        │ n      │
+│ bigint │ date       │ bigint │
+├────────┼────────────┼────────┤
+│      1 │ 2024-04-02 │      1 │
+│      1 │ 2024-04-05 │      4 │
+│      2 │ 2024-04-03 │      2 │
+└────────┴────────────┴────────┘
+3 rows
+```
+
+To compare several columns at once, put them in brackets. This finds the last count of each nest:
+
+```sql
+with counts as (select id, unnest(eggs, recursive := true) from nests)
+select * from counts where (id, day) in (select id, max(day) from counts group by id) order by id;
+```
+
+[More about structs](SQL.md#structs) is in the reference.
 
 ## Files
 

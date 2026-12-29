@@ -715,9 +715,9 @@ priv fn finish(c: PqCol, move r: Reading) -> Column fails { Error } {
             for i in 0..n {
                 if a.is_valid(i) { v[i] = big_endian(a.text(i)) ?? fail Error.new("Out of Range Error: a value in \"${c.name}\" needs more than 64 bits, which ${c.ty.name()} does not have here") }
             }
-            return Column { ty: c.ty, len: n, ints: v, valid: out.valid.clone() }
+            return Column { ty: c.ty.clone(), len: n, ints: v, valid: out.valid.clone() }
         }
     }
-    out.ty = c.ty
+    out.ty = c.ty.clone()
     out
 }

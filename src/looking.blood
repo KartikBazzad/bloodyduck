@@ -85,6 +85,12 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
 }
 
 /// A name as it has to be written in SQL.
+/// A field inside the name of a type. Unlike `quoted`, capitals need no quotes, as in DuckDB.
+pub fn field_name(name: str) -> str {
+    let low = name.lower()
+    if quoted(low) == low { name.clone() } else { "\"${name.replace("\"", "\"\"")}\"" }
+}
+
 pub fn quoted(name: str) -> str {
     let b: [u8] = name
     let plain = b.len() > 0 && !(b[0] >= '0' && b[0] <= '9') && !is_reserved(name)
@@ -123,7 +129,7 @@ priv fn summarize(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks
     c.ctes.push(Cte { name: SUMMARY.clone(), cols: names, sel: q.clone(), uses: if plain_table(q).is_some() { 1 } else { 2 }, level: c.outer.len() })
     let rows: Vec<Vec<Option<str>>> = []
     for i in 0..fields.len() {
-        let ty = fields[i].ty
+        let ty = fields[i].ty.clone()
         let amount = ty is .Int | .Float | .Dec { .. }
         let moment = ty is .Date | .Time
         let kind = ty.name()

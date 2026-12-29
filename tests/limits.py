@@ -246,5 +246,23 @@ def failures():
             expect(f"{bad!r} is refused", p.returncode == 1, p.stdout)
     return ok
 
-parts = {"answers": answers, "memory": memory, "larger": larger, "failures": failures}
+def nesting():
+    """What is deep or long either works or is refused with a reason. It must never run out of stack."""
+    ok = True
+    around = {"structs": ("{'a': ", "}"), "brackets": ("(", ")"), "lists": ("[", "]"), "calls": ("abs(", ")"), "cases": ("case when true then ", " end"), "subqueries": ("(select ", ")"), "not": ("not ", ""), "signs": ("- ", "")}
+    shapes = {k: (lambda n, a=a, b=b: "select " + a * n + "1" + b * n) for k, (a, b) in around.items()}
+    shapes |= {"from": lambda n: "select * from " + "(select * from " * n + "range(2)" + ")" * n, "joins": lambda n: "select * from " + "(" * n + "range(2) t cross join range(1) u" + ")" * n, "plus": lambda n: "select range" + "+1" * n + " from range(9)", "text": lambda n: "select 'a'" + "||'b'" * n, "casts": lambda n: "select 1" + "::int" * n,
+        "slices": lambda n: "select l" + "[1:]" * n + " from (select [1] l)", "union": lambda n: " union all ".join(["select 1"] * n), "types": lambda n: "select null::" + "struct(a " * n + "int" + ")" * n, "text of structs": lambda n: "select '" + "{a: " * n + "1" + "}" * n + "'::struct(a int)", "text of lists": lambda n: "select '" + "[" * n + "1" + "]" * n + "'::int[]"}
+    for name, make in shapes.items():
+        for n in (45, 90, 130, 199, 700, 5000):
+            p = subprocess.run([DUCK, "-csv", "-c", make(n)], capture_output=True, text=True, timeout=170)
+            good = p.returncode in (0, 1) and "blood" not in p.stderr and (n > 45 or p.returncode == 0 or name.startswith("text of"))
+            if not good: ok = False; print(f"FAIL {n} {name}: {p.returncode} {p.stderr[:200]}")
+    for word, want in (("or", "5000"), ("and", "0")):
+        p = subprocess.run([DUCK, "-csv", "-c", "select count(*) from range(9999) t(x) where " + f" {word} ".join(f"x = {i}" for i in range(5000))], capture_output=True, text=True, timeout=170)
+        if p.stdout.split()[1:] != [want]: ok = False; print(f"FAIL 5000 terms with {word}: {p.stdout[:99]} {p.stderr[:200]}")
+    if ok: print(f"{len(shapes)} kinds of nesting work or are refused")
+    return ok
+
+parts = {"answers": answers, "memory": memory, "larger": larger, "failures": failures, "nesting": nesting}
 sys.exit(not all([parts[a]() for a in args or parts]))

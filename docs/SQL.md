@@ -5,7 +5,7 @@ BloodyDuck follows DuckDB's dialect. What works, works the same, unless
 
 - [Statements](#statements) · [Changing tables](#changing-tables) · [Looking around](#looking-around)
 - [Queries](#queries) · [Joins](#joins) · [Subqueries and recursion](#subqueries-and-recursion) · [Totals and pivots](#totals-and-pivots)
-- [Types](#types) · [Operators](#operators) · [Lists](#lists) · [Regular expressions](#regular-expressions)
+- [Types](#types) · [Operators](#operators) · [Lists](#lists) · [Structs](#structs) · [Regular expressions](#regular-expressions)
 - [Reading files](#reading-files) · [Writing files](#writing-files)
 - [Functions](#functions) · [Aggregates](#aggregates) · [Window functions](#window-functions)
 - [Where answers differ](#where-answers-differ) · [Not supported](#not-supported)
@@ -173,6 +173,8 @@ NULL. `PIVOT` finds the columns by itself, or takes them from `IN (...)`. Both `
 | `DATE` | | `date '2024-03-01'` |
 | `TIMESTAMP` | `DATETIME` | Microseconds, without a time zone |
 | `INT[]`, `VARCHAR[]`, `INT[][]` and so on | | [Lists](#lists) of any of these, and lists of lists |
+| `STRUCT(a INT, b VARCHAR)` | `ROW(a INT, b VARCHAR)` | [Structs](#structs): several values with names |
+| `TUPLE(INT, VARCHAR)` | | The same without names |
 
 Numbers written with a point are DECIMAL, so `0.1 + 0.2` is exactly `0.3`. Division with `/` gives a DOUBLE,
 and `//` a whole number. Convert with `CAST(x AS type)` or `x::type`; `TRY_CAST` gives NULL instead of an
@@ -195,7 +197,8 @@ need a cast.
 | Text | `\|\|`, `LIKE` (`~~`), `ILIKE` (`~~*`), `^@` (starts with), `SIMILAR TO`, `~` and `~*` for [patterns](#regular-expressions) |
 | Bits | `& \| ~ << >>`, `xor()` |
 | Dates | `day + 1`, `day - day`, `day + INTERVAL 2 MONTH` |
-| [Lists](#lists) | `l[1]`, `l[2:3]`, `l \|\| [4]`, `&&`, `@>`, `<@`, `x IN l`, `x = ANY(l)` |
+| [Lists](#lists) | `l[1]`, `l[2:3]`, `l \|\| [4]`, `&&`, `@>`, `<@`, `x IN l`, `x = ANY(l)`. `+` joins lists too |
+| [Structs](#structs) | `s.a`, `s['a']`, `(a, b) IN (...)` |
 
 ## Lists
 
@@ -246,6 +249,47 @@ select list_transform([1, 2, 3], lambda x: x * 10) as tens, [x for x in [1, 2, 3
 | As vectors | `list_distance` `list_cosine_similarity` `list_cosine_distance` `list_inner_product` (`list_dot_product`) `list_negative_inner_product` (`list_negative_dot_product`) |
 
 All that begin with `list_` can also be written with `array_`, except the aggregates.
+
+## Structs
+
+A struct holds a fixed set of values that belong together, each with a name and a type of its own. Structs can be stored,
+compared, sorted, grouped and joined, can sit in lists and hold lists, and have other structs inside.
+
+```sql
+create table rings (id bigint, bird struct(name varchar, age int), seen struct(place varchar, times int)[]);
+insert into rings values (1, {'name': 'Ann', 'age': 3}, [{'place': 'pond', 'times': 2}, {'place': 'reeds', 'times': 1}]),
+                         (2, {'name': 'Bo', 'age': null}, []), (3, null, null);
+select id, bird.name, seen[1].place as first, struct_update(bird, age := coalesce(bird.age, 0) + 1) as older from rings order by id;
+select id, bird.* from rings where bird.age > 1;
+```
+
+`s.a` and `s['a']` take a field out, whatever the case of its name. A name with a point is first looked up as `table.column`,
+and then as `column.field`. The name of a table alone gives the whole row as a struct, as in `select r from rings r`. If a struct
+is NULL, so are its fields. A field that does not exist is an error.
+
+`unnest(s)` and `s.*` make a column of each field. A list of structs takes two steps, or `recursive := true`:
+
+```sql
+select id, unnest(seen, recursive := true) from rings;
+select id, s.place, s.times from rings, unnest(seen) u(s);
+```
+
+Several values in brackets are a struct without names, which `row(a, b)` makes as well. This is how to compare more than one
+column at once. Its values are taken out by place, as in `r[1]`:
+
+```sql
+select species, day from birds where (species, day) in (select species, max(day) from birds group by species) order by species;
+```
+
+| | |
+|---|---|
+| Making them | `{'a': 1, 'b': 'x'}`, `struct_pack(a := 1, b := 'x')`, `row(1, 'x')`, `(1, 'x')`, `'{a: 1, b: x}'::STRUCT(a INT, b VARCHAR)` |
+| One field | `struct_extract(s, 'a')`, and by place `struct_extract_at(s, 1)` |
+| Changed copies | `struct_insert(s, c := 2)` adds fields, `struct_update(s, a := 2)` replaces or adds them, `struct_concat(s, t)` joins two |
+| About the fields | `struct_keys(s)` `struct_values(s)` `struct_contains(s, value)` (`struct_has`) `struct_position(s, value)` (`struct_indexof`) |
+
+Structs with different fields, in a list, a `CASE` or a `UNION`, become one with the fields of both, and NULL where one is
+missing. Structs compare field by field, in their order. Inside them NULL is equal to NULL and greater than everything else.
 
 ## Regular expressions
 
@@ -328,8 +372,8 @@ copy (select species, count(*) as n from birds group by species) to 'counts.csv'
 copy birds to 'export.txt' (format parquet);
 ```
 
-CSV files hold [lists](#lists) as text like `[1, 2]`, which `COPY ... FROM` reads back into a list column. They cannot go
-into Parquet files yet.
+CSV files hold [lists](#lists) and [structs](#structs) as text like `[1, 2]` and `{'a': 1}`, which `COPY ... FROM` reads back into
+columns of these types. They cannot go into Parquet files yet.
 
 The format follows from the name, or from `FORMAT csv` or `FORMAT parquet`. Parquet files are compressed
 with Snappy. The file is written while the query runs, under another name. It gets its own name when it is
@@ -433,6 +477,7 @@ which may be columns. `QUALIFY` filters by the result.
   never rounded. A written number that does not fit is read as DOUBLE.
 - **`list_distinct`** keeps the order of the list. DuckDB's result comes in any order.
 - **`[]` on its own** makes a column of BIGINT[] in a new table. DuckDB's cannot hold values.
+- **A struct with a number in one row and text in another** needs a CAST, as do lists. DuckDB makes both text.
 - **`now()`** is a TIMESTAMP in local time. DuckDB's has a time zone.
 - **`approx_quantile`** gives the exact value, and `approx_count_distinct` another estimate than DuckDB's, usually
   within 5%.
@@ -450,7 +495,7 @@ which may be columns. `QUALIFY` filters by the result.
 
 ## Not supported
 
-**Types.** No structs or maps, so no `histogram` or `list_zip`. No lists of quantiles, and no `arg_min(x, y, n)`. No lists of
+**Types.** No maps, so no `histogram`, and no `list_zip`. No structs without fields, as in `{}`. No lists of quantiles, and no `arg_min(x, y, n)`. No lists of
 a fixed size, as in `INT[3]`. No BLOB, TIME, UUID or INTERVAL values: an interval can only be written directly after `+` or
 `-`, or in `date_add()`, `time_bucket()` and window frames. No time zones.
 
@@ -461,7 +506,7 @@ a fixed size, as in `INT[3]`. No BLOB, TIME, UUID or INTERVAL values: an interva
 - A subquery in the `ON` of a join cannot read the query around it. Neither can a recursive query, a `LIMIT` with a
   percentage or a `FULL JOIN` whose parts would need it.
 - `ASOF SEMI` and `ASOF ANTI` joins, `POSITIONAL JOIN`, and samples.
-- Several columns at once, as in `(a, b) IN (...)`.
+- `(a, b) IN (SELECT ...)` outside of `WHERE`, with more than 1,000 rows, in the places where a subquery cannot be joined.
 - `COLUMNS()` with a function, or in `WHERE`.
 - `EXCLUDE` in window frames, and `DISTINCT` and `IGNORE NULLS` in window functions.
 
@@ -474,6 +519,9 @@ a fixed size, as in `INT[3]`. No BLOB, TIME, UUID or INTERVAL values: an interva
 rows a recursive query finds, the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg`, `list` or `mode`, and the hashed side of an outer,
 `SEMI` or `ANTI` join without an equality or with one key in most of its rows. `string_agg` can return 4 GB at
 most, and so can `list`.
+
+Brackets, calls and subqueries can be 100 deep, and a chain like `1 + 1 + ...` can have 200 steps without brackets.
+`AND` and `OR` can join thousands of conditions.
 
 **Running.** One process writes, one statement at a time. Saving to the database file cannot be stopped with
 Ctrl-C. On the web page a transaction has to begin and end in one run, and there are no files.

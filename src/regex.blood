@@ -274,7 +274,7 @@ pub fn regex_func(e: Expr, b: Batch) -> Column fails { Error } {
     let valid: Vec<Arg> = [a]
     if !fixed { valid.push(pats.arg()) }
     if e.func == .RxReplace { valid.push(with.arg()) }
-    let c = Column { ty: e.ty, len: b.len, valid: all_valid(valid) }
+    let c = Column { ty: e.ty.clone(), len: b.len, valid: all_valid(valid) }
     let desk = RxDesk {}
     let ps = Patterns {}
     if e.ty == .Bool {

@@ -15,6 +15,10 @@ pub fn Type.scale(t: Type) -> u8 { if t is .Dec { s, .. } { s } else { 0 } }
 
 pub fn Type.is_dec(t: Type) -> bool { t is .Dec { .. } }
 
+pub fn Kind.scale(k: Kind) -> u8 { if k is .Dec { s, .. } { s } else { 0 } }
+
+pub fn Kind.is_dec(k: Kind) -> bool { k is .Dec { .. } }
+
 /// Stored values with `w` digits lie strictly between minus this and this.
 pub fn dec_limit(w: u8) -> i64 { if w <= 18 { POW10[w] } else { std.i64.MAX } }
 

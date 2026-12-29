@@ -108,7 +108,7 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
             i += 2
             continue
         }
-        if "()+-*/%<>=,.;:[]&|~^".contains(std.text.from_utf8_lossy(s[i..i + 1])) {
+        if "()+-*/%<>=,.;:[]{}&|~^".contains(std.text.from_utf8_lossy(s[i..i + 1])) {
             out.push(Tok { kind: .Sym, text: std.text.from_utf8_lossy(s[i..i + 1]), at })
             i += 1
             continue

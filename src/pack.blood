@@ -115,7 +115,7 @@ pub fn pack(c: Column) -> Vec<u8> {
             if nulls { put_nums(mut out, fill_nulls(c.ints, c.valid)) } else { put_nums(mut out, c.ints) }
         }
         .Float => if nulls { pack_floats(mut out, fill_nulls(c.floats, c.valid), nulls) } else { pack_floats(mut out, c.floats, nulls) }
-        .Str | .List { .. } => pack_text(mut out, c, nulls)
+        .Str | .List { .. } | .Struct { .. } => pack_text(mut out, c, nulls)
     }
     if nulls { put_nums(mut out, Vec.from_fn(c.len, { i => if c.valid[i] != 0 { 1i64 } else { 0 } })) }
     out.push_u64_le(0)
@@ -217,14 +217,14 @@ priv fn fits(kind: u8, ty: Type) -> bool {
     match ty {
         .Bool | .Null => kind == K_BITS || kind == K_BOOL
         .Float => kind == K_FLOAT || kind == K_RAW || kind == K_SCALED
-        .Str | .List { .. } => kind == K_WORDS || kind == K_CODES || kind == K_TEXT || kind == K_DICT
+        .Str | .List { .. } | .Struct { .. } => kind == K_WORDS || kind == K_CODES || kind == K_TEXT || kind == K_DICT
         .Int | .Date | .Time | .Dec { .. } => kind == K_NUMS || kind == K_INT
     }
 }
 
 /// Rebuilds a column from its block.
 pub fn unpack(d: [u8], ty: Type, len: u64) -> Column fails { Error } {
-    let c = Column { ty }
+    let c = Column { ty: ty.clone() }
     unpack_into(mut c, d, ty, len)?
     c
 }
@@ -232,7 +232,7 @@ pub fn unpack(d: [u8], ty: Type, len: u64) -> Column fails { Error } {
 /// The same in the memory of a column that is no longer needed. After a failure it holds nothing useful.
 pub fn unpack_into(mut c: Column, d: [u8], ty: Type, len: u64) fails { Error } {
     if d.len() < 8 || !fits(d[0], ty) || (!is_old_block(d) && !could_hold(d, len)) { fail broken() }
-    if c.ty != ty { c = Column { ty } }
+    if c.ty != ty { c = Column.new(ty) }
     c.len = len
     let width = d[1]
     let at: u64 = 8
@@ -351,7 +351,7 @@ priv fn get_offsets(d: [u8], mut at: u64, n: u64) -> Vec<u32> fails { Error } {
 
 /// One column of a chunk, read from the database file.
 pub fn Chunk.load(g: Chunk, file: [u8], checked: [std.sync.Atomic<u32>], col: u64, ty: Type) -> Column fails { Error } {
-    let c = Column { ty }
+    let c = Column { ty: ty.clone() }
     g.load_into(mut c, file, checked, col, ty)?
     c
 }

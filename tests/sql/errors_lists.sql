@@ -91,3 +91,8 @@ select max(l) + 1 from t;
 select l::int from t;
 select '[1'::int[];
 select '[a]'::int[];
+select [1] - [1];
+select [1] + ['a'];
+select [1] * 2;
+select x // y from (select [1] x, [2] y);
+select x % x from (select [[1]] x);

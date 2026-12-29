@@ -34,7 +34,7 @@ priv fn prepare_list(k: Call, c: Chunk, pl: Places, mut r: Ready) needs { std.ta
             r.ids = Vec.from_fn(n, { i => if x.is_valid(pl.rows[i].to_u64()) { rank[pl.rows[i]] } else { NO_ROW } })
         }
         .Mode => {
-            let g = Groups.new([x.ty], [])
+            let g = Groups.new([x.full()], [])
             let ids = Vec.filled<u32>(n, 0)
             let at: u64 = 0
             while at < n {
@@ -232,7 +232,7 @@ priv fn list_values(k: Call, c: Chunk, pl: Places, r: Ready, los: Vec<u32>, his:
             if s.n == 0 { out.push_from(blank.arg(), 0); continue }
             let (a, b, along) = cont_place(q, s.n)
             let lo = order_bits(x, r.sorted[s.nth(a)].to_u64())
-            push_between(mut out, x.ty, lo, if a == b { lo } else { order_bits(x, r.sorted[s.nth(b)].to_u64()) }, along)
+            push_between(mut out, x.full(), lo, if a == b { lo } else { order_bits(x, r.sorted[s.nth(b)].to_u64()) }, along)
         } else if same { sel.push(sel[i - 1]) }
         else if quant { sel.push(if s.n == 0 { NO_ROW } else { r.sorted[s.nth(disc_place(q, s.n))] }) }
         else if s.most == 0 { sel.push(NO_ROW) }

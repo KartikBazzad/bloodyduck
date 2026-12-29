@@ -22,6 +22,8 @@ pub enum Func {
     ListValue, ListOne, ListGet, ListSlice, ListLen, ListHas, ListAt, ListAny, ListCat, ListSort, ListGrade, ListReverse, ListDistinct, ListUnique, ListHasAny, ListHasAll, ListIntersect, ListResize, ListSelect, ListWhere, ListFlat, ListJoin, ListRepeat, ListMath, ListRange
     ListFold, ListMap, ListFilter, ListReduce
     TextSplit, TextSlice, RxSplit, RxAll
+    // structs.blood
+    StructPack, StructGet
 }
 
 pub struct FuncInfo {
@@ -198,7 +200,7 @@ priv fn map_float(a: Arg, f: f64 -> f64) -> Column {
 }
 
 priv fn map_int(a: Arg, ty: Type, f: i64 -> i64) -> Column {
-    let c = Column { ty, len: a.len, valid: a.valid.to_vec(), ints: Vec.filled<i64>(a.len, 0) }
+    let c = Column { ty: ty.clone(), len: a.len, valid: a.valid.to_vec(), ints: Vec.filled<i64>(a.len, 0) }
     for i in 0..a.len { if a.is_valid(i) { c.ints[i] = f(a.ints[i]) } }
     c
 }
@@ -244,21 +246,21 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         .Abs => {
             if a.ty == .Float { return map_float(a, { x => x.abs() }) }
             for i in 0..n { if a.ints[i] == std.i64.MIN { fail Error.new("Out of Range Error: overflow in abs of BIGINT") } }
-            map_int(a, a.ty, { x => x.abs() })
+            map_int(a, a.full(), { x => x.abs() })
         }
         .Round | .Floor | .Ceil if a.ty.is_dec() => {
             let s = a.ty.scale()
-            if e.ty == a.ty { return a.to_column() }
+            if e.ty.kind() == a.ty { return a.to_column() }
             let m = pow10_or_max(s.to_u64())
             if e.func == .Floor { return map_int(a, e.ty, { x => x.div_floor(m) }) }
             if e.func == .Ceil { return map_int(a, e.ty, { x => -((-x).div_floor(m)) }) }
             // Digits before the point can be rounded away too: round(155.5, -1) is 160.
             let places = if v.len() > 1 && n > 0 && v[1].is_valid(0) { std.num.max(v[1].ints[0], -30) } else { 0 }
             let back = if places < 0 { (-places).to_u64() } else { 0 }
-            let c = Column { ty: e.ty, len: n, valid: if v.len() > 1 { both_valid(a, v[1]) } else { a.valid.to_vec() }, ints: Vec.filled<i64>(n, 0) }
+            let c = Column { ty: e.ty.clone(), len: n, valid: if v.len() > 1 { both_valid(a, v[1]) } else { a.valid.to_vec() }, ints: Vec.filled<i64>(n, 0) }
             for i in 0..n {
                 let short = rescale(a.ints[i], s.to_u64() + back, e.ty.scale().to_u64()) ?? 0
-                c.ints[i] = rescale(short, 0, back) ?? fail Error.new("Out of Range Error: overflow in round of ${a.ty.name()}")
+                c.ints[i] = rescale(short, 0, back) ?? fail Error.new("Out of Range Error: overflow in round of ${a.full().name()}")
             }
             c
         }
@@ -294,7 +296,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         .Greatest | .Least => {
             // Nulls are skipped, as in DuckDB.
             let want: Ordering = if e.func == .Greatest { .Greater } else { .Less }
-            let c = Column { ty: e.ty }
+            let c = Column { ty: e.ty.clone() }
             for i in 0..n {
                 let best: u64 = 0
                 for k in 1..v.len() {
@@ -305,7 +307,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
             c
         }
         .NullIf => {
-            let c = Column { ty: e.ty }
+            let c = Column { ty: e.ty.clone() }
             let blank = Column.nulls(e.ty, 1)
             for i in 0..n { if v[1].is_valid(i) && v[1].bools[i] != 0 { c.push_from(blank.arg(), 0) } else { c.push_from(a, i) } }
             c
@@ -331,7 +333,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         }
         .StrPos | .StartsWith | .EndsWith | .Contains => {
             let t = v[1]
-            let c = Column { ty: e.ty, len: n, valid: both_valid(a, t) }
+            let c = Column { ty: e.ty.clone(), len: n, valid: both_valid(a, t) }
             for i in 0..n {
                 let s = a.text(i)
                 let k = t.text(i)
@@ -403,6 +405,8 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         .DayName | .MonthName | .LastDay | .Strftime | .Strptime | .MakeTime | .EpochUs | .EpochMs | .EpochNs | .FromEpoch | .DateSub | .TimeBucket => date_func(e, v, n)?
         .Chr | .Ascii | .Unicode | .ByteLen | .BitLen | .Levenshtein | .Hamming | .Jaccard | .ConcatWs | .Translate | .TrimSet | .LTrimSet | .RTrimSet | .Hex | .Bin | .ToBase | .Md5 | .Sha1 | .Sha256 => text_func(e, v, n)?
         .ListValue | .ListOne | .ListGet | .ListSlice | .ListLen | .ListHas | .ListAt | .ListAny | .ListCat | .ListSort | .ListGrade | .ListReverse | .ListDistinct | .ListUnique | .ListHasAny | .ListHasAll | .ListIntersect | .ListResize | .ListSelect | .ListWhere | .ListFlat | .ListJoin | .ListRepeat | .ListMath | .ListRange | .TextSplit | .TextSlice => list_func(e, v, n)?
+        .StructPack => close_structs(v, e.ty, n, [])
+        .StructGet => take_field(a, e.int.to_u64(), e.ty)
         _ => math_func(e, v, n)?
     }
 }
@@ -546,7 +550,7 @@ priv fn coalesce(e: Expr, b: Batch) -> Column fails { Error } {
         if miss.len() == 0 { break }
         let sub = gather_batch(b, miss)
         let alt = eval(e.args[k], b.with(sub, miss.len()))?
-        let c = Column { ty: e.ty }
+        let c = Column { ty: e.ty.clone() }
         let at: u64 = 0
         for i in 0..b.len {
             if first.valid[i] != 0 { c.push_from(first.arg(), i) } else { c.push_from(alt.arg(), at); at += 1 }

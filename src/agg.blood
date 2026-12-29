@@ -376,7 +376,7 @@ pub fn AggCol.step(mut a: AggCol, x: Arg, i: u64, g: u64) {
                     let o = float_cmp(v, a.f[g])
                     if first || (a.kind != .First && o == want) { a.f[g] = v }
                 }
-                .Str | .List { .. } => {
+                .Str | .List { .. } | .Struct { .. } => {
                     if first || (a.kind != .First && std.bytes.cmp(x.text(i), a.text[g]) == want) { a.text[g] = x.text(i).to_vec() }
                 }
                 .Bool => { let v = x.bools[i].to_i64(); if first || (a.kind != .First && v.cmp(a.lo[g]) == want) { a.lo[g] = v } }
@@ -400,14 +400,14 @@ pub fn float_cmp(x: f64, y: f64) -> Ordering {
 
 /// Records values for a DISTINCT aggregate.
 priv fn AggCol.remember(mut a: AggCol, x: Arg, gid: [u32], n: u64) {
-    if a.seen.len() == 0 { a.seen.push(Groups.new([.Int, a.input], [])) }
+    if a.seen.len() == 0 { a.seen.push(Groups.new([.Int, a.input.clone()], [])) }
     let owner = Column { ty: .Int, len: n, ints: Vec.with_capacity<i64>(n) }
     for i in 0..n { owner.ints.push(if gid.len() == 0 { 0 } else { gid[i].to_i64() }) }
     a.remember_pairs(owner.arg(), x)
 }
 
 priv fn AggCol.remember_pairs(mut a: AggCol, owner: Arg, x: Arg) {
-    if a.seen.len() == 0 { a.seen.push(Groups.new([.Int, a.input], [])) }
+    if a.seen.len() == 0 { a.seen.push(Groups.new([.Int, a.input.clone()], [])) }
     if x.valid.len() > 0 {
         let sel = Vec.filled<u32>(x.len, 0)
         sel.truncate(select_set(x.valid, mut sel))
@@ -504,7 +504,7 @@ priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
                 let any = a.kind != .First
                 match a.input {
                     .Float => { if first || (any && float_cmp(o.f[i], a.f[g]) == want) { a.f[g] = o.f[i] } }
-                    .Str | .List { .. } => { if first || (any && std.bytes.cmp(o.text[i], a.text[g]) == want) { a.text[g] = o.text[i].clone() } }
+                    .Str | .List { .. } | .Struct { .. } => { if first || (any && std.bytes.cmp(o.text[i], a.text[g]) == want) { a.text[g] = o.text[i].clone() } }
                     _ => { if first || (any && o.lo[i].cmp(a.lo[g]) == want) { a.lo[g] = o.lo[i] } }
                 }
             }
@@ -550,7 +550,7 @@ pub fn AggCol.finish(a: AggCol, kind: AggKind, g: u64, mut out: Column) fails { 
         .StdPop => out.floats.push((a.f2[g] / n.to_f64()).sqrt())
         _ => match a.input {
             .Float => out.floats.push(a.f[g])
-            .Str | .List { .. } => out.push_text(a.text[g])
+            .Str | .List { .. } | .Struct { .. } => out.push_text(a.text[g])
             .Bool => out.bools.push(a.lo[g].to_u8())
             _ => out.ints.push(a.lo[g])
         }
@@ -594,7 +594,7 @@ pub fn Groups.into_rows(move g: Groups) -> Chunk needs { std.tasks.Tasks } fails
     for i in 0..g.aggs.len() {
         let from = if g.aggs[i].same == NONE { i } else { g.aggs[i].same }
         if keeps_row(g.aggs[i].kind) || keeps_list(g.aggs[i].kind) {
-            let want = AggCol { kind: g.aggs[i].kind, input: g.aggs[i].input, ty: g.aggs[i].ty, sep: g.aggs[i].sep.clone(), q: g.aggs[i].q }
+            let want = AggCol { kind: g.aggs[i].kind, input: g.aggs[i].input.clone(), ty: g.aggs[i].ty.clone(), sep: g.aggs[i].sep.clone(), q: g.aggs[i].q }
             c.cols.push(g.aggs[from].row_values(want, g.n)?)
             continue
         }
