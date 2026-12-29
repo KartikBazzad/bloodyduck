@@ -233,6 +233,7 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         .CreateTable | .CreateView => {
             let what = if s.kind == .CreateView { "view" } else { "table" }
             let at = db.find(s.name)
+            if db.find_given(s.name) is .Some(k) && db.given[k].stays { fail Error.new("Catalog Error: \"${s.name}\" already exists: it is a table of your program") }
             if at is .Some(i) {
                 let old = db.tables[i]
                 if s.if_exists { return Outcome { note: "\"${s.name}\" already exists" } }
@@ -264,6 +265,7 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         .Drop => {
             let .Some(i) = db.find(s.name) else {
                 if s.if_exists { return Outcome {} }
+                if db.find_given(s.name).is_some() { fail Error.new("Catalog Error: \"${s.name}\" is a table of your program, which has to take it back itself, with unregister()") }
                 fail Error.new("Catalog Error: ${if s.view { "view" } else { "table" }} \"${s.name}\" does not exist")
             }
             if s.view != (db.tables[i].view.len() > 0) { fail Error.new("Catalog Error: \"${s.name}\" is a ${if s.view { "table, not a view" } else { "view, not a table; use DROP VIEW" }}") }
@@ -296,6 +298,12 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             let names: Vec<str> = [t.name.clone() for t in db.tables]
             let rows = Column.new(.Int)
             for t in db.tables { rows.append(if t.view.len() > 0 { Column.nulls(.Int, 1).arg() } else { splat(Expr.int_const(t.rows().to_i64()), 1).arg() }) }
+            for t in db.given {
+                let n: u64 = 0
+                for c in t.chunks { n += c.len }
+                names.push(t.name.clone())
+                rows.append(splat(Expr.int_const(n.to_i64()), 1).arg())
+            }
             Outcome { rel: .Some(table_of(["name", "rows"], [text_column(names), move rows])) }
         }
         .Checkpoint => Outcome { note: "checkpoint", dirty: true }
@@ -327,6 +335,7 @@ pub fn describe_plan(p: Plan, db: Db, depth: u64, trace: Trace, mut out: Vec<str
     let what = match p.kind {
         .Scan => "SCAN ${if p.link == NONE { db.tables[p.table].name.clone() } else { show_files(db.sets[p.link]) }} [${std.text.join(named, ", ")}]"
         .Rows if p.rows.len() > 0 && p.rows[0].is_text() => "SCAN ${show_files(db.csvs[p.rows[0].places[0].at].set)} [${std.text.join(named, ", ")}]"
+        .Rows if p.rows.len() > 0 && p.rows[0].is_given() => "SCAN ${db.given_name(p.rows[0])} [${std.text.join(named, ", ")}]"
         .Rows => "ROWS"
         .Filter => "FILTER ${std.text.join(exprs, " AND ")}"
         .Project => "PROJECT ${std.text.join(exprs, ", ")}"

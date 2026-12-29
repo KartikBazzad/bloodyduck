@@ -7,6 +7,7 @@ The header describes every function. Everything that can call C can use it, and 
 - [A program](#a-program)
 - [How it behaves](#how-it-behaves)
 - [Arrow](#arrow)
+- [Your own tables](#your-own-tables)
 
 ## Get it
 
@@ -87,3 +88,23 @@ header, so there is no other library to link.
 | `DATE` | date32 |
 | `TIMESTAMP` | timestamp in microseconds, without a time zone |
 | Lists, structs | list, struct |
+
+## Your own tables
+
+A query can read Arrow arrays of your program as a table. `bduck_register()` takes them as an `ArrowArrayStream` of structs, with a
+field for each column:
+
+```text
+struct ArrowArrayStream rows = ...;
+if (bduck_register(db, "birds", &rows)) die(bduck_error(db));
+bduck_exec(db, "create table copy as from birds");
+bduck_unregister(db, "birds");
+```
+
+- **Nothing is copied.** The arrays have to stay as they are until the library releases them, which it does on the thread that calls
+  `bduck_unregister()`, `bduck_register()` with the same name, or `bduck_close()`.
+- **The stream** is read to its end and released at once, also when something is wrong with it.
+- **For one query only,** `bduck_missing()` says which tables a prepared query reads and the database does not have, and `bduck_bind_table()`
+  fills them in. This is how the Python package finds variables.
+- **Types:** all whole numbers, floating point numbers, booleans, text, dates, timestamps, decimals whose digits fit into 64 bits, lists, structs, maps (as lists of
+  structs with `key` and `value`), and dictionaries of all but lists and structs.

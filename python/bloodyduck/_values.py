@@ -12,6 +12,7 @@ from ._library import C
 _EPOCH = datetime.datetime(1970, 1, 1)
 _DAY = datetime.date(1970, 1, 1).toordinal()
 _DIGITS = 18  # What a DECIMAL has room for.
+EXACT = decimal.Context(prec=80)
 
 
 class Unfit(ValueError):
@@ -69,6 +70,15 @@ def _merge(a, b):
         one, two = dict(a[1]), dict(b[1])
         return ("struct", tuple((n, _merge(one.get(n), two.get(n))) for n in names))
     raise Unfit(f"a list cannot have both {_name(a)} and {_name(b)} in it")
+
+
+def micros(v):
+    """The microseconds since 1970 of a date or a datetime. With a time zone they count in UTC."""
+    if not isinstance(v, datetime.datetime):
+        return (v.toordinal() - _DAY) * 86400000000
+    if v.tzinfo is not None:
+        v = v.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return (v - _EPOCH) // datetime.timedelta(microseconds=1)
 
 
 def _name(t):

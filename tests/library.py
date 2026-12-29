@@ -5,6 +5,8 @@ library.py              all of these
 library.py c            the C program
 library.py package      what the package promises, Ctrl-C, forks and threads
 library.py values N S   N random Python values as parameters, from seed S, which have to come back as they were
+library.py tables       DataFrames and other tables of the program, once more as if there were no pyarrow
+library.py outside      every query of tests/sql that reads, over the same tables as Arrow arrays of all layouts
 library.py sql          every query of tests/sql, against what the program prints. With pyarrow and pandas, also through them
 """
 import datetime, decimal, gc, json, math, os, pathlib, random, re, signal, subprocess, sys, tempfile, threading, time
@@ -13,10 +15,15 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 import bloodyduck
 
+if "WITHOUT" in os.environ: sys.modules[os.environ["WITHOUT"]] = None
 try: import pyarrow
 except ImportError: pyarrow = None
 try: import pandas
 except ImportError: pandas = None
+try: import numpy
+except ImportError: numpy = None
+try: import polars
+except ImportError: polars = None
 D, T, Dec = datetime.date, datetime.datetime, decimal.Decimal
 done, bad = 0, 0
 
@@ -344,15 +351,270 @@ def plain(v):
     if isinstance(v, Pairs): return dict((f"{k}\0{i}", plain(x)) for i, (k, x) in enumerate(v.pairs))
     return [plain(x) for x in v] if isinstance(v, list) else v
 
-def sql():
+def all_queries():
     jobs = []
     for f in sorted((ROOT / "tests/sql").glob("*.sql")):
         setup, *queries = f.read_text().split("-- check\n")
         for i, q in enumerate(x for part in queries for x in re.split(r";[^;\n]*(?:\n|$)", part.strip() + "\n") if x.strip()):
             jobs.append((f"{f.stem}#{i + 1}", setup, q))
-    with ThreadPoolExecutor(4) as pool: got = list(pool.map(query, jobs))
+    return jobs
+
+def sql():
+    with ThreadPoolExecutor(4) as pool: got = list(pool.map(query, all_queries()))
     for problem, _ in got: check(problem is None, problem)
     print(f"SQL: {sum(p is None for p, _ in got)} of {len(got)} queries give what the program prints, {sum(s for _, s in got)} of them have no fixed answer")
+
+# ---- Tables from outside
+
+def other_layout(x, r):
+    """The same Arrow array in another of the many layouts, starting at an odd place, or None if there is no other."""
+    t, k = x.type, r.randrange(1, 12)
+    x = pyarrow.concat_arrays([x[:k], x])[min(k, len(x)):]
+    if pyarrow.types.is_large_string(t) or pyarrow.types.is_string(t):
+        how = r.randrange(5)
+        if how == 0: return x.dictionary_encode()
+        if how == 1 and len(x):
+            # A dictionary with a word that is there twice, one that nobody uses, and one that is null.
+            d = x.dictionary_encode()
+            n = len(d.dictionary)
+            codes = [None if c is None and i % 2 else n if c is None else c if i % 3 else c + n + 1 for i, c in enumerate(d.indices.to_pylist())]
+            return pyarrow.DictionaryArray.from_arrays(pyarrow.array(codes, r.choice([pyarrow.int8(), pyarrow.uint16(), pyarrow.int64()]) if n < 60 else pyarrow.int32()), pyarrow.concat_arrays([d.dictionary, pyarrow.nulls(1, t), d.dictionary]))
+        return x.cast([pyarrow.string(), pyarrow.string_view(), pyarrow.large_string()][how - 2])
+    if pyarrow.types.is_int64(t):
+        for small in r.sample([pyarrow.int8(), pyarrow.uint8(), pyarrow.int16(), pyarrow.uint16(), pyarrow.int32(), pyarrow.uint32(), pyarrow.uint64()], 7):
+            try: return x.cast(small)
+            except pyarrow.ArrowInvalid: pass
+    if pyarrow.types.is_timestamp(t):
+        for unit in r.sample("s ms us ns".split(), 4):
+            try: return x.cast(pyarrow.timestamp(unit, r.choice([None, "Asia/Kolkata"])))
+            except pyarrow.ArrowInvalid: pass
+    if pyarrow.types.is_date32(t) and r.random() < .5: return x.cast(pyarrow.date64())
+    if pyarrow.types.is_decimal(t): return x.cast(r.choice([pyarrow.decimal256, pyarrow.decimal128])(t.precision, t.scale))
+    if pyarrow.types.is_large_list(t) and r.random() < .5: return x.cast(pyarrow.list_(t.value_type))
+    return x
+
+def shuffled(t, r):
+    """The same table, with other layouts and in batches of all sizes."""
+    if not t.num_rows: return t
+    cuts = sorted(r.sample(range(t.num_rows + 1), min(r.choice([0, 0, 1, 5]), t.num_rows)))
+    whole = [other_layout(c.combine_chunks() if c.num_chunks != 1 else c.chunk(0), r) for c in t.columns]
+    return pyarrow.concat_tables([pyarrow.table([w[a:b] for w in whole], names=t.column_names) for a, b in zip([0, *cuts], [*cuts, t.num_rows])])
+
+def query_outside(job):
+    """A query of tests/sql has to give the same if its tables come from outside."""
+    name, setup, q = job
+    a, b = bloodyduck.connect(), bloodyduck.connect()
+    try:
+        if not re.match(r"\s*(--.*\n\s*)*(select|from|with|describe|summarize|\()", q, re.I) or re.search(r"random|now\(|current|today|uuid|duckdb_tables|_type from info|is_nullable|^describe t$", q, re.I): return None, 0
+        r = random.Random(name)
+        try:
+            a.execute(setup)
+            for (t, *_,) in a.execute("show tables").fetchall():
+                cur = a.execute(f'from "{t}"')
+                # Arrow has no JSON, and no name for what a query without a type gives.
+                if "JSON" in str(cur.types): return None, 0
+                b.register(t, shuffled(cur.arrow(), r))
+        except bloodyduck.Error as e: return f"{name}: the setup: {e}", 0
+        def run(con):
+            try: cur = con.execute(q); return cur.columns, cur.types, [list(row) for row in cur.fetchall()]
+            except bloodyduck.Error as e: return re.sub(r"[-\d]+", "", str(e))  # Which row it is depends on the cores.
+            except OverflowError: return "too large for Python"
+        x, y = run(a), run(b)
+        if isinstance(x, str) or isinstance(y, str): return None if x == y else f"{name}: {x} | {y}"[:600], 0
+        if x[:2] != y[:2]: return f"{name}: {x[:2]} | {y[:2]}", 0
+        key = lambda v: re.sub(r"\d+\.\d+(e.\d+)?", "0", str(v))
+        same = len(x[2]) == len(y[2]) and (alike(x[2], y[2], 1e-9) or alike(sorted(x[2], key=key), sorted(y[2], key=key), 1e-9))
+        return None if same else f"{name}: {x[2][:3]} | {y[2][:3]}"[:600], 1
+    except Exception as e: return f"{name}: {type(e).__name__} {e}", 0
+    finally: a.close(); b.close()
+
+def tables():
+    E, con = bloodyduck, bloodyduck.connect()
+    def rows(x, sql="from x"):
+        cur = con.execute(sql); return cur.types, cur.fetchall()
+    d = {"a": [1, 2, None], "b": ["x", None, "é"], "c": [[1, 2], None, []], "d": [{"x": D(2026, 1, 1)}, None, {"x": None}], "e": [0.5, 1, None],
+         "f": [Dec("1.5"), None, 2], "g": [T(2026, 1, 1, 12), None, D(1969, 12, 31)], "h": [True, None, False], "i": [None] * 3}
+    con.register("d", d)
+    types, got = con.execute("from d").types, con.execute("from d").fetchall()
+    check(types == ["BIGINT", "VARCHAR", "BIGINT[]", "STRUCT(x DATE)", "DOUBLE", "DECIMAL(18,1)", "TIMESTAMP", "BOOLEAN", "BIGINT"], f"types of a dict: {types}")
+    check(got == [(1, "x", [1, 2], {"x": D(2026, 1, 1)}, 0.5, Dec("1.5"), T(2026, 1, 1, 12), True, None), (2, None, None, None, 1.0, None, None, None, None), (None, "é", [], {"x": None}, None, Dec("2.0"), T(1969, 12, 31), False, None)], f"a dict: {got}")
+    check(con.execute("select count(*), sum(a) from D").fetchone() == (3, 3), "the case of the name")
+    # What says no
+    refused(E.DataError, "the type list is not a table", con.register, "x", [1, 2])
+    refused(E.DataError, "at least one column", con.register, "x", {})
+    refused(E.DataError, 'column "b" has 1 rows', con.register, "x", {"a": [1, 2], "b": [1]})
+    refused(E.DataError, 'column "a"', con.register, "x", {"a": [1, "x"]})
+    refused(E.DataError, "too large", con.register, "x", {"a": [1, 2**63]})
+    refused(E.Error, '"x" does not exist', con.execute, "from x")
+    con.unregister("nope")
+    refused(E.Error, "which SQL cannot change", con.execute, "insert into d values (1)")
+    refused(E.Error, "already exists", con.execute, "create table d (a int)")
+    refused(E.Error, "unregister()", con.execute, "drop table d")
+    con.execute("create table own (a int)")
+    refused(E.Error, "own", con.register, "own", {"a": [1]})
+    check(con.execute("show tables").fetchall() == [("own", 0), ("d", 3)], "show tables")
+    # Its rows can become a table, a view can read it, and a transaction does not mind.
+    with con.transaction():
+        con.execute("create table copy as from d; create view v as select a from d where a > 1")
+        con.register("more", {"n": [1, 2]})
+    check(con.execute("select (select count(*) from copy), a, n from v, more order by n").fetchall() == [(3, 2, 1), (3, 2, 2)], "a copy and a view")
+    con.unregister("D")
+    refused(E.Error, '"d" does not exist', con.execute, "from v")
+    # While somebody reads, a table can go or become another one.
+    con.register("big", {"n": list(range(200000))})
+    cur = con.execute("select n from big order by n")
+    first = cur.fetchmany(10)
+    con.register("big", {"n": [7]}); con.unregister("big"); gc.collect()
+    check(first + cur.fetchall() == [(i,) for i in range(200000)], "a table that went while it was read")
+    # Variables, from the nearest place that has them
+    one = {"n": [1]}
+    refused(E.Error, '"one" does not exist', con.execute, "from one")  # A dict is too common a thing.
+    if pandas:
+        global everywhere
+        everywhere, near = pandas.DataFrame({"n": [1, 2]}), pandas.DataFrame({"n": [3]})
+        check(con.execute("select sum(n) from everywhere").fetchone() == (3,), "a global variable")
+        check(con.execute("with q as (from near) select n + ? from q join near using (n)", [1]).fetchone() == (4,), "a variable")
+        def inside():
+            everywhere = pandas.DataFrame({"n": [5]})
+            return bloodyduck.connect().execute("from everywhere").fetchone()
+        check(inside() == (5,), "a local variable")
+        check(bloodyduck.connect().execute("from near").df().n.tolist() == [3], "a variable, and df()")
+        near = pandas.DataFrame({"n": [30]})
+        check(con.execute("select n from near").fetchone() == (30,), "a variable with another value")
+        con.execute("create table near (n int)")
+        check(con.execute("from near").fetchall() == [], "tables come first")
+        con.execute("drop table near"); con.execute("insert into own from near")
+        check(con.execute("from own").fetchall() == [(30,)], "INSERT from a variable")
+        cur = con.executemany("insert into own select n + ? from near", [[1], [2]])
+        check(con.execute("from own order by a").fetchall() == [(30,), (31,), (32,)], "executemany with a variable")
+        refused(E.Error, "nowhere", con.execute, "from nowhere")
+        refused(E.Error, "does not exist", con.execute, "from pandas")
+        frames()
+    if numpy:
+        x = numpy.arange(20, dtype="i4").reshape(4, 5)
+        con.register("n", {"a": x[:, 1], "b": numpy.array([1.5, math.nan, 2, 3], ">f8"), "c": numpy.array(["2026-01-01", "NaT", "1900-01-01", "2026-01-02"], "M8[D]"), "d": numpy.array([True, False] * 2), "e": numpy.array(["x", "y"] * 2), "f": [1, 2, 3, 4]})
+        got = con.execute("from n").fetchall()
+        check(got == [(1, 1.5, T(2026, 1, 1), True, "x", 1), (6, None, None, False, "y", 2), (11, 2.0, T(1900, 1, 1), True, "x", 3), (16, 3.0, T(2026, 1, 2), False, "y", 4)], f"numpy: {got}")
+        refused(E.DataError, "one dimension", con.register, "x", {"a": x})
+        # Nothing is copied, which only matters to who changes it.
+        a = numpy.zeros(100000, "i8"); con.register("n", {"a": a}); a[5] = 9
+        check(con.execute("select sum(a) from n").fetchone() == (9,), "numpy is not copied")
+    if pyarrow: arrows()
+    # Nothing stays behind.
+    cur.close(); con.close(); gc.collect()
+    check(not bloodyduck._tables._alive, f"{len(bloodyduck._tables._alive)} arrays stay behind")
+    def busy(k):
+        con = bloodyduck.connect()
+        for i in range(60):
+            con.register("t", {"a": list(range(k * 100)), "b": [str(j % 7) for j in range(k * 100)]})
+            if con.execute("select count(*), sum(a), count(distinct b) from t").fetchone() != (k * 100, k * 50 * (k * 100 - 1), 7): return False
+        con.close(); return True
+    with ThreadPoolExecutor(6) as pool: check(all(pool.map(busy, range(1, 13))), "threads")
+    gc.collect(); check(not bloodyduck._tables._alive, "arrays stay behind after the threads")
+
+def frames():
+    E, con, pd = bloodyduck, bloodyduck.connect(), pandas
+    np = numpy
+    n = 5000
+    r = np.random.default_rng(1)
+    gaps = lambda x: pd.Series(x).mask(r.random(n) < 0.1)
+    df = pd.DataFrame({
+        "i8": r.integers(-128, 128, n, "i1"), "u4": r.integers(0, 2**32, n, "u4"), "i": r.integers(-2**63, 2**63 - 1, n), "f4": r.random(n, "f4"), "f": gaps(r.normal(size=n)),
+        "b": r.random(n) < 0.5, "bo": gaps(r.random(n) < 0.5).astype("boolean"), "Int": gaps(r.integers(0, 99, n)).astype("Int64"), "Fl": gaps(r.random(n)).astype("Float32"),
+        "s": gaps(r.choice(["x", "", "é🦆", "a longer text than fits into a view"], n)), "o": gaps(r.choice(["x", "y"], n)).astype(object), "cat": gaps(r.choice(["p", "q", "r"], n)).astype("category"),
+        "cn": pd.Categorical(r.integers(0, 5, n)), "t": gaps(np.datetime64("2026-01-01T00:00:00") + r.integers(-10**9, 10**9, n).astype("m8[s]")),
+        "us": np.datetime64("1960-01-01T00:00:00.000001") + r.integers(0, 10**15, n).astype("m8[us]"), "ns": pd.Series(np.datetime64("2026-01-01", "ns") + r.integers(0, 10**9, n) * np.timedelta64(1000, "ns")),
+        "tz": gaps(pd.Series(np.datetime64("2026-06-01T12:00:00") + r.integers(0, 10**6, n).astype("m8[s]")).dt.tz_localize("Asia/Kolkata")),
+        "l": pd.Series([None if i % 7 == 0 else list(range(i % 4)) for i in range(n)]), "d": pd.Series([D(2026, 1, 1 + i % 28) for i in range(n)]), "none": [None] * n, "one": 1}, index=r.permutation(n))
+    def want(v, kind):
+        if v is None or v is pd.NaT or v is pd.NA or (isinstance(v, float) and v != v): return None
+        if isinstance(v, pd.Timestamp): return (v.tz_convert("UTC").tz_localize(None) if v.tz else v).to_pydatetime()
+        return v.item() if isinstance(v, np.generic) else v
+    for name, x in (("whole", df), ("every third", df[::3]), ("backwards", df[::-1]), ("sorted", df.sort_values("i")), ("part", df[1001:4000]), ("no rows", df[:0]), ("one row", df[7:8])):
+        con.register("x", x)
+        got = con.execute("from x").fetchall()
+        for i, c in enumerate(x.columns):
+            w = [want(v, c) for v in x[c].tolist()]
+            check([g[i] for g in got] == w, f"pandas, {name}, column {c}: {[g[i] for g in got][:5]} instead of {w[:5]}")
+    con.register("x", df)
+    types = dict(zip(df.columns, con.execute("from x").types))
+    check(types == dict(i8="BIGINT", u4="BIGINT", i="BIGINT", f4="DOUBLE", f="DOUBLE", b="BOOLEAN", bo="BOOLEAN", Int="BIGINT", Fl="DOUBLE", s="VARCHAR", o="VARCHAR", cat="VARCHAR", cn="BIGINT", t="TIMESTAMP", us="TIMESTAMP", ns="TIMESTAMP", tz="TIMESTAMP", l="BIGINT[]", d="DATE", none="BIGINT", one="BIGINT"), f"pandas: {types}")
+    a = con.execute("select cat, count(*), sum(i8), sum(f) from x where t > timestamp '2026-01-01' or bo group by cat order by cat nulls last").fetchall()
+    b = df[(df.t > pd.Timestamp("2026-01-01")) | df.bo.fillna(False)].groupby("cat", observed=True, dropna=False).agg({"one": "sum", "i8": lambda x: int(x.astype(int).sum()), "f": "sum"})
+    check([x[:3] for x in a] == [(None if k != k else k, *v[:2]) for k, v in zip(b.index, b.itertuples(index=False, name=None))] and all(math.isclose(x[3], y) for x, y in zip(a, b.f)), f"a group by of pandas: {a} {b}")
+    # Names
+    con.register("x", pd.DataFrame([[1, 2, 3, 4]], columns=["a", "a", "A", 7]))
+    check(con.execute("from x").columns == ["a", "a_1", "A_2", "7"], f"names that are there twice: {con.execute('from x').columns}")
+    con.register("x", pd.DataFrame([[1, 2]], columns=pd.MultiIndex.from_tuples([("a", "b"), ("a", "c")])))
+    check(con.execute("from x").columns == ["('a', 'b')", "('a', 'c')"], "names with levels")
+    refused(E.DataError, "at least one column", con.register, "x", pd.DataFrame())
+    refused(E.DataError, 'column "a"', con.register, "x", pd.DataFrame({"a": [1, "x"]}))
+    refused(E.Error, 'column "a"', con.register, "x", pd.DataFrame({"a": pd.to_timedelta([1], "s")}))
+    refused(E.Error, 'column "a"', con.register, "x", pd.DataFrame({"a": [1j]}))
+    def read(x): con.register("x", x); return con.execute("from x").fetchall()
+    refused(E.DataError, "more than the 64 bits", read, pd.DataFrame({"a": np.array([2**64 - 1], "u8")}))
+    refused(E.NotSupportedError, "finer than a microsecond", read, pd.DataFrame({"a": np.array(["2026-01-01T00:00:00.000000001"], "M8[ns]")}))
+    con.close()
+
+def arrows():
+    E, con, pa = bloodyduck, bloodyduck.connect(), pyarrow
+    r = random.Random(1)
+    # Values of all types, there and back, in all layouts.
+    for k in range(150):
+        s = shape(r)
+        vs = [value(r, s) if r.random() > 0.1 else None for _ in range(r.randrange(1, 30))]
+        if not fits(vs): continue
+        t = con.execute("select unnest(?) as v", [vs]).arrow() if vs else None
+        con.register("x", shuffled(t, r))
+        got = [v for v, in con.execute("from x").fetchall()]
+        check(alike(got, t.column(0).to_pylist()), f"there and back: {got} instead of {vs}")
+    big = pa.table({"m": pa.array([[("k", 1), ("l", None)], None, []], pa.map_(pa.string(), pa.int64())), "f": pa.array([[1, 2], None, [3, None]], pa.list_(pa.int32(), 2)), "h": pa.array([0.5, None, -math.inf], pa.float16()),
+                    "n": pa.nulls(3), "nan": pa.array([math.nan, 1, None]), "d": pa.array(["b", "a", None]).dictionary_encode(), "di": pa.array([5, None, 5]).dictionary_encode(), "w": pa.array([Dec("1.25"), None, Dec("-0.01")], pa.decimal128(38, 2))})
+    con.register("x", pa.concat_tables([big, big])[1:5])
+    got = con.execute("from x").fetchall()
+    check(str(got[2]) == str(([{"key": "k", "value": 1}, {"key": "l", "value": None}], [1, 2], 0.5, None, math.nan, "b", 5, Dec("1.25"))) and got[0] == (None, None, None, None, 1.0, "a", None, None) and got[3] == got[0], f"rare types: {got}")
+    # Everything that hands out Arrow data
+    t = pa.table({"a": list(range(100000)), "s": [str(i % 10) for i in range(100000)]})
+    for x in (t, t.to_batches(1000)[3], pa.RecordBatchReader.from_batches(t.schema, t.to_batches(777)), con.execute("select 5 as a")):
+        con.register("x", x)
+        n = con.execute("select count(*) from x").fetchone()[0]
+        check(n == {pa.Table: 100000, pa.RecordBatch: 1000, bloodyduck.Cursor: 1}.get(type(x), 100000), f"{type(x)} has {n} rows")
+        check(con.execute("select count(*) from x").fetchone()[0] == n, "a stream that was registered can be read twice")
+    cur = con.execute("select a, a + 1 as b from x")
+    check(con.execute("select b from cur").fetchall() == [(6,)], "the result of one query in another")
+    gone = pa.RecordBatchReader.from_batches(t.schema, t.to_batches())
+    check(con.execute("select count(*) from gone").fetchone() == (100000,) and con.execute("select count(*) from gone").fetchone() == (0,), "a stream can only be read once")
+    if polars:
+        x = polars.DataFrame({"a": [1, None, 3], "s": ["x", "a text of more than 12 bytes", None], "c": polars.Series(["k", None, "k"], dtype=polars.Categorical), "e": polars.Series(["k", None, "k"], dtype=polars.Enum(["j", "k"])), "l": [[1], None, []],
+                              "t": [T(2026, 1, 1), None, T(1960, 1, 1)], "d": [D(2026, 1, 1), None, D(1960, 1, 1)], "n": [Dec("1.5"), None, Dec("2")], "st": [{"x": 1}, {"x": None}, {"x": 3}], "b": [True, None, False]})
+        con.unregister("x")
+        got = con.execute("from x").fetchall()
+        check(got == [(1, "x", "k", "k", [1], T(2026, 1, 1), D(2026, 1, 1), Dec("1.5"), {"x": 1}, True), (None, "a text of more than 12 bytes") + (None,) * 6 + ({"x": None}, None), (3, None, "k", "k", [], T(1960, 1, 1), D(1960, 1, 1), Dec("2"), {"x": 3}, False)], f"polars: {got}")
+        back = con.execute("select a, s, l from x").pl()
+        check(back.rows() == [(1, "x", [1]), (None, "a text of more than 12 bytes", None), (3, None, [])], f"pl(): {back}")
+        big = polars.concat([x] * 50000, rechunk=False)[1:]
+        check(con.execute("select count(*), sum(a), count(distinct s) from big").fetchone() == (149999, 199999, 2), "polars in many pieces")
+    refused(E.NotSupportedError, "binary data", con.register, "x", pa.table({"a": [b"x"]}))
+    refused(E.NotSupportedError, "times without a date", con.register, "x", pa.table({"a": [datetime.time(1)]}))
+    def broken():
+        yield t.to_batches(1000)[0]
+        raise ValueError("the source is broken")
+    refused(E.Error, "the source is broken", con.register, "x", pa.RecordBatchReader.from_batches(t.schema, broken()))
+    check(con.execute("select count(*) from x").fetchone() == (3,), "what fails takes nothing away")
+    # Arrow memory goes back when nobody needs it any more.
+    gc.collect(); before = pa.total_allocated_bytes()
+    for i in range(20):
+        x = pa.table({"a": pa.array(range(100000 + i))})
+        con.register("x", x); con.execute("select sum(a) from x").fetchall(); con.execute("select sum(a) from t").fetchall()
+    con.unregister("x"); del x
+    con.close(); gc.collect()
+    check(pa.total_allocated_bytes() - before < 100000, f"{pa.total_allocated_bytes() - before} bytes of Arrow stay behind")
+
+def outside():
+    if not pyarrow: return
+    with ThreadPoolExecutor(4) as pool: got = list(pool.map(query_outside, all_queries()))
+    for problem, _ in got: check(problem is None, problem)
+    print(f"Outside: {sum(n for _, n in got)} queries give the same over Arrow tables")
 
 def guard(minutes, gigabytes):
     """Ends the test when it takes too long or too much memory, before it gets in anyone's way."""
@@ -372,5 +634,9 @@ if __name__ == "__main__":
     if what in ("", "package"): package()
     if what in ("", "values"): values(*(int(x) for x in (sys.argv[2:] or [3000, 1])))
     if what in ("", "sql"): sql()
+    if what in ("", "tables"):
+        tables()
+        if pyarrow and not subprocess.run([sys.executable, __file__, "tables"], env={**os.environ, "WITHOUT": "pyarrow"}).returncode == 0: check(False, "tables without pyarrow")
+    if what in ("", "outside"): outside()
     print(f"{done - bad} of {done} checks passed{'' if pyarrow and pandas else ', without ' + ' and '.join(n for n, x in (('pyarrow', pyarrow), ('pandas', pandas)) if not x)}")
     sys.exit(bad > 0)

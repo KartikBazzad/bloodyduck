@@ -8,6 +8,9 @@ pub struct Parser {
     pub nest: u64 = 0
     /// What stands for the values that are left open.
     pub given: Vec<Given> = []
+    /// The tables that are read, and the names that stand for something in WITH.
+    pub reads: Vec<str> = []
+    pub withs: Vec<str> = []
 }
 
 /// A value for `?`, `$1` or `$name` in a statement: a constant, or a cast of one.
@@ -40,6 +43,19 @@ pub fn open_values(sql: str) -> Vec<str> fails { Error } {
 /// The same, with values for what is left open.
 pub fn parse_with(sql: str, move given: Vec<Given>) -> Vec<Stmt> fails { Error } {
     let p = Parser { toks: lex(sql)?, src: sql.clone(), given }
+    p.statements()?
+}
+
+/// The tables that `sql` reads, each once. It fails if this is not SQL.
+pub fn tables_read(sql: str, move given: Vec<Given>) -> Vec<str> fails { Error } {
+    let p = Parser { toks: lex(sql)?, src: sql.clone(), given }
+    let _ = p.statements()?
+    let out: Vec<str> = []
+    for n in p.reads { if !p.withs.any({ w => same(w, n) }) && !out.any({ x => same(x, n) }) { out.push(n.clone()) } }
+    out
+}
+
+priv fn Parser.statements(mut p: Parser) -> Vec<Stmt> fails { Error } {
     let out: Vec<Stmt> = []
     loop {
         while p.eat(";") {}
@@ -378,7 +394,7 @@ pub fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
     } else {
         s.name = p.table_name()?
         if p.is("(") { s.names = p.names()? }
-        if p.eat("to") { s.kind = .CopyTo } else { p.need("from")? }
+        if p.eat("to") { s.kind = .CopyTo; p.reads.push(s.name.clone()) } else { p.need("from")? }
     }
     s.path = p.text()?
     let _ = p.eat("with")
@@ -506,6 +522,7 @@ pub fn Parser.select(mut p: Parser) -> Select fails { Error } {
         let recursive = p.eat("recursive")
         loop {
             let name = p.ident()?
+            p.withs.push(name.clone())
             let cols: Vec<str> = if p.is("(") { p.names()? } else { [] }
             p.need("as")?
             // Whether the rows are kept makes no difference to what they are.
@@ -826,6 +843,7 @@ pub fn Parser.table(mut p: Parser) -> From fails { Error } {
             p.need(")")?
             f.counted = p.eat2("with", "ordinality")
         }
+        if f.kind == .Table && f.schema.len() == 0 { p.reads.push(f.name.clone()) }
     }
     p.alias(mut f)?
     if f.alias.len() == 0 { f.alias = move file }

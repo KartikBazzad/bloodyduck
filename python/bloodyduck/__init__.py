@@ -15,10 +15,11 @@ import ctypes
 import itertools
 import os
 import signal
+import sys
 import threading
 import weakref
 
-from . import _values
+from . import _tables, _values
 from ._library import C, ArrowArray, ArrowArrayStream, ArrowSchema, capsule
 
 __version__ = C.bduck_version().decode()
@@ -181,6 +182,22 @@ class Connection:
         """Runs a statement once for each list or dict of parameters, all in one transaction."""
         return self.cursor().executemany(sql, rows)
 
+    def register(self, name, table):
+        """Makes a DataFrame a table that every query can read, or an Arrow table, or a dict with a list for each column.
+        It is not copied, so do not change it as long as it is one. Another one with this name is replaced."""
+        db = self._open()
+        s = _stream(table)
+        if C.bduck_register(db, name.encode(), ctypes.byref(s)):
+            raise _error(C.bduck_error(db))
+        return self
+
+    def unregister(self, name):
+        """Takes a table back that register() has made."""
+        db = self._open()
+        if C.bduck_unregister(db, name.encode()):
+            raise _error(C.bduck_error(db))
+        return self
+
     def begin(self):
         self.execute("begin")
         return self
@@ -251,6 +268,23 @@ for _e in (Warning, Error, InterfaceError, DatabaseError, DataError, Operational
 # ---- Queries
 
 
+def _stream(table):
+    try:
+        return _tables.stream(table)
+    except _values.Unfit as e:
+        raise DataError(str(e)) from None
+
+
+def _variable(name):
+    """The variable with this name where this package was called from, if it is a table."""
+    f = sys._getframe(1)
+    while f and f.f_globals.get("__name__") == __name__:
+        f = f.f_back
+    for names in (f.f_locals, f.f_globals) if f else ():
+        if _tables.is_table(names.get(name)):
+            return names[name]
+
+
 class Cursor:
     """A query and its result. The rows are worked out while they are read, so a result can be larger than memory."""
 
@@ -291,6 +325,7 @@ class Cursor:
             C.bduck_finish(q)
             raise e
         self._q, self._sql = q, sql
+        self._missing = list(iter(lambda n=itertools.count(): C.bduck_missing(q, next(n)), None))
         self._names = [C.bduck_parameter_name(q, i) for i in range(C.bduck_parameters(q))]
 
     def _bind(self, parameters):
@@ -321,6 +356,10 @@ class Cursor:
         self._prepare(sql)
         self._reset()
         self._bind(parameters)
+        for name in self._missing:
+            table = _variable(name.decode())
+            if table is not None and C.bduck_bind_table(self._q, name, ctypes.byref(_stream(table))):
+                raise _error(C.bduck_query_error(self._q))
         self._call(C.bduck_start, self._q)
         self._begun = True
         return self

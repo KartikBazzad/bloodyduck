@@ -393,6 +393,7 @@ priv fn launch(pipe: Pipe, next: std.sync.Atomic<u64>) -> Vec<Sink> needs { std.
 priv fn Pipe.load(p: Pipe, c: Chunk, i: u64, mut out: Column) needs { Spill } fails { Error } {
     if c.in_temp() { c.temp_into(mut out, p.cols[i], p.types[i])?; return }
     if c.is_made() { c.make_into(mut out); return }
+    if c.is_given() { out = Spill.given(c.places[0].at, p.cols[i], c.places[0].size, c.len, p.types[i])?; return }
     c.load_into(mut out, p.file, p.checked, p.cols[i], p.types[i])?
 }
 

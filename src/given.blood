@@ -1,0 +1,187 @@
+namespace bloodyduck
+
+// Tables that the program around the library hands in as Arrow arrays, such as a DataFrame. Nothing is imported: a
+// table is a list of chunks that only have a place, and a worker copies the columns it needs when it gets to one. The
+// C side, lib/given.c, knows all the layouts that Arrow has. Here they become columns.
+
+/// The `id` of a `Place` in such a table: row `size` of the batch at `at`.
+const GIVEN: u64 = NONE - 4
+
+/// A table that a program has handed in, for as long as it wants or for one statement.
+pub struct GivenTable {
+    pub name: str
+    pub cols: Vec<ColDef>
+    pub chunks: Vec<Chunk>
+    /// For each column roughly how many different values it has, or 0.
+    pub ndv: Vec<u64>
+    /// Where the C side has it.
+    pub handle: u64
+    /// Until the program takes it back.
+    pub stays: bool
+}
+
+/// The arrays. `v` is one of them, for one batch, or only the type.
+shareable extern service Arrow {
+    fn shape(given: u64) -> u64 = "bduck_given_shape"
+    fn batch(given: u64, i: u64) -> u64 = "bduck_given_batch"
+    fn rows(v: u64) -> u64 = "bduck_given_rows"
+    fn kids(v: u64) -> u32 = "bduck_given_kids"
+    fn kid(v: u64, i: u64) -> u64 = "bduck_given_kid"
+    /// 0 if there is none.
+    fn dict(v: u64) -> u64 = "bduck_given_dict"
+    /// What it is, as `Type.shape` starts, and the size and scale of a DECIMAL.
+    fn type_of(v: u64) -> u32 = "bduck_given_type"
+    fn digits(v: u64) -> u32 = "bduck_given_digits"
+    fn name_size(v: u64) -> u64 = "bduck_given_name_size"
+    fn name(v: u64, mut into: [u8]) = "bduck_given_name"
+    /// Fills in 0 for each null, and says how many there are.
+    fn valid(v: u64, from: u64, mut into: [u8]) -> u64 = "bduck_given_valid"
+    /// The values from row `from` on. `ok` is what `valid` said, or empty without nulls.
+    fn ints(v: u64, from: u64, ok: [u8], mut into: [i64]) -> u32 = "bduck_given_ints"
+    fn reals(v: u64, from: u64, ok: [u8], mut into: [f64]) = "bduck_given_reals"
+    fn bools(v: u64, from: u64, ok: [u8], mut into: [u8]) = "bduck_given_bools"
+    fn codes(v: u64, from: u64, ok: [u8], mut into: [u32]) = "bduck_given_codes"
+    fn ends(v: u64, from: u64, ok: [u8], mut into: [u32]) -> u64 = "bduck_given_ends"
+    fn text(v: u64, from: u64, n: u64, ok: [u8], mut into: [u8]) = "bduck_given_text"
+    /// Roughly how many different values a column of the whole table has, or 0.
+    fn spread(given: u64, col: u64) -> u64 = "bduck_given_spread"
+    /// Where the elements of a list start.
+    fn start(v: u64, from: u64) -> u64 = "bduck_given_start"
+}
+
+/// Lets workers read tables that a program has handed in.
+pub layer Spill.WithGiven: Spill needs { Spill, Arrow } {
+    fn given(batch: u64, col: u64, from: u64, n: u64, ty: Type) -> Column fails { Error } {
+        let v = Arrow.kid(batch, col)
+        read_array(v, from, n, ty) catch { Error { msg } => fail Error.new("$msg (column \"${given_name(v)}\")") }
+    }
+    ..
+}
+
+pub fn Chunk.is_given(c: Chunk) -> bool { c.cols.len() == 0 && c.places.len() > 0 && c.places[0].id == GIVEN }
+
+priv fn given_name(v: u64) -> str needs { Arrow } {
+    let b = Vec.filled<u8>(Arrow.name_size(v), 0)
+    if b.len() > 0 { Arrow.name(v, mut b) }
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn given_type(v: u64) -> Type needs { Arrow } {
+    match Arrow.type_of(v).to_u8() {
+        S_DECIMAL => { let d = Arrow.digits(v); .Dec { w: (d >> 8).to_u8(), s: (d & 255).to_u8() } }
+        S_LIST => given_type(Arrow.kid(v, 0)).listed()
+        S_STRUCT => {
+            let ms: Vec<Member> = []
+            for i in 0..Arrow.kids(v).to_u64() {
+                let k = Arrow.kid(v, i)
+                let name = given_name(k)
+                // As in Parquet files, names that are there twice get a number.
+                if ms.any({ m => same(m.name, name) }) { name = "${name}_$i" }
+                ms.push(Member { name, ty: given_type(k) })
+            }
+            struct_of(ms)
+        }
+        x => type_of_shape([x])
+    }
+}
+
+/// The table behind a handle.
+pub fn given_table(name: str, handle: u64, stays: bool) -> GivenTable needs { Arrow } {
+    let t = GivenTable { name: name.clone(), cols: [], chunks: [], ndv: [], handle, stays }
+    let shape = Arrow.shape(handle)
+    for m in given_type(shape).members() { t.cols.push(ColDef { name: m.name.clone(), ty: m.ty.stored() }) }
+    let i: u64 = 0
+    loop {
+        let v = Arrow.batch(handle, i)
+        if v == 0 { break }
+        let n = Arrow.rows(v)
+        let from: u64 = 0
+        while from < n {
+            let len = std.num.min(n - from, GROUP_ROWS)
+            t.chunks.push(Chunk { len, cols: [], places: [Place { at: v, size: from, crc: 0, id: GIVEN }] })
+            from += len
+        }
+        i += 1
+    }
+    for k in 0..t.cols.len() { t.ndv.push(Arrow.spread(handle, k)) }
+    t
+}
+
+/// Its rows as a plan. `ids` numbers the fields.
+pub fn GivenTable.plan(t: GivenTable, ids: Vec<u64>, alias: str) -> Plan {
+    let n: u64 = 0
+    for c in t.chunks { n += c.len }
+    let p = Plan { kind: .Rows, est: std.num.max(n, 1).to_f64(), rows: t.chunks.clone() }
+    for i in 0..t.cols.len() {
+        let ndv = if t.ndv[i] == 0 { p.est } else { std.num.min(p.est, t.ndv[i].to_f64()) }
+        p.fields.push(Field { id: ids[i], name: t.cols[i].name.clone(), qual: alias.clone(), ty: t.cols[i].ty.clone(), ndv })
+    }
+    p
+}
+
+/// The table that a chunk is from.
+pub fn Db.given_name(db: Db, c: Chunk) -> str {
+    for t in db.given { if t.chunks.len() > 0 && t.chunks[0].places[0].at == c.places[0].at { return t.name.clone() } }
+    ""
+}
+
+pub fn Db.find_given(db: Db, name: str) -> Option<u64> { db.given.find_index({ t => same(t.name, name) }) }
+
+/// Rows `from..from + n` of an array.
+priv fn read_array(v: u64, from: u64, n: u64, ty: Type) -> Column needs { Arrow } fails { Error } {
+    let c = Column { ty: ty.clone(), len: n, valid: Vec.filled<u8>(n, 1) }
+    if n == 0 { c.valid = []; if ty.is_bytes() { c.offs = [0] }; return c }
+    if Arrow.type_of(v).to_u8() == S_NULL { return Column.nulls(ty, n) }
+    if Arrow.valid(v, from, mut c.valid) == 0 { c.valid = [] }
+    match ty {
+        .Bool => { c.bools = Vec.filled<u8>(n, 0); Arrow.bools(v, from, c.valid, mut c.bools) }
+        .Float => { c.floats = Vec.filled<f64>(n, 0.0); Arrow.reals(v, from, c.valid, mut c.floats) }
+        .Str | .Json => {
+            let d = Arrow.dict(v)
+            // A small dictionary stays one, which saves most of the work with the texts.
+            if d != 0 && Arrow.rows(d) > 0 && Arrow.rows(d) <= n {
+                let words = read_array(d, 0, Arrow.rows(d), ty)?
+                c.codes = Vec.filled<u32>(n, 0)
+                Arrow.codes(v, from, c.valid, mut c.codes)
+                c.offs = move words.offs
+                c.bytes = move words.bytes
+                return c
+            }
+            c.offs = Vec.filled<u32>(n + 1, 0)
+            let size = Arrow.ends(v, from, c.valid, mut c.offs)
+            if size > 4000000000 { fail Error.new("Out of Range Error: $n texts of together ${show_size(size)} are too much at once") }
+            c.bytes = Vec.filled<u8>(size, 0)
+            Arrow.text(v, from, n, c.valid, mut c.bytes)
+            if !std.bytes.is_valid_utf8(c.bytes) { fail Error.new("Invalid Input Error: this is not text in UTF-8") }
+        }
+        .List { .. } => {
+            let ends = Vec.filled<u32>(n + 1, 0)
+            // Nulls can have elements too, which nobody sees.
+            let size = Arrow.ends(v, from, [], mut ends)
+            if size > 4000000000 { fail Error.new("Out of Range Error: $n lists with together $size elements are too much at once") }
+            let vals = read_array(Arrow.kid(v, 0), Arrow.start(v, from), size, ty.item())?
+            let a = vals.arg()
+            c.offs = [0]
+            for i in 0..n {
+                if c.valid.len() == 0 || c.valid[i] != 0 { for k in ends[i].to_u64()..ends[i + 1].to_u64() { put_elem(mut c.bytes, a, k) } }
+                c.offs.push(c.bytes.len().to_u32())
+            }
+            check_size(c, "this table")?
+        }
+        .Struct { .. } => {
+            let ms = ty.members()
+            let kids: Vec<Column> = [read_array(Arrow.kid(v, i), from, n, ms[i].ty)? for i in 0..ms.len()]
+            c = close_structs([k.arg() for k in kids], ty, n, std.mem.take(mut c.valid))
+            check_size(c, "this table")?
+        }
+        _ => {
+            c.ints = Vec.filled<i64>(n, 0)
+            match Arrow.ints(v, from, c.valid, mut c.ints) {
+                0 => {}
+                2 => fail Error.new("Not implemented: there are timestamps finer than a microsecond")
+                _ => fail Error.new("Out of Range Error: a value has more than the 64 bits that ${ty.name()} has room for")
+            }
+        }
+    }
+    c
+}

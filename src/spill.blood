@@ -45,6 +45,8 @@ pub shareable service Spill {
     fn ticket() -> u64
     /// Fails if the statement should stop. Cheap enough to call every few thousand rows.
     fn check() fails { Error }
+    /// Rows `from..from + n` of column `col` in a table that the program around the engine has. See `given.blood`.
+    fn given(batch: u64, col: u64, from: u64, n: u64, ty: Type) -> Column fails { Error } { fail Error.new("Internal Error: there is no such table") }
 }
 
 /// Which parts of the file are in use. Sizes are rounded up, so that freed parts are easy to reuse.

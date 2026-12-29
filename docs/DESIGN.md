@@ -85,7 +85,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
 | `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
-| `library` `arrow` | [The library](#the-library), and results as Arrow arrays |
+| `library` `arrow` `given` | [The library](#the-library), results as Arrow arrays, and tables that come in as such |
 | `host` | What the program and the library need from the machine: memory, the clock, saving |
 
 `lib/` has the C side of the library, and `python/` the package on top of it.
@@ -372,6 +372,12 @@ over the rows as Arrow arrays.
 - **Stopping** uses the file descriptor of the shell's Ctrl-C, here a pipe that `bduck_interrupt()` writes to.
 - **Open values** are constants by the time the query is planned. The parser puts them in, so row groups and folders are
   skipped as if the value had been typed. Nothing is pasted into the SQL text. The query is parsed and planned anew for each run, which takes well under a millisecond for most.
+- **Tables of the program**, such as DataFrames, stay in the memory of the program. `given` makes a list of chunks that only have a place, and the
+  workers copy the columns of a chunk when they get to it, as they would unpack one from the database file. `lib/given.c` knows the many
+  layouts that Arrow has. When such a table comes in, a sample of 1,024 rows tells the planner how many different values each column has. TPC-H over
+  Arrow tables takes 0.39 s in all, and 0.29 s over the database file, whose text is already in dictionaries. Without the sample it took 1.1 s.
+- **Who frees them:** always a thread of the program, never the engine's own, since Python's memory needs Python's lock. A table that is
+  taken back while a query reads it goes when the query is done.
 - **Python** reaches the library with `ctypes`, so one package fits every version of Python, and there is no compiler or
   other package in the way. Columns are copied as a whole and taken apart by Python's own C code: a million rows of tuples take about 0.1 s.
   Ctrl-C needs a trick, as Python cannot react while it waits for C: a thread reads the signals from
@@ -427,7 +433,7 @@ kinds of processor.
 | `tests/json_files.py` | JSON files in every layout, with odd white space, texts full of quotes and brackets, and types that differ from row to row, compared with DuckDB. Also options, files written here and there, files larger than the memory limit, and files damaged at random, which must be refused when DuckDB does. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
-| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, and files. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` and results that are left unread. At last the 2,394 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas. |
+| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 2,394 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |
 | `tests/docs.py` | Runs every example in the guide, the reference and the pages for Python and C, compares the output that is shown, and checks that the reference names every function. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 

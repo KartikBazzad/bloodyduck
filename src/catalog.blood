@@ -41,6 +41,8 @@ pub linear struct Db {
     /// The CSV files of the statement, and what each `read_csv()` reads.
     pub texts: Vec<TextFile>
     pub csvs: Vec<TextSet> = []
+    /// Tables of the program that uses the library. See `given.blood`.
+    pub given: Vec<GivenTable> = []
     /// The statement names a column `filename`.
     pub named: bool = false
     /// The open transaction. See `txn.blood`.
@@ -234,6 +236,7 @@ pub fn Db.find(db: Db, name: str) -> Option<u64> {
 /// The place of a table that can be changed, so not of a view.
 pub fn Db.need(db: Db, name: str) -> u64 fails { Error } {
     if db.find(name) is .Some(i) && db.tables[i].view.len() > 0 { fail Error.new("Catalog Error: \"$name\" is a view, not a table") }
+    if db.find(name).is_none() && db.find_given(name).is_some() { fail Error.new("Catalog Error: \"$name\" is a table of your program, which SQL cannot change; CREATE TABLE copy AS FROM ${quoted(name)} makes one that it can") }
     db.find(name) ?? fail Error.new("Catalog Error: table \"$name\" does not exist")
 }
 

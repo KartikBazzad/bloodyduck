@@ -54,6 +54,20 @@ BDUCK_API const char *bduck_error(bduck *db);
 // Stops the statement that is running, from any thread. It fails with the error "Interrupted".
 BDUCK_API void bduck_interrupt(bduck *db);
 
+// ---- Tables of the program
+
+struct ArrowArrayStream;
+
+// Makes Arrow arrays a table that every query can read, until bduck_unregister() or bduck_close(). Another one with this
+// name is replaced. SQL cannot change it, and it is never saved. `rows` is a stream of structs with a field for each column. It is read to its end
+// and released here, also if this fails, and bduck_error() says why. The arrays themselves are not copied. So nobody
+// may change what is in them, and they are released when nobody needs them any more, by the thread that calls
+// bduck_unregister(), bduck_register() with the same name, or bduck_close().
+BDUCK_API int bduck_register(bduck *db, const char *name, struct ArrowArrayStream *rows);
+
+// Takes a table back. It is no error if there is none with this name.
+BDUCK_API int bduck_unregister(bduck *db, const char *name);
+
 // ---- Queries
 
 // Runs one or more statements and throws their rows away.
@@ -68,6 +82,10 @@ BDUCK_API int bduck_prepare(bduck *db, const char *sql, bduck_query **q);
 BDUCK_API int bduck_parameters(bduck_query *q);
 BDUCK_API const char *bduck_parameter_name(bduck_query *q, int i);
 
+// The tables that the query reads and the database did not have when it was prepared. NULL if there is no such one. The
+// program can give their rows with bduck_bind_table(), or make them until the query runs.
+BDUCK_API const char *bduck_missing(bduck_query *q, int i);
+
 // Fills in a value by its name, and ends the result there is. Values stay for the next run. Fails if
 // there is no such name.
 BDUCK_API int bduck_bind_null(bduck_query *q, const char *name);
@@ -77,6 +95,10 @@ BDUCK_API int bduck_bind_double(bduck_query *q, const char *name, double value);
 BDUCK_API int bduck_bind_text(bduck_query *q, const char *name, const char *text, size_t length);
 // The value that CAST(text AS type) gives, for all other types: "DATE", "DECIMAL(9,2)", "VARCHAR[]" and so on.
 BDUCK_API int bduck_bind_as(bduck_query *q, const char *name, const char *type, const char *text);
+
+// The rows of a missing table, for this query only. They are kept until others come or the query is finished. What
+// bduck_register() says about `rows` is true here too.
+BDUCK_API int bduck_bind_table(bduck_query *q, const char *name, struct ArrowArrayStream *rows);
 
 // Runs the query, and returns once the first rows are there. bduck_next() does this too when it is needed. The others are worked out while you
 // read, so a result can be larger than memory. Running it again starts over. When another query of the same

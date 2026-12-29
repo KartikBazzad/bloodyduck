@@ -7,7 +7,8 @@ namespace bloodyduck
 
 /// The other side. `at` is the database that a call is about.
 shareable extern service Client {
-    /// Waits for the next request: 1 to look at a statement, 2 to run it, 0 to close.
+    /// Waits for the next request: 1 to look at a statement, 2 to run it, 3 to add a table of the program or replace
+    /// it, 4 to take one back, 0 to close.
     fn wait(at: u64) -> i32 = "bduck_client_wait"
     /// The parts of a request: 0 is the text, or first of all the path. After that come three for each
     /// value: its name, the type to cast it to, and the value.
@@ -22,6 +23,15 @@ shareable extern service Client {
     /// Has something to read when the statement should stop.
     fn stop_fd(at: u64) -> i32 = "bduck_client_stop_fd"
     fn parameter(at: u64, name: [u8]) = "bduck_client_parameter"
+    /// A table that the statement reads and the database does not have.
+    fn missing(at: u64, name: [u8]) = "bduck_client_missing"
+    /// The tables that come with a request, and what `given.blood` calls their handles.
+    fn tables(at: u64) -> u64 = "bduck_client_tables"
+    fn table(at: u64, i: u64) -> u64 = "bduck_client_table"
+    fn table_name_size(at: u64, i: u64) -> u64 = "bduck_client_table_name_size"
+    fn table_name(at: u64, i: u64, mut into: [u8]) = "bduck_client_table_name"
+    /// Nobody reads this one any more.
+    fn let_go(at: u64, handle: u64) = "bduck_client_let_go"
     /// A column of the result, or what is inside the one before. `ty` is its type in SQL.
     fn field(at: u64, name: [u8], format: [u8], ty: [u8], kids: u32) = "bduck_client_field"
     fn node(at: u64, rows: u64, nulls: u64, buffers: u32, kids: u32) = "bduck_client_node"
@@ -47,6 +57,21 @@ priv fn part(at: u64, i: u32) -> str needs { Client } {
     let b = Vec.filled<u8>(Client.size(at, i), 0)
     if b.len() > 0 { Client.take(at, i, mut b) }
     std.text.from_utf8_lossy(b)
+}
+
+priv fn table_name(at: u64, i: u64) -> str needs { Client } {
+    let b = Vec.filled<u8>(Client.table_name_size(at, i), 0)
+    if b.len() > 0 { Client.table_name(at, i, mut b) }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Adds or removes a table that stays.
+priv fn change_given(mut db: Db, at: u64, adds: bool) needs { Client, Arrow } fails { Error } {
+    let name = table_name(at, 0)
+    if adds && name.len() == 0 { fail Error.new("Catalog Error: a table needs a name") }
+    if adds && db.find(name).is_some() { fail Error.new("Catalog Error: the database already has a table or view \"$name\"") }
+    if db.find_given(name) is .Some(i) { Client.let_go(at, db.given[i].handle); let _ = db.given.try_remove(i) }
+    if adds { db.given.push(given_table(name, Client.table(at, 0), true)) }
 }
 
 /// The values that the request gives.
@@ -119,41 +144,50 @@ priv fn serve(mut db: Db, at: u64) -> i64 needs { Client, Taker, std.sys.Clock, 
 @export("bduck_serve")
 @target(os = "linux", os = "macos")
 pub fn bduck_serve(at: u64) -> i32 {
-    provide { Client, Machine, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { Client, Arrow, Machine, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
         provide { Files.Disk, Spill.Disk, Taker.Client(at) } {
-            let most = memory_size()
-            if most != NONE { Spill.set_limit(most / 10 * 6) }
-            Spill.set_folder(std.sys.temp_dir())
-            let db = Db.new()
-            let path = part(at, 0)
-            let readonly = Client.flags(at) & 1 != 0
-            let problem = ""
-            if path.len() > 0 {
-                try { let d = open_disk(path, readonly, mut db)?; match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
-                if problem.len() == 0 && !readonly { keep_near(path) }
+            provide { Spill.WithGiven } {
+                let most = memory_size()
+                if most != NONE { Spill.set_limit(most / 10 * 6) }
+                Spill.set_folder(std.sys.temp_dir())
+                let db = Db.new()
+                let path = part(at, 0)
+                let readonly = Client.flags(at) & 1 != 0
+                let problem = ""
+                if path.len() > 0 {
+                    try { let d = open_disk(path, readonly, mut db)?; match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
+                    if problem.len() == 0 && !readonly { keep_near(path) }
+                }
+                Client.done(at, -1, problem)
+                Spill.watch(Client.stop_fd(at))
+                loop {
+                    let what = Client.wait(at)
+                    if what == 0 { break }
+                    let changed: i64 = -1
+                    problem = ""
+                    try {
+                        if what == 1 {
+                            for name in open_values(part(at, 0))? { Client.parameter(at, name) }
+                            // Anything can stand for a value here, as only the grammar is looked at.
+                            let reads = tables_read(part(at, 0), [Given { name: n.clone(), value: Expr.str_const("csv") } for n in open_values(part(at, 0))?])?
+                            for n in reads { if db.find(n).is_none() && db.find_given(n).is_none() { Client.missing(at, n) } }
+                        } else if what == 2 {
+                            let own = db.given.len()
+                            for i in 0..Client.tables(at) { db.given.push(given_table(table_name(at, i), Client.table(at, i), false)) }
+                            let r: Result<i64, Error> = try serve(mut db, at)
+                            db.given.truncate(own)
+                            match move r { .Ok(n) => { changed = n }, .Err(e) => { let Error { msg } = move e; problem = msg } }
+                        } else { change_given(mut db, at, what == 3)? }
+                    } catch { Error { msg } => { problem = msg } }
+                    Spill.clear()
+                    Client.done(at, changed, if problem == ENOUGH { "" } else { problem })
+                }
+                Spill.watch(-1)
+                db.take_back()
+                db.trim()
+                match move std.mem.replace(mut db.disk, .None) { .Some(d) => d.close(), .None => {} }
+                db.close()
             }
-            Client.done(at, -1, problem)
-            Spill.watch(Client.stop_fd(at))
-            loop {
-                let what = Client.wait(at)
-                if what == 0 { break }
-                let changed: i64 = -1
-                problem = ""
-                try {
-                    if what == 1 {
-                        for name in open_values(part(at, 0))? { Client.parameter(at, name) }
-                        // Anything can stand for a value here, as only the grammar is looked at.
-                        let _ = parse_with(part(at, 0), [Given { name: n.clone(), value: Expr.str_const("csv") } for n in open_values(part(at, 0))?])?
-                    } else { changed = serve(mut db, at)? }
-                } catch { Error { msg } => { problem = msg } }
-                Spill.clear()
-                Client.done(at, changed, if problem == ENOUGH { "" } else { problem })
-            }
-            Spill.watch(-1)
-            db.take_back()
-            db.trim()
-            match move std.mem.replace(mut db.disk, .None) { .Some(d) => d.close(), .None => {} }
-            db.close()
         }
     }
     1

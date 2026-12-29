@@ -17,7 +17,7 @@ macos() {
     blood build bloodyduck --emit staticlib -o "$tmp/libengine.a"
     for n in $names; do echo "_$n"; done > "$tmp/names"
     clang $flags -mmacosx-version-min=15.0 -dynamiclib -Wl,-dead_strip -Wl,-exported_symbols_list,"$tmp/names" \
-        -install_name @rpath/libbloodyduck.dylib lib/bloodyduck.c "$tmp/libengine.a" -o bin/libbloodyduck.dylib
+        -install_name @rpath/libbloodyduck.dylib lib/bloodyduck.c lib/given.c "$tmp/libengine.a" -o bin/libbloodyduck.dylib
     strip -x bin/libbloodyduck.dylib
     codesign -s - -f bin/libbloodyduck.dylib 2> /dev/null
 }
@@ -29,7 +29,7 @@ linux() {
     case "$1" in x64) cpu=x86_64 ;; arm64) cpu=aarch64 ;; *) echo "there is no build for linux-$1" >&2; exit 1 ;; esac
     mkdir -p "$(dirname "$2")"
     zig cc -target "$cpu-linux-gnu.2.28" $flags -s -shared -Wl,-z,defs -Wl,--gc-sections -Wl,--version-script="$tmp/names" -Wl,-soname,libbloodyduck.so \
-        lib/bloodyduck.c "$tmp/libengine-$1.a" -lm -lpthread -ldl -o "$2"
+        lib/bloodyduck.c lib/given.c "$tmp/libengine-$1.a" -lm -lpthread -ldl -o "$2"
 }
 
 if [ $# -gt 0 ]; then

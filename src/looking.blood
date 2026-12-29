@@ -36,6 +36,16 @@ pub fn plain_table(q: Select) -> Option<From> {
     .Some(q.from[0].clone())
 }
 
+/// A table, a view, or a table that the program around the library has handed in, which counts as a view.
+struct Seen { name: str, cols: Vec<ColDef>, kind: str }
+
+priv fn all_seen(db: Db) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for t in db.tables { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: if t.view.len() > 0 { "VIEW" } else if t.temp { "LOCAL TEMPORARY" } else { "BASE TABLE" } }) }
+    for t in db.given { if t.stays { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: "VIEW" }) } }
+    out
+}
+
 /// The table functions and `information_schema` tables that are about the database.
 pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let name = f.name.lower()
@@ -46,8 +56,9 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
             "summarize" if f.sub.len() > 0 => { return .Some(summarize(mut c, db, f.sub[0])?) }
             "pragma_table_info" => {
                 if f.args.len() != 1 || f.args[0].ty != .Str { fail bad("pragma_table_info() takes the name of a table") }
-                let t = db.tables[db.find(f.args[0].text) ?? db.need(f.args[0].text)?]
-                for i in 0..t.cols.len() { rows.push([.Some("$i"), .Some(t.cols[i].name.clone()), .Some(t.cols[i].ty.name()), .Some("${t.cols[i].not_null}"), default_of(t.cols[i]), .Some("false")]) }
+                let given: Option<u64> = if db.find(f.args[0].text) is .Some(_) { .None } else { db.find_given(f.args[0].text) }
+                let cols = if given is .Some(i) { db.given[i].cols.clone() } else { db.tables[db.find(f.args[0].text) ?? db.need(f.args[0].text)?].cols.clone() }
+                for i in 0..cols.len() { rows.push([.Some("$i"), .Some(cols[i].name.clone()), .Some(cols[i].ty.name()), .Some("${cols[i].not_null}"), default_of(cols[i]), .Some("false")]) }
                 return .Some(made_table(mut c, ["cid", "name", "type", "notnull", "dflt_value", "pk"], "issbsb", rows)?)
             }
             "duckdb_tables" => {
@@ -59,7 +70,7 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
                 return .Some(made_table(mut c, ["schema_name", "view_name", "internal", "temporary", "column_count", "sql"], "ssbbis", rows)?)
             }
             "duckdb_columns" => {
-                for t in db.tables { for i in 0..t.cols.len() { rows.push([.Some("main"), .Some(t.name.clone()), .Some(t.cols[i].name.clone()), .Some("${i + 1}"), default_of(t.cols[i]), .Some("${!t.cols[i].not_null}"), .Some(t.cols[i].ty.name())]) } }
+                for t in all_seen(db) { for i in 0..t.cols.len() { rows.push([.Some("main"), .Some(t.name.clone()), .Some(t.cols[i].name.clone()), .Some("${i + 1}"), default_of(t.cols[i]), .Some("${!t.cols[i].not_null}"), .Some(t.cols[i].ty.name())]) } }
                 return .Some(made_table(mut c, ["schema_name", "table_name", "column_name", "column_index", "column_default", "is_nullable", "data_type"], "sssisbs", rows)?)
             }
             _ => { return .None }
@@ -67,11 +78,11 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
     }
     match name {
         "tables" => {
-            for t in db.tables { rows.push([.Some("main"), .Some(t.name.clone()), .Some(if t.view.len() > 0 { "VIEW" } else if t.temp { "LOCAL TEMPORARY" } else { "BASE TABLE" }), .Some(yes_no(t.view.len() == 0))]) }
+            for t in all_seen(db) { rows.push([.Some("main"), .Some(t.name.clone()), .Some(t.kind.clone()), .Some(yes_no(t.kind != "VIEW"))]) }
             .Some(made_table(mut c, ["table_schema", "table_name", "table_type", "is_insertable_into"], "ssss", rows)?)
         }
         "columns" => {
-            for t in db.tables { for i in 0..t.cols.len() {
+            for t in all_seen(db) { for i in 0..t.cols.len() {
                 let d = t.cols[i]
                 let digits: Option<str> = match d.ty { .Dec { w, .. } => .Some("$w"), .Int => .Some("64"), .Float => .Some("53"), _ => .None }
                 let scale: Option<str> = match d.ty { .Dec { s, .. } => .Some("$s"), .Int | .Float => .Some("0"), _ => .None }

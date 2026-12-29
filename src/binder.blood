@@ -1077,6 +1077,11 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
                     return plan_cte(mut c, db, k, alias, f.cols)?
                 }
             }
+            if db.find(f.name).is_none() && db.find_given(f.name) is .Some(k) {
+                let p = db.given[k].plan([c.id() for _ in db.given[k].cols], alias)
+                if f.cols.len() > 0 { requalify(mut p, alias, f.cols)? }
+                return p
+            }
             let at = db.need(f.name)?
             let p = scan(mut c, db.tables[at], at, alias)
             if f.cols.len() > 0 { requalify(mut p, alias, f.cols)? }

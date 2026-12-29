@@ -51,9 +51,13 @@ for name, result, *args in (
     ("close", None, c_void_p),
     ("error", c_char_p, c_void_p),
     ("interrupt", None, c_void_p),
+    ("register", c_int, c_void_p, c_char_p, c_void_p),
+    ("unregister", c_int, c_void_p, c_char_p),
     ("prepare", c_int, c_void_p, c_char_p, POINTER(c_void_p)),
     ("parameters", c_int, c_void_p),
     ("parameter_name", c_char_p, c_void_p, c_int),
+    ("missing", c_char_p, c_void_p, c_int),
+    ("bind_table", c_int, c_void_p, c_char_p, c_void_p),
     ("bind_null", c_int, c_void_p, c_char_p),
     ("bind_bool", c_int, c_void_p, c_char_p, c_int),
     ("bind_int64", c_int, c_void_p, c_char_p, c_int64),
@@ -95,7 +99,7 @@ def _destructor(name, kind):
     return _destroy(destroy)
 
 
-_names = {ArrowSchema: b"arrow_schema", ArrowArrayStream: b"arrow_array_stream"}
+_names = {ArrowSchema: b"arrow_schema", ArrowArray: b"arrow_array", ArrowArrayStream: b"arrow_array_stream"}
 _destructors = {kind: _destructor(name, kind) for kind, name in _names.items()}
 
 
@@ -104,3 +108,47 @@ def capsule(it):
     p = ctypes.addressof(it)
     _kept[p] = it
     return _api.PyCapsule_New(p, _names[type(it)], _destructors[type(it)])
+
+
+def take(capsule, kind):
+    """Takes a schema, an array or a stream out of a capsule. It belongs to the caller then."""
+    p = _api.PyCapsule_GetPointer(id(capsule), _names[kind])
+    it = kind()
+    ctypes.memmove(ctypes.addressof(it), p, ctypes.sizeof(kind))
+    # That it has no release() any more tells the capsule that it is gone.
+    ctypes.memset(p + kind.release.offset, 0, ctypes.sizeof(c_void_p))
+    return it
+
+
+_get_schema = CFUNCTYPE(c_int, c_void_p, c_void_p)
+_get_error = CFUNCTYPE(c_void_p, c_void_p)
+_drop_stream = CFUNCTYPE(None, c_void_p)
+
+
+def stream_in(schema, arrays):
+    """A stream that hands out these arrays."""
+    arrays = list(arrays)
+    s = ArrowArrayStream()
+
+    def move(it, to):
+        ctypes.memmove(to, ctypes.addressof(it), ctypes.sizeof(it))
+        ctypes.memset(ctypes.addressof(it) + type(it).release.offset, 0, ctypes.sizeof(c_void_p))
+        return 0
+
+    def get_next(_, to):
+        if arrays:
+            return move(arrays.pop(0), to)
+        ctypes.memset(to, 0, ctypes.sizeof(ArrowArray))
+        return 0
+
+    def drop(p):
+        for it in [schema, *arrays]:
+            if it.release:
+                it.release(ctypes.byref(it))
+        ctypes.memset(p + ArrowArrayStream.release.offset, 0, ctypes.sizeof(c_void_p))
+
+    calls = _get_schema(lambda _, to: move(schema, to)), _get_schema(get_next), _get_error(lambda _: None), _drop_stream(drop)
+    s.get_schema, s.get_next, s.get_last_error = [ctypes.cast(f, c_void_p) for f in calls[:3]]
+    s.release = calls[3]
+    s.calls = calls  # They have to live as long as the stream.
+    return s

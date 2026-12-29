@@ -51,7 +51,7 @@ jobs:
       - name: Get the Python packages that the library works with
         run: |
           python3 -m venv "$RUNNER_TEMP/python"
-          "$RUNNER_TEMP/python/bin/pip" install -q --only-binary :all: pandas==3.1.2 pyarrow==27.0.0
+          "$RUNNER_TEMP/python/bin/pip" install -q --only-binary :all: pandas==3.1.2 pyarrow==27.0.0 polars==2.2.0
       - name: Make the TPC-H data
         run: bench/tpch_data.sh 0.1
       - name: Test

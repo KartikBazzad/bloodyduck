@@ -189,6 +189,134 @@ static void threads(void) {
     bduck_finish(q);
 }
 
+// ---- Tables of the program
+
+static _Atomic int alive;  // Arrays, schemas and streams that nobody has released yet.
+
+typedef struct { struct ArrowArray *kids[2], kid[2]; const void *buffers[3][3]; int64_t *a; int32_t *ends; char *text; } Batch;
+typedef struct { int batches, rows, next, fail; const char *format; } Source;
+
+static void drop_schema(struct ArrowSchema *s) { alive--; if (s->children) { for (int i = 0; i < s->n_children; i++) { s->children[i]->release(s->children[i]); free(s->children[i]); } free(s->children); } s->release = NULL; }
+static void drop_kid(struct ArrowArray *a) { a->release = NULL; }
+static void drop_batch(struct ArrowArray *a) { Batch *b = a->private_data; alive--; memset(b->a, 255, 8 * (size_t)a->length); free(b->a); free(b->ends); free(b->text); free(b); a->release = NULL; }
+
+static int get_schema(struct ArrowArrayStream *s, struct ArrowSchema *to) {
+    const Source *x = s->private_data;
+    memset(to, 0, sizeof *to);
+    alive++;
+    *to = (struct ArrowSchema){.format = "+s", .n_children = 2, .children = malloc(2 * sizeof(void *)), .release = drop_schema};
+    for (int i = 0; i < 2; i++) {
+        alive++;
+        to->children[i] = malloc(sizeof(struct ArrowSchema));
+        *to->children[i] = (struct ArrowSchema){.format = i ? "u" : x->format, .name = i ? "s" : "a", .flags = 2, .release = drop_schema};
+    }
+    return 0;
+}
+
+// Row i has the number i in "a", and i % 100 as text in "s".
+static int get_next(struct ArrowArrayStream *s, struct ArrowArray *to) {
+    Source *x = s->private_data;
+    memset(to, 0, sizeof *to);
+    if (x->next == x->fail) return 5;
+    if (x->next == x->batches) return 0;
+    int64_t n = x->rows, from = n * x->next++;
+    Batch *b = calloc(1, sizeof *b);
+    b->a = malloc(8 * (size_t)n); b->ends = malloc(4 * (size_t)(n + 1)); b->text = malloc(3 * (size_t)n);
+    b->ends[0] = 0;
+    for (int64_t i = 0; i < n; i++) { b->a[i] = from + i; b->ends[i + 1] = b->ends[i] + snprintf(b->text + b->ends[i], 3, "%d", (int)((from + i) % 100)); }
+    b->buffers[0][1] = b->a; b->buffers[1][1] = b->ends; b->buffers[1][2] = b->text;
+    for (int i = 0; i < 2; i++) { b->kid[i] = (struct ArrowArray){.length = n, .n_buffers = 2 + i, .buffers = b->buffers[i], .release = drop_kid}; b->kids[i] = &b->kid[i]; }
+    *to = (struct ArrowArray){.length = n, .n_buffers = 1, .buffers = b->buffers[2], .n_children = 2, .children = b->kids, .release = drop_batch, .private_data = b};
+    alive++;
+    return 0;
+}
+
+static const char *last_error(struct ArrowArrayStream *s) { (void)s; return "the source is broken"; }
+static void drop_source(struct ArrowArrayStream *s) { alive--; free(s->private_data); s->release = NULL; }
+
+static struct ArrowArrayStream source(int batches, int rows, int fail, const char *format) {
+    Source *x = malloc(sizeof *x);
+    *x = (Source){batches, rows, 0, fail, format};
+    alive++;
+    return (struct ArrowArrayStream){get_schema, get_next, last_error, drop_source, x};
+}
+
+static bduck *shared_db;
+
+static void *reader(void *p) {
+    for (int i = 0; i < 60; i++) {
+        bduck_query *q;
+        CHECK(!bduck_prepare(shared_db, "select count(*), sum(a), count(distinct s), min(a) from big", &q));
+        if (bduck_next(q) == 1) {
+            int64_t n = bduck_int64(q, 0);
+            CHECK(n % 1000 == 0 && bduck_int64(q, 1) == n * (n - 1) / 2 && bduck_int64(q, 2) == 100 && bduck_int64(q, 3) == 0);
+        } else CHECK(!"rows");
+        bduck_finish(q);
+    }
+    return p;
+}
+
+static void tables(void) {
+    bduck *db;
+    bduck_query *q;
+    struct ArrowArrayStream s = source(5, 30000, -1, "l");
+    FINE(db, bduck_open(NULL, 0, &db));
+    FINE(db, bduck_register(db, "Birds", &s));
+    CHECK(!s.release && alive == 8);
+    CHECK(one(db, "select sum(a) from birds where s = '7'") == 1500 * 7 + 100LL * 1500 * 1499 / 2);
+    FINE(db, bduck_exec(db, "create table copy as from birds"));
+    CHECK(bduck_exec(db, "create table birds (a int)") == -1 && bduck_exec(db, "delete from birds") == -1 && strstr(bduck_error(db), "table of your program"));
+    // What cannot be a table is released all the same, and what was there stays.
+    s = source(5, 10, 3, "l");
+    CHECK(bduck_register(db, "birds", &s) == -1 && strstr(bduck_error(db), "the source is broken") && !s.release && alive == 8);
+    s = source(5, 10, -1, "ttu");
+    CHECK(bduck_register(db, "birds", &s) == -1 && strstr(bduck_error(db), "times without a date") && !s.release && alive == 8);
+    s = source(5, 10, -1, "nonsense");
+    CHECK(bduck_register(db, "birds", &s) == -1 && alive == 8);
+    s = source(1, 10, -1, "l");
+    CHECK(bduck_register(db, "copy", &s) == -1 && !s.release && bduck_register(db, "birds", &s) == -1 && bduck_register(db, "birds", NULL) == -1 && alive == 8);
+    // Its place is taken while somebody reads it.
+    FINE(db, bduck_prepare(db, "select a from birds order by a", &q));
+    CHECK(bduck_next(q) == 1 && bduck_int64(q, 0) == 0);
+    s = source(0, 0, -1, "l");
+    FINE(db, bduck_register(db, "birds", &s));
+    CHECK(one(db, "select count(*) from birds") == 0 && one(db, "select count(*) from copy") == 150000);
+    int64_t n = 1;
+    while (bduck_next(q) == 1) CHECK(bduck_int64(q, 0) == n++);
+    CHECK(n == 150000);
+    bduck_finish(q);
+    FINE(db, bduck_unregister(db, "BIRDS"));
+    FINE(db, bduck_unregister(db, "birds"));
+    CHECK(alive == 0 && one(db, "select count(*) from birds") == -1);
+    // A table for one query
+    CHECK(!bduck_prepare(db, "with w as (from copy) select count(*) from w, theirs, THEIRS x, \"more\"", &q));
+    CHECK(!strcmp(bduck_missing(q, 0), "theirs") && !strcmp(bduck_missing(q, 1), "more") && !bduck_missing(q, 2) && !bduck_missing(q, -1));
+    CHECK(bduck_next(q) == -1 && strstr(bduck_query_error(q), "\"theirs\" does not exist"));
+    bduck_finish(q);
+    CHECK(!bduck_prepare(db, "select sum(a) from theirs where a > ?", &q));
+    s = source(2, 10, -1, "l");
+    CHECK(bduck_bind_table(q, "nobody", &s) == -1 && !s.release);
+    for (int i = 0; i < 3; i++) {
+        s = source(2, 10 * i, -1, "l");
+        CHECK(!bduck_bind_table(q, "Theirs", &s) && !bduck_bind_int64(q, "1", 1) && !s.release);
+        CHECK(bduck_next(q) == 1 && bduck_int64(q, 0) == (i ? 20 * i * (20 * i - 1) / 2 - 1 : 0));
+        CHECK(one(db, "select count(*) from theirs") == -1);
+    }
+    CHECK(alive == 5);
+    bduck_finish(q);
+    CHECK(alive == 0);
+    // Threads read it, and it changes all the time.
+    pthread_t t[4];
+    shared_db = db;
+    s = source(1, 1000, -1, "l");
+    FINE(db, bduck_register(db, "big", &s));
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, reader, NULL);
+    for (int i = 0; i < 100; i++) { s = source(1 + i % 7, 1000 + 1000 * (i % 30), -1, "l"); FINE(db, bduck_register(db, "big", &s)); }
+    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+    bduck_close(db);
+    CHECK(alive == 0);
+}
+
 static void files(const char *folder) {
     bduck *db, *other;
     char path[1000], sql[1200];
@@ -229,6 +357,7 @@ int main(int n, char **args) {
     streams();
     arrow();
     threads();
+    tables();
     files(n > 1 ? args[1] : ".");
     printf("%d of %d checks passed\n", checks - bad, checks);
     return bad > 0;

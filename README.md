@@ -28,7 +28,7 @@ Later versions will read the database files of this one.
   windows move to a temporary file when they have to.
 - **Keeps data safe.** Transactions, checksums on every block, and saves that survive a crash or a
   power cut.
-- **Runs inside your program,** from [Python](docs/PYTHON.md), with results as pandas, Arrow or polars tables, and from [C](docs/C.md).
+- **Runs inside your program,** from [Python](docs/PYTHON.md), with pandas, Arrow and polars tables as results and in queries, and from [C](docs/C.md).
 - **Has a real shell**, with line editing, history and Tab completion.
 - **Runs in a web page**, as 3.1 MB of WebAssembly.
 
