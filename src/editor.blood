@@ -400,6 +400,8 @@ pub fn ScreenText.draw(t: ScreenText, height: u64, up: u64) -> (str, u64) {
 
 /// Words offered by Tab, apart from the names of tables and columns.
 const COMPLETIONS: str = "abs add all alter analyze and anti any append approx_count_distinct as asc asof avg begin between bigint bit_and bit_or bit_xor boolean by case cast ceil checkpoint coalesce column columns commit concat contains copy corr count covar_pop covar_samp create cross cube current_date current_timestamp date date_diff date_part date_trunc decimal default delete dense_rank desc describe distinct double drop duckdb_columns duckdb_tables duckdb_views else end ends_with except exclude exists explain extract false filename filter first_value floor following from full generate_series glob greatest group grouping groups having hive_partitioning ilike in information_schema inner insert interval into is join kurtosis lag last_value lateral lead least left length like limit lower ltrim make_date max median memory_limit min name not now null nullif nulls offset on or order outer over overwrite_or_ignore partition partition_by pivot power preceding qualify quantile_cont random range read_csv read_parquet recursive regexp_escape regexp_extract regexp_full_match regexp_matches regexp_replace regr_intercept regr_r2 regr_slope rename replace returning right rollback rollup round row_number rows select semi set sets show similar skewness split_part starts_with stddev string_agg substring sum summarize table tables temp temp_directory temporary then timestamp today transaction trim true truncate type unbounded union union_by_name unique unpivot update upper using values varchar view when where window with write_partition_columns"
+/// What can stand where a table is named, apart from the tables.
+const TABLE_COMPLETIONS: str = "duckdb_columns duckdb_tables duckdb_views generate_series glob information_schema lateral range read_csv read_parquet"
 const DOT_COMPLETIONS: str = ".exit .help .mode .quit .read .rows .schema .tables .timer"
 
 /// Completes the word before the cursor as far as the choices agree. When that adds nothing,
@@ -414,8 +416,13 @@ pub fn LineEditor.complete(mut e: LineEditor, names: Vec<str>) -> Vec<str> {
     let fits: Vec<str> = []
     if dot { for w in DOT_COMPLETIONS.split(" ") { if w.starts_with(typed) { fits.push(w.clone()) } } } else {
         let loud = typed.byte(0) >= 'A' && typed.byte(0) <= 'Z'
-        for w in COMPLETIONS.split(" ") { if begins_like(w, typed) { fits.push(if loud { w.upper() } else { w.clone() }) } }
-        for w in names { if begins_like(w, typed) && !fits.contains(w) { fits.push(w.clone()) } }
+        // After FROM and JOIN comes a table. Other words are only offered there when no table fits.
+        let lists: Vec<str> = if names_table(e.text[..from]) { [TABLE_COMPLETIONS, COMPLETIONS] } else { [COMPLETIONS] }
+        for words in lists {
+            for w in words.split(" ") { if begins_like(w, typed) { fits.push(if loud { w.upper() } else { w.clone() }) } }
+            for w in names { if begins_like(w, typed) && !fits.contains(w) { fits.push(w.clone()) } }
+            if fits.len() > 0 { break }
+        }
         fits.sort()
     }
     if fits.len() == 0 { return [] }
@@ -424,6 +431,14 @@ pub fn LineEditor.complete(mut e: LineEditor, names: Vec<str>) -> Vec<str> {
     if fits.len() == 1 { e.replace(from, e.at, "${fits[0]} "); return [] }
     if common > typed.len() { e.replace(from, e.at, fits[0][..common]); return [] }
     fits
+}
+
+/// True if the last word of `before` is FROM or JOIN.
+priv fn names_table(before: str) -> bool {
+    let t = before.trim_end()
+    let start = t.len()
+    while start > 0 && is_word_byte(t.byte(start - 1)) { start -= 1 }
+    t.len() < before.len() && (same(t[start..], "from") || same(t[start..], "join"))
 }
 
 priv fn begins_like(word: str, start: str) -> bool {
@@ -603,7 +618,7 @@ test "draws over the previous drawing and keeps to the height of the terminal" {
 
 test "completes keywords, names and dot commands" {
     let names: Vec<str> = ["sightings", "species", "Weight", "größe"]
-    for c in [("sel", "select |"), ("SEL", "SELECT |"), ("select we", "select Weight |"), ("select t.spe", "select t.species |"), ("grö", "größe |"), (".mo", ".mode |"), ("xyz", "xyz|"), ("sig", "sightings |"), ("cou", "count |"), ("a ", "a |")] {
+    for c in [("sel", "select |"), ("SEL", "SELECT |"), ("select we", "select Weight |"), ("select t.spe", "select t.species |"), ("grö", "größe |"), (".mo", ".mode |"), ("xyz", "xyz|"), ("sig", "sightings |"), ("select 1 from si", "select 1 from sightings |"), ("a JOIN\nsi", "a JOIN\nsightings |"), ("from read_p", "from read_parquet |"), ("is distinct from nullif", "is distinct from nullif |"), ("a si", "a si|"), ("a_from si", "a_from si|"), ("cou", "count |"), ("a ", "a |")] {
         let e = after_keys([], c.0)
         let _ = e.complete(names)
         assert marked(e) == c.1

@@ -65,7 +65,7 @@
         <strong>TPC-H at scale 1, milliseconds per query</strong>
         <span>Shorter is faster. Best of 10 warm runs in one process, on an Apple M4.</span>
       </figcaption>
-      <div class="legend"><span class="key ours">BloodyDuck 0.2</span><span class="key theirs">DuckDB 2.0</span><button type="button" class="plain" id="race">Race again, 60 times slower</button></div>
+      <div class="legend"><span class="key ours">BloodyDuck 0.3</span><span class="key theirs">DuckDB 2.0</span><button type="button" class="plain" id="race">Race again, 60 times slower</button></div>
       <div id="chart"></div>
       <details><summary>Show the numbers as a table</summary><div class="scroll"><table id="numbers"></table></div></details>
     </figure>
@@ -90,7 +90,6 @@
           </tbody>
         </table>
       </div>
-      <p class="aside">The import, export and regular expression times are from the current code. The download is still version 0.2, which imports more slowly and has no regular expressions.</p>
     </figure>
     <div class="notes">
       <p>Money columns are DECIMAL(15,2) in both databases. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
@@ -184,7 +183,7 @@ group by all</code></pre>
     <pre><code>bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
 bloodyduck birds.bdb -c "select species, count(*) from t group by species"</code></pre>
     <p>The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
-    <p class="caution">This is version 0.2, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
+    <p class="caution">This is version 0.3, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
   </section>
 </main>
 <noscript><p class="page">The console and the duck need JavaScript and WebAssembly.</p></noscript>
