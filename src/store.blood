@@ -8,8 +8,6 @@ const OLD_MAGIC: u64 = 3544386006550922306
 const SLOT: u64 = 4096
 /// Where the blocks begin, after the two header slots.
 const START: u64 = 8192
-/// Bytes of rows that are encoded before each write, which bounds the memory a save needs.
-const SAVE_BATCH: u64 = 128000000
 /// The `id` of a `Place` that has no flag in `Db.checked` yet. See `Db.know_blocks`.
 const FRESH: u64 = NONE - 2
 
@@ -270,42 +268,40 @@ pub fn Disk.store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) ne
 }
 
 /// Appends the blocks of the given row groups (table, group), and notes their places. `file` is the
-/// file they were in before, if they were in one.
+/// file they were in before, if they were in one. Each worker writes a block as soon as it has one, so
+/// that no others have to be in memory.
 priv fn Disk.put_groups(mut d: Disk, mut tables: Vec<Table>, file: [u8], todo: Vec<(u64, u64)>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let from: u64 = 0
-    while from < todo.len() {
-        let to = from
-        let size: u64 = 0
-        let jobs: Vec<(u64, u64, u64)> = []
-        while to < todo.len() && (to == from || size < SAVE_BATCH) {
-            let (t, g) = todo[to]
-            let c = tables[t].groups[g]
-            if c.places.len() == 0 { for x in c.cols { size += x.size() } } else { for p in c.places { size += p.size } }
-            for i in 0..tables[t].cols.len() { jobs.push((t, g, i)) }
-            to += 1
-        }
-        let all = tables.view_of()
-        let blocks = std.tasks.par_map_dynamic(jobs, 1, { j => encode(all[j.0].groups[j.1], j.2, all[j.0].cols[j.2].ty, file) })
-        let at: Vec<u64> = []
-        for i in 0..blocks.len() {
-            let c = tables[jobs[i].0].groups[jobs[i].1]
-            if c.places.len() > 0 && c.places[jobs[i].2].at >= d.doubt && std.hash.crc32c(blocks[i].bytes) != blocks[i].crc {
-                fail Error.new("IO Error: rows that were written to \"${d.path}\" are gone, because the disk failed; open it again to go on from the last save")
-            }
-            at.push(d.end)
-            d.end += blocks[i].bytes.len()
-        }
-        let ids = Vec.from_fn(blocks.len(), { i => i })
-        let own: view Disk = d
-        let done: Vec<Result<(), Error>> = std.tasks.par_map_dynamic(ids, 1, { i => try own.put(at[i], blocks[i].bytes) })
-        for r in move done { passed(move r)? }
-        for i in 0..jobs.len() {
-            let (t, g, k) = jobs[i]
-            if k == 0 { tables[t].groups[g].places = [] }
-            tables[t].groups[g].places.push(Place { at: at[i], size: blocks[i].bytes.len(), crc: blocks[i].crc, id: blocks[i].id })
-        }
-        from = to
+    let jobs: Vec<(u64, u64, u64)> = []
+    for x in todo { for i in 0..tables[x.0].cols.len() { jobs.push((x.0, x.1, i)) } }
+    let end = std.sync.Atomic.new(d.end)
+    let failed = std.sync.Atomic.new(0u32)
+    let all = tables.view_of()
+    let own: view Disk = d
+    let done: Vec<Result<Place, Error>> = std.tasks.par_map_dynamic(jobs, 1, { j => try {
+        // One error is enough.
+        if failed.load(.Relaxed) == 1 { return Result.Ok(Place { at: 0, size: 0, crc: 0, id: FRESH }) }
+        own.put_block(all[j.0].groups[j.1], j.2, all[j.0].cols[j.2].ty, file, end) catch { Error { msg } => { failed.store(1, .Relaxed); fail Error { msg } } }
+    } })
+    d.end = end.load(.Relaxed)
+    let places: Vec<Place> = []
+    for r in move done { match move r { .Ok(p) => places.push(p), .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
+    let k: u64 = 0
+    for x in todo {
+        let n = tables[x.0].cols.len()
+        tables[x.0].groups[x.1].places = places[k..k + n].to_vec()
+        k += n
     }
+}
+
+/// Writes column `i` of a row group where the file ends.
+priv fn Disk.put_block(d: Disk, g: Chunk, i: u64, ty: Type, file: [u8], end: std.sync.Atomic<u64>) -> Place needs { std.sys.Fs } fails { Error } {
+    let b = encode(g, i, ty, file)
+    if g.places.len() > 0 && g.places[i].at >= d.doubt && std.hash.crc32c(b.bytes) != b.crc {
+        fail Error.new("IO Error: rows that were written to \"${d.path}\" are gone, because the disk failed; open it again to go on from the last save")
+    }
+    let at = end.fetch_add(b.bytes.len(), .Relaxed)
+    d.put(at, b.bytes)?
+    Place { at, size: b.bytes.len(), crc: b.crc, id: b.id }
 }
 
 /// A block on its way to a file. One that was in a file before keeps its flag in `Db.checked`.
