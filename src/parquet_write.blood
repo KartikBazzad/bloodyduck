@@ -31,7 +31,7 @@ priv fn physical(ty: Type) -> (i64, u64) {
     match ty {
         .Bool => (P_BOOL, 0)
         .Float => (P_F64, 0)
-        .Str => (P_BYTES, 0)
+        .Str | .Json => (P_BYTES, 0)
         .Date => (P_I32, 0)
         .Dec { w, .. } => if w <= 9 { (P_I32, 0) } else if w <= 18 { (P_I64, 0) } else { (P_FIXED, 16) }
         _ => (P_I64, 0)
@@ -111,7 +111,7 @@ priv fn distinct(a: Arg) -> Option<Distinct> {
     let out = Distinct { rows: [], codes: Vec.with_capacity<u32>(a.len) }
     for i in 0..a.len {
         if !a.is_valid(i) { continue }
-        let h = match a.ty { .Str => hash_bytes(a.text(i)), .Float => mix(std.f64.to_bits(a.floats[i])), _ => mix(a.ints[i].to_u64()) } & 131071
+        let h = match a.ty { .Str | .Json => hash_bytes(a.text(i)), .Float => mix(std.f64.to_bits(a.floats[i])), _ => mix(a.ints[i].to_u64()) } & 131071
         loop {
             let at = slots[h]
             if at == 0 {
@@ -123,7 +123,7 @@ priv fn distinct(a: Arg) -> Option<Distinct> {
             }
             let k = out.rows[at.to_u64() - 1]
             // Doubles are compared as bits, so that -0.0 and NaN survive.
-            let hit = match a.ty { .Str => std.bytes.eq(a.text(k), a.text(i)), .Float => std.f64.to_bits(a.floats[k]) == std.f64.to_bits(a.floats[i]), _ => a.ints[k] == a.ints[i] }
+            let hit = match a.ty { .Str | .Json => std.bytes.eq(a.text(k), a.text(i)), .Float => std.f64.to_bits(a.floats[k]) == std.f64.to_bits(a.floats[i]), _ => a.ints[k] == a.ints[i] }
             if hit { out.codes.push(at - 1); break }
             h = (h + 1) & 131071
         }
@@ -134,7 +134,7 @@ priv fn distinct(a: Arg) -> Option<Distinct> {
 
 priv fn put_value(mut out: Vec<u8>, a: Arg, i: u64, phys: i64) {
     match a.ty {
-        .Str => { let s = a.text(i); out.push_u32_le(s.len().to_u32()); out.push_bytes(s) }
+        .Str | .Json => { let s = a.text(i); out.push_u32_le(s.len().to_u32()); out.push_bytes(s) }
         .Float => out.push_u64_le(std.f64.to_bits(a.floats[i]))
         _ => put_int(mut out, a.ints[i], phys)
     }
@@ -241,6 +241,7 @@ priv fn put_schema(mut out: Vec<u8>, name: str, ty: Type) -> u64 {
     bytes_field(mut out, mut last, 4, std.bytes.of_str(name))
     match ty {
         .Str => { i32_field(mut out, mut last, 6, 0); out.push_bytes([76, 28, 0, 0]) }
+        .Json => { i32_field(mut out, mut last, 6, 19); out.push_bytes([76, 204, 0, 0]) }
         .Date => { i32_field(mut out, mut last, 6, 6); out.push_bytes([76, 108, 0, 0]) }
         .Time => {
             // Microseconds, not tied to a time zone. The older kind means UTC, so it is left out.

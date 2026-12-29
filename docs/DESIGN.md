@@ -80,6 +80,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `regex` `pattern` `automaton` `unicode` | [Regular expressions](#regular-expressions) |
 | `load` | Rows on their way into a table, and out of memory |
 | `parquet` `parquet_nested` `csv` `texts` `files` | Reading other files, one or many |
+| `json` `json_files` `json_funcs` | [JSON](#json): values, files and functions |
 | `export` `parquet_write` `partition` | Writing files, and folders of them |
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
@@ -87,8 +88,8 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 
 ## Storage
 
-A database is one file, at format version `BDUCK002`, or `BDUCK003` if it has views or defaults, and `BDUCK004` if it has
-lists:
+A database is one file, at format version `BDUCK002`, or `BDUCK003` if it has views or defaults, `BDUCK004` with
+lists, `BDUCK005` with structs and `BDUCK006` with JSON:
 
 ```text
 header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | catalog
@@ -127,7 +128,7 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
   behind an old header would be misread by an older program. Older programs refuse the new format,
   and this one refuses later formats by name. A file is only marked `BDUCK003` while it has a view or a default,
   so version 0.1 can open all others, and `BDUCK004` while a table has a list, which versions up to 0.3 refuse,
-  and `BDUCK005` while one has a struct, which 0.4 refuses as well.
+  `BDUCK005` while one has a struct, which 0.4 refuses as well, and `BDUCK006` while one has a column of JSON, which 0.5 refuses.
 - **Locking:** one process can write, or several can read with `-readonly`.
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
@@ -280,6 +281,24 @@ dictionary tells the optimizer how many distinct texts there are.
   There are several ways to write a list down in a schema, and it knows those that the format describes. A query for one field still reads the whole struct, and
   no block is skipped by what is inside one.
 
+## JSON
+
+- **A column of JSON is text that has been checked.** So the functions can walk over it without looking for errors, and
+  storage, sorting and grouping treat it as text. What comes from elsewhere, such as a Parquet file, is checked first.
+- **One pass per value.** The type of a column is turned into a tree of nodes, and each of them reads its part of the text
+  straight into the column, or into the bytes that [lists and structs](#lists-and-structs) are made of. Fields are
+  expected in the order of the row before, and only looked up by name when that is wrong. Texts are searched eight bytes
+  at a time for their end.
+- **Types** are guessed by reading the first values into one description of everything that occurred, for each file by
+  itself and in parallel. These descriptions are then joined.
+- **Files are cut into pieces** that are read in parallel. With one value per line, any line end will do. In an array or
+  between values on several lines, a bracket or quote says nothing by itself, because it may be inside a text. So all
+  cores first count the quotes in their stretch, which tells the next one whether it starts inside a text. Then they count
+  the brackets outside of texts, and so know where the depth is zero. That is why an array takes longer than lines.
+
+On three million objects of 150 bytes, importing them into a new database takes 0.22 s, or 0.35 s if they are in one array. DuckDB
+takes 0.64 and 1.48 s. Writing them takes 0.45 s against 0.43 s, and gives the same bytes. `bench/json_import.py` repeats this.
+
 ## Many files as one table
 
 `files.blood` finds the files and lines up their columns. The [reference](SQL.md#reading-files) says what
@@ -375,13 +394,14 @@ kinds of processor.
 | `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a commit, a compaction, a large import and the upgrade of an old file, 16 ways each. Failed writes and syncs too, two in a row, followed by a power cut. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
-| `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, `lists` list columns, their functions, lambdas and `unnest`, `structs` the same for structs, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
+| `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, `lists` list columns, their functions, lambdas and `unnest`, `structs` and `json` the same for those, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
 | `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, that a file several times the size of it can be read, imported, changed and exported, and what is left when any of that cannot be written. And that deep nesting and long chains never run out of stack. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/regex.py` | Random patterns, options and texts, with patterns as constants and out of a column, compared with DuckDB. Also that what DuckDB refuses is refused. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 | `tests/parquet_nested.py` | The same for lists and structs. The hand-made files have random types, nested up to four deep, in the layouts that other programs use, with rows that go on in the next page. The values that went in must come out, also after a copy. |
+| `tests/json_files.py` | JSON files in every layout, with odd white space, texts full of quotes and brackets, and types that differ from row to row, compared with DuckDB. Also options, files written here and there, files larger than the memory limit, and files damaged at random, which must be refused when DuckDB does. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
 | `tests/docs.py` | Runs every example in the guide and the reference, compares the output that is shown, and checks that the reference names every function. |

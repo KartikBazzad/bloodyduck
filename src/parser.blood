@@ -29,6 +29,14 @@ pub fn parse(sql: str) -> Vec<Stmt> fails { Error } {
     out
 }
 
+/// A type written as text.
+pub fn read_type(s: str) -> Type fails { Error } {
+    let p = Parser { toks: lex(s)?, src: s.clone() }
+    let ty = p.type_name()?
+    if !p.at_end() { fail p.unexpected("the end of the type") }
+    ty
+}
+
 pub fn Parser.at_end(p: Parser) -> bool { p.toks[p.i].kind == .End }
 
 /// True when the current token is this symbol or keyword.
@@ -49,7 +57,6 @@ pub fn Parser.eat2(mut p: Parser, a: str, b: str) -> bool {
 }
 
 pub fn Parser.unexpected(p: Parser, want: str) -> Error {
-    if p.i > 0 && p.is(">") && p.toks[p.i - 1].text == "-" { return Error.new("Parser Error: a lambda is written as lambda x: x + 1, not as x -> x + 1") }
     let t = p.toks[p.i]
     if t.kind == .End { return Error.new("Parser Error: expected $want but the query ended") }
     Error.new("Parser Error: expected $want at or near \"${t.text}\" (byte ${t.at})")
@@ -343,7 +350,9 @@ pub fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
                 s.delim = .Some(d.byte(0))
             } else if p.eat("format") {
                 s.format = if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? }
-                if !same(s.format, "csv") && !same(s.format, "parquet") { fail Error.new("Not implemented: files can be CSV or Parquet, not ${s.format}") }
+                if !one_of(s.format.lower(), ["csv", "parquet", "json"]) { fail Error.new("Not implemented: files can be CSV, JSON or Parquet, not ${s.format}") }
+            } else if p.eat("array") {
+                s.form = .Some(if p.on_or_off() { JsonForm.Array } else { JsonForm.Lines })
             } else if s.kind == .CopyTo && p.eat("partition_by") {
                 if s.split.by.len() > 0 { fail Error.new("Parser Error: PARTITION_BY is given twice") }
                 let many = p.eat("(")
@@ -363,10 +372,11 @@ pub fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
             } else if s.kind == .CopyTo && p.eat("overwrite") {
                 if p.on_or_off() { fail Error.new("Not implemented: OVERWRITE would delete everything in the folder. Delete it yourself, or replace files of the same name with OVERWRITE_OR_IGNORE") }
             }
-            else { fail p.unexpected(if s.kind == .CopyTo { "HEADER, DELIMITER, FORMAT, PARTITION_BY, WRITE_PARTITION_COLUMNS, APPEND or OVERWRITE_OR_IGNORE" } else { "HEADER, DELIMITER or FORMAT" }) }
+            else { fail p.unexpected(if s.kind == .CopyTo { "HEADER, DELIMITER, ARRAY, FORMAT, PARTITION_BY, WRITE_PARTITION_COLUMNS, APPEND or OVERWRITE_OR_IGNORE" } else { "HEADER, DELIMITER, ARRAY or FORMAT" }) }
             if !p.eat(",") { break }
         }
         p.need(")")?
+        if s.form.is_some() && !s.is_json() && s.split.by.len() == 0 { fail Error.new("Parser Error: ARRAY goes with FORMAT json") }
         if extra.len() > 0 && s.split.by.len() == 0 { fail Error.new("Parser Error: $extra goes with PARTITION_BY") }
     }
     s
@@ -439,6 +449,7 @@ pub fn match_type(w: str) -> Option<Type> {
     if one_of(w, ["double", "float", "real", "float8", "float4"]) { return .Some(.Float) }
     if one_of(w, ["varchar", "text", "string", "char", "bpchar"]) { return .Some(.Str) }
     if one_of(w, ["boolean", "bool"]) { return .Some(.Bool) }
+    if w == "json" { return .Some(.Json) }
     if w == "date" { return .Some(.Date) }
     if one_of(w, ["timestamp", "datetime"]) { return .Some(.Time) }
     .None
@@ -754,7 +765,7 @@ pub fn Parser.table(mut p: Parser) -> From fails { Error } {
         f.kind = .Func
         f.at = p.i + 1
         let path = p.text()?
-        f.name = if path.lower().ends_with(".parquet") { "read_parquet" } else { "read_csv" }
+        f.name = if path.lower().ends_with(".parquet") { "read_parquet" } else if is_json_name(path) { "read_json" } else { "read_csv" }
         file = stem(path)
         f.args.push(Expr.str_const(path))
     } else {
@@ -966,6 +977,7 @@ priv fn Parser.concat(mut p: Parser) -> Expr fails { Error } {
     let a = p.other_side()?
     loop {
         if p.eat("||") { a = Expr.bin(.Concat, move a, p.other_side()?); continue }
+        if p.is(ARROW) || p.is(ARROW_TEXT) { let name = if p.eat(ARROW) { ARROW } else { let _ = p.eat(ARROW_TEXT); ARROW_TEXT }; a = Expr { op: .Call, text: name.clone(), args: [move a, p.other_side()?] }; continue }
         if p.eat("<@") { a = Expr { op: .Call, text: "list_has_all", args: [p.other_side()?, move a] }; continue }
         let name = if p.eat("&&") { "list_has_any" } else if p.eat("@>") { "list_has_all" } else if p.eat("&") { "&" } else if p.eat("|") { "|" } else if p.eat("<<") { "<<" } else if p.eat(">>") { ">>" } else if p.eat("^@") { "^@" } else { break }
         a = Expr { op: .Call, text: name, args: [move a, p.other_side()?] }
@@ -1395,6 +1407,18 @@ pub fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
     if p.eat("over") {
         e.op = .Window
         p.over(mut e)?
+    }
+    if e.text is "json_group_array" | "json_group_object" {
+        // JSON from a list.
+        let name = std.mem.replace(mut e.text, "list")
+        if name == "json_group_object" {
+            if e.args.len() < 2 { fail Error.new("Parser Error: json_group_object() takes a key and a value") }
+            let v = e.args[1].clone()
+            let _ = try e.args.remove(1)
+            let k = e.args[0].clone()
+            e.args[0] = Expr { op: .Call, text: "struct_pack", args: [Expr { op: .Call, text: NAMED, qual: "k", args: [Expr { op: .Cast, ty: .Str, args: [move k] }] }, Expr { op: .Call, text: NAMED, qual: "v", args: [move v] }] }
+        }
+        return Expr { op: .Call, text: name, args: [move e] }
     }
     e
 }

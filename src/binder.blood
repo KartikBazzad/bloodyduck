@@ -46,7 +46,7 @@ pub fn const_of(a: Arg) -> Expr {
     match a.ty {
         .Float => { e.float = a.floats[0] }
         .Bool => { e.int = a.bools[0].to_i64() }
-        .Str => { e.text = std.text.from_utf8_lossy(a.text(0)) }
+        .Str | .Json => { e.text = std.text.from_utf8_lossy(a.text(0)) }
         .List | .Struct => { e.raw = a.text(0).to_vec() }
         _ => { e.int = a.ints[0] }
     }
@@ -81,6 +81,7 @@ pub fn common(a: Expr, b: Expr) -> Type fails { Error } {
     let y = b.ty
     if x == y || y == .Null { return x.clone() }
     if x == .Null { return y.clone() }
+    if x == .Json || y == .Json { return .Json }
     if x is .Int | .Float && y is .Int | .Float { return .Float }
     if x.is_dec() || y.is_dec() {
         if x == .Float || y == .Float { return .Float }
@@ -181,9 +182,17 @@ priv fn narrow_dates(move l: Expr, move r: Expr) -> (Expr, Expr) {
     (l.args[0].clone(), r)
 }
 
+/// What JSON is compared as: a number, date or list next to one, and else its text.
+priv fn json_side(a: Expr, b: Expr) -> Option<Type> {
+    if (a.ty == .Json) == (b.ty == .Json) { return .None }
+    let other = if a.ty == .Json { b } else { a }
+    match other.ty { .Null => .Some(.Json), .Str => .Some(if other.op == .Const { .Json } else { .Str }), _ => .Some(other.ty.clone()) }
+}
+
 /// The type for `=` and IN, where a text can also stand for a value of the other type, so that
 /// `month = 1` finds the text `01`. `<` does not do that, as `'10' < 9` would surprise.
 priv fn equal_type(a: Expr, b: Expr) -> Type fails { Error } {
+    if json_side(a, b) is .Some(t) { return t.clone() }
     if a.ty == .Str && b.ty != .Null { return b.ty.clone() }
     if b.ty == .Str && a.ty != .Null { return a.ty.clone() }
     if a.ty.is_list() && b.ty.is_list() {
@@ -194,7 +203,7 @@ priv fn equal_type(a: Expr, b: Expr) -> Type fails { Error } {
 }
 
 priv fn bind_compare(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
-    let ty = if op is .Eq | .Ne | .Distinct | .NotDistinct { equal_type(a, b)? } else { common(a, b)? }
+    let ty = if op is .Eq | .Ne | .Distinct | .NotDistinct { equal_type(a, b)? } else { json_side(a, b) ?? common(a, b)? }
     let sides = if ty.is_dec() && exact(a.ty) && exact(b.ty) && !is_null_const(a) && !is_null_const(b) {
         align(if a.ty == .Bool { coerce(move a, .Int)? } else { move a }, if b.ty == .Bool { coerce(move b, .Int)? } else { move b })
     } else { (coerce(move a, ty)?, coerce(move b, ty)?) }
@@ -254,6 +263,7 @@ priv fn bind_arith(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
         }
         ty = .Float
     }
+    if ty == .Json { fail bad("no arithmetic between ${a.ty.name()} and ${b.ty.name()}; take the value out as a number first, as in (j->>'a')::BIGINT") }
     if ty == .Str { ty = .Float }
     if ty is .Bool | .Null { ty = .Int }
     if op == .Div { ty = .Float }
@@ -414,7 +424,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
         .IsNull | .IsNotNull => fold(Expr { op: e.op, ty: .Bool, args: [bind(mut c, db, e.args[0], s)?] })
         .Like | .ILike => {
             let l = bind(mut c, db, e.args[0], s)?
-            if !(l.ty is .Str | .Null) { fail bad("LIKE needs text, not ${l.ty.name()}") }
+            if !(l.ty is .Str | .Json | .Null) { fail bad("LIKE needs text, not ${l.ty.name()}") }
             let r = coerce(bind(mut c, db, e.args[1], s)?, .Str)?
             fold(Expr { op: e.op, ty: .Bool, args: [coerce(move l, .Str)?, move r] })
         }
@@ -548,6 +558,7 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
         let args = bind_all(mut c, db, e.args, s)?
         return bind_any(e.text[0..e.text.len() - 4], args[0], args[1])?
     }
+    if is_json_func(e.text) { let args = bind_all(mut c, db, e.args, s)?; return bind_json(e.text, args)? }
     if e.text == LAMBDA_MARK { fail bad("a lambda can only be given to a list function such as list_transform()") }
     if e.args.len() == 3 && is_list_func(e.text) && is_interval(e.args[2]) {
         let args = bind_all(mut c, db, e.args[0..2].to_vec(), s)?
@@ -621,8 +632,8 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     let out: Vec<Expr> = []
     let i: u64 = 0
     for a in move args {
-        if want[i] == .Str && !(a.ty is .Str | .Null) { fail bad("${e.text}() needs text for argument ${i + 1}, not ${a.ty.name()}") }
-        if want[i] is .Int | .Float && a.ty is .Str && a.op != .Const { fail bad("${e.text}() needs a number for argument ${i + 1}, not VARCHAR") }
+        if want[i] == .Str && !(a.ty is .Str | .Json | .Null) { fail bad("${e.text}() needs text for argument ${i + 1}, not ${a.ty.name()}") }
+        if want[i] is .Int | .Float && a.ty is .Str | .Json && a.op != .Const { fail bad("${e.text}() needs a number for argument ${i + 1}, not ${a.ty.name()}") }
         out.push(coerce(move a, want[i])?)
         i += 1
     }
@@ -642,6 +653,7 @@ priv fn lambda_kind(name: str) -> Option<Func> {
 /// `list_transform(l, lambda x: x + 1)`. The parameters become numbers, counted from the outermost lambda.
 priv fn bind_lambda(mut c: Ctx, db: Db, e: Expr, f: Func, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let most: u64 = if f == .ListReduce { 3 } else { 2 }
+    if e.args.len() > 1 && e.args[1].op == .Call && e.args[1].text == ARROW { fail Error.new("Parser Error: a lambda is written as lambda x: x + 1, not as x -> x + 1") }
     if e.args.len() < 2 || e.args.len() > most || e.args[1].op != .Call || e.args[1].text != LAMBDA_MARK { fail bad("${e.text}() takes a list and a lambda${if most == 3 { ", and optionally a value to start with" } else { "" }}, as in ${e.text}(l, ${if most == 3 { "lambda x, y: x + y" } else if f == .ListMap { "lambda x: x + 1" } else { "lambda x: x > 1" }})") }
     let l = bind(mut c, db, e.args[0], s)?
     if !(l.ty.is_list() || l.ty == .Null) { fail bad("${e.text}() needs a list, not ${l.ty.name()}") }
@@ -743,7 +755,7 @@ priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fail
     match f {
         .Log10 if args.len() == 2 => { f = .LogBase; letters = "ff"; out = .Float }
         .Trim | .LTrim | .RTrim if args.len() == 2 => { f = if f == .Trim { .TrimSet } else if f == .LTrim { .LTrimSet } else { .RTrimSet }; letters = "ss"; out = .Str }
-        .Hex | .Bin => { letters = if args[0].ty is .Str | .Null { "s" } else { "i" }; out = .Str }
+        .Hex | .Bin => { letters = if args[0].ty is .Str | .Json | .Null { "s" } else { "i" }; out = .Str }
         .Strptime => { int = if name == "try_strptime" { 1 } else { 0 } }
         // The format may also come first.
         .Strftime => if args[1].ty is .Date | .Time { own = [args[1].clone(), args[0].clone()] }
@@ -767,7 +779,7 @@ priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fail
         match l {
             'i' => { if !free && x.ty != .Int { fail bad("$place a whole number for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Int)?) }
             'f' => { if !free && !(x.ty is .Int | .Float | .Dec { .. }) { fail bad("$place a number for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Float)?) }
-            's' => { if !(x.ty is .Str | .Null) { fail bad("$place text for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Str)?) }
+            's' => { if !(x.ty is .Str | .Json | .Null) { fail bad("$place text for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Str)?) }
             't' => { if !free && !(x.ty is .Date | .Time) { fail bad("$place a DATE or TIMESTAMP for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Time)?) }
             _ => made.push(coerce(move x, .Str)?)
         }
@@ -832,7 +844,7 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
     if one_of(e.text, ["bool_and", "bool_or"]) && !(x.ty is .Bool | .Null) { fail bad("${e.text}() needs a BOOLEAN, not ${x.ty.name()}") }
     if one_of(e.text, ["bool_and", "bool_or"]) { x = coerce(move x, .Bool)? }
     // The middle one of texts or booleans is one of them.
-    let kind: AggKind = if e.text == "median" && x.ty is .Str | .Bool { .QuantDisc } else { kind }
+    let kind: AggKind = if e.text == "median" && x.ty is .Str | .Bool | .Json { .QuantDisc } else { kind }
     let ty = agg_type(kind, x.ty)?
     let out = Expr { op: .Agg, agg: kind, ty, flag: e.flag }
     match kind {
@@ -1099,6 +1111,8 @@ pub fn reads_parquet(name: str) -> bool { same(name, "read_parquet") || same(nam
 
 pub fn reads_csv(name: str) -> bool { same(name, "read_csv") || same(name, "read_csv_auto") }
 
+pub fn reads_json(name: str) -> bool { one_of(name.lower(), ["read_json", "read_json_auto", "read_ndjson", "read_ndjson_auto", "read_json_objects", "read_ndjson_objects"]) }
+
 /// What a function that reads files was asked to read.
 pub fn file_args(db: Db, f: From) -> FileArgs needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let out = FileArgs {}
@@ -1108,7 +1122,14 @@ pub fn file_args(db: Db, f: From) -> FileArgs needs { std.tasks.Tasks, Files, Sp
         out.paths.push(a.text.clone())
     }
     if out.paths.len() == 0 { fail Error.new("IO Error: ${f.name}() needs at least one file to read") }
+    let csv = !reads_parquet(f.name) && !reads_json(f.name)
+    if reads_json(f.name) {
+        let n = f.name.lower()
+        if n.starts_with("read_ndjson") { out.json.form = .Some(.Lines) }
+        if n.ends_with("_objects") { out.json.cols = [("json", Type.Json)]; out.json.records = .Some(false); out.json.whole = true }
+    }
     for o in f.opts {
+        if reads_json(f.name) && json_option(mut out.json, f.name, o.0, const_args(db, From { kind: .Func, name: f.name.clone(), args: [o.1.clone()] })?[0])? { continue }
         let e = const_args(db, From { kind: .Func, name: f.name.clone(), args: [o.1.clone()] })?[0].clone()
         let text = if e.ty == .Str { e.text.clone() } else if e.int != 0 { "true" } else { "false" }
         let yes = parse_bool(std.bytes.of_str(text))
@@ -1116,8 +1137,8 @@ pub fn file_args(db: Db, f: From) -> FileArgs needs { std.tasks.Tasks, Files, Sp
         if on && same(o.0, "filename") { out.filename = match yes { .Some(true) => "filename", .Some(false) => "", .None => text } }
         else if on && same(o.0, "union_by_name") { out.union = yes ?? fail bad("${o.0} is true or false") }
         else if on && same(o.0, "hive_partitioning") { out.hive = .Some(yes ?? fail bad("${o.0} is true or false")) }
-        else if on && !reads_parquet(f.name) && same(o.0, "header") { out.header = .Some(yes ?? fail bad("${o.0} is true or false")) }
-        else if on && !reads_parquet(f.name) && (same(o.0, "delim") || same(o.0, "sep") || same(o.0, "delimiter")) {
+        else if on && csv && same(o.0, "header") { out.header = .Some(yes ?? fail bad("${o.0} is true or false")) }
+        else if on && csv && (same(o.0, "delim") || same(o.0, "sep") || same(o.0, "delimiter")) {
             if text.len() != 1 { fail bad("a delimiter must be one byte") }
             out.delim = .Some(text.byte(0))
         }
@@ -1197,7 +1218,7 @@ priv fn set_ndv(db: Db, s: FileSet, col: u64, rows: f64) -> f64 {
     }
     if lo <= hi { most = std.num.min(most, hi.to_f64() - lo.to_f64() + 1.0) }
     // Texts and doubles have no usable range, but a dictionary tells how many there are.
-    if ty is .Str | .Float {
+    if ty is .Str | .Float | .Json {
         let known: u64 = 0
         let tries = std.num.min(at.len(), 4)
         for k in 0..tries {
@@ -1215,7 +1236,7 @@ priv fn set_ndv(db: Db, s: FileSet, col: u64, rows: f64) -> f64 {
 
 priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let name = f.name
-    if reads_csv(name) {
+    if reads_csv(name) || reads_json(name) {
         let at = db.csvs.find_index({ x => x.at == f.at }) ?? fail bad("$name() cannot be used here")
         let ids: Vec<u64> = [c.id() for _ in db.csvs[at].set.cols]
         return db.csvs[at].plan(at, ids)
@@ -1543,6 +1564,9 @@ pub fn show_expr(e: Expr) -> str {
         .Star => "*"
         .Const => { let v: Vec<u8> = []; let k = splat(e, 1); write_value(mut v, k.arg(), 0); if is_null_const(e) { "NULL" } else if e.ty == .Str { "'${std.text.from_utf8_lossy(v)}'" } else { std.text.from_utf8_lossy(v) } }
         .Call if e.text == "list_value" => "[${show_list(e.args)}]"
+        .Call if e.text is "->" | "->>" => "(${show_expr(e.args[0])} ${e.text} ${show_expr(e.args[1])})"
+        .Call if e.text == "json_group_array" => "json_group_array(${show_list(e.args[0].args)})"
+        .Call if e.text == "json_group_object" && e.args[0].args.len() > 0 => "json_group_object(${std.text.join([show_expr(if a.args[0].op == .Cast { a.args[0].args[0] } else { a.args[0] }) for a in e.args[0].args[0].args], ", ")})"
         .Call if e.text == LAMBDA_MARK => "lambda ${show_list(e.args[1..].to_vec()).replace("'", "")}: ${show_expr(e.args[0])}"
         .Call | .Window => {
             let d = if e.flag { "DISTINCT " } else { "" }

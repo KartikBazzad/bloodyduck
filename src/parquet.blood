@@ -15,7 +15,7 @@ const P_FIXED: i64 = 7
 
 /// What has to happen to a stored value to make it one of ours.
 @derive(Copy, Eq)
-pub enum Fix { None, U32, U64, Millis, Nanos, Decimal, Utf8 }
+pub enum Fix { None, U32, U64, Millis, Nanos, Decimal, Utf8, Json }
 
 pub struct PqCol {
     pub name: str
@@ -247,7 +247,11 @@ fn column_of(e: Node, leaf: u64, d: [u8]) -> PqCol fails { Error } {
         P_BOOL => { c.ty = .Bool }
         P_F32 | P_F64 => { c.ty = .Float }
         P_I96 => { c.ty = .Time; c.fix = .Nanos }
-        P_BYTES => { c.ty = .Str; if new < 0 && old < 0 { c.fix = .Utf8 } }
+        P_BYTES => {
+            if new == 12 || (new < 0 && old == 19) { c.ty = .Json; c.fix = .Json; return c }
+            c.ty = .Str
+            if new < 0 && old < 0 { c.fix = .Utf8 }
+        }
         P_FIXED => { c.ty = .Str; c.why = "binary data" }
         _ => {
             if phys == P_I32 && (new == 6 || old == 6) { c.ty = .Date; return c }
@@ -759,6 +763,17 @@ priv fn finish(c: PqCol, move r: Reading) -> Column fails { Error } {
             }
         }
         .Utf8 => if !std.bytes.is_valid_utf8(out.bytes) { fail Error.new("Not implemented: column \"${c.name}\" holds binary data, which cannot be read; name the other columns instead of using *") }
+        .Json => {
+            // Other programs can store anything here, and the functions for JSON count on it being JSON.
+            let done = Vec.filled<bool>(if out.codes.len() > 0 { out.offs.len() } else { 0 }, false)
+            let a = out.arg()
+            for i in 0..n {
+                if !a.is_valid(i) { continue }
+                if done.len() > 0 { let k = out.codes[i].to_u64(); if done[k] { continue }; done[k] = true }
+                let r: Result<(), Error> = try check_json(a.text(i))
+                if move r is .Err(x) { fail Error.new("${x.msg} (in column \"${c.name}\")") }
+            }
+        }
         .Decimal => {
             let v = Vec.filled<i64>(n, 0)
             let a = out.arg()

@@ -57,7 +57,7 @@ priv fn same_value(a: Arg, i: u64, k: u64) -> bool {
     if !a.is_valid(i) { return true }
     match a.ty {
         .Null => true
-        .Str | .List { .. } | .Struct { .. } => (a.codes.len() > 0 && a.codes[i] == a.codes[k]) || std.bytes.eq(a.text(i), a.text(k))
+        .Str | .Json | .List { .. } | .Struct { .. } => (a.codes.len() > 0 && a.codes[i] == a.codes[k]) || std.bytes.eq(a.text(i), a.text(k))
         .Float => a.floats[i].to_bits() == a.floats[k].to_bits()
         .Bool => a.bools[i] == a.bools[k]
         _ => a.ints[i] == a.ints[k]
@@ -84,11 +84,15 @@ priv fn cut(c: Chunk, at: u64, by: Vec<u64>, names: Vec<str>, fields: Vec<Field>
 }
 
 /// Runs the query and writes its rows into folders. Returns how many there were.
-pub fn copy_split(db: Db, q: Select, s: Stmt, parquet: bool) -> u64 needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+pub fn copy_split(db: Db, q: Select, s: Stmt) -> u64 needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let root = s.path.clone()
     while root.len() > 1 && root.ends_with("/") { root = root[0..root.len() - 1].clone() }
     if root.len() == 0 { fail Error.new("IO Error: PARTITION_BY needs the name of a folder to write to") }
-    let p = if parquet { planned_table(db, q)? } else { planned(db, q)? }
+    // A folder has no ending, so the format has to be named, and is CSV otherwise.
+    let format = if s.format.len() > 0 { s.format.lower() } else { "csv" }
+    let parquet = format == "parquet"
+    // The files are written from tables, whose columns need a type.
+    let p = planned_table(db, q)?
     let fields = p.fields.clone()
     let by: Vec<u64> = []
     for n in s.split.by {
@@ -132,8 +136,8 @@ pub fn copy_split(db: Db, q: Select, s: Stmt, parquet: bool) -> u64 needs { std.
     // What this statement made, to take it away again if it fails.
     let made: Vec<str> = []
     try {
-        make_folders(root, mut jobs, s.split.onto, if parquet { "parquet" } else { "csv" }, mut made)?
-        write_jobs(r, jobs, kept, s, parquet, most, mut made)?
+        make_folders(root, mut jobs, s.split.onto, format, mut made)?
+        write_jobs(r, jobs, kept, s, format, most, mut made)?
     } catch { Error { msg } => {
         for i in 0..made.len() { Files.remove(made[made.len() - 1 - i]) }
         fail Error { msg }
@@ -184,7 +188,7 @@ priv fn make_folders(root: str, mut jobs: Vec<FileJob>, onto: Onto, ending: str,
 }
 
 /// Writes the files, as many at a time as `most` bytes of rows allow.
-priv fn write_jobs(r: Rel, jobs: Vec<FileJob>, kept: Vec<u64>, s: Stmt, parquet: bool, most: u64, mut made: Vec<str>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+priv fn write_jobs(r: Rel, jobs: Vec<FileJob>, kept: Vec<u64>, s: Stmt, format: str, most: u64, mut made: Vec<str>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let loaded: Map<u64, u64> = Map.new()
     let held: Vec<Chunk> = []
     let from: u64 = 0
@@ -225,9 +229,10 @@ priv fn write_jobs(r: Rel, jobs: Vec<FileJob>, kept: Vec<u64>, s: Stmt, parquet:
             }
             t.finish()
             try {
-            let bytes = if parquet { write_parquet(t)? } else {
+            let bytes = if format == "parquet" { write_parquet(t)? } else {
                 let Table { cols, groups, .. } = move t
-                write_csv(Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty.clone() } for d in cols], chunks: groups }, s.header ?? true, s.delim ?? ',')?
+                let part = Rel { fields: [Field { id: 0, name: d.name.clone(), ty: d.ty.clone() } for d in cols], chunks: groups }
+                if format == "json" { write_objects(part, s.form == .Some(.Array))? } else { write_csv(part, s.header ?? true, s.delim ?? ',')? }
             }
             Files.write(jobs[i].path, bytes)?
             }

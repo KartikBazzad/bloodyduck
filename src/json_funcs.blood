@@ -1,0 +1,524 @@
+namespace bloodyduck
+
+// Functions that take values out of JSON, and ones that make it. A path is a key by itself, `$.a[0]` or
+// `/a/0`. The JSON is gone through as text each time, up to what the path leads to.
+
+/// One step of a path. `Any` are all elements and fields, and `Below` is what is there and everything in it.
+priv enum JsonStep { Key { name: Vec<u8> }, Place { at: i64 }, Any, AnyElement, Below }
+
+priv fn bad_path(p: str) -> Error { Error.new("Binder Error: \"$p\" is not a JSON path; paths look like 'a', '$$.a[0].b' or '/a/0/b'") }
+
+priv fn read_path(p: [u8]) -> Vec<JsonStep> fails { Error } {
+    let out: Vec<JsonStep> = []
+    if p.len() == 0 { return out }
+    let whole = std.text.from_utf8_lossy(p)
+    if p[0] == '/' {
+        // Whether a number is a key or a place depends on what is there.
+        let rest = whole[1..].clone()
+        for part in rest.split("/") { out.push(.Key { name: std.bytes.of_str(part.replace("~1", "/").replace("~0", "~")) }) }
+        return out
+    }
+    if p[0] != '$' { return [.Key { name: p.to_vec() }] }
+    let i: u64 = 1
+    while i < p.len() {
+        if p[i] == '[' {
+            let to = std.bytes.find_byte(p, i, p.len(), ']')
+            if to == p.len() { fail bad_path(whole) }
+            let s = p[i + 1..to]
+            i = to + 1
+            if s.len() == 1 && s[0] == '*' { out.push(.AnyElement); continue }
+            // `#` is the number of elements.
+            let t = if s.len() > 1 && s[0] == '#' && s[1] == '-' { s[1..] } else { s }
+            let n: Option<i64> = try std.num.parse_i64_bytes(t)
+            out.push(.Place { at: n ?? fail bad_path(whole) })
+            continue
+        }
+        if p[i] != '.' { fail bad_path(whole) }
+        i += 1
+        if i < p.len() && p[i] == '.' { out.push(.Below); i += 1 }
+        if i >= p.len() { fail bad_path(whole) }
+        if p[i] == '*' { out.push(.Any); i += 1; continue }
+        if p[i] == '[' && p[i - 1] == '.' && i >= 2 && p[i - 2] == '.' { continue }
+        let from = i
+        if p[i] == '"' {
+            // A backslash is needed before a quote or another backslash, and otherwise stands for itself.
+            let name: Vec<u8> = []
+            i += 1
+            while i < p.len() && p[i] != '"' {
+                if p[i] == '\\' && i + 1 < p.len() && p[i + 1] is '"' | '\\' { i += 1 }
+                name.push(p[i])
+                i += 1
+            }
+            if i >= p.len() { fail bad_path(whole) }
+            out.push(.Key { name })
+            i += 1
+            continue
+        }
+        while i < p.len() && p[i] != '.' && p[i] != '[' { i += 1 }
+        if i == from { fail bad_path(whole) }
+        out.push(.Key { name: p[from..i].to_vec() })
+    }
+    out
+}
+
+priv fn is_many(path: Vec<JsonStep>) -> bool { path.any({ s => s is .Any | .AnyElement | .Below }) }
+
+/// Whether the key at `at` is `name`.
+priv fn has_name(d: [u8], at: u64, name: [u8], plain: bool) -> bool { if plain { is_key(d, at, name) } else { std.bytes.eq(std.bytes.of_str(key_text(d, at, plain)), name) } }
+
+/// Finds where the values start that the path leads to from the value at `start`. In a pointer, which
+/// `strict` is false for, a number can be a key or a place.
+priv fn follow(d: [u8], start: u64, path: [JsonStep], mut found: Vec<u64>, strict: bool) fails { Error } {
+    if path.len() == 0 { found.push(start); return }
+    let rest = path[1..]
+    let c = d[start]
+    let i = start + 1
+    let plain = false
+    match path[0] {
+        .Key { name } => {
+            if c == '[' {
+                // In `/a/0`, the 0 can be a place.
+                let n: Option<i64> = try std.num.parse_i64_bytes(name)
+                if n is .Some(k) && k >= 0 && !strict { follow(d, start, [JsonStep.Place { at: k }], mut found, true)?; if found.len() > 0 { let at = found[0]; found.clear(); follow(d, at, rest, mut found, false)? } }
+                return
+            }
+            if c != '{' { return }
+            loop {
+                i = white_end(d, i)
+                if d[i] == '}' { return }
+                let key = i
+                i = white_end(d, key_end(d, i, mut plain)?)
+                if has_name(d, key, name, plain) { follow(d, i, rest, mut found, strict)?; return }
+                i = next_part(d, white_end(d, json_end(d, i, 0)?), '}')?
+                if d[i - 1] == '}' { return }
+            }
+        }
+        .Place { at } => {
+            if c != '[' { return }
+            let k = if at < 0 { at + count_parts(d, start)? } else { at }
+            loop {
+                i = white_end(d, i)
+                if d[i] == ']' || k < 0 { return }
+                if k == 0 { follow(d, i, rest, mut found, strict)?; return }
+                k -= 1
+                i = next_part(d, white_end(d, json_end(d, i, 0)?), ']')?
+                if d[i - 1] == ']' { return }
+            }
+        }
+        .Below => { follow(d, start, rest, mut found, strict)?; for x in parts_of(d, start, true)? { follow(d, x, path, mut found, strict)? } }
+        .AnyElement => { if c == '[' { for x in parts_of(d, start, true)? { follow(d, x, rest, mut found, strict)? } } }
+        .Any => { if c == '{' { for x in parts_of(d, start, true)? { follow(d, x, rest, mut found, strict)? } } }
+    }
+}
+
+/// Where the values in an array or object start, or its keys.
+priv fn parts_of(d: [u8], start: u64, vals: bool) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    let c = d[start]
+    if c != '{' && c != '[' { return out }
+    let i = start + 1
+    let plain = false
+    loop {
+        i = white_end(d, i)
+        if i < d.len() && d[i] == c + 2 { return out }
+        if !vals { out.push(i) }
+        if c == '{' { i = white_end(d, key_end(d, i, mut plain)?) }
+        if vals { out.push(i) }
+        i = next_part(d, white_end(d, json_end(d, i, 0)?), c + 2)?
+        if d[i - 1] == c + 2 { return out }
+    }
+}
+
+priv fn count_parts(d: [u8], start: u64) -> i64 fails { Error } { parts_of(d, start, true)?.len().to_i64() }
+
+/// Appends the value at `at` the way `->>` gives it. False when it is null.
+priv fn put_text(mut out: Vec<u8>, d: [u8], at: u64) -> bool fails { Error } {
+    if d[at] == 'n' && at + 1 < d.len() && d[at + 1] == 'u' { return false }
+    let i = at
+    if d[at] != '"' { put_compact(mut out, d, mut i)?; return true }
+    let plain = false
+    let end = string_end(d, at, mut plain)?
+    if plain { out.push_bytes(d[at + 1..end - 1]) } else { push_unescaped(mut out, d[at + 1..end - 1]) }
+    true
+}
+
+/// Everything about JSON that is worked out row by row.
+pub fn json_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
+    let c = Column.new(e.ty)
+    if e.ty.is_bytes() { c.offs.push(0) }
+    if e.func is .JsonObject | .JsonArray {
+        for i in 0..n {
+            c.bytes.push(if e.func == .JsonObject { '{' } else { '[' })
+            for k in 0..v.len() {
+                if k > 0 { c.bytes.push(if e.func == .JsonObject && k % 2 == 1 { ':' } else { ',' }) }
+                put_json(mut c.bytes, v[k], i, true)
+            }
+            c.bytes.push(if e.func == .JsonObject { '}' } else { ']' })
+            c.offs.push(c.bytes.len().to_u32())
+        }
+        c.len = n
+        return c
+    }
+    let a = v[0]
+    let buf: Vec<u8> = []
+    let found: Vec<u64> = []
+    // The path is the same for all rows, or else read for each.
+    let path: Vec<JsonStep> = []
+    let fixed = e.func is .JsonGet | .JsonText && e.args[1].op == .Const && e.args[1].ty == .Str
+    if fixed && !e.args[1].flag { path = if e.flag { [.Key { name: std.bytes.of_str(e.args[1].text) }] } else { read_path(std.bytes.of_str(e.args[1].text))? } }
+    let many = fixed && is_many(path)
+    for i in 0..n {
+        // Changing a NULL gives the change as it is.
+        let patch = e.func == .JsonMerge && !a.is_valid(i) && v[1].is_valid(i)
+        if !patch && v.any({ x => !x.is_valid(i) }) { c.push_elem([TAG_NULL]); continue }
+        buf.clear()
+        if e.func == .JsonQuote { put_json(mut buf, a, i, true); push_made(mut c, buf); continue }
+        if e.func == .JsonPairs { put_pairs(mut buf, a, i)?; push_made(mut c, buf); continue }
+        let s: [u8] = if patch { v[1].text(i) } else { a.text(i) }
+        if e.func == .JsonValid { let r: Result<(), Error> = try check_json(s); push_flag(mut c, r.is_ok()); continue }
+        if (if patch { v[1].ty } else { a.ty }) != .Json { check_input(s)? }
+        let at = white_end(s, 0)
+        match e.func {
+            .JsonGet | .JsonText => {
+                found.clear()
+                if fixed { follow(s, at, path, mut found, many || !is_pointer(e.args[1].text))? }
+                else if v[1].ty == .Int { follow(s, at, [JsonStep.Place { at: v[1].ints[i] }], mut found, true)? }
+                else {
+                    let p = v[1].text(i)
+                    path = read_path(p)?
+                    if is_many(path) { fail Error.new("Invalid Input Error: a JSON path with * or .. has to be a constant") }
+                    follow(s, at, path, mut found, !(p.len() > 0 && p[0] == '/'))?
+                }
+                if many {
+                    let row: Vec<u8> = []
+                    for x in found {
+                        buf.clear()
+                        let k = x
+                        let some = if e.func == .JsonText { put_text(mut buf, s, x)? } else { put_compact(mut buf, s, mut k)?; true }
+                        row.push(if some { TAG_VALUE } else { TAG_NULL })
+                        if some { put_escaped(mut row, buf) }
+                    }
+                    push_made(mut c, row)
+                    continue
+                }
+                if found.len() == 0 { c.push_elem([TAG_NULL]); continue }
+                let k = found[0]
+                if e.func == .JsonGet { put_compact(mut buf, s, mut k)? } else if !put_text(mut buf, s, k)? { c.push_elem([TAG_NULL]); continue }
+                push_made(mut c, buf)
+            }
+            .JsonValue => { if s[at] is '{' | '[' || kind_name(s, at) == "NULL" { c.push_elem([TAG_NULL]) } else { push_made(mut c, s) } }
+            .JsonType => push_made(mut c, std.bytes.of_str(kind_name(s, at)))
+            .JsonLen => { c.ints.push(if s[at] == '[' { count_parts(s, at)? } else { 0 }); if c.valid.len() > 0 { c.valid.push(1) }; c.len += 1 }
+            .JsonKeys => {
+                let some = false
+                if s[at] == '{' { for x in parts_of(s, at, false)? { let _ = string_end(s, x, mut some)?; buf.push(TAG_VALUE); put_escaped(mut buf, std.bytes.of_str(key_text(s, x, some))) } }
+                push_made(mut c, buf)
+            }
+            .JsonPretty => { put_pretty(mut buf, s, mut at, 0)?; push_made(mut c, buf) }
+            .JsonShape => { let g = Guess {}; g.learn(s, mut at, 0, JSON_DEEP)?; put_shape(mut buf, g); push_made(mut c, buf) }
+            .JsonHolds => {
+                let t = v[1].text(i)
+                if v[1].ty != .Json { check_input(t)? }
+                push_flag(mut c, holds(s, at, t, white_end(t, 0), true)?)
+            }
+            .JsonMerge => {
+                let t = v[1].text(i)
+                if v[1].ty != .Json { check_input(t)? }
+                let to = white_end(t, 0)
+                // Like DuckDB, a value that is not an object is replaced by the change as it is, with its nulls.
+                if s[at] == '{' && !patch { merge_into(mut buf, .Some((s.to_vec(), at)), t, to)? } else { put_compact(mut buf, t, mut to)? }
+                push_made(mut c, buf)
+            }
+            _ => fail Error.new("INTERNAL Error: ${e.text} is not about JSON")
+        }
+    }
+    c
+}
+
+priv fn is_pointer(p: str) -> bool { p.len() > 0 && p.byte(0) == '/' }
+
+priv fn check_input(s: [u8]) fails { Error } {
+    let r: Result<(), Error> = try check_json(s)
+    if move r is .Err(x) { fail Error.new("${x.msg} (in '${std.text.from_utf8_lossy(s[..std.num.min(s.len(), 60)])}')") }
+}
+
+priv fn push_made(mut c: Column, s: [u8]) {
+    c.push_text(s)
+    if c.valid.len() > 0 { c.valid.push(1) }
+    c.len += 1
+}
+
+priv fn push_flag(mut c: Column, yes: bool) {
+    c.bools.push(if yes { 1 } else { 0 })
+    if c.valid.len() > 0 { c.valid.push(1) }
+    c.len += 1
+}
+
+/// The names DuckDB has for what a value is.
+priv fn kind_name(d: [u8], at: u64) -> str {
+    match d[at] {
+        '{' => "OBJECT"
+        '[' => "ARRAY"
+        '"' => "VARCHAR"
+        't' | 'f' => "BOOLEAN"
+        'n' if at + 1 < d.len() && d[at + 1] == 'u' => "NULL"
+        _ => {
+            let whole = false
+            let end: Option<u64> = try number_end(d, at, mut whole)
+            if end.is_none() || !whole { "DOUBLE" } else if d[at] == '-' { "BIGINT" } else { "UBIGINT" }
+        }
+    }
+}
+
+/// An object from a list of structs with a key and a value.
+priv fn put_pairs(mut out: Vec<u8>, a: Arg, i: u64) fails { Error } {
+    let ty = a.item()
+    let s = a.text(i)
+    out.push('{')
+    let at: u64 = 0
+    while at < s.len() {
+        let end = elem_end(s, at, a.of)
+        let one = Column.new(ty)
+        one.push_elem(s[at..end])
+        let kv = open_structs(one.arg())
+        if !kv[0].arg().is_valid(0) { fail Error.new("Invalid Input Error: a key of json_group_object() cannot be NULL") }
+        if at > 0 { out.push(',') }
+        put_json(mut out, kv[0].arg(), 0, true)
+        out.push(':')
+        put_json(mut out, kv[1].arg(), 0, true)
+        at = end
+    }
+    out.push('}')
+}
+
+priv fn put_pretty(mut out: Vec<u8>, d: [u8], mut at: u64, deep: u64) fails { Error } {
+    let c = d[at]
+    if c != '{' && c != '[' { put_compact(mut out, d, mut at)?; return }
+    let keys = if c == '{' { parts_of(d, at, false)? } else { [] }
+    let vals = parts_of(d, at, true)?
+    out.push(c)
+    for k in 0..vals.len() {
+        if k > 0 { out.push(',') }
+        out.push('\n')
+        for _ in 0..deep + 1 { out.push_str("    ") }
+        if c == '{' { let i = keys[k]; put_compact(mut out, d, mut i)?; out.push_str(": ") }
+        let i = vals[k]
+        put_pretty(mut out, d, mut i, deep + 1)?
+    }
+    if vals.len() > 0 { out.push('\n'); for _ in 0..deep { out.push_str("    ") } }
+    out.push(c + 2)
+}
+
+/// The types of a value, as JSON. from_json() reads this.
+priv fn put_shape(mut out: Vec<u8>, g: Guess) {
+    if g.kinds == 16 {
+        out.push('[')
+        if g.item.len() > 0 { put_shape(mut out, g.item[0]) } else { out.push_str("\"NULL\"") }
+        out.push(']')
+        return
+    }
+    if g.kinds == 32 && g.names.len() > 0 {
+        out.push('{')
+        for k in 0..g.names.len() {
+            if k > 0 { out.push(',') }
+            json_text(mut out, std.bytes.of_str(g.names[k]))
+            out.push(':')
+            put_shape(mut out, g.kids[k])
+        }
+        out.push('}')
+        return
+    }
+    out.push_str(match g.kinds { 0 => "\"NULL\"", 1 => "\"BOOLEAN\"", 2 => "\"BIGINT\"", 4 | 6 => "\"DOUBLE\"", 8 => "\"VARCHAR\"", _ => "\"JSON\"" })
+}
+
+/// Whether `b` is in `a`: the same value, an object with these fields or more, or an array with these
+/// elements. With `inside`, it can also be in one of the parts.
+priv fn holds(a: [u8], i: u64, b: [u8], k: u64, inside: bool) -> bool fails { Error } {
+    if a[i] == b[k] || !(b[k] is '{' | '[') {
+        let same = if a[i] == '{' && b[k] == '{' {
+            let keys = parts_of(b, k, false)?
+            let vals = parts_of(b, k, true)?
+            let some = false
+            for x in 0..keys.len() {
+                let _ = string_end(b, keys[x], mut some)?
+                let found: Vec<u64> = []
+                follow(a, i, [JsonStep.Key { name: std.bytes.of_str(key_text(b, keys[x], some)) }], mut found, true)?
+                if found.len() == 0 || !holds(a, found[0], b, vals[x], false)? { break false }
+            } else { true }
+        } else if a[i] == '[' && b[k] == '[' {
+            let have = parts_of(a, i, true)?
+            for x in parts_of(b, k, true)? {
+                let hit = for y in have { if holds(a, y, b, x, false)? { break true } } else { false }
+                if !hit { break false }
+            } else { true }
+        } else if a[i] is '{' | '[' || b[k] is '{' | '[' { false } else {
+            let x: Vec<u8> = []
+            let y: Vec<u8> = []
+            let p = i
+            let q = k
+            put_compact(mut x, a, mut p)?
+            put_compact(mut y, b, mut q)?
+            x == y
+        }
+        if same { return true }
+    }
+    if inside && a[i] is '{' | '[' { for x in parts_of(a, i, true)? { if holds(a, x, b, k, true)? { return true } } }
+    false
+}
+
+/// Changes `a` by `b` as RFC 7396 says: fields of `b` replace those of `a`, and a null takes one away.
+priv fn merge_into(mut out: Vec<u8>, a: Option<(Vec<u8>, u64)>, b: [u8], k: u64) fails { Error } {
+    if b[k] != '{' { let i = k; put_compact(mut out, b, mut i)?; return }
+    let some = false
+    let keys: Vec<(str, u64)> = []
+    let vals = parts_of(b, k, true)?
+    for x in parts_of(b, k, false)? { let _ = string_end(b, x, mut some)?; keys.push((key_text(b, x, some), vals[keys.len()])) }
+    let old: Vec<(str, u64)> = []
+    let d: Vec<u8> = match a { .Some(x) => x.0.clone(), .None => [] }
+    if a is .Some(x) && d[x.1] == '{' {
+        let at = parts_of(d, x.1, true)?
+        for y in parts_of(d, x.1, false)? { let _ = string_end(d, y, mut some)?; old.push((key_text(d, y, some), at[old.len()])) }
+    }
+    out.push('{')
+    let first = out.len()
+    // First what stays, then what is new or changed.
+    for o in old {
+        if keys.any({ x => x.0 == o.0 }) { continue }
+        if out.len() > first { out.push(',') }
+        json_text(mut out, std.bytes.of_str(o.0))
+        out.push(':')
+        let i = o.1
+        put_compact(mut out, d, mut i)?
+    }
+    for x in keys {
+        if b[x.1] == 'n' && b[x.1 + 1] == 'u' { continue }
+        if out.len() > first { out.push(',') }
+        json_text(mut out, std.bytes.of_str(x.0))
+        out.push(':')
+        let was = for o in old { if x.0 == o.0 { break o.1 } } else { NONE }
+        merge_into(mut out, if was == NONE { .None } else { .Some((d.clone(), was)) }, b, x.1)?
+    }
+    out.push('}')
+}
+
+// ---------------------------------------------------------------- binding
+
+pub const ARROW: str = "->"
+pub const ARROW_TEXT: str = "->>"
+
+pub fn is_json_func(name: str) -> bool {
+    one_of(name, [ARROW, ARROW_TEXT, "json", "to_json", "json_quote", "array_to_json", "row_to_json", "json_extract", "json_extract_path", "json_extract_string", "json_extract_path_text", "json_value", "json_type", "json_array_length", "json_keys", "json_valid", "json_exists",
+        "json_object", "json_array", "json_group_array", "json_group_object", "json_pretty", "json_structure", "json_contains", "json_merge_patch", "from_json", "from_json_strict", "json_transform", "json_transform_strict"])
+}
+
+priv fn json_call(f: Func, ty: Type, name: str, args: Vec<Expr>) -> Expr { fold(Expr { op: .Func, func: f, ty: ty.clone(), text: name.clone(), args: args.clone() }) }
+
+/// `x` at the path `p`, as JSON or as text.
+priv fn json_get(name: str, x: Expr, p: Expr, text: bool) -> Expr fails { Error } {
+    let ty: Type = if text { .Str } else { .Json }
+    if !(x.ty is .Str | .Json | .Null) { fail Error.new("Binder Error: $name() needs JSON, not ${x.ty.name()}") }
+    if p.ty.is_list() && p.op == .Const && p.ty.item() == .Str {
+        // Several paths make a list.
+        let k = splat(p, 1)
+        let o = open_lists(k.arg())
+        let all: Vec<Expr> = []
+        for i in 0..o.vals.len { all.push(json_get(name, x, Expr.str_const(std.text.from_utf8_lossy(o.vals.arg().text(i))), text)?) }
+        let made = bind_list("list_value", all)? ?? null_const(ty)
+        let out = made.ty.clone()
+        return fold(Expr { op: .Case, ty: out.clone(), flag: true, args: [Expr { op: .IsNull, ty: .Bool, args: [x.clone()] }, null_const(out), move made] })
+    }
+    if !(p.ty is .Str | .Json | .Int | .Null) { fail Error.new("Binder Error: $name() takes a path or a place, not ${p.ty.name()}") }
+    if p.op == .Const && p.ty == .Str && !p.flag && is_many(read_path(std.bytes.of_str(p.text))?) { ty = ty.listed() }
+    if is_null_const(x) || is_null_const(p) { return null_const(ty) }
+    let path = if p.ty == .Json { coerce(p.clone(), .Str)? } else { p.clone() }
+    json_call(if text { .JsonText } else { .JsonGet }, ty, name, [x.clone(), move path])
+}
+
+/// `x.name` and `x['name']` for JSON, where the name is never a path.
+pub fn json_field(x: Expr, name: str) -> Expr { fold(Expr { op: .Func, func: .JsonGet, ty: .Json, flag: true, text: "json_extract", args: [x.clone(), Expr.str_const(name.clone())] }) }
+
+/// `x[i]`, which counts from 0 as in JSON.
+pub fn json_part(x: Expr, i: Expr) -> Expr fails { Error } { if i.op == .Const && i.ty == .Str { json_field(x, i.text) } else { json_get("json_extract", x, i, false)? } }
+
+/// A type written as JSON, such as `{"a": "INTEGER", "b": ["VARCHAR"]}`.
+priv fn shape_type(d: [u8], at: u64, deep: u64) -> Type fails { Error } {
+    let bad_shape = "Binder Error: the structure has names and types, as in '{\"id\": \"BIGINT\", \"tags\": [\"VARCHAR\"]}'"
+    if deep > 50 { fail Error.new("Binder Error: a type cannot be more than 50 deep") }
+    let some = false
+    if d[at] == '"' { let t = { let _ = string_end(d, at, mut some)?; key_text(d, at, some) }; return if t == "NULL" { Type.Json } else { read_type(t)? } }
+    let vals = parts_of(d, at, true)?
+    if d[at] == '[' && vals.len() == 1 { return shape_type(d, vals[0], deep + 1)?.listed() }
+    if d[at] != '{' || vals.len() == 0 { fail Error.new(bad_shape) }
+    let ms: Vec<Member> = []
+    for x in parts_of(d, at, false)? {
+        let _ = string_end(d, x, mut some)?
+        let name = key_text(d, x, some)
+        check_member(ms, name)?
+        ms.push(Member { name, ty: shape_type(d, vals[ms.len()], deep + 1)? })
+    }
+    struct_of(ms)
+}
+
+pub fn bind_json(name: str, args: Vec<Expr>) -> Expr fails { Error } {
+    let n = args.len()
+    let (least, most): (u64, u64) = match name {
+        "json" | "to_json" | "json_quote" | "array_to_json" | "row_to_json" | "json_valid" | "json_pretty" | "json_structure" | "json_group_array" | "json_group_object" => (1, 1)
+        "json_type" | "json_array_length" | "json_keys" => (1, 2)
+        "json_object" | "json_array" => (0, 1000)
+        _ => (2, 2)
+    }
+    if n < least || n > most { fail Error.new("Binder Error: $name() takes ${if least == most { "$least" } else { "$least to $most" }} argument${if most == 1 { "" } else { "s" }}, not $n") }
+    if name == "json_object" {
+        if n % 2 == 1 { fail Error.new("Binder Error: json_object() takes keys and values, so an even number of arguments") }
+        for i in 0..n { if i % 2 == 0 && args[i].ty != .Str { fail Error.new("Binder Error: the keys of json_object() have to be text, and argument ${i + 1} is ${args[i].ty.name()}") } }
+        if n == 0 { return coerce(Expr.str_const("{}"), .Json)? }
+        return json_call(.JsonObject, .Json, name, args)
+    }
+    if name == "json_array" { return if n == 0 { coerce(Expr.str_const("[]"), .Json)? } else { json_call(.JsonArray, .Json, name, args) } }
+    let x = args[0]
+    match name {
+        "->" | "json_extract" | "json_extract_path" => return json_get(name, x, args[1], false)?
+        "->>" | "json_extract_string" | "json_extract_path_text" => return json_get(name, x, args[1], true)?
+        "to_json" | "json_quote" | "array_to_json" | "row_to_json" | "json_group_array" => return if x.ty == .Null { null_const(.Json) } else { json_call(.JsonQuote, .Json, name, [x.clone()]) }
+        "json_group_object" => return json_call(.JsonPairs, .Json, name, [x.clone()])
+        _ => {}
+    }
+    if !(x.ty is .Str | .Json | .Null) { fail Error.new("Binder Error: $name() needs JSON, not ${x.ty.name()}") }
+    if name == "json_valid" { return if is_null_const(x) { null_const(.Bool) } else { json_call(.JsonValid, .Bool, name, args) } }
+    if one_of(name, ["from_json", "json_transform", "from_json_strict", "json_transform_strict"]) {
+        let p = args[1]
+        if p.op != .Const || !(p.ty is .Str | .Json) || p.flag { fail Error.new("Binder Error: the structure in $name() must be a constant") }
+        let d = std.bytes.of_str(p.text)
+        check_input(d)?
+        let ty = shape_type(d, white_end(d, 0), 0)?
+        let j = json_call(.JsonGet, .Json, "json", [coerce(x.clone(), if x.ty == .Json { .Json } else { .Str })?, Expr.str_const("")])
+        return fold(Expr { op: .Cast, ty, args: [if is_null_const(x) { null_const(.Json) } else { move j }], flag: !name.ends_with("strict") })
+    }
+    if name is "json_contains" | "json_merge_patch" {
+        if !(args[1].ty is .Str | .Json | .Null) { fail Error.new("Binder Error: $name() needs JSON, not ${args[1].ty.name()}") }
+        let ty: Type = if name == "json_contains" { .Bool } else { .Json }
+        if is_null_const(args[1]) || (is_null_const(x) && name == "json_contains") { return null_const(ty) }
+        return json_call(if name == "json_contains" { .JsonHolds } else { .JsonMerge }, ty, name, args)
+    }
+    // The others work on what a path leads to.
+    let at = if n == 2 || name == "json_value" || name == "json_exists" { json_get(name, x, args[1], false)? } else if is_null_const(x) { null_const(.Json) } else { x.clone() }
+    if at.ty.is_list() { fail Error.new("Not implemented: $name() with a path that has * or .. in it") }
+    let ty: Type = match name { "json_type" | "json_pretty" => .Str, "json_array_length" => .Int, "json_keys" => Type.Str.listed(), "json_exists" => .Bool, _ => .Json }
+    if is_null_const(at) && name != "json_exists" { return null_const(ty) }
+    match name {
+        "json" => json_call(.JsonGet, .Json, name, [move at, Expr.str_const("")])
+        "json_value" => json_call(.JsonValue, .Json, name, [move at])
+        "json_type" => json_call(.JsonType, ty, name, [move at])
+        "json_array_length" => json_call(.JsonLen, ty, name, [move at])
+        "json_keys" => json_call(.JsonKeys, ty, name, [move at])
+        "json_pretty" => json_call(.JsonPretty, ty, name, [move at])
+        "json_structure" => json_call(.JsonShape, .Json, name, [move at])
+        _ => {
+            // Whether it is there. For a NULL there is no answer.
+            if is_null_const(x) { return null_const(.Bool) }
+            let there = fold(Expr { op: .IsNotNull, ty: .Bool, args: [move at] })
+            if x.op == .Const { return there }
+            Expr { op: .Case, ty: .Bool, flag: true, args: [Expr { op: .IsNull, ty: .Bool, args: [x.clone()] }, null_const(.Bool), move there] }
+        }
+    }
+}

@@ -127,7 +127,7 @@ pub fn bind_regex(name: str, f: Func, args: Vec<Expr>) -> Expr fails { Error } {
     let need: u64 = if f == .RxReplace { 3 } else { 2 }
     let made: Vec<Expr> = []
     for i in 0..need {
-        if !(args[i].ty is .Str | .Null) { fail Error.new("Binder Error: $name() needs text for argument ${i + 1}, not ${args[i].ty.name()}") }
+        if !(args[i].ty is .Str | .Json | .Null) { fail Error.new("Binder Error: $name() needs text for argument ${i + 1}, not ${args[i].ty.name()}") }
         made.push(coerce(args[i].clone(), .Str)?)
     }
     let int: i64 = 0

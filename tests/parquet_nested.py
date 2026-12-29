@@ -42,6 +42,7 @@ MADE = ["select {'element1': 1, 'element2': 'x'} r, [null] n, [] e, {'a': null} 
   "select range i, [range, null, 3]::smallint[] l from range(80)", "select range i, case when range < 4000 then [] else [range] end l, case when range < 4000 then null else {'a': range} end s from range(9000)",
   "select range i, [repeat('ab', range::int * 9), '', null] l from range(300)", "select 1 i, range(200000) l", "select range i, {'a': {'b': {'c': [{'d': [range]}]}}} s from range(3000)",
   "select range i, {'big': (range * 77777)::decimal(38,3), 'small': (range % 90)::decimal(4,1), 'nan': 'nan'::double, 'inf': '-inf'::float} s from range(500)",
+  "select range i, case when range % 7 = 0 then null else to_json({'a': range % 9, 'b': [null, 'x']}) end j, [to_json(range % 3), null] l, {'q': to_json('t' || range)} s from range(5000)",
   "select range % 3 i, list(range order by range) l, list({'k': range, 't': 'v' || range} order by range) s from range(10000) group by range % 3"]
 
 NAMED, UNNAMED = "{'element1': 1, 'element2': 'x'}", "row(1, 'x')"

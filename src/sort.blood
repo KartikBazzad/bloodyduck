@@ -4,16 +4,21 @@ namespace bloodyduck
 @derive(Copy)
 pub struct SortRow { code: u64, row: u32 }
 
+/// A DOUBLE as a whole number that sorts the same way, NaN last.
+@inline
+pub fn float_order(x: f64) -> u64 {
+    if x.is_nan() { return std.u64.MAX }
+    let b = (x + 0.0).to_bits()
+    if b >> 63 == 1 { ~b } else { b | 0x8000000000000000 }
+}
+
 pub fn order_bits(a: Arg, i: u64) -> u64 {
     match a.ty {
         .Float => {
-            let x = a.floats[i]
-            if x.is_nan() { return std.u64.MAX }
-            let b = (x + 0.0).to_bits()
-            if b >> 63 == 1 { ~b } else { b | 0x8000000000000000 }
+            float_order(a.floats[i])
         }
         .Bool => a.bools[i].to_u64()
-        .Str | .List { .. } | .Struct { .. } => text_bits(a.text(i), 0)
+        .Str | .Json | .List { .. } | .Struct { .. } => text_bits(a.text(i), 0)
         _ => a.ints[i].to_u64() ^ 0x8000000000000000
     }
 }

@@ -63,7 +63,7 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
             .Date => parse_date(s).is_some()
             .Time => parse_time(s).is_some()
             .Dec { .. } => parse_int_like(s, t).is_some()
-            .Str | .List { .. } | .Struct { .. } => true
+            .Str | .Json | .List { .. } | .Struct { .. } => true
         }
         if ok { return if t == .Null { .Bool } else { t.clone() } }
         let next: Type = match t {
@@ -200,7 +200,7 @@ priv fn push_csv(mut out: Vec<u8>, c: Chunk, delim: u8) {
         for k in 0..c.cols.len() {
             if k > 0 { out.push(delim) }
             let a = c.cols[k].arg()
-            if a.ty == .Str { if a.is_valid(i) { quote(mut out, a.text(i), delim, true) } }
+            if a.ty is .Str | .Json { if a.is_valid(i) { quote(mut out, a.text(i), delim, true) } }
             else { cell.clear(); write_value(mut cell, a, i); if a.ty is .List | .Struct { quote(mut out, cell, delim, false) } else { out.push_bytes(cell) } }
         }
         out.push('\n')

@@ -7,7 +7,7 @@ pub enum TokKind { Word, Quoted, Number, Text, Sym, End }
 pub struct Tok { pub kind: TokKind, pub text: str, pub at: u64, pub end: u64 = 0 }
 
 priv fn is_word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
-priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
 /// Splits SQL into tokens. Comments (`--` and `/* */`) are dropped.
 pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
@@ -100,6 +100,13 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
         if known.len() > 0 {
             i += known.len()
             out.push(Tok { kind: .Sym, text: known, at })
+            continue
+        }
+        if std.bytes.starts_with(s[i..], "->") {
+            // JSON at a path, as JSON or as text.
+            let text = i + 2 < n && s[i + 2] == '>'
+            out.push(Tok { kind: .Sym, text: if text { "->>" } else { "->" }, at })
+            i += if text { 3 } else { 2 }
             continue
         }
         let two = if i + 1 < n { std.text.from_utf8_lossy(s[i..i + 2]) } else { "" }

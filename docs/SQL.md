@@ -5,7 +5,7 @@ BloodyDuck follows DuckDB's dialect. What works, works the same, unless
 
 - [Statements](#statements) · [Changing tables](#changing-tables) · [Looking around](#looking-around)
 - [Queries](#queries) · [Joins](#joins) · [Subqueries and recursion](#subqueries-and-recursion) · [Totals and pivots](#totals-and-pivots)
-- [Types](#types) · [Operators](#operators) · [Lists](#lists) · [Structs](#structs) · [Regular expressions](#regular-expressions)
+- [Types](#types) · [Operators](#operators) · [Lists](#lists) · [Structs](#structs) · [JSON](#json) · [Regular expressions](#regular-expressions)
 - [Reading files](#reading-files) · [Writing files](#writing-files)
 - [Functions](#functions) · [Aggregates](#aggregates) · [Window functions](#window-functions)
 - [Where answers differ](#where-answers-differ) · [Not supported](#not-supported)
@@ -175,6 +175,7 @@ NULL. `PIVOT` finds the columns by itself, or takes them from `IN (...)`. Both `
 | `INT[]`, `VARCHAR[]`, `INT[][]` and so on | | [Lists](#lists) of any of these, and lists of lists |
 | `STRUCT(a INT, b VARCHAR)` | `ROW(a INT, b VARCHAR)` | [Structs](#structs): several values with names |
 | `TUPLE(INT, VARCHAR)` | | The same without names |
+| `JSON` | | Any [JSON](#json) value, as text that is known to be valid |
 
 Numbers written with a point are DECIMAL, so `0.1 + 0.2` is exactly `0.3`. Division with `/` gives a DOUBLE,
 and `//` a whole number. Convert with `CAST(x AS type)` or `x::type`; `TRY_CAST` gives NULL instead of an
@@ -199,6 +200,7 @@ need a cast.
 | Dates | `day + 1`, `day - day`, `day + INTERVAL 2 MONTH` |
 | [Lists](#lists) | `l[1]`, `l[2:3]`, `l \|\| [4]`, `&&`, `@>`, `<@`, `x IN l`, `x = ANY(l)`. `+` joins lists too |
 | [Structs](#structs) | `s.a`, `s['a']`, `(a, b) IN (...)` |
+| [JSON](#json) | `j->'a'`, `j->>'a'`, `j.a`, `j['a']`, `j[0]` |
 
 ## Lists
 
@@ -291,6 +293,58 @@ select species, day from birds where (species, day) in (select species, max(day)
 Structs with different fields, in a list, a `CASE` or a `UNION`, become one with the fields of both, and NULL where one is
 missing. Structs compare field by field, in their order. Inside them NULL is equal to NULL and greater than everything else.
 
+## JSON
+
+[Files of JSON](#reading-files) become ordinary columns, lists and structs, and seldom need any of this. It is for JSON
+in a column, whether that is of the type `JSON` or of text.
+
+```sql
+create table reports (id int, j json);
+insert into reports values (1, '{"site": "reed bed", "seen": [{"species": "teal", "n": 4}, {"species": "smew", "n": 1}]}'),
+  (2, {'site': 'weir', 'seen': []});
+select id, j->>'site' as site, json_array_length(j->'seen') as kinds, j->'$.seen[*].species' as species from reports order by id;
+```
+
+```text
+┌────────┬──────────┬────────┬──────────────────┐
+│ id     │ site     │ kinds  │ species          │
+│ bigint │ varchar  │ bigint │ json[]           │
+├────────┼──────────┼────────┼──────────────────┤
+│      1 │ reed bed │      2 │ ["teal", "smew"] │
+│      2 │ weir     │      0 │ []               │
+└────────┴──────────┴────────┴──────────────────┘
+2 rows
+```
+
+`->` gives JSON, and `->>` text. In JSON a text has quotes around it, so use `->>` to compare with one:
+
+```sql
+select id, (j->>'$.seen[0].n')::int + 1 as more from reports where j->>'site' = 'reed bed';
+```
+
+| Path | Leads to |
+|---|---|
+| `'a'` | The field `a`, whatever other characters are in the name |
+| `2`, `-1` | An element of an array. Unlike lists, these count from 0. `-1` is the last one |
+| `'$.a[0].b'`, `'$."odd name"'` | Several steps down |
+| `'$.a[*]'`, `'$.*'` | A list of all elements, or of all fields |
+| `'$..a'` | A list of every `a`, however deep |
+| `'/a/0/b'` | The same as `'$.a[0].b'`, as a JSON pointer |
+
+A path that leads nowhere gives NULL. A list of paths gives a list.
+
+| | |
+|---|---|
+| Taking out | `json_extract(j, path)` (`json_extract_path`), the same as `->`; `json_extract_string(j, path)` (`json_extract_path_text`), the same as `->>`; `json_value(j, path)`, NULL for objects and arrays |
+| Making | `json_object('a', 1, ...)` `json_array(1, ...)` `to_json(x)` (`json_quote`, `array_to_json`, `row_to_json`) `json(text)`, and the aggregates `json_group_array(x)` and `json_group_object(name, x)` |
+| Asking | `json_type(j)` `json_keys(j)` `json_array_length(j)` `json_exists(j, path)` `json_contains(j, part)` `json_valid(text)` `json_structure(j)`. The first three take a path too |
+| Changing | `json_merge_patch(j, change)` replaces fields, and removes those that are `null` in the change. `json_pretty(j)` adds line breaks |
+| Other types | `from_json(j, '{"site": "VARCHAR", "seen": [{"n": "INT"}]}')` (`json_transform`) makes lists and structs. What does not fit is NULL, or an error with `from_json_strict` (`json_transform_strict`) |
+
+`j::STRUCT(site VARCHAR)` and `j::INT[]` work as well, and so does the other way, `x::JSON`. `null` in JSON is a value, not
+NULL, but becomes one as soon as it is taken out as another type. Two JSON values compare and
+sort as text.
+
 ## Regular expressions
 
 ```sql
@@ -323,27 +377,32 @@ the text accounts for.
 ```sql
 copy birds to 'birds.parquet';
 copy birds to 'birds.csv';
+copy birds to 'birds.json';
 ```
 
 ```sql
 from 'birds.parquet';
 from 'bird*.csv';
+select species, day + 1 as next from 'birds.json';
 from read_parquet(['birds.parquet', 'birds.parquet'], filename=true) limit 1;
 create table again (id bigint, species varchar, day date, seen decimal(6,1));
 copy again from 'birds.parquet';
 select count(*) from glob('*.parquet');
 ```
 
-A name in quotes that ends in `.parquet` is read as Parquet, and any other as CSV. Names can be patterns
+A name in quotes that ends in `.parquet` is read as Parquet, `.json`, `.jsonl` and `.ndjson` as JSON, and any other as CSV. Names can be patterns
 with `*`, `?`, `[a-z]`, `[!a-z]` and `**`. `COPY ... FROM` takes them too.
 
 | Function | Reads |
 |---|---|
 | `read_parquet(file)`, `parquet_scan(file)` | Parquet |
 | `read_csv(file)`, `read_csv_auto(file)` | CSV |
+| `read_json(file)`, `read_json_auto(file)` | JSON |
+| `read_ndjson(file)`, `read_ndjson_auto(file)` | JSON with one value on each line |
+| `read_json_objects(file)`, `read_ndjson_objects(file)` | JSON, each value as it is, in a column `json` |
 | `glob(pattern)` | The names of the files that match |
 
-Each takes one name or a list `['a', 'b']`. The first two also take options:
+Each takes one name or a list `['a', 'b']`. All but `glob` also take options:
 
 | Option | Does |
 |---|---|
@@ -353,9 +412,24 @@ Each takes one name or a list `['a', 'b']`. The first two also take options:
 | `header=true` | CSV: the first line has the names |
 | `delim=';'`, `sep=';'` | CSV: what is between the values |
 
+JSON files have one value after another, usually one on each line, or a single array with all of them. If the values are
+objects, their fields are the columns. The types come from the first 20,480 values of each file: objects become
+[structs](#structs), arrays [lists](#lists), and texts that are all dates or timestamps get these types. Where no type
+fits everything, the column is JSON. A field that some objects lack is NULL there.
+
+| Option for JSON | Does |
+|---|---|
+| `columns={'id': 'BIGINT', 'tags': 'VARCHAR[]'}` | Reads these fields with these types, and nothing else |
+| `sample_size=-1` | Looks at all values before it decides on the types, or at that many |
+| `ignore_errors=true` | NULL for what does not fit its type, and a row of NULLs for a line that is not JSON |
+| `format='newline_delimited'` (`'nd'`), `'array'`, `'unstructured'` | How values are separated, instead of finding out. The last is for values that take several lines |
+| `records=false` | Each value is one column, also if it is an object |
+| `maximum_depth=2` | What is deeper than this stays JSON |
+| `convert_strings_to_integers=true` | Reads `"12"` as a number, if the whole column is like this |
+
 The column `filename` can be named in any query over files, also without the option. Columns are
 matched by name, whatever their order. In Parquet the types are those of the first file, or fit all files
-with `union_by_name`. In CSV they fit all files, going by their first 2,000 rows. A later value that does not fit
+with `union_by_name`. In CSV and JSON they fit all files, going by the first values of each. A later value that does not fit
 is an error, but only in a query that uses its column.
 
 Folder values are BIGINT, DATE or TIMESTAMP when every one of them is written in the usual way, and text
@@ -382,7 +456,14 @@ select species, len(counts), seen.first from 'seen.parquet';
 
 In CSV files they are text like `[1, 2]` and `{'a': 1}`, which `COPY ... FROM` reads back into columns of these types.
 
-The format follows from the name, or from `FORMAT csv` or `FORMAT parquet`. Parquet files are compressed
+JSON files get one object on each line. With `ARRAY true` it is one array:
+
+```sql
+copy (select species, list(day) as days from birds group by species) to 'days.json' (array true);
+select species, days[1] from 'days.json' where species = 'teal';
+```
+
+The format follows from the name, or from `FORMAT csv`, `FORMAT parquet` or `FORMAT json`. Parquet files are compressed
 with Snappy. The file is written while the query runs, under another name. It gets its own name when it is
 complete, so an error leaves an older file as it was.
 
@@ -418,6 +499,7 @@ digits and `-_.~` become `%2F` and the like. If anything goes wrong, the new fil
 | Text | `length` (`len`, `char_length`, `character_length`) `strlen` `bit_length` `lower` (`lcase`) `upper` (`ucase`) `trim` `ltrim` `rtrim` `lpad` `rpad` `left` `right` `substr` (`substring`) `split_part` `replace` `translate` `repeat` `reverse` `concat` `concat_ws` |
 | Searching text | `contains` `starts_with` (`prefix`) `ends_with` (`suffix`) `strpos` (`instr`) `levenshtein` (`editdist3`) `hamming` (`mismatches`) `jaccard` |
 | [Lists](#lists) | See there |
+| [JSON](#json) | See there |
 | [Regular expressions](#regular-expressions) | `regexp_matches` `regexp_full_match` `regexp_extract` `regexp_replace` `regexp_escape` |
 | Characters and hashes | `chr` `ascii` `unicode` (`ord`) `md5` `sha1` `sha256` |
 | NULL and choice | `coalesce` (`ifnull`) `nullif` `if` `typeof` |
@@ -445,7 +527,7 @@ from birds order by id limit 2;
 | Two columns | `corr` `covar_pop` `covar_samp` `regr_slope` `regr_intercept` `regr_r2` `regr_count` `regr_avgx` `regr_avgy` `regr_sxx` `regr_syy` `regr_sxy` |
 | Bits and counting | `bit_and` `bit_or` `bit_xor` `approx_count_distinct` |
 | Picking a row | `first` (`arbitrary`) `last` `any_value` `arg_min` (`argmin`, `min_by`) `arg_max` (`argmax`, `max_by`) |
-| Text and lists | `string_agg` (`group_concat`, `listagg`) `list` (`array_agg`) |
+| Text, lists and JSON | `string_agg` (`group_concat`, `listagg`) `list` (`array_agg`) `json_group_array` `json_group_object` |
 
 They take `DISTINCT`, `ORDER BY` inside the parentheses, and `FILTER (WHERE ...)`. Only `covar_pop` and those made
 from it have no `DISTINCT`.
@@ -489,6 +571,15 @@ which may be columns. `QUALIFY` filters by the result.
 - **Lists of structs with one field, from old Parquet writers:** where the format says that the struct is the element,
   BloodyDuck keeps it. DuckDB gives a list of the field.
 - **A struct with a number in one row and text in another** needs a CAST, as do lists. DuckDB makes both text.
+- **Whole numbers in JSON files** are BIGINT, or DOUBLE if they do not fit. DuckDB also has HUGEINT and UBIGINT, which
+  `json_structure` shows too.
+- **Objects with ever new fields in JSON files**, like `{"2024-01-01": 5}`, stay JSON. DuckDB makes a MAP. So do objects without any fields.
+- **Times in JSON files:** one with a `Z` or an offset is a TIMESTAMP in UTC, and DuckDB's has a time zone. A UUID or a
+  time of day is text.
+- **A field that is `null` everywhere** is JSON. DuckDB has a type `NULL` for it.
+- **`a->'b' = c` and `a->'b' IS NULL`** do what they look like. In DuckDB `->` comes last, and they need brackets.
+- **`json_type`, `json_exists` and the like** take no path with `*` or `..` in it.
+- **A cast of JSON that is not an object to a STRUCT** gives NULL with `TRY_CAST`. DuckDB gives a struct of NULLs.
 - **`now()`** is a TIMESTAMP in local time. DuckDB's has a time zone.
 - **`approx_quantile`** gives the exact value, and `approx_count_distinct` another estimate than DuckDB's, usually
   within 5%.
@@ -521,10 +612,11 @@ a fixed size, as in `INT[3]`. No BLOB, TIME, UUID or INTERVAL values: an interva
 - `COLUMNS()` with a function, or in `WHERE`.
 - `EXCLUDE` in window frames, and `DISTINCT` and `IGNORE NULLS` in window functions.
 
-**Functions.** No `\C` in a pattern. No `format()`, `printf()`, `hash()` or `uuid()`, and no functions behind a point, as in
+**Functions.** No `\C` in a pattern. No `json_each()` or `json_tree()`. No `format()`, `printf()`, `hash()` or `uuid()`, and no functions behind a point, as in
 `s.upper()`. `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
 
-**Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No JSON or Excel, and no files from the web.
+**Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No Excel, no compressed CSV or JSON,
+no `dateformat` for JSON, and no files from the web.
 
 **Size.** These have to fit in memory, whatever the limit says: temporary tables, a database without a file, the
 rows a recursive query finds, the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg`, `list` or `mode`, and the hashed side of an outer,

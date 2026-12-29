@@ -1,7 +1,7 @@
 # BloodyDuck
 
 An analytical SQL database in the style of DuckDB, written in
-[Blood](https://github.com/anomalyco/blood). It is one 3 MB program with nothing to install beside
+[Blood](https://github.com/anomalyco/blood). It is one 3.5 MB program with nothing to install beside
 it, and a database is one file.
 
 [Try it in your browser](https://kartikbazzad.github.io/bloodyduck/) ·
@@ -20,16 +20,16 @@ Later versions will read the database files of this one.
 
 ## What it does
 
-- **Reads files where they are.** Parquet and CSV, one file or thousands, with `year=2024` folders as
+- **Reads files where they are.** Parquet, CSV and JSON, one file or thousands, with `year=2024` folders as
   columns. It writes such folders too.
 - **Speaks a lot of SQL.** Every kind of join, window functions with all frames, subqueries
-  anywhere, recursion, `PIVOT`, `ASOF` joins, regular expressions, lists, structs, views, exact DECIMAL, and over 200 functions. See the [SQL reference](docs/SQL.md).
+  anywhere, recursion, `PIVOT`, `ASOF` joins, regular expressions, lists, structs, JSON, views, exact DECIMAL, and some 300 functions. See the [SQL reference](docs/SQL.md).
 - **Works past the end of memory.** Files of any size go in and out, and sorts, joins, groups and
   windows move to a temporary file when they have to.
 - **Keeps data safe.** Transactions, checksums on every block, and saves that survive a crash or a
   power cut.
 - **Has a real shell**, with line editing, history and Tab completion.
-- **Runs in a web page**, as 2.9 MB of WebAssembly.
+- **Runs in a web page**, as 3.1 MB of WebAssembly.
 
 ## Start
 
@@ -69,17 +69,18 @@ TPC-H at scale 1 on an Apple M4, against DuckDB 2.0.0. All 22 answers are the sa
 | Import `lineitem.parquet`, 205 MB | 0.38 s | 0.59 s |
 | Import `orders.csv`, 174 MB | 0.19 s | 0.56 s |
 | Write `lineitem.parquet` again | 0.51 s | 0.40 s |
+| Import 3 million JSON objects, 473 MB | 0.22 s | 0.64 s |
 | Totals over 2,406 small Parquet files | 79 ms | 90 ms |
 | One month out of those 2,406 files | 29 ms | 46 ms |
 
 On average, by geometric mean, a query takes 1.05 times as long as in DuckDB. It is clearly faster on
 7 of the 22 and furthest behind on Q18, at 1.8 times. Best of 3 to 10 warm runs. `bench/run.py`,
-`bench/parquet.py`, `bench/import.py` and `bench/windows.py` repeat most of these, once
+`bench/parquet.py`, `bench/import.py`, `bench/json_import.py` and `bench/windows.py` repeat most of these, once
 `bench/tpch_data.sh` has made the data (about 2 GB).
 
 ## Not there yet
 
-JSON files, maps, constraints other than `NOT NULL`, time zones, and DECIMAL
+Maps, a library for C and Python, constraints other than `NOT NULL`, time zones, and DECIMAL
 values of more than about 18 digits. [The whole list](docs/SQL.md#not-supported) has the details, and the [roadmap](docs/ROADMAP.md) what comes next.
 BloodyDuck refuses what it cannot do, and never rounds behind your back.
 
@@ -97,13 +98,14 @@ blood build bloodyduck.main -o bin/bloodyduck
 |---|---|
 | `python3 tests/all.py` | All of these |
 | `blood test` | Units, storage formats and simulated power cuts |
-| `python3 tests/compare.py sql` | 2,283 edge cases of SQL against DuckDB |
+| `python3 tests/compare.py sql` | 2,394 edge cases of SQL against DuckDB |
 | `python3 tests/compare.py tpch` | The 22 TPC-H answers |
-| `python3 tests/fuzz.py 1500 1` | Random queries; add `windows`, `sorts`, `wider`, `lists` or `structs` for more of those |
+| `python3 tests/fuzz.py 1500 1` | Random queries; add `windows`, `sorts`, `wider`, `lists`, `structs` or `json` for more of those |
 | `python3 tests/files.py` | Many files as one table |
 | `python3 tests/partition.py` | Writing folders with `PARTITION_BY` |
 | `python3 tests/parquet.py` | Parquet in every encoding, and damaged files |
 | `python3 tests/parquet_nested.py` | Lists and structs in Parquet files |
+| `python3 tests/json_files.py` | JSON files in every layout, and damaged ones |
 | `python3 tests/transactions.py 100 1` | Random statements in and out of transactions |
 | `python3 tests/regex.py` | Random regular expressions against DuckDB |
 | `python3 tests/limits.py` | Queries with very little memory |

@@ -190,8 +190,9 @@ pub const NULL_HASH: u64 = 0x7fb5d329728ea185
 @overflow(wrap)
 pub fn hash_column(a: Arg, first: bool, mut out: [u64]) {
     let n = out.len()
+    let old: Vec<u64> = if !first && a.valid.len() == n { out.to_vec() } else { [] }
     match a.ty {
-        .Str | .List { .. } | .Struct { .. } => if a.has_small_dict() {
+        .Str | .Json | .List { .. } | .Struct { .. } => if a.has_small_dict() {
             let d = a.dict()
             let h: Vec<u64> = Vec.from_fn(d.len, { i => hash_bytes(d.text(i)) })
             for i in 0..n { out[i] = join_hash(out[i], h[a.codes[i]], first) }
@@ -211,7 +212,8 @@ pub fn hash_column(a: Arg, first: bool, mut out: [u64]) {
         }
     }
     if a.valid.len() == n {
-        for i in 0..n { if a.valid[i] == 0 { out[i] = NULL_HASH } }
+        // The other columns still count: rows that only share a null must not all meet in one place.
+        for i in 0..n { if a.valid[i] == 0 { out[i] = if first { NULL_HASH } else { join_hash(old[i], NULL_HASH, false) } } }
     }
 }
 
@@ -234,7 +236,7 @@ pub fn gather(a: Arg, sel: [u32]) -> Column {
             c.bools = Vec.filled<u8>(n, 0)
             for i in 0..n { c.bools[i] = a.bools[sel[i]] }
         }
-        .Str | .List { .. } | .Struct { .. } => if a.codes.len() > 0 && a.offs.len() <= 256 && a.offs.len() * 4 <= n && a.bytes.len() <= n * 8 {
+        .Str | .Json | .List { .. } | .Struct { .. } => if a.codes.len() > 0 && a.offs.len() <= 256 && a.offs.len() * 4 <= n && a.bytes.len() <= n * 8 {
             c.codes = Vec.filled<u32>(n, 0)
             for i in 0..n { c.codes[i] = a.codes[sel[i]] }
             c.offs = a.offs.to_vec()
@@ -289,7 +291,7 @@ pub fn Column.nulls(ty: Type, n: u64) -> Column {
     match ty {
         .Float => { c.floats = Vec.filled<f64>(n, 0.0) }
         .Bool => { c.bools = Vec.filled<u8>(n, 0) }
-        .Str | .List { .. } | .Struct { .. } => { c.offs = Vec.filled<u32>(n + 1, 0) }
+        .Str | .Json | .List { .. } | .Struct { .. } => { c.offs = Vec.filled<u32>(n + 1, 0) }
         _ => { c.ints = Vec.filled<i64>(n, 0) }
     }
     c
@@ -305,7 +307,7 @@ pub fn Column.append(mut c: Column, a: Arg) {
     match c.ty {
         .Float => { c.floats.reserve(a.len); for x in a.floats { c.floats.push(x) } }
         .Bool => { c.bools.push_bytes(a.bools) }
-        .Str | .List { .. } | .Struct { .. } => {
+        .Str | .Json | .List { .. } | .Struct { .. } => {
             if c.offs.len() == 0 { c.offs.push(0) }
             if a.codes.len() > 0 {
                 c.offs.reserve(a.len)

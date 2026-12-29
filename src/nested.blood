@@ -8,7 +8,7 @@ namespace bloodyduck
 // Each element is a tag, 1 for a value and 2 for NULL, and then the value:
 //   numbers, dates  8 bytes, the most significant first and the sign flipped; DOUBLE as the bits
 //                   that sort; a DECIMAL of more than 18 digits as 16 bytes; BOOLEAN as 1 byte
-//   text            its bytes, with 0 written as 1 1 and 1 as 1 2, and a 0 after them
+//   text, JSON      its bytes, with 0 written as 1 1 and 1 as 1 2, and a 0 after them
 //   a list          its elements, and a 0 after them
 //   a struct        its fields, each like an element
 // NULL is padded with zeros where values have a fixed size, so element `i` can be found directly.
@@ -21,7 +21,7 @@ pub const TAG_NULL: u8 = 2
 pub fn stride(of: [u8]) -> u64 {
     if of.len() == 0 { return 1 }
     match of[0] {
-        S_TEXT | S_LIST | S_STRUCT => 0
+        S_TEXT | S_JSON | S_LIST | S_STRUCT => 0
         S_BOOL => 2
         S_NULL => 1
         S_DECIMAL => if of[1] > 18 { 17 } else { 9 }
@@ -34,13 +34,13 @@ pub fn put_elem(mut out: Vec<u8>, a: Arg, i: u64) {
     let wide = a.ty is .Dec { w, .. } && w > 18
     if !a.is_valid(i) || a.ty == .Null {
         out.push(TAG_NULL)
-        let pad: u64 = match a.ty { .Str | .List | .Struct | .Null => 0, .Bool => 1, _ => if wide { 16 } else { 8 } }
+        let pad: u64 = match a.ty { .Str | .Json | .List | .Struct | .Null => 0, .Bool => 1, _ => if wide { 16 } else { 8 } }
         for _ in 0..pad { out.push(0) }
         return
     }
     out.push(TAG_VALUE)
     match a.ty {
-        .Str => put_escaped(mut out, a.text(i))
+        .Str | .Json => put_escaped(mut out, a.text(i))
         .List => { out.push_bytes(a.text(i)); out.push(0) }
         .Struct => out.push_bytes(a.text(i))
         .Bool => out.push(a.bools[i])
@@ -55,7 +55,7 @@ pub fn put_elem(mut out: Vec<u8>, a: Arg, i: u64) {
 /// Adds a null of type `ty`.
 pub fn put_no_elem(mut out: Vec<u8>, ty: Type) {
     out.push(TAG_NULL)
-    let pad: u64 = match ty { .Str | .List { .. } | .Struct { .. } | .Null => 0, .Bool => 1, .Dec { w, .. } => if w > 18 { 16 } else { 8 }, _ => 8 }
+    let pad: u64 = match ty { .Str | .Json | .List { .. } | .Struct { .. } | .Null => 0, .Bool => 1, .Dec { w, .. } => if w > 18 { 16 } else { 8 }, _ => 8 }
     for _ in 0..pad { out.push(0) }
 }
 
@@ -71,7 +71,7 @@ pub fn elem_end(s: [u8], at: u64, of: [u8]) -> u64 {
     if n > 0 { return at + n }
     if s[at] == TAG_NULL { return at + 1 }
     let i = at + 1
-    if of[0] == S_TEXT { while s[i] != 0 { i += 1 }; return i + 1 }
+    if of[0] == S_TEXT || of[0] == S_JSON { while s[i] != 0 { i += 1 }; return i + 1 }
     if of[0] == S_STRUCT { return fields_end(s, i, of[5..shape_end(of, 0)]) }
     while s[i] != 0 { i = elem_end(s, i, of[1..]) }
     i + 1
@@ -102,13 +102,13 @@ pub fn Column.push_elem(mut c: Column, s: [u8]) {
     if s[0] == TAG_NULL {
         if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
         c.valid.push(0)
-        match c.ty { .Str | .List { .. } | .Struct { .. } => c.push_text(b""), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.ints.push(0) }
+        match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.push_text(b""), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.ints.push(0) }
         c.len += 1
         return
     }
     if c.valid.len() > 0 { c.valid.push(1) }
     match c.ty {
-        .Str => {
+        .Str | .Json => {
             let body = s[1..s.len() - 1]
             let plain = for x in body { if x < 2 { break false } } else { true }
             if plain { c.push_text(body) }
@@ -191,7 +191,9 @@ pub fn write_list(mut out: Vec<u8>, s: [u8], of: [u8]) {
     while at < s.len() {
         if at > 0 { out.push_str(", ") }
         let end = elem_end(s, at, of)
-        write_elem(mut out, s[at..end], item, mut cell)
+        // JSON in a list looks like the list would in JSON.
+        if item == .Json && !is_null_elem(s[at..end]) { let c = Column.new(.Json); c.push_elem(s[at..end]); out.push_bytes(c.arg().text(0)) }
+        else { write_elem(mut out, s[at..end], item, mut cell) }
         at = end
     }
     out.push(']')
@@ -202,23 +204,7 @@ pub fn write_elem(mut out: Vec<u8>, s: [u8], ty: Type, mut cell: Vec<u8>) {
     if s[0] == TAG_NULL { out.push_str("NULL"); return }
     let c = Column.new(ty)
     c.push_elem(s)
-    if ty is .Str | .Time { cell.clear(); write_value(mut cell, c.arg(), 0); put_quoted(mut out, cell) } else { write_value(mut out, c.arg(), 0) }
-}
-
-/// Appends a list as JSON.
-pub fn write_json_list(mut out: Vec<u8>, s: [u8], of: [u8]) {
-    let item = type_of_shape(of)
-    out.push('[')
-    let at: u64 = 0
-    while at < s.len() {
-        if at > 0 { out.push(',') }
-        let end = elem_end(s, at, of)
-        let c = Column.new(item)
-        c.push_elem(s[at..end])
-        write_json(mut out, c.arg(), 0)
-        at = end
-    }
-    out.push(']')
+    if ty is .Str | .Json | .Time { cell.clear(); write_value(mut cell, c.arg(), 0); put_quoted(mut out, cell) } else { write_value(mut out, c.arg(), 0) }
 }
 
 /// One value of the text of a list or struct, from `i` on, which ends up at what follows it: one of `ends`
@@ -289,7 +275,7 @@ pub fn cast_to_list(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
     let item = to.item()
     if a.ty == .List {
         let from = a.item()
-        if from != .Null && (from.is_list() != item.is_list() || from.is_struct() != item.is_struct()) && from != .Str && item != .Str { fail no_cast(a.full(), to) }
+        if from != .Null && (from.is_list() != item.is_list() || from.is_struct() != item.is_struct()) && !(from is .Str | .Json) && !(item is .Str | .Json) { fail no_cast(a.full(), to) }
         let o = open_lists(a)
         let vals = cast(o.vals.arg(), item, soft)?
         return close_lists(vals.arg(), o.row, a.len, a.valid.to_vec())

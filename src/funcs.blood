@@ -24,6 +24,8 @@ pub enum Func {
     TextSplit, TextSlice, RxSplit, RxAll
     // structs.blood
     StructPack, StructGet
+    // json_funcs.blood
+    JsonGet, JsonText, JsonValue, JsonType, JsonLen, JsonKeys, JsonValid, JsonQuote, JsonPairs, JsonObject, JsonArray, JsonPretty, JsonShape, JsonHolds, JsonMerge
 }
 
 pub struct FuncInfo {
@@ -407,6 +409,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         .ListValue | .ListOne | .ListGet | .ListSlice | .ListLen | .ListHas | .ListAt | .ListAny | .ListCat | .ListSort | .ListGrade | .ListReverse | .ListDistinct | .ListUnique | .ListHasAny | .ListHasAll | .ListIntersect | .ListResize | .ListSelect | .ListWhere | .ListFlat | .ListJoin | .ListRepeat | .ListMath | .ListRange | .TextSplit | .TextSlice => list_func(e, v, n)?
         .StructPack => close_structs(v, e.ty, n, [])
         .StructGet => take_field(a, e.int.to_u64(), e.ty)
+        .JsonGet | .JsonText | .JsonValue | .JsonType | .JsonLen | .JsonKeys | .JsonValid | .JsonQuote | .JsonPairs | .JsonObject | .JsonArray | .JsonPretty | .JsonShape | .JsonHolds | .JsonMerge => json_func(e, v, n)?
         _ => math_func(e, v, n)?
     }
 }

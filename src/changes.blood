@@ -37,7 +37,7 @@ priv fn can_store(from: Type, to: Type) -> bool {
         for i in 0..b.len() { if at[i] != NONE && !can_store(a[at[i]].ty, b[i].ty) { return false } }
         return true
     }
-    from == to || from is .Null | .Str || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time && to is .Date | .Time) || to == .Str
+    from == to || from is .Null | .Str | .Json || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time && to is .Date | .Time) || to is .Str | .Json
 }
 
 /// What DEFAULT says, or NULL.
@@ -91,6 +91,16 @@ pub fn insert(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Sp
         let q = s.query[0].clone()
         for r in mut q.rows { for i in 0..r.len() {
             if i < to.len() && is_default(r[i]) { r[i] = Expr { op: .Cast, ty: t.cols[to[i]].ty.clone(), args: [default_expr(t.cols[to[i]])?] } }
+        } }
+        let p = planned(db, q)?
+        return add_rows(mut db, at, s, to, move p)?
+    }
+    if rows.len() > 0 && db.tables[at].cols.any({ c => c.ty == .Json }) {
+        // Every value becomes JSON by itself, so that numbers, lists and texts can stand below each other.
+        let to = pick_columns(db.tables[at], s.names)?
+        let q = s.query[0].clone()
+        for r in mut q.rows { for i in 0..r.len() {
+            if i < to.len() && db.tables[at].cols[to[i]].ty == .Json { r[i] = Expr { op: .Cast, ty: .Json, args: [r[i].clone()] } }
         } }
         let p = planned(db, q)?
         return add_rows(mut db, at, s, to, move p)?

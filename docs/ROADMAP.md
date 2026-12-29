@@ -4,35 +4,26 @@ What comes next, in order, and why. What works today is in the [SQL reference](S
 
 BloodyDuck answers all 22 TPC-H queries at about DuckDB's speed, there are programs to download for macOS and
 Linux, and most of the SQL people type every day works. Files larger than memory can be imported, changed and
-exported. Regular expressions work too, and so do lists and structs, also in Parquet files.
-What gets in the way now is JSON, the other common form of nested data.
+exported. Regular expressions work too, and so do lists, structs and JSON, also in files.
+What is missing most now is a way to use all this from other programs.
 
 | | Step | Size | What you can do after it |
 |---|---|---|---|
-| 1 | [JSON files](#1-json-files) | Medium | Query JSON files as they are |
-| 2 | [Use it from other programs](#2-use-it-from-other-programs) | Medium | Call it from C and Python |
+| 1 | [Use it from other programs](#1-use-it-from-other-programs) | Medium | Call it from C and Python |
 
 Medium is about as much as transactions or reading many files.
 
-## 1. JSON files
-
-`read_json()` and `from 'x.json'`, for files with one array or with one object per line. The types come from
-the first rows, as for CSV: objects become structs and arrays become lists, which now exist everywhere else. Then
-`copy ... to 'x.json'`, and functions such as `json_extract()` for JSON inside a column of text.
-
-**Done when** JSON files, also many at once and larger than memory, read the same as in DuckDB.
-
-## 2. Use it from other programs
+## 1. Use it from other programs
 
 A library with a small C interface: open, prepare with parameters, run, read the columns, close. Then a Python package on top, with results
-as Arrow or pandas tables. Blood can build C libraries. This is late on purpose, since an interface is hard to
-change once others use it. If somebody wants it earlier, it can move up.
+as Arrow or pandas tables. Blood can build C libraries. It comes this late on purpose, since an interface is hard to
+change once others use it.
+
+**Done when** a Python program can open a database, run a query with parameters and get a pandas table.
 
 ## Along the way
 
-- **Smaller gaps in the SQL.** Of 82 statements picked for likely gaps, DuckDB runs 80. BloodyDuck ran 47 before regular
-  expressions, lists and structs were added. JSON is most of the rest. The
-  others can be added one at a time: maps, `list_zip()`, `format()`, `uuid()`, samples, `CHECK`, macros, sequences,
+- **Smaller gaps in the SQL.** They can be closed one at a time: maps, `json_each()`, `list_zip()`, `format()`, `uuid()`, samples, `CHECK`, macros, sequences,
   schemas and `ATTACH`.
 - **Safari, Firefox and a phone** for the web page. So far it has been tested in Chrome.
 - **Speed.** On average a TPC-H query takes 1.05 times as long as in DuckDB. Q18 (1.8 times) and Q1 (1.4 times) are the

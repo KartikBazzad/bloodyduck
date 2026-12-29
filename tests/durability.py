@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory() as t:
     # Files from a later version are refused with a reason.
     later = bytearray(pathlib.Path(new).read_bytes())
     for slot in (0, 4096):
-        if later[slot]: later[slot : slot + 8] = b"BDUCK006"
+        if later[slot]: later[slot : slot + 8] = b"BDUCK007"
     pathlib.Path(f"{t}/later.bdb").write_bytes(later)
     p = subprocess.run([DUCK, f"{t}/later.bdb", "-c", "select 1"], capture_output=True, text=True)
     assert p.returncode == 1 and "newer version" in p.stderr, p
@@ -141,10 +141,25 @@ with tempfile.TemporaryDirectory() as t:
     assert formats(pathlib.Path(structs).read_bytes()) == {b"BDUCK002"}
     sql(structs, "create table c as select range id, {'a': range % 300, 'b': 'x' || range % 50} s, [{'q': range}] l from range(5000)")
 
+    # And so does JSON, also inside of lists and structs.
+    docs = f"{t}/json.bdb"
+    sql(docs, "create table p as select range a from range(10)", "create temp table x as select '1'::json s")
+    assert formats(pathlib.Path(docs).read_bytes()) == {b"BDUCK002"}
+    sql(docs, "create table t as select range id, case when range % 7 = 0 then null else json_object('n', range % 1000, 'é', [range / 4, null]) end j, [to_json(range % 3), null] l, {'q': to_json('t' || range % 50)} s from range(130000)")
+    check = "select count(*), count(j), sum((j->>'n')::int), count(distinct l), max(s.q->>'$'), min(typeof(j)) from t"
+    expect(sql(docs, check), [["130000", "111428", "55658858", "3", "t9", "JSON"]])
+    assert b"BDUCK006" in formats(pathlib.Path(docs).read_bytes())
+    sql(docs, "update t set j = {'x': id} where id < 2", "delete from t where id >= 3", "insert into t values (9, 'null', null, null)", "alter table p add column z json default '[1]'", "checkpoint")
+    expect(sql(docs, "select id, j, l[1] from t order by id"), [["0", '"{""x"":0}"', "0"], ["1", '"{""x"":1}"', "1"], ["2", '"{""n"":2', '""é"":[0.5', 'null]}"', "2"], ["9", "null", ""]])
+    expect(sql(docs, "select count(*), max(z) from p"), [["10", "[1]"]])
+    sql(docs, "drop table t", "alter table p drop column z", "checkpoint", "checkpoint")
+    assert formats(pathlib.Path(docs).read_bytes()) == {b"BDUCK002"}
+    sql(docs, "create table c as select range id, to_json({'a': range % 300}) j, [to_json(range % 9)] l from range(5000)")
+
     # A damaged block is reported, never returned as data.
     rnd, flips = random.Random(5), 0
     sql(new, "insert into t select t.* from t, range(20)")
-    for file, table in ((new, "t"), (new, "c"), (lists, "c"), (structs, "c"), (f"{t}/before.bdb", "t")):
+    for file, table in ((new, "t"), (new, "c"), (lists, "c"), (structs, "c"), (docs, "c"), (f"{t}/before.bdb", "t")):
         if not pathlib.Path(file).exists(): shutil.copy(pathlib.Path(__file__).with_name("before-packing.bdb"), file)
         raw = pathlib.Path(file).read_bytes()
         for name, col, at, size in blocks(raw):

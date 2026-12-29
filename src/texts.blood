@@ -1,13 +1,13 @@
 namespace bloodyduck
 
-// CSV files as tables. A file is cut into pieces of about as many rows as a row group has. A worker
+// CSV and JSON files as tables. A file is cut into pieces of about as many rows as a row group has. A worker
 // parses a piece when it gets to it, and only the columns that the query needs. So the rows never have
 // to be in memory together, and as in DuckDB, a value that is wrong only matters to who asks for it.
 
-/// The `id` of a `Place` that is a piece of a CSV file: number `size` of the set at `at`.
+/// The `id` of a `Place` that is a piece of such a file: number `size` of the set at `at`.
 const TEXT: u64 = NONE - 3
 
-/// A CSV file that the running statement reads.
+/// A CSV or JSON file that the running statement reads.
 pub linear struct TextFile { path: str, map: std.ReadMap }
 
 pub fn TextFile.close(move f: TextFile) {
@@ -18,7 +18,7 @@ pub fn TextFile.close(move f: TextFile) {
 /// Bytes `from..to` of a file, and about how many rows these are.
 priv struct TextPart { file: u64, from: u64, to: u64, est: u64 }
 
-/// The files of one `read_csv()` or COPY, as one table.
+/// The files of one `read_csv()`, `read_json()` or COPY, as one table.
 pub struct TextSet {
     /// Where the call is, or `NONE` for COPY.
     pub at: u64
@@ -27,42 +27,50 @@ pub struct TextSet {
     files: Vec<u64> = []
     looks: Vec<Look> = []
     parts: Vec<TextPart> = []
+    /// For JSON files, how to read them.
+    json: Vec<JsonPlan> = []
     /// The types are a guess.
     guessed: bool = true
 }
 
 /// Opens the files of `u` for the running statement. With `want`, the columns get those names and
 /// types. Otherwise they are guessed.
-pub fn Db.open_texts(mut db: Db, u: FileUse, key: FileArgs, want: Vec<ColDef>, at: u64) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+pub fn Db.open_texts(mut db: Db, u: FileUse, key: FileArgs, want: Vec<ColDef>, at: u64, json: bool) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let paths = all_files(key.paths)?
     let folders = folders_of(key, paths)?
     // Of files whose rows nobody can want only the start is read, as every file has a say in the names
     // and types of the columns.
     let keep = Vec.filled<bool>(paths.len(), true)
-    if u.conds.len() > 0 && paths.len() > 1 { keep = wanted_files(db, u, key, paths, folders, look(csv_start(paths[0], key)?, key.header, key.delim, [])?.first) }
+    if u.conds.len() > 0 && paths.len() > 1 { keep = wanted_files(db, u, key, paths, folders, first_names(paths[0], key, json)?) }
     let first = db.texts.len()
     for i in 0..paths.len() {
-        let map = if !keep[i] { std.ReadMap.from_vec(csv_start(paths[i], key)?) } else {
+        let map = if !keep[i] { std.ReadMap.from_vec(text_start(paths[i], key, json)?) } else {
             let kind: Result<Option<std.sys.FileKind>, Error> = try Files.kind(paths[i])
             if kind is .Ok(.Some(.Other)) { std.ReadMap.from_vec(Files.read(paths[i])?) } else { Files.map(paths[i])? }
         }
         db.texts.push_linear(TextFile { path: paths[i].clone(), map })
     }
-    let s = text_set(db.texts.view_linear()[first..], first, keep, folders, key, want, db.named)?
+    let s = if json { json_set(db.texts.view_linear()[first..], first, keep, folders, key, want, db.named)? }
+        else { text_set(db.texts.view_linear()[first..], first, keep, folders, key, want, db.named)? }
     s.at = at
     db.csvs.push(move s)
 }
 
+priv fn first_names(path: str, key: FileArgs, json: bool) -> Vec<str> needs { Files } fails { Error } {
+    let d = text_start(path, key, json)?
+    if json { json_names(d, key.json)? } else { look(d, key.header, key.delim, [])?.first }
+}
+
 /// The start of a file: as much as `look` looks at.
-priv fn csv_start(path: str, key: FileArgs) -> Vec<u8> needs { Files } fails { Error } {
+priv fn text_start(path: str, key: FileArgs, json: bool) -> Vec<u8> needs { Files } fails { Error } {
     let map = Files.map(path)?
     let d: [u8] = map.view_of()
-    let got: Result<Vec<u8>, Error> = try { d[0..look(d, key.header, key.delim, [])?.end].to_vec() }
+    let got: Result<Vec<u8>, Error> = try { if json { json_start(d, key.json)? } else { d[0..look(d, key.header, key.delim, [])?.end].to_vec() } }
     map.close() catch { std.os.Errno { .. } => {} }
     match move got { .Ok(v) => v, .Err(e) => { let Error { msg } = move e; fail Error.new("$msg (\"$path\")") } }
 }
 
-priv fn in_file(m: str, files: [TextFile], at: u64) -> Error { Error.new(if files.len() == 1 { m.clone() } else { "$m (\"${files[at].path}\")" }) }
+fn in_file(m: str, files: [TextFile], at: u64) -> Error { Error.new(if files.len() == 1 { m.clone() } else { "$m (\"${files[at].path}\")" }) }
 
 /// Finds out about the columns of files, which are in `Db.texts` from `first` on, and cuts them.
 priv fn text_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folders, key: FileArgs, want: Vec<ColDef>, virt: bool) -> TextSet needs { std.tasks.Tasks, Spill } fails { Error } {
@@ -115,11 +123,12 @@ pub fn TextSet.plan(s: TextSet, at: u64, ids: Vec<u64>) -> Plan {
     p
 }
 
-/// Whether a chunk is a piece of a CSV file that nobody has parsed yet. Its `len` is only a guess.
+/// Whether a chunk is a piece of a text file that nobody has parsed yet. Its `len` is only a guess.
 pub fn Chunk.is_text(c: Chunk) -> bool { c.cols.len() == 0 && c.places.len() > 0 && c.places[0].id == TEXT }
 
 /// Parses columns `cols` of a piece.
 pub fn TextSet.read(s: TextSet, files: [TextFile], part: u64, cols: Vec<u64>) -> Chunk fails { Error } {
+    if s.json.len() > 0 { return s.read_json(files, part, cols)? }
     let x = s.parts[part]
     let l = s.looks[x.file]
     let p = s.set.parts[x.file]

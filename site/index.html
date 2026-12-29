@@ -80,6 +80,7 @@
           <thead><tr><th scope="col">Task</th><th scope="col"><span class="key ours">BloodyDuck</span></th><th scope="col"><span class="key theirs">DuckDB 2.0</span></th><th scope="col">BloodyDuck is</th></tr></thead>
           <tbody>
             <tr><th scope="row">Import a CSV file, 174 MB</th><td class="best">0.19 s</td><td>0.56 s</td><td>2.9 times as fast</td></tr>
+            <tr><th scope="row">Import 3 million JSON objects, 473 MB</th><td class="best">0.22 s</td><td>0.64 s</td><td>2.9 times as fast</td></tr>
             <tr><th scope="row">Import a Parquet file, 205 MB</th><td class="best">0.38 s</td><td>0.59 s</td><td>1.6 times as fast</td></tr>
             <tr><th scope="row">Write that table as Parquet</th><td>0.51 s</td><td class="best">0.40 s</td><td>0.8 times as fast</td></tr>
             <tr><th scope="row">All 22 queries straight from Parquet files</th><td>607 ms</td><td class="best">498 ms</td><td>0.8 times as fast</td></tr>
@@ -94,7 +95,7 @@
     </figure>
     <div class="notes">
       <p>Money columns are DECIMAL(15,2) in both databases. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
-      <p>All 22 answers match DuckDB’s to the last digit. So do 2,283 edge-case queries, and more than 10,000 random ones, apart from DECIMAL results too long for 64 bits, which BloodyDuck refuses.</p>
+      <p>All 22 answers match DuckDB’s to the last digit. So do 2,394 edge-case queries, and more than 10,000 random ones, apart from DECIMAL results too long for 64 bits, which BloodyDuck refuses.</p>
     </div>
   </section>
 
@@ -138,7 +139,7 @@ group by all</code></pre>
     <div class="notes">
       <p>Folders named like <code>year=2024</code> are columns. A condition on them picks the files before any is opened: one month out of 2,406 files takes 29 ms, against 46 ms for DuckDB.</p>
       <p>Columns go by name, so files may order them differently. With <code>union_by_name=true</code> they may also have different ones, and <code>filename</code> says where each row came from.</p>
-      <p>Parquet and CSV work alike. <code>copy … to</code> writes both, and with <code>partition_by</code> a folder for each value: five million rows into 12 folders in 0.18 s, against 0.52 s. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md#many-files-as-one-table">guide</a> has examples to follow.</p>
+      <p>Parquet, CSV and JSON work alike. <code>copy … to</code> writes them too, and with <code>partition_by</code> a folder for each value: five million rows into 12 folders in 0.18 s, against 0.52 s. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md#many-files-as-one-table">guide</a> has examples to follow.</p>
     </div>
   </section>
 
@@ -154,14 +155,15 @@ group by all</code></pre>
           <li>Window functions with ROWS, RANGE and GROUPS frames</li>
           <li>Common table expressions, also recursive ones, and subqueries anywhere</li>
           <li>Medians, quantiles, string_agg and arg_max, each with FILTER, DISTINCT and ORDER BY</li>
-          <li>Over 250 functions, from dates to correlations</li>
+          <li>Some 300 functions, from dates to correlations</li>
           <li>Exact DECIMAL, next to BIGINT, DOUBLE, VARCHAR, BOOLEAN, DATE and TIMESTAMP</li>
           <li>Lists, with unnest, lambdas and some 60 functions</li>
           <li>Structs, for values that belong together, also inside lists</li>
           <li>Regular expressions with DuckDB’s syntax, and no pattern that can make them hang</li>
           <li>Views, ALTER TABLE, temporary tables and RETURNING</li>
           <li>SUMMARIZE, for a first look at any table or file</li>
-          <li>Parquet and CSV files, read and written, with lists and structs in them</li>
+          <li>Parquet, CSV and JSON files, read and written, with lists and structs in them</li>
+          <li>JSON inside a column, with -&gt;, -&gt;&gt; and some 25 functions</li>
           <li>Transactions, over any number of statements</li>
           <li>Imports, results, sorts, joins, groups and windows larger than memory, outside the browser</li>
           <li>A shell with line editing, history and Tab completion</li>
@@ -170,7 +172,7 @@ group by all</code></pre>
       <div>
         <h3>Not yet</h3>
         <ul>
-          <li>JSON files, and maps</li>
+          <li>Maps</li>
           <li>A library to call from C or Python</li>
           <li>Time zones, and times without a date</li>
           <li>Indexes, and constraints other than NOT NULL</li>
@@ -191,8 +193,8 @@ group by all</code></pre>
         <li class="done"><span>0.4</span><div><h3>Lists</h3><p>With unnest, lambdas and list functions.</p></div></li>
         <li class="done"><span>0.5</span><div><h3>Structs</h3><p>Named fields in one value, also inside lists.</p></div></li>
         <li class="done"><span>Ready</span><div><h3>Nested Parquet</h3><p>Lists and structs in Parquet files. Finished, and part of the next release. Until then, build it from source.</p></div></li>
-        <li><span>Next</span><div><h3>JSON files</h3><p>Query them by name, with the types worked out for you.</p></div></li>
-        <li><span>Then</span><div><h3>C and Python</h3><p>Open a database from your own program, and get results as Arrow or pandas tables.</p></div></li>
+        <li class="done"><span>Ready</span><div><h3>JSON</h3><p>Files with the types worked out for you, and JSON in a column. Also part of the next release.</p></div></li>
+        <li><span>Next</span><div><h3>C and Python</h3><p>Open a database from your own program, and get results as Arrow or pandas tables.</p></div></li>
       </ol>
       <div>
         <h3>Later, in no fixed order</h3>
@@ -215,7 +217,7 @@ group by all</code></pre>
 
   <section class="page" id="install">
     <h2>Install it</h2>
-    <p class="lead">One 3 MB program with nothing to install beside it, for macOS 15 or newer on Apple silicon, and for Linux on x86-64 and arm64.</p>
+    <p class="lead">One 3.5 MB program with nothing to install beside it, for macOS 15 or newer on Apple silicon, and for Linux on x86-64 and arm64.</p>
     <pre><code>curl -fsSL https://kartikbazzad.github.io/bloodyduck/install.sh | sh</code></pre>
     <p>The <a href="install.sh">script</a> checks the download and puts it in <code>~/.local/bin</code>. You can also get the <a href="https://github.com/KartikBazzad/bloodyduck/releases">files</a> or the <a href="https://github.com/KartikBazzad/bloodyduck#work-on-it">source</a>. Then:</p>
     <pre><code>bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"

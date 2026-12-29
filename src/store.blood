@@ -7,6 +7,8 @@ const NEW_MAGIC: u64 = 3688501194626778178
 /// Lists came with this one.
 const LIST_MAGIC: u64 = 3760558788664706114
 const STRUCT_MAGIC: u64 = 3832616382702634050
+/// And the JSON type with this one.
+const JSON_MAGIC: u64 = 3904673976740561986
 const OLD_MAGIC: u64 = 3544386006550922306
 const SLOT: u64 = 4096
 /// Where the blocks begin, after the two header slots.
@@ -108,13 +110,13 @@ pub fn Db.read_image(mut db: Db, move map: std.ReadMap, name: str) -> Found fail
         let h = file[k * SLOT..k * SLOT + 48]
         let magic = std.bytes.load_u64_le(h, 0)
         // The last character counts up with the format.
-        if magic > STRUCT_MAGIC && magic & 0xffffffffffffff == MAGIC & 0xffffffffffffff { newer = true }
-        if (magic != MAGIC && magic != NEW_MAGIC && magic != LIST_MAGIC && magic != STRUCT_MAGIC && magic != OLD_MAGIC) || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
+        if magic > JSON_MAGIC && magic & 0xffffffffffffff == MAGIC & 0xffffffffffffff { newer = true }
+        if (magic != MAGIC && magic != NEW_MAGIC && magic != LIST_MAGIC && magic != STRUCT_MAGIC && magic != JSON_MAGIC && magic != OLD_MAGIC) || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
         let v = std.bytes.load_u64_le(h, 8)
         if v <= version { continue }
         version = v
         old = magic == OLD_MAGIC
-        more = magic == NEW_MAGIC || magic == LIST_MAGIC || magic == STRUCT_MAGIC
+        more = magic == NEW_MAGIC || magic == LIST_MAGIC || magic == STRUCT_MAGIC || magic == JSON_MAGIC
         at = std.bytes.load_u64_le(h, 16)
         len = std.bytes.load_u64_le(h, 24)
         crc = std.bytes.load_u64_le(h, 32)
@@ -429,7 +431,7 @@ pub fn Disk.compact(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
 priv fn put_str(mut out: Vec<u8>, s: str) { out.push_u64_le(s.len()); out.push_str(s) }
 
 priv fn put_type(mut out: Vec<u8>, t: Type) {
-    out.push(match t { .Bool => 1, .Int => 2, .Float => 3, .Str => 4, .Date => 5, .Time => 6, .Dec { .. } => 7, .List { .. } => 8, .Null => 0, .Struct { .. } => 9 })
+    out.push(match t { .Bool => 1, .Int => 2, .Float => 3, .Str => 4, .Date => 5, .Time => 6, .Dec { .. } => 7, .List { .. } => 8, .Null => 0, .Struct { .. } => 9, .Json => 10 })
     if t is .Dec { w, s } { out.push(w); out.push(s) }
     if t is .Struct { of } { out.push_u32_le(of.len().to_u32()); out.push_bytes(of) }
     if t is .List { .. } {
@@ -470,12 +472,14 @@ priv fn next_type(d: [u8], mut at: u64) -> Type fails { Error } {
             at = end
             t
         }
+        10 => .Json
         _ => fail broken()
     }
 }
 
 /// The oldest format that can hold what is in the file, so that older versions can still open the rest.
 priv fn Db.magic(db: Db) -> u64 {
+    if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.has_json() }) }) { return JSON_MAGIC }
     if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.has_struct() }) }) { return STRUCT_MAGIC }
     if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.is_list() }) }) { return LIST_MAGIC }
     if db.has_extras() { NEW_MAGIC } else { MAGIC }

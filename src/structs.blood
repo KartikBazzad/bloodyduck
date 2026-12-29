@@ -171,27 +171,6 @@ pub fn write_struct(mut out: Vec<u8>, s: [u8], of: [u8]) {
     out.push(if named { '}' } else { ')' })
 }
 
-/// Appends a struct as JSON. Without names it is an array.
-pub fn write_json_struct(mut out: Vec<u8>, s: [u8], of: [u8]) {
-    let ms = Type.Struct { of: of.to_vec() }.members()
-    let named = is_named(ms)
-    out.push(if named { '{' } else { '[' })
-    let f: u64 = 0
-    let at: u64 = 0
-    for k in 0..ms.len() {
-        if k > 0 { out.push(',') }
-        f += 2 + std.bytes.load_u16_le(of, f).to_u64()
-        let end = elem_end(s, at, of[f..])
-        if named { json_text(mut out, std.bytes.of_str(ms[k].name)); out.push(':') }
-        let c = Column.new(ms[k].ty)
-        c.push_elem(s[at..end])
-        write_json(mut out, c.arg(), 0)
-        at = end
-        f = shape_end(of, f)
-    }
-    out.push(if named { '}' } else { ']' })
-}
-
 // ---------------------------------------------------------------- binding
 
 /// Fails if a struct cannot have one more field with this name.
@@ -238,6 +217,7 @@ pub fn get_field(x: Expr, k: u64) -> Expr {
 
 /// `x.name`.
 pub fn field_of(x: Expr, name: str) -> Expr fails { Error } {
+    if x.ty == .Json { return json_field(x, name) }
     let ms = x.ty.members()
     if !x.ty.is_struct() || !is_named(ms) { fail Error.new("Binder Error: ${x.ty.name()} has no fields with names, so \"$name\" cannot be taken out of it") }
     let k = member_at(ms, name) ?? fail Error.new("Binder Error: the struct has no field \"$name\"; it has ${std.text.join([m.name.clone() for m in ms], ", ")}")
@@ -273,6 +253,7 @@ pub fn bind_struct(name: str, args: Vec<Expr>, names: Vec<str>) -> Option<Expr> 
         if n == 0 || names.any({ x => x.len() == 0 }) { fail wrong(name, "values with names, as in struct_pack(a := 1)") }
         return .Some(make_struct(args, names)?)
     }
+    if name == LIST_GET && n == 2 && args[0].ty == .Json { return .Some(json_part(args[0], args[1])?) }
     if name == LIST_GET && !(n == 2 && args[0].ty.is_struct()) { return .None }
     if n == 0 { fail wrong(name, "a struct") }
     if args[0].ty == .Null { return .Some(null_const(.Null)) }

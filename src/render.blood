@@ -74,35 +74,131 @@ priv fn push_json(mut out: Vec<u8>, fields: Vec<Field>, c: Chunk, first: bool) {
             json_text(mut out, fields[k].name)
             out.push(':')
             let a = c.cols[k].arg()
-            write_json(mut out, a, i)
+            put_json(mut out, a, i, false)
         }
         out.push('}')
     }
 }
 
-/// One value as JSON.
-pub fn write_json(mut out: Vec<u8>, a: Arg, i: u64) {
-    if !a.is_valid(i) || a.ty == .Null { out.push_str("null"); return }
-    if a.ty == .List { write_json_list(mut out, a.text(i), a.of); return }
-    if a.ty == .Struct { write_json_struct(mut out, a.text(i), a.of); return }
-    // DECIMAL is written as text, as DuckDB does: a reader may only have DOUBLEs.
-    let bare = a.ty is .Int | .Bool || (a.ty == .Float && a.floats[i].is_finite())
-    if bare { write_value(mut out, a, i); return }
-    let cell: Vec<u8> = []
-    write_value(mut cell, a, i)
-    json_text(mut out, cell)
+/// One value as JSON. The shell writes DECIMAL as text, as DuckDB's does, because a reader may only have
+/// DOUBLEs. Everywhere else it is a number, which `numbers` asks for.
+pub fn put_json(mut out: Vec<u8>, a: Arg, i: u64, numbers: bool) {
+    if !a.is_valid(i) { out.push_str("null"); return }
+    match a.ty {
+        .Null => out.push_str("null")
+        .Int | .Bool => write_value(mut out, a, i)
+        .Float => json_float(mut out, a.floats[i])
+        .Str => json_text(mut out, a.text(i))
+        // Without its spaces and line ends, so that a row stays on one line.
+        .Json if numbers => {
+            let from = out.len()
+            let s = a.text(i)
+            let at = white_end(s, 0)
+            let r: Result<(), Error> = try put_compact(mut out, s, mut at)
+            if r.is_err() { out.truncate(from); out.push_bytes(s) }
+        }
+        .Json => out.push_bytes(a.text(i))
+        .List => write_json_list(mut out, a.text(i), a.of, numbers)
+        .Struct => write_json_struct(mut out, a.text(i), a.of, numbers)
+        .Dec { s, .. } if numbers => {
+            let from = out.len()
+            write_value(mut out, a, i)
+            if s > 0 {
+                while out.len() > from && out[out.len() - 1] == '0' { let _ = out.try_pop() }
+                if out[out.len() - 1] == '.' { out.push('0') }
+            }
+        }
+        // These have nothing in them that needs a backslash.
+        _ => { out.push('"'); write_value(mut out, a, i); out.push('"') }
+    }
 }
 
 pub fn json_text(mut out: Vec<u8>, s: [u8]) {
-    let hex = "0123456789abcdef"
+    let hex = "0123456789ABCDEF"
     out.push('"')
-    for c in s {
-        if c == '"' || c == '\\' { out.push('\\'); out.push(c) }
-        else if c == '\n' { out.push_str("\\n") }
-        else if c < 32 { out.push_str("\\u00"); out.push(hex.byte((c >> 4).to_u64())); out.push(hex.byte((c & 15).to_u64())) }
-        else { out.push(c) }
+    let i: u64 = 0
+    loop {
+        // What needs no backslash is taken in one go.
+        let from = i
+        while i < s.len() && s[i] >= 32 && s[i] != '"' && s[i] != '\\' { i += 1 }
+        out.push_bytes(s[from..i])
+        if i == s.len() { break }
+        let c = s[i]
+        i += 1
+        out.push('\\')
+        match c {
+            '"' | '\\' => out.push(c)
+            '\n' => out.push('n')
+            '\t' => out.push('t')
+            '\r' => out.push('r')
+            8 => out.push('b')
+            12 => out.push('f')
+            _ => { out.push_str("u00"); out.push(hex.byte((c >> 4).to_u64())); out.push(hex.byte((c & 15).to_u64())) }
+        }
     }
     out.push('"')
+}
+
+/// Appends a list as JSON. `of` is what is in it.
+pub fn write_json_list(mut out: Vec<u8>, s: [u8], of: [u8], numbers: bool) {
+    out.push('[')
+    let at: u64 = 0
+    while at < s.len() {
+        if at > 0 { out.push(',') }
+        put_json_elem(mut out, s, mut at, of, 0, numbers)
+    }
+    out.push(']')
+}
+
+/// Appends a struct as JSON. Without names it is an array.
+pub fn write_json_struct(mut out: Vec<u8>, s: [u8], of: [u8], numbers: bool) { let at: u64 = 0; put_json_fields(mut out, s, mut at, of, 0, of.len(), numbers) }
+
+/// Appends the fields of a struct from `at` on. Their names and types are in `of`, from `f` to `to`.
+priv fn put_json_fields(mut out: Vec<u8>, s: [u8], mut at: u64, of: [u8], move f: u64, to: u64, numbers: bool) {
+    let named = f == to || std.bytes.load_u16_le(of, f) > 0
+    out.push(if named { '{' } else { '[' })
+    let first = true
+    while f < to {
+        if !first { out.push(',') }
+        first = false
+        let n = std.bytes.load_u16_le(of, f).to_u64()
+        if named { json_text(mut out, of[f + 2..f + 2 + n]); out.push(':') }
+        f += 2 + n
+        put_json_elem(mut out, s, mut at, of, f, numbers)
+        f = shape_end(of, f)
+    }
+    out.push(if named { '}' } else { ']' })
+}
+
+/// Appends the element at `at`, whose type is at `f` in `of`, and moves past it. This is done without making
+/// a column of it, as there can be very many.
+priv fn put_json_elem(mut out: Vec<u8>, s: [u8], mut at: u64, of: [u8], f: u64, numbers: bool) {
+    let kind = of[f]
+    if s[at] == TAG_NULL { out.push_str("null"); at += std.num.max(stride(of[f..]), 1); return }
+    match kind {
+        S_LIST => {
+            at += 1
+            out.push('[')
+            let first = true
+            while s[at] != 0 { if !first { out.push(',') }; first = false; put_json_elem(mut out, s, mut at, of, f + 1, numbers) }
+            out.push(']')
+            at += 1
+        }
+        S_STRUCT => { at += 1; put_json_fields(mut out, s, mut at, of, f + 5, shape_end(of, f), numbers) }
+        S_BOOL => { out.push_str(if s[at + 1] != 0 { "true" } else { "false" }); at += 2 }
+        _ => {
+            let from = at
+            at = elem_end(s, from, of[f..])
+            if kind == S_TEXT {
+                let body = s[from + 1..at - 1]
+                let plain = for c in body { if c < 2 { break false } } else { true }
+                if plain { json_text(mut out, body); return }
+            }
+            let c = Column.new(type_of_shape(of[f..]))
+            c.push_elem(s[from..at])
+            put_json(mut out, c.arg(), 0, numbers)
+        }
+    }
 }
 
 /// Rows as JSON arrays of text, with null for NULL.

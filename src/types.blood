@@ -14,6 +14,8 @@ pub fn Error.new(move msg: str) -> Error { Error { msg } }
 @derive(Eq)
 pub enum Type {
     Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 }
+    /// Text that is a JSON value.
+    Json
     /// `of` is the type of the elements, written as `Type.shape` does.
     List { of: Vec<u8> }
     /// `of` are its fields, each with the length of its name in 2 bytes, the name, and the type. The
@@ -26,11 +28,11 @@ pub struct Member { pub name: str, pub ty: Type }
 
 /// A type without what is inside it, which is all that most loops over values need.
 @derive(Copy, Eq)
-pub enum Kind { Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 }, List, Struct }
+pub enum Kind { Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 }, Json, List, Struct }
 
 @inline
 pub fn Type.kind(t: Type) -> Kind {
-    match t { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s }, .List { .. } => .List, .Struct { .. } => .Struct }
+    match t { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s }, .Json => .Json, .List { .. } => .List, .Struct { .. } => .Struct }
 }
 
 pub fn Type.name(t: Type) -> str {
@@ -43,6 +45,7 @@ pub fn Type.name(t: Type) -> str {
         .Date => "DATE"
         .Time => "TIMESTAMP"
         .Dec { w, s } => "DECIMAL($w,$s)"
+        .Json => "JSON"
         .List { .. } => "${inner_name(t.item())}[]"
         .Struct { .. } => {
             let ms = t.members()
@@ -66,6 +69,7 @@ pub fn Type.shape(t: Type) -> Vec<u8> {
         .Date => [5]
         .Time => [6]
         .Dec { w, s } => [7, w, s]
+        .Json => [S_JSON]
         .List { of } => { let out: Vec<u8> = [S_LIST]; out.push_bytes(of); out }
         // The size comes first, to get past it in one step.
         .Struct { of } => { let out: Vec<u8> = [S_STRUCT]; out.push_u32_le(of.len().to_u32()); out.push_bytes(of); out }
@@ -79,6 +83,7 @@ pub const S_TEXT: u8 = 4
 pub const S_DECIMAL: u8 = 7
 pub const S_LIST: u8 = 8
 pub const S_STRUCT: u8 = 9
+pub const S_JSON: u8 = 10
 
 /// Where the type that starts at `at` ends.
 pub fn shape_end(s: [u8], at: u64) -> u64 {
@@ -132,7 +137,7 @@ pub fn shape_ok(s: [u8], deep: u64) -> bool {
             }
             true
         }
-        _ => s.len() == 1 && s[0] < S_DECIMAL
+        _ => s.len() == 1 && (s[0] < S_DECIMAL || s[0] == S_JSON)
     }
 }
 
@@ -146,6 +151,7 @@ pub fn type_of_shape(s: [u8]) -> Type {
         5 => .Date
         6 => .Time
         7 => .Dec { w: s[1], s: s[2] }
+        S_JSON => .Json
         S_LIST => .List { of: s[1..shape_end(s, 0)].to_vec() }
         S_STRUCT => .Struct { of: s[5..shape_end(s, 0)].to_vec() }
         _ => .Null
@@ -154,10 +160,10 @@ pub fn type_of_shape(s: [u8]) -> Type {
 
 /// Types stored as bytes that sort and compare as they are.
 @inline
-pub fn Kind.is_bytes(k: Kind) -> bool { k is .Str | .List | .Struct }
+pub fn Kind.is_bytes(k: Kind) -> bool { k is .Str | .Json | .List | .Struct }
 
 @inline
-pub fn Type.is_bytes(t: Type) -> bool { t is .Str | .List { .. } | .Struct { .. } }
+pub fn Type.is_bytes(t: Type) -> bool { t is .Str | .Json | .List { .. } | .Struct { .. } }
 
 @inline
 pub fn Type.is_list(t: Type) -> bool { t is .List { .. } }
@@ -170,6 +176,9 @@ pub fn Type.is_struct(t: Type) -> bool { t is .Struct { .. } }
 
 /// Whether it is a struct, or a list of them.
 pub fn Type.has_struct(t: Type) -> bool { t.is_struct() || (t.is_list() && t.item().has_struct()) }
+
+/// Whether there is JSON anywhere in it.
+pub fn Type.has_json(t: Type) -> bool { t == .Json || (t.is_list() && t.item().has_json()) || (t.is_struct() && t.members().any({ m => m.ty.has_json() })) }
 
 /// The type of what is in a list.
 pub fn Type.item(t: Type) -> Type { match t { .List { of } => type_of_shape(of), _ => .Null } }
@@ -260,7 +269,7 @@ pub fn Arg.blank(a: Arg) -> Column { Column { ty: a.full() } }
 pub fn Arg.full(a: Arg) -> Type { a.ty.whole(a.of) }
 
 pub fn Kind.whole(k: Kind, of: [u8]) -> Type {
-    match k { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s }, .List => .List { of: of.to_vec() }, .Struct => .Struct { of: of.to_vec() } }
+    match k { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s }, .Json => .Json, .List => .List { of: of.to_vec() }, .Struct => .Struct { of: of.to_vec() } }
 }
 
 /// The part of a vector that is not used stays empty.
@@ -298,7 +307,7 @@ pub fn Column.push_from(mut c: Column, a: Arg, i: u64) {
     match c.ty {
         .Float => { c.floats.push(if ok { a.floats[i] } else { 0.0 }) }
         .Bool => { c.bools.push(if ok { a.bools[i] } else { 0 }) }
-        .Str | .List { .. } | .Struct { .. } => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
+        .Str | .Json | .List { .. } | .Struct { .. } => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
         _ => { c.ints.push(if ok { a.ints[i] } else { 0 }) }
     }
     c.len += 1

@@ -83,7 +83,7 @@ pub fn splat(e: Expr, n: u64) -> Column {
     match e.ty {
         .Float => { c.floats = Vec.filled<f64>(n, e.float) }
         .Bool => { c.bools = Vec.filled<u8>(n, e.int.to_u8()) }
-        .Str => { c.offs.push(0); for _ in 0..n { c.bytes.push_str(e.text); c.offs.push(c.bytes.len().to_u32()) } }
+        .Str | .Json => { c.offs.push(0); for _ in 0..n { c.bytes.push_str(e.text); c.offs.push(c.bytes.len().to_u32()) } }
         .List { .. } | .Struct { .. } => { c.offs.push(0); for _ in 0..n { c.bytes.push_bytes(e.raw); c.offs.push(c.bytes.len().to_u32()) } }
         _ => { c.ints = Vec.filled<i64>(n, e.int) }
     }
@@ -130,7 +130,7 @@ priv fn compare(e: Expr, b: Batch) -> Column fails { Error } {
                 _ => gt_float(l.floats, y.float, flip, mut c.bools)
             }
         } else if x.ty.is_bytes() {
-            let k: [u8] = if x.ty == .Str { y.text } else { y.raw }
+            let k: [u8] = if x.ty is .Str | .Json { y.text } else { y.raw }
             if e.op is .Eq | .Ne { test_text(l, mut c.bools, { s => if std.bytes.eq(s, k) { 1u8 ^ flip } else { flip } }) }
             else { test_text(l, mut c.bools, { s => order_byte(std.bytes.cmp(s, k), e.op) ^ flip }) }
         } else {
@@ -151,7 +151,7 @@ priv fn compare(e: Expr, b: Batch) -> Column fails { Error } {
             .Lt | .Ge => lt_floats(l.floats, r.floats, flip, mut c.bools)
             _ => lt_floats(r.floats, l.floats, flip, mut c.bools)
         }
-        .Str | .List { .. } | .Struct { .. } => { for i in 0..b.len { c.bools[i] = order_byte(std.bytes.cmp(l.text(i), r.text(i)), e.op) ^ flip } }
+        .Str | .Json | .List { .. } | .Struct { .. } => { for i in 0..b.len { c.bools[i] = order_byte(std.bytes.cmp(l.text(i), r.text(i)), e.op) ^ flip } }
         .Bool => { for i in 0..b.len { c.bools[i] = order_byte(l.bools[i].cmp(r.bools[i]), e.op) ^ flip } }
         _ => match e.op {
             .Eq | .Ne => eq_ints(l.ints, r.ints, flip, mut c.bools)
@@ -192,7 +192,7 @@ pub fn row_eq(l: Arg, i: u64, r: Arg, j: u64) -> bool {
     match l.ty {
         .Float => l.floats[i] == r.floats[j] || (l.floats[i].is_nan() && r.floats[j].is_nan())
         .Bool => l.bools[i] == r.bools[j]
-        .Str | .List { .. } | .Struct { .. } => std.bytes.eq(l.text(i), r.text(j))
+        .Str | .Json | .List { .. } | .Struct { .. } => std.bytes.eq(l.text(i), r.text(j))
         _ => l.ints[i] == r.ints[j]
     }
 }
@@ -207,7 +207,7 @@ pub fn row_cmp(l: Arg, i: u64, r: Arg, j: u64) -> Ordering {
             else if x.is_nan() { if y.is_nan() { .Equal } else { .Greater } } else { .Less }
         }
         .Bool => l.bools[i].cmp(r.bools[j])
-        .Str | .List { .. } | .Struct { .. } => std.bytes.cmp(l.text(i), r.text(j))
+        .Str | .Json | .List { .. } | .Struct { .. } => std.bytes.cmp(l.text(i), r.text(j))
         _ => l.ints[i].cmp(r.ints[j])
     }
 }
@@ -419,7 +419,7 @@ priv fn in_list(e: Expr, b: Batch) -> Column fails { Error } {
             continue
         }
         if a.ty.is_bytes() && is_scalar(e.args[k]) {
-            let want: [u8] = if a.ty == .Str { e.args[k].text } else { e.args[k].raw }
+            let want: [u8] = if a.ty is .Str | .Json { e.args[k].text } else { e.args[k].raw }
             let m = Vec.filled<u8>(b.len, 0)
             test_text(a, mut m, { s => if std.bytes.eq(s, want) { 1 } else { 0 } })
             for i in 0..b.len { c.bools[i] = c.bools[i] | m[i] }
@@ -522,7 +522,7 @@ pub fn write_value(mut out: Vec<u8>, a: Arg, i: u64) {
         .Int => out.push_i64(a.ints[i])
         .Float => write_float(mut out, a.floats[i])
         .Bool => out.push_str(if a.bools[i] != 0 { "true" } else { "false" })
-        .Str => out.push_bytes(a.text(i))
+        .Str | .Json => out.push_bytes(a.text(i))
         .Date => write_date(mut out, a.ints[i])
         .Time => write_time(mut out, a.ints[i])
         .Dec { w, s } => write_decimal(mut out, a.ints[i], w, s)
@@ -602,6 +602,9 @@ priv fn cast_decimal(a: Arg, w: u8, s: u8, soft: bool) -> Column fails { Error }
 pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
     if a.ty == to.kind() && a.of.len() == 0 || a.full() == to { return a.to_column() }
     if a.ty == .Null { return Column.nulls(to, a.len) }
+    if to == .Json { return to_json(a, soft)? }
+    // JSON is text already.
+    if a.ty == .Json { if to != .Str { return json_to(a, to, soft)? }; let c = a.to_column(); c.ty = .Str; return c }
     let n = a.len
     if to.is_list() { return cast_to_list(a, to, soft)? }
     if to.is_struct() { return cast_to_struct(a, to, soft)? }

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider|lists|structs]"""
-import pathlib, random, re, subprocess, sys, tempfile
+"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider|lists|structs|json]"""
+import csv, pathlib, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 sys.argv, args = [sys.argv[0], "none"], sys.argv[1:]
 import importlib.util
 spec = importlib.util.spec_from_file_location("compare", pathlib.Path(__file__).with_name("compare.py"))
+csv.field_size_limit(1 << 30)
 cmp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cmp)
 
 COUNT, SEED = int(args[0]) if args else 1000, int(args[1]) if len(args) > 1 else 1
@@ -31,6 +32,10 @@ create table deeper as select id, i, li, [li, [id % 3, null], null, []][:id % 5]
 if PART == "structs": SETUP += """create table recs as select id, i, j, f, s, d, b, m, r, case when id % 11 = 4 then null else {'n': i, 't': s, 'd': d} end p,
   {'x': m, 'y': f, 'in': case when id % 7 = 2 then null else {'a': j % 5, 'b': left(s, 2)} end} q, case when id % 13 = 0 then null else [{'k': i, 'v': s}, null, {'k': j % 9, 'v': 'q''r, ' || i}][:id % 5] end l,
   {'l': case when id % 9 <> 5 then range(id % 4) end, 'S p': [s, null][:id % 3]} w, row(b, r) u from mid;"""
+
+if PART == "json": SETUP += """create table docs as select id, i, j, f, s, d, b, m, r, case when id % 11 = 4 then null else json_object('n', i, 't', s, 'd', d, 'o', json_object('a', j % 5, 'l', [i % 9, null, j], 'm', m)) end o,
+  case id % 9 when 0 then to_json(i) when 1 then to_json(s) when 2 then json_array(i % 3, s, b) when 3 then 'null'::json when 4 then to_json(b) when 5 then to_json(f) when 6 then to_json({'k': i % 4, 'v': left(s, 2)}) when 7 then json_object() end x,
+  '{"id":' || id || ', "q\\"r": ["' || coalesce(s, 'é') || '", {"z": ' || j || '}],  "e": {}}' t, [to_json(i % 5), null, to_json(s)][:id % 4] l from mid;"""
 
 INTS, STRS = ["id", "i", "j"], ["s"]
 def num(a, depth=0):
@@ -250,7 +255,32 @@ def structs():
     if k < .95: return f"select a.b g, list(a.{R.choice(['p', 'q.in', 'u'])} order by a.id), arg_max(a.p, a.id), max(a.p).n from {t}{where} group by 1"
     x = R.choice(["p", "q", "w", "u", "l"])
     return f"select {R.choice(['distinct ', ''])}a.{x} from {t}{where} {R.choice(['union', 'except', 'intersect', 'union all'])} select a.{x} from recs a where a.id % 3 = 0"
+PATHS = {"o": ["n", "t", "d", "o", "$.o.a", "$.o.l", "$.o.l[0]", "$.o.l[-1]", "/o/m", "$.o.l[*]", "$.*", "nope", "$.o.nope[3]", "$..a"], "x": ["k", "v", "$[0]", "$[1]", "$", "$[*]"], "t": ["id", '$."q\\"r"[0]', '$."q\\"r"[1].z', "e", "/e/f", "$.e.*"]}
+def adoc(a, depth=0):
+    """A JSON value."""
+    k = R.choice(["o", "x", "o", "x", "t"]); x = lambda: adoc(a, depth + 1)
+    if depth > 1 or R.random() < .4: return f"{a}.{k}" + ("::json" if k == "t" else "")
+    return R.choice([lambda: f"({a}.{k}->'{R.choice([p for p in PATHS[k] if '*' not in p and '..' not in p])}')", lambda: f"to_json({a}.{R.choice(['i', 's', 'f', 'm', 'd', 'b', 'l'])})", lambda: f"case when {cond(a, 3)} then {x()} else {x()} end", lambda: f"coalesce({x()}, {x()})",
+        lambda: f"json_merge_patch({a}.{R.choice(['o', 't'])}, json_object('n', {a}.j, 'new', {x()}))", lambda: f"json_object('a', {x()}, 'b', {a}.{R.choice('ijsmf')})", lambda: f"json_array({x()}, {a}.{R.choice('ijsmf')})", lambda: f"{a}.l[{R.choice(['1', '2', '-1'])}]"])()
+def from_doc(a):
+    x = lambda: adoc(a); k = R.choice(["o", "o", "x", "t"]); p = R.choice(PATHS[k])
+    return R.choice([lambda: f"({a}.{k}->>'{p}')", lambda: f"({a}.{k}->'{p}')", x, lambda: f"json_type({x()})", lambda: f"json_array_length({x()})", lambda: f"json_keys({x()})", lambda: f"{x()}::varchar", lambda: f"try_cast({x()} as {R.choice(['int', 'double', 'varchar[]', 'json[]', 'boolean'])})", lambda: f"json_contains({x()}, {x()})",
+        lambda: f"{x()} {R.choice(['=', '<', '>', '<>', 'is distinct from'])} {x()}", lambda: f"json_exists({a}.{k}, '{[q for q in PATHS[k] if '*' not in q and '..' not in q][0]}')", lambda: f"json_pretty({x()})", lambda: f"({a}.o->>'n')::bigint + {a}.j", lambda: f"json_valid({a}.{R.choice(['s', 't'])})", lambda: f"list_sort({a}.l)", lambda: f"{{'k': {x()}}}",
+        lambda: f"json_extract_string({a}.o, ['n', '$.o.a'])", lambda: f"from_json({a}.o, '{{\"n\":\"BIGINT\",\"o\":{{\"l\":[\"DOUBLE\"],\"m\":\"DECIMAL(12,2)\"}}}}')", lambda: f"length({x()})", lambda: f"{a}.o.o.a", lambda: f"{a}.x[0]"])()
+def docs():
+    t, k = "docs a", R.random()
+    c = lambda: R.choice(["a.o", "a.x", "a.l", "(a.o->'t')", "(a.o->>'n')", "(a.o->'$.o.a')"])
+    where = R.choice(["", f" where {cond('a', 2)}", f" where (a.o->>'n')::int {R.choice(['<', '>', '='])} {R.choice(['a.j', '5'])}", " where a.id < 400", f" where a.x::varchar like '%{R.choice(['k', '1', 'true'])}%'"])
+    if k < .55: return f"select a.id, {from_doc('a')} x, {from_doc('a')} y from {t}{where}"
+    if k < .68: return f"select {c()} g, count(*), min({c()}), max({c()}), count(distinct {c()}), first(a.o->>'t' order by a.id) from {t}{where} group by 1"
+    if k < .78: return f"select a.id from {t}{where} order by {c()}{R.choice(['', ' desc'])}{R.choice(['', ' nulls first'])}, {c()}, a.id -- ordered"
+    if k < .86: x = R.choice(["(a.{}->>'t') = (c.{}->>'t')", "a.x = c.x", "(a.{}->'n') = (c.{}->'$.o.l[2]')", "a.l = c.l"]).replace("{}", "o"); return f"select count(*), sum(a.id) from {t} {R.choice(['join', 'left join', 'semi join', 'full join'])} (select * from docs where id < 900) c on {x}"
+    if k < .92: return f"select a.b g, list({R.choice(['a.x', 'a.o'])} order by a.id) from {t}{where} group by 1"
+    if k < .96: return f"select a.id, unnest(a.l) u from {t}{where}"
+    x = R.choice(["x", "o", "l"])
+    return f"select {R.choice(['distinct ', ''])}a.{x} from {t}{where} {R.choice(['union', 'except', 'intersect', 'union all'])} select a.{x} from docs a where a.id % 3 = 0"
 def query():
+    if PART == "json": return docs()
     if PART == "structs": return structs()
     if PART == "lists": return lists()
     if PART == "sorts": return sort()

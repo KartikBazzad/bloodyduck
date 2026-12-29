@@ -1,0 +1,539 @@
+namespace bloodyduck
+
+// JSON files as tables, in the pieces that `texts.blood` cuts files into. A file has one value after the
+// other, usually one on each line, or a single array with all of them. If the values are objects, each of
+// their fields is a column.
+
+/// Values looked at when guessing types, unless `sample_size` says otherwise, and bytes.
+const JSON_SAMPLE: u64 = 20480
+const JSON_SAMPLE_BYTES: u64 = 33554432
+
+const LINE_ENDS: str = "the line ends in the middle of this value"
+
+/// How the values of a file are separated.
+@derive(Copy, Eq)
+pub enum JsonForm { Lines, Array, Free }
+
+/// What the start of a file tells about it. Its values are in `from..to`.
+pub struct JsonLook { guess: Guess, form: JsonForm, from: u64, to: u64, width: f64, end: u64, objects: bool }
+
+/// The options that only JSON files have.
+@derive(Eq)
+pub struct JsonArgs {
+    /// Names and types, instead of guessing them.
+    pub cols: Vec<(str, Type)> = []
+    pub form: Option<JsonForm> = .None
+    /// Whether the fields of each value are columns, or the value is one.
+    pub records: Option<bool> = .None
+    pub loose: bool = false
+    pub sample: u64 = JSON_SAMPLE
+    pub deep: u64 = JSON_TYPE_DEEP
+    pub numbers: bool = false
+    /// The text of each value, for read_json_objects().
+    pub whole: bool = false
+}
+
+/// How the values of a set of files become columns.
+pub struct JsonPlan {
+    way: JsonWay
+    /// One value is one column.
+    single: bool
+    /// That column has the values as they are in the file.
+    whole: bool
+    keys: Vec<Vec<u8>>
+    nodes: Vec<JsonNode>
+    at: Map<str, u64>
+    /// Refuse fields that are not among `keys`. That only matters if all columns are read.
+    known: bool
+    forms: Vec<JsonForm>
+}
+
+pub fn json_look(d: [u8], a: JsonArgs, want: bool) -> JsonLook fails { Error } {
+    if d.len() >= 4 && std.bytes.eq(d[0..4], b"PAR1") { fail Error.new("Invalid Input Error: this is a Parquet file; read it with read_parquet()") }
+    if d.len() >= 2 && d[0] == 31 && d[1] == 139 { fail Error.new("Not implemented: reading compressed JSON files; unpack it first") }
+    let from = white_end(d, if d.len() >= 3 && d[0] == 239 && d[1] == 187 && d[2] == 191 { 3 } else { 0 })
+    let out = JsonLook { guess: Guess {}, form: a.form ?? .Free, from, to: d.len(), width: 1.0, end: from, objects: true }
+    if from == d.len() { return out }
+    if a.form.is_none() && d[from] == '[' {
+        // One array with everything, unless other values follow it.
+        let near = d[..std.num.min(d.len(), from + JSON_SAMPLE_BYTES)]
+        let end: Option<u64> = try json_end(near, from, 0)
+        let more = end is .Some(e) && white_end(d, e) < d.len()
+        // It may be torn or wrong in a way that shows before that.
+        if !more { out.form = .Array }
+    }
+    if out.form == .Array {
+        if d[from] != '[' { fail Error.new("Invalid Input Error: format='array' needs a file that starts with [") }
+        out.from = from + 1
+        while out.to > out.from && d[out.to - 1] is ' ' | '\n' | '\r' | '\t' { out.to -= 1 }
+        if d[out.to - 1] != ']' || out.to == out.from { fail bad_json(d, d.len(), "") }
+        out.to -= 1
+    }
+    let at = white_end(d, out.from)
+    let seen: u64 = 0
+    let lines = true
+    let last: u64 = 0
+    while at < out.to && seen < a.sample && at - out.from < JSON_SAMPLE_BYTES {
+        if seen > 0 && std.bytes.find_byte(d, last, at, '\n') == at { lines = false }
+        let start = at
+        if a.loose && lines && out.form != .Array {
+            // Lines that cannot be read say nothing about types.
+            let eol = std.bytes.find_byte(d, at, out.to, '\n')
+            let r: Result<u64, Error> = try json_end(d[..eol], at, 0)
+            let whole = match r { .Ok(e) => white_end(d[..eol], e) == eol, .Err(_) => false }
+            if !whole && (seen > 0 || a.form == .Some(.Lines)) { at = white_end(d, eol); last = eol; continue }
+        }
+        if seen == 0 { out.objects = d[at] == '{' }
+        let end = if a.form == .Some(.Lines) { std.bytes.find_byte(d, at, out.to, '\n') } else { out.to }
+        let r: Result<(), Error> = try { if want { at = json_end(d[..end], at, 0)? } else { out.guess.learn(d[..end], mut at, 0, a.deep)? } }
+        if move r is .Err(e) { fail if end < out.to && at_end(e.msg) { bad_json(d, start, LINE_ENDS) } else { move e } }
+        if lines && std.bytes.find_byte(d, start, at, '\n') < at { lines = false }
+        last = at
+        seen += 1
+        at = white_end(d, at)
+        if out.form == .Array && at < out.to {
+            if d[at] != ',' { fail bad_json(d, at, "a comma or a ] has to follow here") }
+            at = white_end(d, at + 1)
+            if at == out.to { fail bad_json(d, at, "a value has to follow the comma") }
+        }
+    }
+    if out.form == .Free && a.form.is_none() && lines { out.form = .Lines }
+    out.end = if seen > 0 { last } else { d.len() }
+    if seen > 0 { out.width = (at - out.from).to_f64() / seen.to_f64() }
+    out
+}
+
+/// The start of a file that says the same about it as all of it.
+pub fn json_start(d: [u8], a: JsonArgs) -> Vec<u8> fails { Error } {
+    let l = json_look(d, a, false)?
+    let out = d[..l.end].to_vec()
+    if l.form == .Array && l.end < d.len() { out.push(']') }
+    out
+}
+
+/// The names of the columns of a file, as far as they can be used to rule files out.
+pub fn json_names(d: [u8], a: JsonArgs) -> Vec<str> fails { Error } {
+    if a.cols.len() > 0 { return [c.0.clone() for c in a.cols] }
+    json_look(d, a, false)?.guess.names.clone()
+}
+
+/// Finds out about JSON files, which are in `Db.texts` from `first` on, and cuts them. With `want`, the
+/// columns get those names and types.
+fn json_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folders, key: FileArgs, want: Vec<ColDef>, virt: bool) -> TextSet needs { std.tasks.Tasks, Spill } fails { Error } {
+    let a = key.json
+    let told = want.len() > 0 || a.cols.len() > 0
+    let ids: Vec<u64> = Vec.from_fn(files.len(), { i => i })
+    let looks: Vec<JsonLook> = []
+    let found = std.tasks.par_map_dynamic(ids, 1, { i => let r: Result<JsonLook, Error> = try json_look(files[i].map.view_of(), a, told); r })
+    for r in move found { match move r { .Ok(l) => looks.push(move l), .Err(e) => fail in_file(with_line(files[looks.len()].map.view_of(), e.msg, NONE), files, looks.len()) } }
+    let g = Guess {}
+    for l in looks { g.join(l.guess) }
+    let cols: Vec<ColDef> = []
+    let keys: Vec<Vec<u8>> = []
+    // One column for values that are not objects can only be the values themselves.
+    let plain = a.records.is_none() && a.cols.len() == 1 && looks.all({ l => !l.objects })
+    let single = if told { a.records == .Some(false) || plain } else {
+        // Objects without fields, or with a new one each time, are values and not rows.
+        let rows = g.kinds == 32 && g.names.len() > 0 && !g.is_map() && g.names.all({ n => n.len() > 0 })
+        if a.records == .Some(true) && !rows { fail Error.new("Invalid Input Error: records=true needs files in which every value is an object with fields") }
+        !rows || a.records == .Some(false)
+    }
+    if told {
+        for w in want { cols.push(ColDef { name: w.name.clone(), ty: w.ty.clone() }); keys.push(std.bytes.of_str(w.name)) }
+        if want.len() == 0 { for c in a.cols { cols.push(ColDef { name: c.0.clone(), ty: c.1.clone() }); keys.push(std.bytes.of_str(c.0)) } }
+        if single && cols.len() != 1 { fail Error.new("Invalid Input Error: records=false makes one column, not ${cols.len()}") }
+    } else if single { cols.push(ColDef { name: "json", ty: g.type_of() }); keys.push([]) }
+    else {
+        let used: Set<str> = Set.new()
+        for n in g.names { let _ = used.insert(n.clone()) }
+        let seen: Set<str> = Set.new()
+        for k in 0..g.names.len() {
+            // Columns whose names only differ in capital letters could not be told apart.
+            let name = g.names[k].clone()
+            let i: u64 = 1
+            while seen.contains(name.lower()) || (i > 1 && used.contains(name)) { name = "${g.names[k]}_$i"; i += 1 }
+            let _ = seen.insert(name.lower())
+            cols.push(ColDef { name, ty: g.kids[k].type_of() })
+            keys.push(std.bytes.of_str(g.names[k]))
+        }
+    }
+    if a.numbers && !told { for i in 0..cols.len() { let x = if single { g } else { g.kids[i] }; if cols[i].ty == .Str && x.whole { cols[i].ty = .Int } } }
+    let set = unite(key, [Head { path: files[k].path.clone(), cols: cols.clone(), at: k } for k in ids], folders, false, virt)?
+    set.total = files.len()
+    let at: Map<str, u64> = Map.new()
+    for k in 0..keys.len() { let _ = at.insert(std.text.from_utf8_lossy(keys[k]), k) }
+    let nodes: Vec<JsonNode> = [json_node(c.ty) for c in cols]
+    let way = JsonWay { loose: a.loose, known: !told && !a.loose }
+    let total: u64 = 0
+    for k in ids { if keep[k] { total += files[k].map.len() } }
+    let out = TextSet { at: NONE, set, guessed: !told }
+    for k in ids {
+        out.files.push(first + k)
+        if !keep[k] { continue }
+        let l = looks[k]
+        let size = std.num.min(std.num.min((l.width * GROUP_ROWS.to_f64() * 0.95).to_u64(), 67108864), total / (std.tasks.Tasks.width() * 3))
+        size = std.num.max(size, 1048576)
+        for x in cut_json(files[k].map.view_of()[..l.to], l.form, l.from, size)? { out.parts.push(TextPart { file: k, from: x.0, to: x.1, est: ((x.1 - x.0).to_f64() / l.width).to_u64() + 2 }) }
+    }
+    out.json.push(JsonPlan { way, single, whole: a.whole, keys, nodes, at, known: way.known, forms: [l.form for l in looks] })
+    out
+}
+
+/// Adds the line to an error, which is about the byte it names or else about the value at `at`.
+priv fn with_line(d: [u8], msg: str, at: u64) -> str {
+    let hit = msg.find("at byte ") ?? NONE
+    let to = at
+    let end: u64 = 0
+    if hit != NONE {
+        end = hit + 8
+        to = 0
+        while end < msg.len() && is_digit(msg.byte(end)) { to = to * 10 + (msg.byte(end) - '0').to_u64(); end += 1 }
+    } else if at == NONE { return msg.clone() }
+    let n: u64 = 1
+    for c in d[..std.num.min(to, d.len())] { if c == '\n' { n += 1 } }
+    if hit == NONE { "$msg (line $n)" } else { "${msg[..end]} (line $n)${msg[end..]}" }
+}
+
+/// Takes back row `n` of a column, if it is there already.
+priv fn drop_row(mut c: Column, n: u64) {
+    if c.len <= n { return }
+    c.len = n
+    if c.valid.len() > 0 { let _ = c.valid.try_pop() }
+    match c.ty {
+        .Str | .Json | .List { .. } | .Struct { .. } => { let _ = c.offs.try_pop(); c.bytes.truncate(c.offs[c.offs.len() - 1].to_u64()) }
+        .Float => { let _ = c.floats.try_pop() }
+        .Bool => { let _ = c.bools.try_pop() }
+        _ => { let _ = c.ints.try_pop() }
+    }
+}
+
+/// Reads the values in `d` from `at` on. `want` has for each key its place in `cur`, or `NONE`. Returns
+/// how many there were. `last` says that nothing follows them in the array.
+priv fn JsonPlan.rows(p: JsonPlan, d: [u8], move at: u64, form: JsonForm, last: bool, want: Vec<u64>, mut cur: Vec<Column>) -> u64 fails { Error } {
+    let len: u64 = 0
+    let buf: Vec<u8> = []
+    let all = p.known && want.all({ w => w != NONE })
+    let any = want.any({ w => w != NONE })
+    at = white_end(d, at)
+    while at < d.len() {
+        let start = at
+        let end = if form == .Lines { std.bytes.find_byte(d, at, d.len(), '\n') } else { d.len() }
+        let r: Result<(), Error> = try p.row(d[..end], mut at, len, want, all, any, mut cur, mut buf)
+        if form == .Lines && r.is_ok() && white_end(d[..end], at) < end { r = .Err(bad_json(d, white_end(d, at), "only one value can stand on a line")) }
+        match move r {
+            .Ok(_) => {}
+            .Err(e) => {
+                // Only when each line is a value of its own is it known where the next one starts.
+                if !p.way.loose || form != .Lines { let Error { msg } = move e; fail if form == .Lines && at_end(msg) { bad_json(d, start, LINE_ENDS) } else { Error.new(with_line(d, msg, start)) } }
+                for c in mut cur { drop_row(mut c, len) }
+                at = end
+            }
+        }
+        len += 1
+        for c in mut cur { if c.len < len { c.push_elem([TAG_NULL]) } }
+        at = white_end(d, at)
+        if form == .Array && at < d.len() {
+            if d[at] != ',' { fail bad_json(d, at, "a comma or a ] has to follow here") }
+            at = white_end(d, at + 1)
+            if last && at == d.len() { fail bad_json(d[..at - 1], at - 2, "a value has to follow the comma") }
+        }
+    }
+    len
+}
+
+/// Reads one value into row `row`.
+@inline
+priv fn JsonPlan.row(p: JsonPlan, d: [u8], mut at: u64, row: u64, want: Vec<u64>, all: bool, any: bool, mut cur: Vec<Column>, mut buf: Vec<u8>) fails { Error } {
+    if p.whole {
+        let start = at
+        at = json_end(d, at, 0)?
+        if any { cur[want[0]].push_text_or_null(d[start..at], false) }
+        return
+    }
+    if p.single && any { p.nodes[0].read(d, mut at, mut cur[want[0]], mut buf, p.way)?; return }
+    if !any || d[at] != '{' {
+        let start = at
+        at = json_end(d, at, 0)?
+        if any && !p.way.loose && d[start] != 'n' { fail Error.new("Invalid Input Error: the JSON value at byte ${start + 1} is not an object, but those before it are") }
+        return
+    }
+    at += 1
+    let next: u64 = 0
+    let plain = false
+    loop {
+        at = white_end(d, at)
+        if at < d.len() && d[at] == '}' { at += 1; return }
+        let key = at
+        at = white_end(d, key_end(d, at, mut plain)?)
+        let k = if plain && next < p.keys.len() && is_key(d, key, p.keys[next]) { next } else { p.at.get_cloned(key_text(d, key, plain)) ?? NONE }
+        if k != NONE { next = k + 1 }
+        if k == NONE || want[k] == NONE {
+            if k == NONE && all { fail unknown_key(key_text(d, key, plain)) }
+            at = json_end(d, at, 1)?
+        } else {
+            let w = want[k]
+            if cur[w].len > row { if !p.way.loose { fail twice_key(key_text(d, key, plain)) }; at = json_end(d, at, 1)? }
+            else { p.nodes[k].read(d, mut at, mut cur[w], mut buf, p.way)? }
+        }
+        at = next_part(d, white_end(d, at), '}')?
+        if d[at - 1] == '}' { return }
+    }
+}
+
+/// Parses columns `cols` of a piece of a JSON file.
+fn TextSet.read_json(s: TextSet, files: [TextFile], part: u64, cols: Vec<u64>) -> Chunk fails { Error } {
+    let x = s.parts[part]
+    let j = s.json[0]
+    let p = s.set.parts[x.file]
+    let want = Vec.filled<u64>(j.keys.len(), NONE)
+    let cur: Vec<Column> = []
+    for i in 0..cols.len() {
+        if p.cols[cols[i]] >= FIXED { continue }
+        want[p.cols[cols[i]]] = cur.len()
+        let c = Column.new(s.set.cols[cols[i]].ty)
+        if c.ty.is_bytes() { c.offs.push(0) }
+        cur.push(move c)
+    }
+    let len: u64 = 0
+    let d = files[s.files[x.file]].map.view_of()
+    let after = white_end(d, x.to)
+    let last = after < d.len() && d[after] == ']'
+    try { len = j.rows(d[..x.to], x.from, j.forms[x.file], last, want, mut cur)? } catch { Error { msg } => {
+        let hint = if msg.contains("Malformed") && j.forms[x.file] == .Lines { "; if the values take more than one line further down, add format='unstructured'" }
+            else if s.guessed && !msg.contains("Malformed") { "; look at more values with sample_size=-1, or name the types with columns={...}" } else { "" }
+        fail Error.new(if s.files.len() == 1 { "$msg$hint" } else { "$msg$hint (\"${files[s.files[x.file]].path}\")" })
+    } }
+    let out: Vec<Column> = []
+    // From the last to the first, as they are taken off the end.
+    cur.reverse()
+    for i in 0..cols.len() {
+        let from = p.cols[cols[i]]
+        if from < FIXED { if cur.try_pop() is .Some(c) { out.push(move c) } }
+        else { out.push(if from == NONE { Column.nulls(s.set.cols[cols[i]].ty, len) } else { fixed_column(p.fixed[from - FIXED], len) }) }
+    }
+    Chunk { len, cols: out }
+}
+
+// ---------------------------------------------------------------- cutting
+
+/// Whether the byte at `at` is escaped by the backslashes before it.
+priv fn is_escaped(d: [u8], from: u64, at: u64) -> bool {
+    let k = at
+    while k > from && d[k - 1] == '\\' { k -= 1 }
+    (at - k) % 2 == 1
+}
+
+/// How many quotes there are that begin or end a text.
+priv fn count_quotes(d: [u8], start: u64, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let i = if is_escaped(d, start, from) { from + 1 } else { from }
+    while i < to {
+        i = std.bytes.find_byte2(d, i, to, '"', '\\')
+        if i >= to { break }
+        if d[i] == '"' { n += 1; i += 1 } else { i += 2 }
+    }
+    n
+}
+
+/// Goes through a stretch that starts inside of a text or not, and `deep` brackets down. Returns how deep
+/// it is at the end. With `cut`, it stops where the next value of the file can start.
+priv fn walk(d: [u8], start: u64, from: u64, to: u64, inside: bool, base: i64, comma: bool, mut cut: u64) -> i64 {
+    let deep = base
+    let i = if is_escaped(d, start, from) { from + 1 } else { from }
+    let looking = cut != NONE
+    cut = NONE
+    let quoted = inside
+    while i < to {
+        if quoted {
+            i = std.bytes.find_byte2(d, i, to, '"', '\\')
+            if i >= to { break }
+            if d[i] == '"' { quoted = false; i += 1 } else { i += 2 }
+            continue
+        }
+        let c = d[i]
+        i += 1
+        if c == '"' { quoted = true }
+        else if c | 32 == '{' { deep += 1 }
+        else if c | 32 == '}' { deep -= 1 }
+        else if looking && deep == 0 && (if comma { c == ',' } else { c <= ' ' }) { cut = i; return deep }
+    }
+    deep
+}
+
+/// Cuts a file after `from` into pieces of whole values, of about `size` bytes each.
+///
+/// With one value on each line, it is cut at line breaks, which JSON does not allow in texts. If a value has
+/// some elsewhere after all, the pieces around that cannot be read, so nothing goes wrong unnoticed: when all
+/// pieces are whole values one after the other, so is the file, and there is only one way to read it.
+///
+/// Otherwise all cores look for quotes, whose number says whether a place is inside of a text. With that
+/// they count brackets, which says how deep it is, and so where values can start.
+pub fn cut_json(d: [u8], form: JsonForm, from: u64, size: u64) -> Vec<(u64, u64)> needs { std.tasks.Tasks, Spill } fails { Error } {
+    if from >= d.len() { return [] }
+    if d.len() - from <= size + size / 2 { return [(from, d.len())] }
+    let n = (d.len() - from + size - 1) / size
+    let out: Vec<(u64, u64)> = []
+    let start = from
+    if form == .Lines {
+        for i in 1..n {
+            let at = from + i * size
+            if at <= start { continue }
+            let to = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+            if to >= d.len() { break }
+            out.push((start, to))
+            start = to
+        }
+        out.push((start, d.len()))
+        return out
+    }
+    let ids: Vec<u64> = Vec.from_fn(n, { i => i })
+    let quotes = std.tasks.par_map_dynamic(ids, 1, { i => if is_stopping() { 0 } else { count_quotes(d, from, from + i * size, std.num.min(from + (i + 1) * size, d.len())) } })
+    Spill.check()?
+    let inside: Vec<bool> = []
+    let sum: u64 = 0
+    for q in quotes { inside.push(sum % 2 == 1); sum += q }
+    let comma = form == .Array
+    let deeper = std.tasks.par_map_dynamic(ids, 1, { i => let no = NONE; if is_stopping() { 0 } else { walk(d, from, from + i * size, std.num.min(from + (i + 1) * size, d.len()), inside[i], 0, comma, mut no) } })
+    Spill.check()?
+    let deep: Vec<i64> = []
+    let now: i64 = 0
+    for x in deeper { deep.push(now); now += x }
+    let cuts = std.tasks.par_map_dynamic(ids, 1, { i => let c: u64 = 0; if i == 0 || is_stopping() { c = NONE } else { let _ = walk(d, from, from + i * size, std.num.min(from + (i + 1) * size, d.len()), inside[i], deep[i], comma, mut c) }; c })
+    Spill.check()?
+    for c in cuts { if c != NONE && c < d.len() { out.push((start, c)); start = c } }
+    out.push((start, d.len()))
+    out
+}
+
+// ---------------------------------------------------------------- options
+
+pub fn is_json_name(path: str) -> bool { let p = path.lower(); p.ends_with(".json") || p.ends_with(".ndjson") || p.ends_with(".jsonl") }
+
+/// Takes one option of a function that reads JSON. False when it is not one of those.
+pub fn json_option(mut a: JsonArgs, call: str, name: str, e: Expr) -> bool fails { Error } {
+    let n = name.lower()
+    let on = e.ty == .Bool && e.int != 0
+    if one_of(n, ["ignore_errors", "convert_strings_to_integers", "auto_detect"]) && (e.ty != .Bool || e.flag) { fail bad("$n is true or false") }
+    match n {
+        "columns" => {
+            let ms = e.ty.members()
+            if ms.len() == 0 || !is_named(ms) || ms.any({ m => m.ty != .Str }) { fail bad("columns takes names and types, as in columns={'id': 'BIGINT', 'name': 'VARCHAR'}") }
+            let k = splat(e, 1)
+            let parts = open_structs(k.arg())
+            a.cols = []
+            for i in 0..ms.len() { a.cols.push((ms[i].name.clone(), read_type(std.text.from_utf8_lossy(parts[i].arg().text(0)))?)) }
+        }
+        "format" => {
+            let v = if e.ty == .Str { e.text.lower() } else { "" }
+            a.form = match v {
+                "auto" => .None
+                "newline_delimited" | "nd" => .Some(.Lines)
+                "array" => .Some(.Array)
+                "unstructured" => .Some(.Free)
+                _ => fail bad("format is 'auto', 'newline_delimited', 'array' or 'unstructured'")
+            }
+        }
+        "records" => {
+            if e.ty == .Str && same(e.text, "auto") { a.records = .None; return true }
+            let yes: Option<bool> = if e.ty == .Str { parse_bool(std.bytes.of_str(e.text)) } else if e.ty == .Bool { .Some(on) } else { .None }
+            a.records = .Some(yes ?? fail bad("records is true, false or 'auto'"))
+        }
+        "ignore_errors" => a.loose = on
+        "convert_strings_to_integers" => a.numbers = on
+        "auto_detect" => { if !on && a.cols.len() == 0 { fail bad("auto_detect=false needs columns={...} before it") } }
+        "sample_size" | "maximum_depth" => {
+            if e.ty != .Int || e.flag || e.int == 0 || e.int < -1 { fail bad("$n is a whole number above 0, or -1 for no limit") }
+            if n == "sample_size" { a.sample = if e.int < 0 { NONE } else { e.int.to_u64() } } else { a.deep = if e.int < 0 { JSON_TYPE_DEEP } else { std.num.min(e.int.to_u64(), JSON_TYPE_DEEP) } }
+        }
+        "maximum_object_size" => {}
+        _ => return false
+    }
+    let _ = call
+    true
+}
+
+// ---------------------------------------------------------------- writing
+
+/// Each chunk as objects, one on each line, or as parts of one array. `first` says that nothing comes
+/// before them in the array.
+pub fn object_parts(fields: Vec<Field>, chunks: [Chunk], array: bool, first: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let ids = Vec.from_fn(chunks.len(), { i => i })
+    let out = std.tasks.par_map_dynamic(ids, 1, { i => let b: Vec<u8> = []; if !is_stopping() { push_objects(mut b, fields, chunks[i], array, first && i == 0) }; b })
+    Spill.check()?
+    out
+}
+
+priv fn push_objects(mut out: Vec<u8>, fields: Vec<Field>, c: Chunk, array: bool, first: bool) {
+    let keys: Vec<Vec<u8>> = []
+    for f in fields { let k: Vec<u8> = [if keys.len() == 0 { '{' } else { ',' }]; json_text(mut k, std.bytes.of_str(f.name)); k.push(':'); keys.push(move k) }
+    let cols = args_of(c.cols)
+    for i in 0..c.len {
+        if array { out.push_str(if first && i == 0 { "\t" } else { ",\n\t" }) }
+        for k in 0..cols.len() { out.push_bytes(keys[k]); put_json(mut out, cols[k], i, true) }
+        out.push('}')
+        if !array { out.push('\n') }
+    }
+}
+
+/// A result as a JSON file.
+pub fn write_objects(r: Rel, array: bool) -> Vec<u8> needs { Spill } fails { Error } {
+    let out: Vec<u8> = if array { std.bytes.of_str(ARRAY_START) } else { [] }
+    let first = true
+    for c in r.chunks { Spill.check()?; push_objects(mut out, r.fields, c, array, first); if c.len > 0 { first = false } }
+    if array { out.push_str(if first { "\t\n]\n" } else { "\n]\n" }) }
+    out
+}
+
+pub const ARRAY_START: str = "[\n"
+
+// ---------------------------------------------------------------- tests
+
+/// The values in a piece, as compact JSON.
+priv fn values_of(d: [u8], from: u64, comma: bool, mut out: Vec<str>) fails { Error } {
+    let at = white_end(d, from)
+    while at < d.len() {
+        let b: Vec<u8> = []
+        put_compact(mut b, d[..{ let e = json_end(d, at, 0)?; e }], mut at)?
+        out.push(std.text.from_utf8_lossy(b))
+        at = white_end(d, at)
+        if comma && at < d.len() { if d[at] != ',' { fail Error.new("no comma") }; at = white_end(d, at + 1) }
+    }
+}
+
+test "a file of JSON can be cut anywhere" {
+    let vals = ["{\"a\": \"x\\\\\"}", "[1, [2, \"],{\"], {}]", "\"\\\"\\\\\\\"\"", "12", "{\"k\\\"\": [\"\\\\\\\\\", \"}\"], \"z\": {\"y\": []}}", "null", "\"\"", "{}", "[\"é,\\n[\"]", "true", "-1.5e3"]
+    for (sep, comma) in [(",", true), (" ,\n ", true), ("\n", false), ("  ", false)] {
+        let text = ""
+        for k in 0..3u64 { for v in vals { if text.len() > 0 { text.push(sep) }; text.push(v) } }
+        let d = std.bytes.of_str(text)
+        let all: Vec<str> = []
+        values_of(d, 0, comma, mut all)?
+        assert all.len() == 33
+        for size in 1..d.len() + 2 {
+            let got: Vec<str> = []
+            let end: u64 = 0
+            let cuts = provide { std.tasks.Tasks.Deterministic, Spill.None } { cut_json(d, if comma { .Array } else { .Free }, 0, size)? }
+            for x in cuts {
+                assert x.0 == end && x.1 > x.0
+                end = x.1
+                values_of(d[..x.1], x.0, comma, mut got)?
+            }
+            assert end == d.len() && got == all
+        }
+    }
+}
+
+test "lines are cut at their ends" {
+    let d = b"{\"a\": 1}\n\n[2]\r\n\"3\"\n4"
+    for size in 1..d.len() + 2 {
+        let end: u64 = 0
+        let cuts = provide { std.tasks.Tasks.Deterministic, Spill.None } { cut_json(d, .Lines, 0, size)? }
+        for x in cuts { assert x.0 == end && (x.0 == 0 || d[x.0 - 1] == '\n'); end = x.1 }
+        assert end == d.len()
+    }
+}
+
+test "the start of a file says how it is laid out" {
+    let forms: Vec<([u8], JsonForm)> = [(b"{\"a\": 1}\n{\"a\": 2}\n", .Lines), (b"[{\"a\": 1}, {\"a\": 2}]\n", .Array), (b"[1]\n[2]\n", .Lines), (b"{\n\"a\": 1}\n{}", .Free), (b"{} {}", .Free), (b" [ ] ", .Array)]
+    for f in forms { assert json_look(f.0, JsonArgs {}, false)?.form == f.1 }
+}

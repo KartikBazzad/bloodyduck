@@ -1,0 +1,786 @@
+namespace bloodyduck
+
+// JSON text: getting past values, finding out what type holds them, and turning them into columns.
+//
+// Values are read where they are, in one pass, into the column they belong to. Lists and structs become
+// the bytes that `nested.blood` describes. A field is looked for where it was in the object before, so
+// objects that have their fields in the same order need no other lookup.
+
+/// How many values can be inside of each other.
+const JSON_DEEP: u64 = 1000
+/// Below this, values are kept as JSON and not taken apart any further.
+const JSON_TYPE_DEEP: u64 = 40
+
+pub fn bad_json(d: [u8], at: u64, what: str) -> Error {
+    if at >= d.len() { return Error.new("Invalid Input Error: Malformed JSON: it ends in the middle of a value") }
+    Error.new("Invalid Input Error: Malformed JSON at byte ${at + 1}: $what")
+}
+
+/// Whether an error is about a value without an end.
+pub fn at_end(msg: str) -> bool { msg.contains("it ends in the middle") }
+
+// ---------------------------------------------------------------- scanning
+
+@inline
+pub fn white_end(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && (d[i] == ' ' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t') { i += 1 }
+    i
+}
+
+/// Where the text that starts with the quote at `at` ends, after its last quote. `plain` says that nothing
+/// in it is escaped.
+pub fn string_end(d: [u8], at: u64, mut plain: bool) -> u64 fails { Error } {
+    let i = at + 1
+    plain = true
+    loop {
+        // Eight bytes at once, as long as none of them is a quote, a backslash or a control character.
+        while i + 8 <= d.len() {
+            let w = std.bytes.load_u64_le(d, i)
+            let q = w ^ 0x2222222222222222
+            let b = w ^ 0x5c5c5c5c5c5c5c5c
+            let hit = ((q.wrapping_sub(0x0101010101010101) & ~q) | (b.wrapping_sub(0x0101010101010101) & ~b) | (w.wrapping_sub(0x2020202020202020) & ~w)) & 0x8080808080808080
+            if hit != 0 { i += hit.trailing_zeros() / 8; break }
+            i += 8
+        }
+        if i >= d.len() { fail bad_json(d, i, "") }
+        let c = d[i]
+        if c == '"' { return i + 1 }
+        if c < 32 { fail bad_json(d, i, "a control character in a text has to be escaped") }
+        if c != '\\' { i += 1; continue }
+        plain = false
+        i += 1
+        if i >= d.len() { fail bad_json(d, i, "") }
+        if d[i] != 'u' {
+            if !(d[i] is '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') { fail bad_json(d, i, "an unknown escape in a text") }
+            i += 1
+            continue
+        }
+        let n = hex4(d, i + 1) ?? fail bad_json(d, i, "\\u needs four hexadecimal digits")
+        i += 5
+        if n < 0xd800 || n > 0xdfff { continue }
+        // Two of these stand for one character.
+        if n > 0xdbff || i + 6 > d.len() || d[i] != '\\' || d[i + 1] != 'u' { fail bad_json(d, i - 6, "half of a character in a text") }
+        let low = hex4(d, i + 2) ?? 0
+        if low < 0xdc00 || low > 0xdfff { fail bad_json(d, i - 6, "half of a character in a text") }
+        i += 6
+    }
+}
+
+priv fn hex4(d: [u8], at: u64) -> Option<u32> {
+    if at + 4 > d.len() { return .None }
+    let n: u32 = 0
+    for k in 0..4u64 { n = n * 16 + (hex_value(d[at + k]) ?? return .None) }
+    .Some(n)
+}
+
+/// Appends the text between the quotes, which has been checked, without its escapes.
+pub fn push_unescaped(mut out: Vec<u8>, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len() {
+        let to = std.bytes.find_byte(s, i, s.len(), '\\')
+        out.push_bytes(s[i..to])
+        if to + 1 >= s.len() { return }
+        i = to + 2
+        match s[to + 1] {
+            'b' => out.push(8)
+            'f' => out.push(12)
+            'n' => out.push(10)
+            'r' => out.push(13)
+            't' => out.push(9)
+            'u' => {
+                let n = hex4(s, i) ?? 0
+                i += 4
+                if n >= 0xd800 && n < 0xdc00 { n = 0x10000 + ((n - 0xd800) << 10) + ((hex4(s, i + 2) ?? 0xdc00) - 0xdc00); i += 6 }
+                push_utf8(mut out, n)
+            }
+            _ => out.push(s[to + 1])
+        }
+    }
+}
+
+priv fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) }
+    else if c < 0x800 { out.push((0xc0 | (c >> 6)).to_u8()); out.push((0x80 | (c & 63)).to_u8()) }
+    else if c < 0x10000 { out.push((0xe0 | (c >> 12)).to_u8()); out.push((0x80 | ((c >> 6) & 63)).to_u8()); out.push((0x80 | (c & 63)).to_u8()) }
+    else { out.push((0xf0 | (c >> 18)).to_u8()); out.push((0x80 | ((c >> 12) & 63)).to_u8()); out.push((0x80 | ((c >> 6) & 63)).to_u8()); out.push((0x80 | (c & 63)).to_u8()) }
+}
+
+priv fn spells(d: [u8], at: u64, word: [u8]) -> bool {
+    if at + word.len() > d.len() { return false }
+    for k in 0..word.len() { if d[at + k] | 32 != word[k] { return false } }
+    true
+}
+
+/// The infinities and NaN, which JSON does not have but many programs write.
+priv fn odd_number(d: [u8], at: u64) -> Option<(u64, f64)> {
+    let minus = at < d.len() && d[at] == '-'
+    let i = if minus { at + 1 } else { at }
+    if spells(d, i, b"nan") { return .Some((i + 3, std.f64.NAN)) }
+    let n: u64 = if spells(d, i, b"infinity") { 8 } else if spells(d, i, b"inf") { 3 } else { return .None }
+    let big: f64 = 1.0 / 0.0
+    .Some((i + n, if minus { -big } else { big }))
+}
+
+/// Where a number ends. `whole` says that it has neither a point nor an exponent.
+fn number_end(d: [u8], at: u64, mut whole: bool) -> u64 fails { Error } {
+    let i = at
+    whole = true
+    if d[i] == '-' { i += 1 }
+    let from = i
+    while i < d.len() && is_digit(d[i]) { i += 1 }
+    if i == from {
+        if odd_number(d, at) is .Some(x) { whole = false; return x.0 }
+        fail bad_json(d, i, "a number needs a digit here")
+    }
+    if d[from] == '0' && i > from + 1 { fail bad_json(d, from, "a number cannot start with 0") }
+    if i < d.len() && d[i] == '.' {
+        whole = false
+        i += 1
+        let k = i
+        while i < d.len() && is_digit(d[i]) { i += 1 }
+        if i == k { fail bad_json(d, i, "a number needs a digit here") }
+    }
+    if i < d.len() && d[i] | 32 == 'e' {
+        whole = false
+        i += 1
+        if i < d.len() && (d[i] == '+' || d[i] == '-') { i += 1 }
+        let k = i
+        while i < d.len() && is_digit(d[i]) { i += 1 }
+        if i == k { fail bad_json(d, i, "a number needs a digit here") }
+    }
+    i
+}
+
+/// Where the word `true`, `false` or `null` at `at` ends, or a number that is a word.
+priv fn literal_end(d: [u8], at: u64) -> u64 fails { Error } {
+    if at + 4 <= d.len() && (std.bytes.eq(d[at..at + 4], b"true") || std.bytes.eq(d[at..at + 4], b"null")) { return at + 4 }
+    if at + 5 <= d.len() && std.bytes.eq(d[at..at + 5], b"false") { return at + 5 }
+    if odd_number(d, at) is .Some(x) { return x.0 }
+    fail bad_json(d, at, "a value has to start here")
+}
+
+@inline
+priv fn is_json_null(d: [u8], at: u64) -> bool { d[at] == 'n' && at + 4 <= d.len() && d[at + 1] == 'u' && d[at + 2] == 'l' && d[at + 3] == 'l' }
+
+/// Where the value that starts at `at` ends. Everything in it is checked.
+pub fn json_end(d: [u8], at: u64, deep: u64) -> u64 fails { Error } {
+    if at >= d.len() { fail bad_json(d, at, "") }
+    let c = d[at]
+    let some = false
+    if c == '"' { return string_end(d, at, mut some)? }
+    if c == '-' || is_digit(c) { return number_end(d, at, mut some)? }
+    if c != '{' && c != '[' { return literal_end(d, at)? }
+    if deep >= JSON_DEEP { fail Error.new("Invalid Input Error: the JSON at byte ${at + 1} has more than $JSON_DEEP values inside of each other") }
+    let i = at + 1
+    loop {
+        i = white_end(d, i)
+        if i < d.len() && d[i] == c + 2 { return i + 1 }
+        if c == '{' { i = white_end(d, key_end(d, i, mut some)?) }
+        i = white_end(d, json_end(d, i, deep + 1)?)
+        i = next_part(d, i, c + 2)?
+        if d[i - 1] == c + 2 { return i }
+    }
+}
+
+/// Gets past the comma after a part of an object or an array, or past `close`, its last character.
+@inline
+fn next_part(d: [u8], at: u64, close: u8) -> u64 fails { Error } {
+    if at < d.len() && (d[at] == ',' || d[at] == close) { return at + 1 }
+    fail bad_json(d, at, if close == '}' { "a comma or a } has to follow here" } else { "a comma or a ] has to follow here" })
+}
+
+/// Gets past the key at `at` and its colon.
+@inline
+fn key_end(d: [u8], at: u64, mut plain: bool) -> u64 fails { Error } {
+    if at >= d.len() || d[at] != '"' { fail bad_json(d, at, "a key in quotes has to start here") }
+    let i = white_end(d, string_end(d, at, mut plain)?)
+    if i >= d.len() || d[i] != ':' { fail bad_json(d, i, "a colon has to follow the key") }
+    i + 1
+}
+
+/// The key whose first quote is at `at`.
+fn key_text(d: [u8], at: u64, plain: bool) -> str {
+    let some = false
+    let end = string_end(d, at, mut some) catch { Error { .. } => at + 2 }
+    if plain { return std.text.from_utf8_lossy(d[at + 1..end - 1]) }
+    let out: Vec<u8> = []
+    push_unescaped(mut out, d[at + 1..end - 1])
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether `s` is one JSON value.
+pub fn check_json(s: [u8]) fails { Error } {
+    let at = white_end(s, 0)
+    if at == s.len() { fail Error.new("Invalid Input Error: Malformed JSON: it is empty") }
+    at = white_end(s, json_end(s, at, 0)?)
+    if at < s.len() { fail bad_json(s, at, "nothing can follow the value") }
+}
+
+/// Appends the value at `at` without spaces, with numbers and texts written the way we write them, and moves
+/// past it. It has been checked.
+pub fn put_compact(mut out: Vec<u8>, d: [u8], mut at: u64) fails { Error } {
+    let c = d[at]
+    let plain = false
+    if c == '"' {
+        let end = string_end(d, at, mut plain)?
+        if plain { out.push_bytes(d[at..end]) } else { let s: Vec<u8> = []; push_unescaped(mut s, d[at + 1..end - 1]); json_text(mut out, s) }
+        at = end
+        return
+    }
+    if c != '{' && c != '[' {
+        let word = !(c == '-' || is_digit(c))
+        let end = if word { literal_end(d, at)? } else { number_end(d, at, mut plain)? }
+        let x = if word || plain { 0.0 } else { float_at(d, at, end) }
+        // A number that no DOUBLE can hold stays as it is, as there is no other way to write it.
+        if (word && c is 't' | 'f') || is_json_null(d, at) || (!word && (plain || x.is_infinite())) { out.push_bytes(d[at..end]) }
+        else { json_float(mut out, if word { float_at(d, at, end) } else { x }) }
+        at = end
+        return
+    }
+    out.push(c)
+    at += 1
+    let first = true
+    loop {
+        at = white_end(d, at)
+        if at < d.len() && d[at] == ',' { at = white_end(d, at + 1) }
+        if at >= d.len() { fail bad_json(d, at, "") }
+        if d[at] == c + 2 { at += 1; out.push(c + 2); return }
+        if !first { out.push(',') }
+        first = false
+        if c == '{' {
+            put_compact(mut out, d, mut at)?
+            at = white_end(d, white_end(d, at) + 1)
+            out.push(':')
+        }
+        put_compact(mut out, d, mut at)?
+    }
+}
+
+priv fn float_at(d: [u8], from: u64, to: u64) -> f64 {
+    if odd_number(d, from) is .Some(x) { return x.1 }
+    let v: Option<f64> = try std.num.parse_f64_bytes(d[from..to])
+    v ?? 0.0
+}
+
+/// Appends a DOUBLE as JSON.
+pub fn json_float(mut out: Vec<u8>, x: f64) {
+    if x.is_nan() { out.push_str("NaN"); return }
+    if x.is_infinite() { out.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" }); return }
+    let s = ""
+    s.push_f64_shortest(x)
+    let b = std.bytes.of_str(s)
+    // Most of them are written this way already.
+    if (x >= 0.001 && x < 1e15) || (x > -1e15 && x <= -0.001) {
+        let point = std.bytes.find_byte(b, 0, b.len(), '.')
+        if std.bytes.find_byte(b, 0, b.len(), 'e') == b.len() { out.push_bytes(b); if point == b.len() { out.push_str(".0") }; return }
+    }
+    let e = std.bytes.find_byte(b, 0, b.len(), 'e')
+    // The digits, and how many of them are before the point.
+    let digits: Vec<u8> = []
+    let before: i64 = -1
+    for k in 0..e { if is_digit(b[k]) { digits.push(b[k]) } else if b[k] == '.' { before = digits.len().to_i64() } }
+    if before < 0 { before = digits.len().to_i64() }
+    if e < b.len() { let p: Option<i64> = try std.num.parse_i64_bytes(if b[e + 1] == '+' { b[e + 2..] } else { b[e + 1..] }); before += p ?? 0 }
+    let zeros: u64 = 0
+    while zeros + 1 < digits.len() && digits[zeros] == '0' { zeros += 1 }
+    digits = digits.slice(zeros, digits.len())
+    before -= zeros.to_i64()
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { let _ = digits.try_pop() }
+    if b[0] == '-' { out.push('-') }
+    if digits[0] == '0' { out.push_str("0.0"); return }
+    let n = digits.len().to_i64()
+    if before > 21 || before < -5 {
+        out.push(digits[0])
+        if n > 1 { out.push('.'); out.push_bytes(digits[1..]) }
+        out.push('e')
+        out.push_i64(before - 1)
+        return
+    }
+    if before <= 0 { out.push_str("0."); for _ in 0..-before { out.push('0') }; out.push_bytes(digits); return }
+    for k in 0..before { out.push(if k < n { digits[k.to_u64()] } else { '0' }) }
+    out.push('.')
+    if n > before { out.push_bytes(digits[before.to_u64()..]) } else { out.push('0') }
+}
+
+// ---------------------------------------------------------------- dates
+
+/// A timestamp, which may say how far its clock is from UTC, as in `+02:00`. The result is in UTC.
+pub fn parse_zoned(s: [u8], mut zoned: bool) -> Option<i64> {
+    zoned = false
+    let n = s.len()
+    if n > 0 && s[n - 1] == 'Z' { zoned = true; return parse_time(s) }
+    let i = std.num.min(n, 11)
+    while i < n && s[i] != '+' && s[i] != '-' { i += 1 }
+    if i + 3 > n { return parse_time(s) }
+    zoned = true
+    let z = s[i + 1..]
+    let far: i64 = 0
+    let digits: u64 = 0
+    for k in 0..z.len() {
+        if z[k] == ':' && k == 2 { continue }
+        if !is_digit(z[k]) { return .None }
+        digits += 1
+        far = far * 10 + (z[k] - '0').to_i64()
+    }
+    if digits == 2 { far *= 100 } else if digits != 4 { return .None }
+    if far % 100 > 59 || far > 1800 { return .None }
+    let us = (far / 100 * 60 + far % 100) * 60000000
+    let t = parse_time(s[..i]) ?? return .None
+    .Some(if s[i] == '+' { t - us } else { t + us })
+}
+
+// ---------------------------------------------------------------- types
+
+// What kinds of values a guess has seen.
+const G_BOOL: u8 = 1
+const G_INT: u8 = 2
+const G_FLOAT: u8 = 4
+const G_TEXT: u8 = 8
+const G_LIST: u8 = 16
+const G_OBJECT: u8 = 32
+/// Too deep to look at.
+const G_ANY: u8 = 64
+
+// What all texts so far can be read as.
+const F_DATE: u8 = 1
+const F_TIME: u8 = 2
+const F_ZONE: u8 = 4
+
+/// What is known about the values in one place.
+pub struct Guess {
+    pub kinds: u8 = 0
+    pub forms: u8 = 7
+    /// All texts are whole numbers.
+    pub whole: bool = true
+    /// Values that are not null, and all of them.
+    pub seen: u64 = 0
+    pub count: u64 = 0
+    /// What is in the lists, once there was something.
+    pub item: Vec<Guess> = []
+    /// The fields of the objects.
+    pub names: Vec<str> = []
+    pub kids: Vec<Guess> = []
+    pub at: Vec<Map<str, u64>> = []
+}
+
+/// The place of a field, which is new if it was not there before.
+priv fn Guess.kid(mut g: Guess, name: str) -> u64 {
+    if g.at.len() == 0 { g.at.push(Map.new()) }
+    if g.at[0].get_cloned(name) is .Some(k) { return k }
+    let k = g.names.len()
+    let _ = g.at[0].insert(name.clone(), k)
+    g.names.push(name.clone())
+    g.kids.push(Guess {})
+    k
+}
+
+/// Learns from the value at `at` and moves past it. `most` is how deep to look.
+pub fn Guess.learn(mut g: Guess, d: [u8], mut at: u64, deep: u64, most: u64) fails { Error } {
+    if at >= d.len() { fail bad_json(d, at, "") }
+    g.count += 1
+    if is_json_null(d, at) { at += 4; return }
+    g.seen += 1
+    let c = d[at]
+    let plain = false
+    if deep >= most { g.kinds = g.kinds | G_ANY; at = json_end(d, at, deep)?; return }
+    if c == '"' {
+        g.kinds = g.kinds | G_TEXT
+        let from = at + 1
+        at = string_end(d, at, mut plain)?
+        if g.whole { g.whole = plain && at - from < 20 && parse_whole(d[from..at - 1]) }
+        if g.forms != 0 { g.forms = if plain { g.forms & forms_of(d[from..at - 1]) } else { 0 } }
+        return
+    }
+    if c == '-' || is_digit(c) {
+        let from = at
+        at = number_end(d, at, mut plain)?
+        if plain && at - from > 18 { let v: Option<i64> = try std.num.parse_i64_bytes(d[from..at]); plain = v.is_some() }
+        g.kinds = g.kinds | (if plain { G_INT } else { G_FLOAT })
+        return
+    }
+    if c == '[' {
+        g.kinds = g.kinds | G_LIST
+        at += 1
+        loop {
+            at = white_end(d, at)
+            if at < d.len() && d[at] == ']' { at += 1; return }
+            if g.item.len() == 0 { g.item.push(Guess {}) }
+            g.item[0].learn(d, mut at, deep + 1, most)?
+            at = next_part(d, white_end(d, at), ']')?
+            if d[at - 1] == ']' { return }
+        }
+    }
+    if c == '{' {
+        g.kinds = g.kinds | G_OBJECT
+        at += 1
+        let next: u64 = 0
+        loop {
+            at = white_end(d, at)
+            if at < d.len() && d[at] == '}' { at += 1; return }
+            let key = at
+            at = white_end(d, key_end(d, at, mut plain)?)
+            let k = next
+            if !(plain && next < g.names.len() && is_key(d, key, std.bytes.of_str(g.names[next]))) { k = g.kid(key_text(d, key, plain)) }
+            next = k + 1
+            g.kids[k].learn(d, mut at, deep + 1, most)?
+            at = next_part(d, white_end(d, at), '}')?
+            if d[at - 1] == '}' { return }
+        }
+    }
+    at = literal_end(d, at)?
+    g.kinds = g.kinds | (if c is 't' | 'f' { G_BOOL } else { G_FLOAT })
+}
+
+/// Whether the text in quotes at `at` is `name`.
+@inline
+fn is_key(d: [u8], at: u64, name: [u8]) -> bool {
+    let end = at + 1 + name.len()
+    end < d.len() && d[end] == '"' && std.bytes.eq(d[at + 1..end], name)
+}
+
+priv fn parse_whole(s: [u8]) -> bool { let v: Option<i64> = try std.num.parse_i64_bytes(s); v.is_some() }
+
+/// What a text can be read as.
+priv fn forms_of(s0: [u8]) -> u8 {
+    let s = trim_bytes(s0)
+    // Only dates with dashes, and times with seconds, are taken for what they look like.
+    if s.len() < 8 || s.len() > 40 || s[4] != '-' { return 0 }
+    if parse_date(s).is_some() { return F_DATE }
+    let colons: u64 = 0
+    for c in s[..std.num.min(s.len(), 20)] { if c == ':' { colons += 1 } }
+    let zoned = false
+    if colons < 2 || parse_zoned(s, mut zoned).is_none() { return 0 }
+    if zoned { F_ZONE } else { F_TIME }
+}
+
+/// Adds what another guess knows.
+pub fn Guess.join(mut g: Guess, o: Guess) {
+    g.kinds = g.kinds | o.kinds
+    g.forms = g.forms & o.forms
+    g.whole = g.whole && o.whole
+    g.seen += o.seen
+    g.count += o.count
+    if o.item.len() > 0 { if g.item.len() == 0 { g.item.push(Guess {}) }; g.item[0].join(o.item[0]) }
+    for k in 0..o.names.len() { let i = g.kid(o.names[k]); g.kids[i].join(o.kids[k]) }
+}
+
+/// Whether the objects are more like maps, whose keys are values too: hardly any of them is in most objects.
+pub fn Guess.is_map(g: Guess) -> bool {
+    if g.names.len() < 200 { return false }
+    let sum: u64 = 0
+    for k in g.kids { sum += k.count }
+    sum.to_f64() < 0.1 * g.names.len().to_f64() * g.seen.to_f64()
+}
+
+/// The type that holds all the values. What has no better one stays JSON.
+pub fn Guess.type_of(g: Guess) -> Type {
+    match g.kinds {
+        G_BOOL => .Bool
+        G_INT => .Int
+        G_FLOAT => .Float
+        6 => .Float
+        G_TEXT => if g.forms == F_DATE { .Date } else if g.forms is F_TIME | F_ZONE { .Time } else { .Str }
+        G_LIST => (if g.item.len() == 0 { Type.Json } else { g.item[0].type_of() }).listed()
+        G_OBJECT => {
+            if g.names.len() == 0 || g.is_map() { return .Json }
+            let ms: Vec<Member> = []
+            let seen: Set<str> = Set.new()
+            for k in 0..g.names.len() {
+                let n = g.names[k]
+                if n.len() == 0 || n.len() > 65535 || !seen.insert(n.lower()) { return .Json }
+                ms.push(Member { name: n.clone(), ty: g.kids[k].type_of() })
+            }
+            struct_of(ms)
+        }
+        _ => .Json
+    }
+}
+
+// ---------------------------------------------------------------- values
+
+/// How values are read. `loose` makes NULL of what does not fit, and `known` refuses fields that the type
+/// does not have.
+@derive(Copy)
+pub struct JsonWay { pub loose: bool = false, pub known: bool = false }
+
+/// A type, laid out for reading.
+pub struct JsonNode { pub ty: Type, kind: Kind, names: Vec<Vec<u8>> = [], kids: Vec<JsonNode> = [], at: Vec<Map<str, u64>> = [] }
+
+pub fn json_node(ty: Type) -> JsonNode {
+    let n = JsonNode { ty: ty.clone(), kind: ty.kind() }
+    if ty.is_list() { n.kids.push(json_node(ty.item())) }
+    if ty.is_struct() {
+        let at: Map<str, u64> = Map.new()
+        for m in ty.members() { let _ = at.insert(m.name.clone(), n.names.len()); n.names.push(std.bytes.of_str(m.name)); n.kids.push(json_node(m.ty)) }
+        n.at.push(move at)
+    }
+    n
+}
+
+/// A value that is not a list or a struct. `Part` is a stretch of the input, and `Made` is in the buffer.
+@derive(Copy)
+priv enum Plain { Nothing, Whole { v: i64 }, Real { v: f64 }, Part { from: u64, to: u64 }, Made }
+
+priv fn no_fit(d: [u8], from: u64, to: u64, ty: Type) -> Error {
+    let s = d[from..to]
+    Error.new("Conversion Error: cannot read the JSON ${std.text.from_utf8_lossy(s[..std.num.min(s.len(), 60)])}${if s.len() > 60 { "..." } else { "" }} as ${ty.name()}")
+}
+
+/// Reads the value at `at` and moves past it.
+priv fn JsonNode.read_plain(n: JsonNode, d: [u8], mut at: u64, mut buf: Vec<u8>, way: JsonWay) -> Plain fails { Error } {
+    if at >= d.len() { fail bad_json(d, at, "") }
+    let c = d[at]
+    let from = at
+    if n.kind == .Int && (is_digit(c) || c == '-') {
+        // Most numbers are short and whole.
+        let i = if c == '-' { at + 1 } else { at }
+        let first = i
+        let v: i64 = 0
+        while i < d.len() && i < first + 18 && is_digit(d[i]) { v = v * 10 + (d[i] - '0').to_i64(); i += 1 }
+        if i > first && i < d.len() && !(is_digit(d[i]) || d[i] == '.' || d[i] | 32 == 'e') && (d[first] != '0' || i == first + 1) { at = i; return .Whole { v: if c == '-' { -v } else { v } } }
+    }
+    if is_json_null(d, at) { at += 4; return .Nothing }
+    let plain = false
+    if c == '"' {
+        at = string_end(d, at, mut plain)?
+        if n.kind == .Str && plain { return .Part { from: from + 1, to: at - 1 } }
+        if n.kind == .Json { if plain { return .Part { from, to: at } }; at = from; buf.clear(); put_compact(mut buf, d, mut at)?; return .Made }
+        buf.clear()
+        push_unescaped(mut buf, d[from + 1..at - 1])
+        if n.kind == .Str { return .Made }
+        let got = plain_from_text(n.ty, buf)
+        if got is .Nothing && !way.loose { fail no_fit(d, from, at, n.ty) }
+        return got
+    }
+    if n.kind == .Str || n.kind == .Json {
+        // What is not a text is kept the way it is in JSON.
+        at = json_end(d, from, 0)?
+        if c is 't' | 'f' { return .Part { from, to: at } }
+        at = from
+        buf.clear()
+        put_compact(mut buf, d, mut at)?
+        return .Made
+    }
+    if c == '-' || is_digit(c) || !(c is '{' | '[' | 't' | 'f') {
+        at = if c == '-' || is_digit(c) { number_end(d, at, mut plain)? } else { literal_end(d, at)? }
+        match n.kind {
+            .Float => return .Real { v: float_at(d, from, at) }
+            .Int => {
+                let v: Option<i64> = if plain { try std.num.parse_i64_bytes(d[from..at]) } else { .None }
+                if v is .Some(x) { return .Whole { v: x } }
+                let x = float_at(d, from, at).round_ties_even()
+                if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { return .Whole { v: x.to_i64() } }
+            }
+            .Bool => return .Whole { v: if float_at(d, from, at) != 0.0 { 1 } else { 0 } }
+            .Dec { w, s } => if parse_decimal(d[from..at], w, s) is .Some(x) { return .Whole { v: x } }
+            _ => {}
+        }
+    } else if c is 't' | 'f' {
+        at = literal_end(d, at)?
+        let yes = c == 't'
+        match n.kind {
+            .Bool | .Int => return .Whole { v: if yes { 1 } else { 0 } }
+            .Float => return .Real { v: if yes { 1.0 } else { 0.0 } }
+            .Dec { w, s } => if parse_decimal(if yes { b"1" } else { b"0" }, w, s) is .Some(x) { return .Whole { v: x } }
+            _ => {}
+        }
+    } else { at = json_end(d, at, 0)? }
+    if !way.loose { fail no_fit(d, from, at, n.ty) }
+    .Nothing
+}
+
+/// A text as a value of another type.
+priv fn plain_from_text(ty: Type, s: [u8]) -> Plain {
+    match ty {
+        .Float => { let v: Option<f64> = try std.num.parse_f64_bytes(trim_bytes(s)); if v is .Some(x) { .Real { v: x } } else { .Nothing } }
+        .Bool => if parse_bool(s) is .Some(x) { .Whole { v: if x { 1 } else { 0 } } } else { .Nothing }
+        .Time => { let zoned = false; if parse_zoned(trim_bytes(s), mut zoned) is .Some(x) { .Whole { v: x } } else { .Nothing } }
+        _ => if parse_int_like(s, ty) is .Some(x) { .Whole { v: x } } else { .Nothing }
+    }
+}
+
+/// Appends the value at `at` as a row and moves past it.
+pub fn JsonNode.read(n: JsonNode, d: [u8], mut at: u64, mut c: Column, mut buf: Vec<u8>, way: JsonWay) fails { Error } {
+    if n.kind is .List | .Struct {
+        if c.offs.len() == 0 { c.offs.push(0) }
+        let some = n.put_inside(d, mut at, mut c.bytes, mut buf, way, 0)?
+        if !some && c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
+        if !some || c.valid.len() > 0 { c.valid.push(if some { 1 } else { 0 }) }
+        c.offs.push(c.bytes.len().to_u32())
+        c.len += 1
+        return
+    }
+    match n.read_plain(d, mut at, mut buf, way)? {
+        .Nothing => { c.push_elem([TAG_NULL]); return }
+        .Whole { v } => if n.kind == .Bool { c.bools.push(v.to_u8()) } else { c.ints.push(v) }
+        .Real { v } => c.floats.push(v)
+        .Part { from, to } => c.push_text(d[from..to])
+        .Made => c.push_text(buf)
+    }
+    if c.valid.len() > 0 { c.valid.push(1) }
+    c.len += 1
+}
+
+/// Appends the value at `at` as an element of a list or a field of a struct, see `nested.blood`.
+priv fn JsonNode.put(n: JsonNode, d: [u8], mut at: u64, mut out: Vec<u8>, mut buf: Vec<u8>, way: JsonWay, deep: u64) fails { Error } {
+    if n.kind is .List | .Struct {
+        let tag = out.len()
+        out.push(TAG_VALUE)
+        if !n.put_inside(d, mut at, mut out, mut buf, way, deep)? { out[tag] = TAG_NULL }
+        else if n.kind == .List { out.push(0) }
+        return
+    }
+    let got = n.read_plain(d, mut at, mut buf, way)?
+    if got is .Nothing { put_no_elem(mut out, n.ty); return }
+    out.push(TAG_VALUE)
+    match got {
+        .Whole { v } => {
+            if n.kind == .Bool { out.push(v.to_u8()) }
+            else if n.kind is .Dec { w, .. } && w > 18 { out.push_u64_be((v >> 63).to_u64() ^ 0x8000000000000000); out.push_u64_be(v.to_u64()) }
+            else { out.push_u64_be(v.to_u64() ^ 0x8000000000000000) }
+        }
+        .Real { v } => out.push_u64_be(float_order(v))
+        .Part { from, to } => put_escaped(mut out, d[from..to])
+        .Made => put_escaped(mut out, buf)
+        .Nothing => {}
+    }
+}
+
+/// Appends what is in the list or struct at `at`. False when it is null, and then nothing is added.
+priv fn JsonNode.put_inside(n: JsonNode, d: [u8], mut at: u64, mut out: Vec<u8>, mut buf: Vec<u8>, way: JsonWay, deep: u64) -> bool fails { Error } {
+    if at >= d.len() { fail bad_json(d, at, "") }
+    if is_json_null(d, at) { at += 4; return false }
+    let from = at
+    if d[at] != (if n.kind == .List { '[' } else { '{' }) {
+        // A text can hold the JSON, or what we write for a list or a struct.
+        at = json_end(d, at, deep)?
+        if way.loose { return false }
+        fail no_fit(d, from, at, n.ty)
+    }
+    if deep >= JSON_DEEP { fail Error.new("Invalid Input Error: the JSON at byte ${at + 1} has more than $JSON_DEEP values inside of each other") }
+    at += 1
+    if n.kind == .List {
+        loop {
+            at = white_end(d, at)
+            if at < d.len() && d[at] == ']' { at += 1; return true }
+            n.kids[0].put(d, mut at, mut out, mut buf, way, deep + 1)?
+            at = next_part(d, white_end(d, at), ']')?
+            if d[at - 1] == ']' { return true }
+        }
+    }
+    let start = out.len()
+    let next: u64 = 0
+    let plain = false
+    loop {
+        at = white_end(d, at)
+        if at < d.len() && d[at] == '}' { at += 1; break }
+        let key = at
+        at = white_end(d, key_end(d, at, mut plain)?)
+        let k = if plain && next < n.names.len() && is_key(d, key, n.names[next]) { next } else { n.field(key_text(d, key, plain)) }
+        if k == NONE {
+            if way.known { fail unknown_key(key_text(d, key, plain)) }
+            at = json_end(d, at, deep + 1)?
+        } else if k < next {
+            // The fields are in another order here.
+            out.truncate(start)
+            at = from
+            n.put_shuffled(d, mut at, mut out, mut buf, way, deep)?
+            return true
+        } else {
+            while next < k { put_no_elem(mut out, n.kids[next].ty); next += 1 }
+            n.kids[k].put(d, mut at, mut out, mut buf, way, deep + 1)?
+            next = k + 1
+        }
+        at = next_part(d, white_end(d, at), '}')?
+        if d[at - 1] == '}' { break }
+    }
+    while next < n.kids.len() { put_no_elem(mut out, n.kids[next].ty); next += 1 }
+    true
+}
+
+priv fn JsonNode.field(n: JsonNode, name: str) -> u64 { n.at[0].get_cloned(name) ?? NONE }
+
+pub fn unknown_key(name: str) -> Error { Error.new("Invalid Input Error: the JSON has a field \"$name\" that the values before it did not have") }
+
+pub fn twice_key(name: str) -> Error { Error.new("Invalid Input Error: the JSON has an object with two fields named \"$name\"") }
+
+/// An object whose fields are not in the order of the type: finds them all, and then reads them in order.
+priv fn JsonNode.put_shuffled(n: JsonNode, d: [u8], mut at: u64, mut out: Vec<u8>, mut buf: Vec<u8>, way: JsonWay, deep: u64) fails { Error } {
+    let where_is = Vec.filled<u64>(n.kids.len(), NONE)
+    let plain = false
+    at += 1
+    loop {
+        at = white_end(d, at)
+        if at < d.len() && d[at] == '}' { at += 1; break }
+        let key = at
+        at = white_end(d, key_end(d, at, mut plain)?)
+        let k = n.field(key_text(d, key, plain))
+        if k == NONE { if way.known { fail unknown_key(key_text(d, key, plain)) } }
+        else if where_is[k] == NONE { where_is[k] = at }
+        else if !way.loose { fail twice_key(key_text(d, key, plain)) }
+        at = next_part(d, white_end(d, json_end(d, at, deep + 1)?), '}')?
+        if d[at - 1] == '}' { break }
+    }
+    for k in 0..n.kids.len() {
+        if where_is[k] == NONE { put_no_elem(mut out, n.kids[k].ty); continue }
+        let i = where_is[k]
+        n.kids[k].put(d, mut i, mut out, mut buf, way, deep + 1)?
+    }
+}
+
+/// JSON as values of another type. With `soft`, what does not fit is NULL.
+pub fn json_to(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
+    let n = json_node(to)
+    let c = Column.new(to)
+    if to.is_bytes() { c.offs.push(0) }
+    let buf: Vec<u8> = []
+    for i in 0..a.len {
+        if !a.is_valid(i) { c.push_elem([TAG_NULL]); continue }
+        let s = a.text(i)
+        let at = white_end(s, 0)
+        n.read(s, mut at, mut c, mut buf, JsonWay { loose: soft })?
+    }
+    c
+}
+
+/// Values as JSON.
+pub fn to_json(a: Arg, soft: bool) -> Column fails { Error } {
+    let c = Column { ty: .Json, len: a.len, valid: a.valid.to_vec(), offs: [0] }
+    for i in 0..a.len {
+        if a.is_valid(i) {
+            if a.ty == .Str {
+                let r: Result<(), Error> = try check_json(a.text(i))
+                match move r {
+                    .Ok(_) => c.bytes.push_bytes(a.text(i))
+                    .Err(e) => {
+                        if !soft { let s = a.text(i); fail Error.new("${e.msg.replace("Invalid Input Error", "Conversion Error")} (in '${std.text.from_utf8_lossy(s[..std.num.min(s.len(), 60)])}')") }
+                        if c.valid.len() == 0 { c.valid = Vec.filled<u8>(a.len, 1) }
+                        c.valid[i] = 0
+                    }
+                }
+            } else { put_json(mut c.bytes, a, i, true) }
+        }
+        c.offs.push(c.bytes.len().to_u32())
+    }
+    c
+}
+
+test "what is not JSON is refused" {
+    let wrong = ["", " ", "{", "[1", "[1,,]", "[,1]", "{\"a\"}", "{\"a\":}", "{\"a\":1,,}", "{a:1}", "01", "1.", ".5", "+1", "-", "1e", "\"", "\"\\x\"", "\"\\u12g4\"", "\"\\ud800\"", "\"\t\"", "tru", "nul", "1 2", "[1}", "{\"a\":1]", "'a'"]
+    for w in wrong { let r: Result<(), Error> = try check_json(std.bytes.of_str(w)); assert r.is_err() }
+    // DuckDB lets a comma follow the last one.
+    let right = ["[1,]", "{\"a\":1,}", "0", "-0", "1.5E+3", " [ ] ", "{ }", "\"\\u00e9\\ud83e\\udd86\"", "[[],{\"\":null}]", "true"]
+    for w in right { check_json(std.bytes.of_str(w))? }
+}
+
+test "every beginning of a value is refused" {
+    let d = b"{\"a\\\"b\": [1.5e-3, \"\\ud83e\\udd86\", {\"c\": null}, true], \"d\": -12}"
+    check_json(d)?
+    for n in 0..d.len() { let r: Result<(), Error> = try check_json(d[..n]); assert r.is_err() }
+}
+
+test "doubles are written as JSON has them" {
+    let some: Vec<(f64, str)> = [(1.0, "1.0"), (-0.0, "-0.0"), (0.1, "0.1"), (1e20, "100000000000000000000.0"), (1e21, "1e21"), (1e22, "1e22"), (1e-6, "0.000001"), (0.00001, "0.00001"), (1.5e-7, "1.5e-7"), (123456.789, "123456.789")]
+    for x in some { let b: Vec<u8> = []; json_float(mut b, x.0); assert std.text.from_utf8_lossy(b) == x.1 }
+}

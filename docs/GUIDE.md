@@ -13,6 +13,7 @@ the order it is written. For the details of the language, see the [SQL reference
 - [Lists in a column](#lists-in-a-column)
 - [Values that belong together](#values-that-belong-together)
 - [Files](#files)
+- [JSON](#json)
 - [Many files as one table](#many-files-as-one-table)
 - [Views and changing tables](#views-and-changing-tables)
 - [Changing data safely](#changing-data-safely)
@@ -367,6 +368,64 @@ copy sightings to 'semi.csv' (header false, delimiter ';');
 
 If a type is wrong, create the table with the types you want, and `COPY` into it.
 
+## JSON
+
+A JSON file is a table too. This writes one, with an object on each line:
+
+```sql
+copy (select 1 as nest, {'x': 3, 'y': 7} as place, ['teal', 'coot'] as seen
+      union all select 2, {'x': 5, 'y': 1}, ['teal'] union all select 3, null, []) to 'nests.json';
+```
+
+Its fields are columns. Objects inside of objects are [structs](#values-that-belong-together), and arrays are
+[lists](#lists-in-a-column):
+
+```sql
+select nest, place.x, len(seen) as kinds from 'nests.json' order by nest;
+```
+
+```text
+┌────────┬────────┬────────┐
+│ nest   │ x      │ kinds  │
+│ bigint │ bigint │ bigint │
+├────────┼────────┼────────┤
+│      1 │      3 │      2 │
+│      2 │      5 │      1 │
+│      3 │   NULL │      0 │
+└────────┴────────┴────────┘
+3 rows
+```
+
+`describe` shows what BloodyDuck made of a file. When that is not what you want, name the fields and their types:
+
+```sql
+describe from 'nests.json';
+from read_json('nests.json', columns={'nest': 'INT', 'place': 'JSON'}) order by nest;
+```
+
+Files of logs often have lines that are cut off or do not fit. `ignore_errors=true` leaves NULL there and goes on.
+
+JSON can also be in a column, for instance out of a CSV file. `->>` takes a value out of it:
+
+```sql
+create table events (id int, body varchar);
+insert into events values (1, '{"kind": "ringed", "bird": {"species": "teal", "ring": 4711}}'), (2, '{"kind": "lost"}');
+select id, body->>'kind' as kind, body->>'$.bird.species' as species from events order by id;
+```
+
+```text
+┌────────┬─────────┬─────────┐
+│ id     │ kind    │ species │
+│ bigint │ varchar │ varchar │
+├────────┼─────────┼─────────┤
+│      1 │ ringed  │ teal    │
+│      2 │ lost    │ NULL    │
+└────────┴─────────┴─────────┘
+2 rows
+```
+
+The reference has more about [JSON in a column](SQL.md#json) and all options for [JSON files](SQL.md#reading-files).
+
 ## Many files as one table
 
 `PARTITION_BY` writes a folder for each value of a column, or of several:
@@ -452,7 +511,7 @@ copy (select 100000 as id, date '2025-01-01' as day, 'coot' as species, 3 as bir
 select max(year) from 'years/*/*.parquet';
 ```
 
-CSV files work the same way. The reference lists all options for [reading](SQL.md#reading-files) and
+CSV and JSON files work the same way. The reference lists all options for [reading](SQL.md#reading-files) and
 [writing](SQL.md#writing-files).
 
 ## Views and changing tables

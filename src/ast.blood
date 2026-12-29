@@ -210,6 +210,8 @@ pub struct Stmt {
     pub replace: bool = false
     pub header: Option<bool> = .None
     pub delim: Option<u8> = .None
+    /// How to separate the values of a JSON file.
+    pub form: Option<JsonForm> = .None
     /// SET: `name` is the setting, and this its value.
     pub value: str = ""
     /// BEGIN READ ONLY.
