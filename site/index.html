@@ -65,7 +65,7 @@
         <strong>TPC-H at scale 1, milliseconds per query</strong>
         <span>Shorter is faster. Best of 10 warm runs in one process, on an Apple M4.</span>
       </figcaption>
-      <div class="legend"><span class="key ours">BloodyDuck 0.4</span><span class="key theirs">DuckDB 2.0</span><button type="button" class="plain" id="race">Race again, 60 times slower</button></div>
+      <div class="legend"><span class="key ours">BloodyDuck 0.5</span><span class="key theirs">DuckDB 2.0</span><button type="button" class="plain" id="race">Race again, 60 times slower</button></div>
       <div id="chart"></div>
       <details><summary>Show the numbers as a table</summary><div class="scroll"><table id="numbers"></table></div></details>
     </figure>
@@ -78,10 +78,10 @@
         <table class="versus">
           <thead><tr><th scope="col">Task</th><th scope="col"><span class="key ours">BloodyDuck</span></th><th scope="col"><span class="key theirs">DuckDB 2.0</span></th><th scope="col">BloodyDuck is</th></tr></thead>
           <tbody>
-            <tr><th scope="row">Import a CSV file, 174 MB</th><td class="best">0.20 s</td><td>0.57 s</td><td>2.9 times as fast</td></tr>
-            <tr><th scope="row">Import a Parquet file, 205 MB</th><td class="best">0.36 s</td><td>0.58 s</td><td>1.6 times as fast</td></tr>
-            <tr><th scope="row">Write that table as Parquet</th><td>0.47 s</td><td class="best">0.44 s</td><td>0.9 times as fast</td></tr>
-            <tr><th scope="row">All 22 queries straight from Parquet files</th><td>612 ms</td><td class="best">505 ms</td><td>0.8 times as fast</td></tr>
+            <tr><th scope="row">Import a CSV file, 174 MB</th><td class="best">0.19 s</td><td>0.56 s</td><td>2.9 times as fast</td></tr>
+            <tr><th scope="row">Import a Parquet file, 205 MB</th><td class="best">0.38 s</td><td>0.59 s</td><td>1.6 times as fast</td></tr>
+            <tr><th scope="row">Write that table as Parquet</th><td>0.51 s</td><td class="best">0.40 s</td><td>0.8 times as fast</td></tr>
+            <tr><th scope="row">All 22 queries straight from Parquet files</th><td>607 ms</td><td class="best">498 ms</td><td>0.8 times as fast</td></tr>
             <tr><th scope="row">Totals over 2,406 small Parquet files</th><td class="best">79 ms</td><td>90 ms</td><td>1.1 times as fast</td></tr>
             <tr><th scope="row">One month out of those files</th><td class="best">29 ms</td><td>46 ms</td><td>1.6 times as fast</td></tr>
             <tr><th scope="row">Search 6 million comments with a regular expression</th><td class="best">36 ms</td><td>84 ms</td><td>2.3 times as fast</td></tr>
@@ -185,7 +185,7 @@ group by all</code></pre>
     <pre><code>bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
 bloodyduck birds.bdb -c "select species, count(*) from t group by species"</code></pre>
     <p>The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
-    <p class="caution">This is version 0.4, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
+    <p class="caution">This is version 0.5, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
   </section>
 </main>
 <noscript><p class="page">The console and the duck need JavaScript and WebAssembly.</p></noscript>

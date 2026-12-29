@@ -383,8 +383,8 @@ kinds of processor.
 
 ## Known weak spots
 
-- Q18 and Q1 of TPC-H take 1.8 and 1.6 times as long as in DuckDB. Both are heavy aggregations.
-- Queries on Parquet take 1.2 times as long, and writing it 1.1 times.
+- Q18 and Q1 of TPC-H take 1.8 and 1.4 times as long as in DuckDB. Both are heavy aggregations.
+- Queries on Parquet take 1.2 times as long, and writing it 1.3 times.
 - Temporary tables and the hashed side of some joins have to fit in memory. The
   [reference](SQL.md#not-supported) lists the cases.
 - The first change to a file of an older version rewrites all of it, and needs the space for both.

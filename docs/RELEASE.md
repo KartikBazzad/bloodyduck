@@ -1,15 +1,22 @@
-Columns can hold lists now, and there is a lot you can do with them.
+Columns can hold structs now: several values that belong together, each with a name. This version also fixes a bug in
+which `NOT IN` could lose rows, so please update.
+
+**Fixed**
+- **`x IN (a, b)` with columns in the brackets:** if one of them had a NULL in some row, other rows could get NULL as
+  their answer too. `WHERE x NOT IN (a, b)` then left out rows that belong in the result. Lists of constants and
+  subqueries were not affected.
+- **Crashes** from arithmetic on two lists, from some 500 conditions joined by `OR`, and from very deep nesting. `[1] + [2]`
+  joins the lists, thousands of conditions work, and too deep nesting is an error with a reason.
+- **Joins in double brackets,** as in `((a JOIN b ON ...) JOIN c ON ...)`, were refused.
 
 **New**
-- **Lists:** a column can be `INT[]`, `VARCHAR[]` or a list of lists. Sorting, grouping, joining and comparing work as for
-  any other column.
-- **`list()`** (or `array_agg()`) collects rows into a list, and **`unnest()`** turns a list back into rows, in the select
-  list or in `FROM`, also `WITH ORDINALITY`.
-- **Parts of a list:** `l[1]`, `l[-1]`, `l[2:3]`. This works on text too.
-- **Lambdas:** `list_transform(l, lambda x: x * 10)`, `list_filter`, `list_reduce`, and `[x * 10 for x in l if x > 2]`.
-- **About 50 functions**, from `list_sort` and `list_contains` to `list_cosine_similarity`.
-- **Text into lists:** `string_split`, `regexp_extract_all` and `regexp_split_to_array`.
-- **CSV files** hold lists as text, and read back into list columns. Parquet files can't hold them yet.
+- **Structs:** a column can be `STRUCT(name VARCHAR, age INT)`. Write one as `{'name': 'Ann', 'age': 3}`, and take a field
+  out with `bird.name`. Sorting, grouping, joining and comparing work as for any other column, and structs and lists can
+  hold each other.
+- **`unnest()` and `bird.*`** turn the fields into columns.
+- **Several columns at once:** `WHERE (species, day) IN (SELECT species, max(day) ...)`.
+- **13 functions**, such as `struct_pack`, `struct_update` and `struct_keys`.
+- **CSV files** hold structs as text, and read back into struct columns. Parquet files can't hold them yet.
 
 The [guide](https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md) is the place to start, and the
 [SQL reference](https://github.com/KartikBazzad/bloodyduck/blob/main/docs/SQL.md) has everything that works, with what is
@@ -24,7 +31,7 @@ curl -fsSL https://kartikbazzad.github.io/bloodyduck/install.sh | sh
 or take the file for your system from below. It holds one program. The Linux programs are static and run on any
 distribution.
 
-**Your files:** this version reads database files from 0.1, 0.2 and 0.3, and later versions will read the files of this
-one. Going back works too, except that no older version can open a file while a table in it has a list column. After you
-drop the last one, run `CHECKPOINT` once. 0.1 also can't open files with a view or a default value. BloodyDuck is young,
-and Blood is pre-alpha, so keep your original data.
+**Your files:** this version reads database files from 0.1 to 0.4, and later versions will read the files of this one.
+Going back works too, except that 0.4 and older can't open a file while a table in it has a struct column, nor 0.3 and
+older one with a list column. After you drop the last one, run `CHECKPOINT` once. 0.1 also can't open files with a view
+or a default value. BloodyDuck is young, and Blood is pre-alpha, so keep your original data.

@@ -15,7 +15,7 @@ group by all
 order by sightings desc;
 ```
 
-**This is version 0.4, and Blood is pre-alpha.** Use it to explore data, and keep the originals.
+**This is version 0.5, and Blood is pre-alpha.** Use it to explore data, and keep the originals.
 Later versions will read the database files of this one.
 
 ## What it does
@@ -63,12 +63,12 @@ TPC-H at scale 1 on an Apple M4, against DuckDB 2.0.0. All 22 answers are the sa
 
 | | BloodyDuck | DuckDB |
 |---|---|---|
-| 22 queries on a database file | 282 ms | 240 ms |
-| The same from Parquet files | 612 ms | 505 ms |
+| 22 queries on a database file | 280 ms | 243 ms |
+| The same from Parquet files | 607 ms | 498 ms |
 | Size of the database file | 197 MB | 292 MB |
-| Import `lineitem.parquet`, 205 MB | 0.36 s | 0.58 s |
-| Import `orders.csv`, 174 MB | 0.20 s | 0.57 s |
-| Write `lineitem.parquet` again | 0.47 s | 0.44 s |
+| Import `lineitem.parquet`, 205 MB | 0.38 s | 0.59 s |
+| Import `orders.csv`, 174 MB | 0.19 s | 0.56 s |
+| Write `lineitem.parquet` again | 0.51 s | 0.40 s |
 | Totals over 2,406 small Parquet files | 79 ms | 90 ms |
 | One month out of those 2,406 files | 29 ms | 46 ms |
 
