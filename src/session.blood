@@ -127,13 +127,18 @@ priv fn run_linking(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, boo
     if s.kind == .CopyFrom && s.is_parquet() { found.push(FileUse { from: copy_source(s) }) }
     try {
         for f in found {
-            if !reads_parquet(f.from.name) { db.csvs.push(f.clone()); continue }
             let key = file_args(db, f.from)?
+            if !reads_parquet(f.from.name) { db.open_texts(f, key, [], f.from.at)?; continue }
             let paths = all_files(key.paths)?
             let folders = folders_of(key, paths)?
             let first = db.open_files([paths[0].clone()], paths.len() > 1)?
             let keep = wanted_files(db, f, key, paths, folders, [c.name.clone() for c in db.links.view_linear()[first[0]].pq.cols])
             db.link(key, f.from.at, paths, folders, keep)?
+        }
+        if s.kind == .CopyFrom && !s.is_parquet() {
+            let t = db.tables[db.need(s.name)?]
+            let want: Vec<ColDef> = [t.cols[i].clone() for i in pick_columns(t, s.names)?]
+            db.open_texts(FileUse { from: From { kind: .Func } }, FileArgs { paths: [s.path.clone()], header: s.header, delim: s.delim }, want, NONE)?
         }
         let o = run_linked(mut db, s, show)?
         db.unlink()
@@ -269,11 +274,8 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
                 return add_rows(mut db, at, s, pick_columns(db.tables[at], s.names)?, move p)?
             }
             let defs = pick_columns(db.tables[at], s.names)?
-            let key = FileArgs { paths: [s.path.clone()], header: s.header, delim: s.delim }
-            let (files, keep) = read_all(db, key, .None)?
-            let (cols, groups) = read_csvs(files, keep, key, [db.tables[at].cols[i].clone() for i in defs], false)?
-            let p = Plan { kind: .Rows, rows: groups }
-            for d in cols { p.fields.push(Field { id: p.fields.len(), name: d.name.clone(), ty: d.ty }) }
+            let i = db.csvs.find_index({ x => x.at == NONE }) ?? 0
+            let p = db.csvs[i].plan(i, Vec.from_fn(defs.len(), { k => k }))
             add_rows(mut db, at, s, defs, move p)?
         }
         .CopyTo => {
@@ -319,6 +321,7 @@ pub fn describe_plan(p: Plan, db: Db, depth: u64, trace: Trace, mut out: Vec<str
     let exprs = [show_expr(e) for e in p.exprs]
     let what = match p.kind {
         .Scan => "SCAN ${if p.link == NONE { db.tables[p.table].name.clone() } else { show_files(db.sets[p.link]) }} [${std.text.join(named, ", ")}]"
+        .Rows if p.rows.len() > 0 && p.rows[0].is_text() => "SCAN ${show_files(db.csvs[p.rows[0].places[0].at].set)} [${std.text.join(named, ", ")}]"
         .Rows => "ROWS"
         .Filter => "FILTER ${std.text.join(exprs, " AND ")}"
         .Project => "PROJECT ${std.text.join(exprs, ", ")}"

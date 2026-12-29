@@ -986,24 +986,6 @@ pub fn wanted_files(db: Db, u: FileUse, key: FileArgs, paths: Vec<str>, folders:
     keep
 }
 
-/// Contents of the files that `key` names, and which of them have rows that `reader` can want. Of the
-/// others only the start is read, as every file has a say in the names and types of the columns.
-pub fn read_all(db: Db, key: FileArgs, reader: Option<view FileUse>) -> (Vec<(str, Vec<u8>)>, Vec<bool>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let paths = all_files(key.paths)?
-    let keep = Vec.filled<bool>(paths.len(), true)
-    if reader is .Some(u) && u.conds.len() > 0 && paths.len() > 1 {
-        let start = csv_start(paths[0], key)?
-        keep = wanted_files(db, u, key, paths, folders_of(key, paths)?, look(start, key.header, key.delim, [])?.first)
-    }
-    let ids: Vec<u64> = Vec.from_fn(paths.len(), { i => i })
-    let got: Vec<Result<Vec<u8>, Error>> = std.tasks.par_map_dynamic(ids, 1, { i => try { if keep[i] { Files.read(paths[i])? } else { csv_start(paths[i], key)? } } })
-    let out: Vec<(str, Vec<u8>)> = []
-    for g in move got {
-        match move g { .Ok(d) => out.push((paths[out.len()].clone(), move d)), .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
-    }
-    (out, keep)
-}
-
 /// Distinct values of a column of a set, as far as the footers of the files tell.
 priv fn set_ndv(db: Db, s: FileSet, col: u64, rows: f64) -> f64 {
     let links = db.links.view_linear()
@@ -1045,16 +1027,9 @@ priv fn set_ndv(db: Db, s: FileSet, col: u64, rows: f64) -> f64 {
 priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let name = f.name
     if reads_csv(name) {
-        let key = file_args(db, f)?
-        let u = db.csvs.find_index({ x => x.from.at == f.at })
-        let (files, keep) = read_all(db, key, if u is .Some(i) { .Some(db.csvs[i]) } else { .None })?
-        let (cols, rows) = read_csvs(files, keep, key, [], db.named)?
-        let p = Plan { kind: .Rows, est: 0.0 }
-        for g in rows { p.est += g.len.to_f64() }
-        p.est = std.num.max(p.est, 1.0)
-        for d in cols { p.fields.push(Field { id: c.id(), name: d.name.clone(), ty: d.ty, virt: d.virt }) }
-        p.rows = move rows
-        return p
+        let at = db.csvs.find_index({ x => x.at == f.at }) ?? fail bad("$name() cannot be used here")
+        let ids: Vec<u64> = [c.id() for _ in db.csvs[at].set.cols]
+        return db.csvs[at].plan(at, ids)
     }
     if reads_parquet(name) {
         let at = db.file_set(f.at) ?? fail bad("$name() cannot be used here")

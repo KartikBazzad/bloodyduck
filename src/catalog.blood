@@ -38,8 +38,9 @@ pub linear struct Db {
     pub links: Vec<Link>
     /// What each `read_parquet()` of the statement reads.
     pub sets: Vec<FileSet> = []
-    /// The `read_csv()` calls of the statement.
-    pub csvs: Vec<FileUse> = []
+    /// The CSV files of the statement, and what each `read_csv()` reads.
+    pub texts: Vec<TextFile>
+    pub csvs: Vec<TextSet> = []
     /// The statement names a column `filename`.
     pub named: bool = false
     /// The open transaction. See `txn.blood`.
@@ -57,12 +58,13 @@ pub fn Db.set_clock(mut db: Db, now: i64) {
     if db.txn.is_none() || db.now == 0 { db.now = now }
 }
 
-pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty(), links: Vec.new_linear() } }
+pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty(), links: Vec.new_linear(), texts: Vec.new_linear() } }
 
 pub fn Db.close(move db: Db) {
-    let Db { file, links, disk, .. } = move db
+    let Db { file, links, texts, disk, .. } = move db
     match move disk { .Some(d) => d.forget(), .None => {} }
     links.drain_with({ move k => k.close() })
+    texts.drain_with({ move f => f.close() })
     file.close() catch { std.os.Errno { .. } => {} }
 }
 
@@ -111,6 +113,8 @@ pub fn Db.unlink(mut db: Db) {
     db.csvs.clear()
     let old = std.mem.replace(mut db.links, Vec.new_linear())
     old.drain_with({ move k => k.close() })
+    let old = std.mem.replace(mut db.texts, Vec.new_linear())
+    old.drain_with({ move f => f.close() })
 }
 
 priv fn Link.close(move k: Link) {

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Queries under a memory limit. Usage: limits.py [answers|memory|failures]
+"""Queries under a memory limit. Usage: limits.py [answers|memory|larger|failures]
 
 answers    results with several limits, against the same query without one and against DuckDB
 memory     a limit holds down the memory that is used
+larger     files several times as large as the limit are imported, changed and exported
 failures   errors while temporary data is written, and what is left behind
 """
 import os, pathlib, resource, signal, subprocess, sys, tempfile
@@ -102,12 +103,13 @@ def answers():
     print(f"{len(QUERIES) - len(bad)} of {len(QUERIES)} queries give the same with {', '.join(LIMITS)} and no limit")
     return not bad
 
+# A process of its own, because the system only tells the highest of all that have ended.
+PEAK = "import resource, subprocess, sys; c = subprocess.run(sys.argv[1:]).returncode; print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, file=sys.stderr); sys.exit(c)"
+
 def peak(sql, limit):
     """Megabytes of memory at the highest point, without what the system can drop."""
     if sys.platform != "darwin":
-        # A process of its own, because the system only tells the highest of all that have ended.
-        code = "import resource, subprocess, sys; c = subprocess.run(sys.argv[1:]).returncode; print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, file=sys.stderr); sys.exit(c)"
-        p = subprocess.run([sys.executable, "-c", code, DUCK, "-csv", "-memory", limit, "-c", sql], capture_output=True, text=True, timeout=170)
+        p = subprocess.run([sys.executable, "-c", PEAK, DUCK, "-csv", "-memory", limit, "-c", sql], capture_output=True, text=True, timeout=170)
         assert p.returncode == 0, p.stderr
         return int(p.stderr.split()[-1]) * 1024 / 1e6, p.stdout
     p = subprocess.run(["/usr/bin/time", "-l", DUCK, "-csv", "-memory", limit, "-c", sql], capture_output=True, text=True, timeout=170)
@@ -129,6 +131,67 @@ def memory():
         good = a == b and tight < 400 and tight < free * .8
         ok &= good
         print(f"{'' if good else 'FAIL '}{name}: {free:.0f} MB without a limit, {tight:.0f} MB with 150 MB")
+    return ok
+
+def theirs(sql):
+    p = subprocess.run(["duckdb", "-no-agent", "-csv", "-c", sql], capture_output=True, text=True, timeout=170)
+    assert p.returncode == 0, p.stderr
+    return cmp.rows(p.stdout)
+
+def larger():
+    """About 400 MB of rows with a limit of 100 MB, in every step from one file to another."""
+    ok = True
+    check = "select count(*), sum(id), sum(k), sum(n), min(s), max(s), count(q), sum(length(q)) from "
+    rows = ("select range as id, range % 97 as k, (range % 1000003) / 8 as n, 'some text to carry along ' || (range * 7919) % 1000003 as s, "
+            "case range % 5 when 0 then null when 1 then 'a, b' when 2 then 'say \"' || range % 9 || '\"' when 3 then E'two\\nlines' else 'plain' end as q from range(6000000)")
+    with tempfile.TemporaryDirectory() as d:
+        csv, db, out = f"{d}/in.csv", f"{d}/x.bdb", f"{d}/out"
+        theirs(f"copy ({rows}) to '{csv}'")
+        def step(name, sql, want, most=300):
+            nonlocal ok
+            p = subprocess.run(["/usr/bin/time", "-l", DUCK, db, "-csv", "-memory", "100MB", "-c", sql], capture_output=True, text=True, timeout=170) if sys.platform == "darwin" else None
+            if p:
+                used = next((int(l.split()[0]) / 1e6 for l in p.stderr.splitlines() if "peak memory footprint" in l), 0)
+                code, text = p.returncode, p.stdout
+            else:
+                p = subprocess.run([sys.executable, "-c", PEAK, DUCK, db, "-csv", "-memory", "100MB", "-c", sql], capture_output=True, text=True, timeout=170)
+                # The system counts the pages of mapped files too, which it can drop at any time.
+                used, code, text, most = int(p.stderr.split()[-1]) * 1024 / 1e6, p.returncode, p.stdout, 1e9
+            d1 = p.stderr if code else cmp.differ(cmp.rows(text), want, False) if want is not None else None
+            good = code == 0 and not d1 and used < most
+            ok &= good
+            print(f"{'' if good else 'FAIL '}{name}: {used:.0f} MB with 100 MB{'' if good else ', ' + str(d1)[:300]}")
+        source = f"read_csv('{csv}')"
+        whole = theirs(check + source)
+        step("read a file", check + source, whole)
+        step("create a table", f"create table t as from '{csv}'; {check} t", whole)
+        step("copy into a table", f"create table u (id bigint, k int, n double not null, s varchar, q varchar, z int default 7); copy u (id, k, n, s, q) from '{csv}'; {check} u; drop table u", whole)
+        want = theirs(f"create table t as from '{csv}'; update t set k = k + 1, s = 'new ' || s where id % 3 = 0; delete from t where id % 10 = 4; {check} t")
+        step("change it", f"update t set k = k + 1, s = 'new ' || s where id % 3 = 0; delete from t where id % 10 = 4; {check} t", want)
+        before = os.path.getsize(db)
+        step("take changes back", f"begin; insert into t select * from t; update t set k = 0; delete from t where id > 5; rollback; {check} t", want)
+        ok &= os.path.getsize(db) == before
+        if os.path.getsize(db) != before: print("FAIL a transaction that is rolled back leaves", os.path.getsize(db) - before, "bytes")
+        p = subprocess.run([DUCK, db, "-memory", "100MB", "-c", "insert into t select id, k, n, s, cast(cast(id as decimal(6, 0)) as varchar) from t"], capture_output=True, text=True, timeout=170)
+        good = p.returncode == 1 and "Conversion Error" in p.stderr and os.path.getsize(db) == before
+        ok &= good
+        print(f"{'' if good else 'FAIL '}an import that fails leaves nothing{'' if good else f': {p.stderr} {os.path.getsize(db) - before}'}")
+        step("still the same", check + "t", want)
+        step("write Parquet", f"copy t to '{out}.parquet'", None)
+        step("write CSV", f"copy t to '{out}.csv'", None)
+        for e in ("parquet", "csv"):
+            diff = cmp.differ(theirs(f"{check} '{out}.{e}'"), want, False)
+            ok &= not diff
+            if diff: print(f"FAIL DuckDB reads other rows from the {e} file: {diff}")
+        step("write sorted rows", f"copy (select * from t order by s, id) to '{out}2.parquet'", None, 450)
+        diff = cmp.differ(theirs(f"{check} '{out}2.parquet'"), want, False) or cmp.differ(theirs(f"select count(*) from (select s, lag(s) over () p from '{out}2.parquet') where p > s"), [["0"]], False)
+        ok &= not diff
+        if diff: print(f"FAIL sorted rows: {diff}")
+        step("add a column", f"alter table t add column z int default 4; {check} t; select sum(z) from t", want + [["sum(z)"]] + theirs(f"select count(z) * 4 from (select 1 z from '{out}.parquet')"))
+        left = sorted(os.listdir(d))
+        good = left == ["in.csv", "out.csv", "out.parquet", "out2.parquet", "x.bdb"]
+        ok &= good
+        print(f"{'' if good else 'FAIL '}no other files are left{'' if good else ': ' + str(left)}")
     return ok
 
 def failures():
@@ -161,10 +224,27 @@ def failures():
         expect("a failed statement leaves the database as it was", p.returncode == 1 and pathlib.Path(db).read_bytes() == before, p.stderr)
         p = subprocess.run([DUCK, db, "-memory", "1MB", "-csv", "-c", sort], capture_output=True, text=True, timeout=170)
         expect("the folder of the database is used and left clean", p.returncode == 0 and os.listdir(d) == ["x.bdb"], (p.stderr, os.listdir(d)))
+        # An export takes the place of what was there only when it is complete.
+        for name, ending in [("csv", ""), ("parquet", " (format parquet)")]:
+            f = pathlib.Path(d, "out." + name)
+            f.write_text("old"); f.chmod(0o600)
+            link = pathlib.Path(d, "link." + name); link.symlink_to(f.name)
+            for q in [f"copy (select cast(cast(range as decimal(6, 0)) as varchar) from range(3000000)) to '{link}'{ending}", f"copy (select range, 'row ' || range * 7919 from range(3000000)) to '{link}'{ending}"]:
+                p = subprocess.run([DUCK, "-memory", "1MB", "-c", q], capture_output=True, text=True, timeout=170, preexec_fn=small_files)
+                expect(f"a failed export leaves the old {name} file", p.returncode == 1 and f.read_text() == "old" and len(os.listdir(d)) == 3, (p.stderr, os.listdir(d)))
+            p = subprocess.run([DUCK, "-memory", "1MB", "-c", f"copy (select range r from range(3000000)) to '{link}'{ending}; select count(*), sum(r) from '{link}'", "-csv"], capture_output=True, text=True, timeout=170)
+            expect(f"a link and the permissions of a {name} file stay", p.stdout.split() == ["count_star(),sum(r)", "3000000,4499998500000"] and link.is_symlink() and f.stat().st_mode & 0o777 == 0o600 and len(os.listdir(d)) == 3, (p.stdout, p.stderr, os.listdir(d)))
+            f.unlink(); link.unlink()
+        p = subprocess.run([DUCK, "-c", "copy (select range r from range(3)) to '/dev/stdout'"], capture_output=True, text=True, timeout=170)
+        expect("an export can go to a pipe", p.stdout == "r\n0\n1\n2\n", p)
+        p = subprocess.run([DUCK, "-csv", "-c", "select count(*), sum(r) from read_csv('/dev/stdin')"], input="r\n" + "".join(f"{i}\n" for i in range(100000)), capture_output=True, text=True, timeout=170)
+        expect("and an import can come from one", p.stdout.split() == ["count_star(),sum(r)", "100000,4999950000"], p)
+        head = subprocess.run(["sh", "-c", f"{DUCK} -memory 1MB -csv -c 'from range(100000000); select 1' | head -2"], capture_output=True, text=True, timeout=30)
+        expect("nobody reading ends a long result quietly", head.stdout.split() == ["range", "0"] and not head.stderr, head)
         for bad in ["set memory_limit = 'lots'", "set memory_limit = 5", "set color = 'red'", "set memory_limit ="]:
             p = ours(bad)
             expect(f"{bad!r} is refused", p.returncode == 1, p.stdout)
     return ok
 
-parts = {"answers": answers, "memory": memory, "failures": failures}
+parts = {"answers": answers, "memory": memory, "larger": larger, "failures": failures}
 sys.exit(not all([parts[a]() for a in args or parts]))

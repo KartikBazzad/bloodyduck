@@ -316,3 +316,108 @@ test "a failed write is reported and leaves a version that still works" {
         assert failures > 3
     }
 }
+
+// ---------------------------------------------------------------- imports that do not fit in memory
+
+/// Too little memory for more than one or two row groups, and no room for temporary data.
+layer Spill.Little: Spill {
+    fn room() -> u64 { 16000000 }
+    fn limit() -> u64 { 16000000 }
+    fn folder() -> str { "" }
+    fn set_limit(bytes: u64) {}
+    fn set_folder(path: str) {}
+    fn hold(bytes: u64) {}
+    fn write(b: [u8]) -> u64 fails { Error } { fail Error.new("no temporary data here") }
+    fn read(at: u64, size: u64) -> Vec<u8> fails { Error } { fail Error.new("no temporary data here") }
+    fn free(at: u64, size: u64) {}
+    fn used() -> u64 { 0 }
+    fn clear() {}
+    fn watch(fd: i32) {}
+    fn ticket() -> u64 { 1 }
+    fn check() fails { Error } {}
+}
+
+priv const LARGE_SQL: str = "insert into t select range + 3000, 'new' from range(500000); create table u as select 1 as one"
+priv const LARGE: str = "[\"503000\",\"126500248500\",\"name 0\",\"new\"]"
+
+/// What a session with an import saw. `early` says that rows were in the file before the save.
+struct Import { failed: str = "", saves: Vec<str> = [], seen: str = "", early: bool = false, size: u64 = 0 }
+
+/// Imports rows as the shell does, and saves, once more if that fails. With `at`, that write or sync fails.
+priv fn import(at: u64, late: bool) -> Import needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, Files, Spill } fails { Error } {
+    let db = Db.new()
+    let out = Import {}
+    try {
+        let d = open_disk(FILE, false, mut db)?
+        match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+        let faults = std.sim.SimFsFaults { eio_at: at, space: std.u64.MAX, drop_dirty_on_sync_eio: true }
+        if at > 0 && !late { std.sim.Disk.faults(faults) }
+        let r = try run_all(mut db, LARGE_SQL)
+        if r is .Err(e) { out.failed = e.msg.clone(); std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX }) }
+        out.early = db.tables.any({ t => t.groups.any({ g => g.cols.len() == 0 }) })
+        if at > 0 && late { std.sim.Disk.faults(faults) }
+        match move std.mem.replace(mut db.disk, .None) {
+            .Some(d) => {
+                for _ in 0..2u64 {
+                    let r = try d.save(mut db)
+                    match move r { .Ok(_) => { out.saves.push(""); break }, .Err(e) => out.saves.push(e.msg.clone()) }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX })
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX })
+                d.close()
+            }
+            .None => {}
+        }
+    } catch { Error { msg } => { db.close(); fail Error { msg } } }
+    db.close()
+    out
+}
+
+layer LargeTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(""))?
+        before(.Change) catch { Error { msg } => fail as_io(Error { msg }) }
+    }
+    fn run() fails { std.sys.IoError } {
+        provide { Files.Disk, Spill.Little } { let _ = import(0, false) catch { Error { msg } => fail as_io(Error { msg }) } }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let got = answer(COUNT_SQL)
+        (got == LARGE && answer("select * from u") == "[\"1\"]") || got == OLD
+    }
+}
+
+test "a power cut during an import that is written as it comes leaves the old version or the new one" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        provide { LargeTarget } {
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.passed() && s.edges() > 10
+        }
+    }
+}
+
+test "an import that is written as it comes survives failed writes and syncs" {
+    let failed: u64 = 0
+    let again: u64 = 0
+    let gone: u64 = 0
+    for late in [false, true] {
+        for at in 1..24u64 {
+            provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic, Files.Disk, Spill.Little } {
+                std.sys.Fs.make_dir_all("data")?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(""))?
+                before(.Change)?
+                let got = import(at, late)?
+                if got.failed.len() > 0 { failed += 1 } else { assert got.early }
+                if got.saves.len() == 2 && got.saves[1].len() == 0 { again += 1 }
+                if got.saves.len() == 2 && got.saves[1].len() > 0 { gone += 1; assert got.saves[1].contains("are gone") }
+                std.sim.Disk.crash(at)
+                let seen = answer(COUNT_SQL)
+                let saved = got.saves[got.saves.len() - 1].len() == 0
+                assert seen == (if saved && got.failed.len() == 0 { LARGE } else { OLD })
+            }
+        }
+    }
+    dbg((failed, again, gone))
+    assert failed > 1 && again > 1 && gone > 0
+}

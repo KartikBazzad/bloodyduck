@@ -1,0 +1,267 @@
+namespace bloodyduck
+
+// CSV files as tables. A file is cut into pieces of about as many rows as a row group has. A worker
+// parses a piece when it gets to it, and only the columns that the query needs. So the rows never have
+// to be in memory together, and as in DuckDB, a value that is wrong only matters to who asks for it.
+
+/// The `id` of a `Place` that is a piece of a CSV file: number `size` of the set at `at`.
+const TEXT: u64 = NONE - 3
+
+/// A CSV file that the running statement reads.
+pub linear struct TextFile { path: str, map: std.ReadMap }
+
+pub fn TextFile.close(move f: TextFile) {
+    let TextFile { map, .. } = move f
+    map.close() catch { std.os.Errno { .. } => {} }
+}
+
+/// Bytes `from..to` of a file, and about how many rows these are.
+priv struct TextPart { file: u64, from: u64, to: u64, est: u64 }
+
+/// The files of one `read_csv()` or COPY, as one table.
+pub struct TextSet {
+    /// Where the call is, or `NONE` for COPY.
+    pub at: u64
+    set: FileSet
+    /// For each part of `set` its file in `Db.texts`, and what its start says.
+    files: Vec<u64> = []
+    looks: Vec<Look> = []
+    parts: Vec<TextPart> = []
+    /// The types are a guess.
+    guessed: bool = true
+}
+
+/// Opens the files of `u` for the running statement. With `want`, the columns get those names and
+/// types. Otherwise they are guessed.
+pub fn Db.open_texts(mut db: Db, u: FileUse, key: FileArgs, want: Vec<ColDef>, at: u64) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let paths = all_files(key.paths)?
+    let folders = folders_of(key, paths)?
+    // Of files whose rows nobody can want only the start is read, as every file has a say in the names
+    // and types of the columns.
+    let keep = Vec.filled<bool>(paths.len(), true)
+    if u.conds.len() > 0 && paths.len() > 1 { keep = wanted_files(db, u, key, paths, folders, look(csv_start(paths[0], key)?, key.header, key.delim, [])?.first) }
+    let first = db.texts.len()
+    for i in 0..paths.len() {
+        let map = if !keep[i] { std.ReadMap.from_vec(csv_start(paths[i], key)?) } else {
+            let kind: Result<Option<std.sys.FileKind>, Error> = try Files.kind(paths[i])
+            if kind is .Ok(.Some(.Other)) { std.ReadMap.from_vec(Files.read(paths[i])?) } else { Files.map(paths[i])? }
+        }
+        db.texts.push_linear(TextFile { path: paths[i].clone(), map })
+    }
+    let s = text_set(db.texts.view_linear()[first..], first, keep, folders, key, want, db.named)?
+    s.at = at
+    db.csvs.push(move s)
+}
+
+/// The start of a file: as much as `look` looks at.
+priv fn csv_start(path: str, key: FileArgs) -> Vec<u8> needs { Files } fails { Error } {
+    let map = Files.map(path)?
+    let d: [u8] = map.view_of()
+    let got: Result<Vec<u8>, Error> = try { d[0..look(d, key.header, key.delim, [])?.end].to_vec() }
+    map.close() catch { std.os.Errno { .. } => {} }
+    match move got { .Ok(v) => v, .Err(e) => { let Error { msg } = move e; fail Error.new("$msg (\"$path\")") } }
+}
+
+priv fn in_file(m: str, files: [TextFile], at: u64) -> Error { Error.new(if files.len() == 1 { m.clone() } else { "$m (\"${files[at].path}\")" }) }
+
+/// Finds out about the columns of files, which are in `Db.texts` from `first` on, and cuts them.
+priv fn text_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folders, key: FileArgs, want: Vec<ColDef>, virt: bool) -> TextSet needs { std.tasks.Tasks, Spill } fails { Error } {
+    let looks: Vec<Look> = []
+    let ids: Vec<u64> = Vec.from_fn(files.len(), { i => i })
+    let found = std.tasks.par_map_dynamic(ids, 1, { i => let r: Result<Look, Error> = try look(files[i].map.view_of(), key.header, key.delim, want); r })
+    for r in move found { match move r { .Ok(l) => looks.push(move l), .Err(e) => fail in_file(e.msg, files, looks.len()) } }
+    // Empty files say nothing about the columns.
+    let from: Vec<u64> = [k for k in ids if files[k].map.len() > 0]
+    if from.len() == 0 { from.push(0) }
+    let head = from[0]
+    for k in from {
+        // The names of the first file, seen again, are a header, even over a column of text.
+        let l = looks[k]
+        if key.header.is_none() && looks[head].header && !l.header && l.first.len() > 0 && l.first.all({ n => looks[head].cols.any({ c => same(c.name, n) }) }) { looks[k] = look(files[k].map.view_of(), .Some(true), key.delim, want)? }
+    }
+    let set = if want.len() > 0 {
+        FileSet { key: key.clone(), cols: [SetCol { name: c.name.clone(), ty: c.ty } for c in want], parts: [SetPart { cols: Vec.from_fn(want.len(), { i => i }) } for _ in from] }
+    } else { unite(key, [Head { path: files[k].path.clone(), cols: looks[k].cols.clone(), at: k } for k in from], folders, true, virt)? }
+    for c in mut set.cols { if c.ty == .Null { c.ty = .Str } }
+    let out = TextSet { at: NONE, set, guessed: want.len() == 0 }
+    out.set.total = files.len()
+    let total: u64 = 0
+    for k in from { if keep[k] { total += files[k].map.len() } }
+    for i in 0..from.len() {
+        let k = from[i]
+        // Each column is read as the type it has in the set.
+        for j in 0..looks[k].cols.len() { for c in 0..out.set.cols.len() { if out.set.parts[i].cols[c] == j { looks[k].cols[j].ty = out.set.cols[c].ty } } }
+        out.files.push(first + k)
+        out.looks.push(looks[k].clone())
+        if !keep[k] { continue }
+        let l = looks[k]
+        let d = files[k].map.view_of()
+        // A bit less than a row group, so that few pieces have more rows than one, and less than that if
+        // there would be too few pieces for all cores.
+        let size = std.num.min(std.num.min((l.width * GROUP_ROWS.to_f64() * 0.95).to_u64(), 67108864), total / (std.tasks.Tasks.width() * 3))
+        size = std.num.max(size, 1048576)
+        for x in cut_text(d, l.from, l.delim, size)? { out.parts.push(TextPart { file: i, from: x.0, to: x.1, est: ((x.1 - x.0).to_f64() / l.width).to_u64() + 2 }) }
+    }
+    out
+}
+
+/// The records of a file as a plan. `ids` numbers its fields.
+pub fn TextSet.plan(s: TextSet, at: u64, ids: Vec<u64>) -> Plan {
+    let p = Plan { kind: .Rows, est: 0.0 }
+    for i in 0..s.set.cols.len() { let d = s.set.cols[i]; p.fields.push(Field { id: ids[i], name: d.name.clone(), ty: d.ty, virt: d.virt }) }
+    for i in 0..s.parts.len() { p.rows.push(Chunk { len: s.parts[i].est, cols: [], places: [Place { at, size: i, crc: 0, id: TEXT }] }) }
+    for c in p.rows { p.est += c.len.to_f64() }
+    p.est = std.num.max(p.est, 1.0)
+    p
+}
+
+/// Whether a chunk is a piece of a CSV file that nobody has parsed yet. Its `len` is only a guess.
+pub fn Chunk.is_text(c: Chunk) -> bool { c.cols.len() == 0 && c.places.len() > 0 && c.places[0].id == TEXT }
+
+/// Parses columns `cols` of a piece.
+pub fn TextSet.read(s: TextSet, files: [TextFile], part: u64, cols: Vec<u64>) -> Chunk fails { Error } {
+    let x = s.parts[part]
+    let l = s.looks[x.file]
+    let p = s.set.parts[x.file]
+    // For each column of the file its place among those that are read.
+    let want = Vec.filled<u64>(l.cols.len(), NONE)
+    for i in 0..cols.len() { if p.cols[cols[i]] < FIXED { want[p.cols[cols[i]]] = i } }
+    let cur: Vec<Column> = [Column.new(s.set.cols[c].ty) for c in cols]
+    let len: u64 = 0
+    try {
+        let d = files[s.files[x.file]].map.view_of()[..x.to]
+        let at = x.from
+        let cells: Vec<Cell> = []
+        while at < x.to {
+            record(d, mut at, l.delim, mut cells)?
+            if cells.len() != l.cols.len() {
+                if cells.len() == 1 && cells[0].from == cells[0].to { continue }
+                fail Error.new("Invalid Input Error: expected ${l.cols.len()} CSV columns but found ${cells.len()} near byte ${cells[0].from}")
+            }
+            for i in 0..cells.len() { if want[i] != NONE { store(mut cur[want[i]], d, cells[i], l.cols[i])? } }
+            len += 1
+        }
+    } catch { Error { msg } => {
+        let hint = if s.guessed { "; name the column types with CREATE TABLE and COPY if the guess was wrong" } else { "" }
+        fail Error.new(if s.files.len() == 1 { "$msg$hint" } else { "$msg$hint (\"${files[s.files[x.file]].path}\")" })
+    } }
+    // The columns that are not in the file.
+    for i in 0..cols.len() {
+        let from = p.cols[cols[i]]
+        if from >= FIXED { cur[i] = if from == NONE { Column.nulls(s.set.cols[cols[i]].ty, len) } else { fixed_column(p.fixed[from - FIXED], len) } }
+    }
+    Chunk { len, cols: cur }
+}
+
+// ---------------------------------------------------------------- cutting
+
+/// The quotes in a stretch of a file, and where the first record after its start begins: if the
+/// stretch starts outside of quotes, and if it starts inside.
+priv struct QuoteMark { quotes: u64 = 0, outside: u64 = NONE, inside: u64 = NONE }
+
+priv fn mark(d: [u8], from: u64, to: u64) -> QuoteMark {
+    let m = QuoteMark {}
+    let at = from
+    while m.outside == NONE || m.inside == NONE {
+        // Line breaks are only of interest until there is one of this kind.
+        let known = if m.quotes % 2 == 0 { m.outside } else { m.inside }
+        at = if known == NONE { std.bytes.find_byte2(d, at, to, '"', '\n') } else { std.bytes.find_byte(d, at, to, '"') }
+        if at >= to { return m }
+        if d[at] == '"' { m.quotes += 1 } else if m.quotes % 2 == 0 { m.outside = at + 1 } else { m.inside = at + 1 }
+        at += 1
+    }
+    m.quotes += std.bytes.count_byte(d[at..to], '"')
+    m
+}
+
+/// Whether a piece consists of whole records. If the one before it does too, it starts with one.
+priv fn is_whole(d: [u8], from: u64, to: u64, delim: u8) -> bool {
+    if std.bytes.find_byte(d, from, to, '"') == to { return true }
+    let part = d[..to]
+    let at = from
+    let cells: Vec<Cell> = []
+    while at < to { let r: Result<(), Error> = try record(part, mut at, delim, mut cells); if r.is_err() { return false } }
+    true
+}
+
+/// Cuts a file after `from` into pieces of whole records, of about `size` bytes each. All cores look
+/// for quotes, and the number of those before a place says whether it is inside of any. That is only
+/// true if every quote is one that opens or closes a field, so the result is checked, and if it is
+/// wrong, one core goes through the file from its start.
+pub fn cut_text(d: [u8], from: u64, delim: u8, size: u64) -> Vec<(u64, u64)> needs { std.tasks.Tasks, Spill } fails { Error } {
+    if from >= d.len() { return [] }
+    if d.len() - from <= size + size / 2 { return [(from, d.len())] }
+    let ids: Vec<u64> = Vec.from_fn((d.len() - from + size - 1) / size, { i => i })
+    let marks = std.tasks.par_map_dynamic(ids, 1, { i => if is_stopping() { QuoteMark {} } else { mark(d, from + i * size, std.num.min(from + (i + 1) * size, d.len())) } })
+    Spill.check()?
+    let out: Vec<(u64, u64)> = []
+    let start = from
+    let quotes: u64 = 0
+    for i in 0..marks.len() {
+        let at = if quotes % 2 == 0 { marks[i].outside } else { marks[i].inside }
+        if i > 0 && at != NONE && at < d.len() { out.push((start, at)); start = at }
+        quotes += marks[i].quotes
+    }
+    out.push((start, d.len()))
+    if quotes == 0 || out.len() == 1 { return out }
+    // The last piece may well end within quotes. Whoever reads it reports that.
+    let good = std.tasks.par_map_dynamic(out[..out.len() - 1], 1, { x => is_stopping() || is_whole(d, x.0, x.1, delim) })
+    Spill.check()?
+    if good.all({ g => g }) { return out }
+    out.clear()
+    let at = from
+    start = from
+    let cells: Vec<Cell> = []
+    while at < d.len() {
+        let r: Result<(), Error> = try record(d, mut at, delim, mut cells)
+        if r.is_err() { break }
+        if at - start >= size { out.push((start, at)); start = at; Spill.check()? }
+    }
+    if start < d.len() { out.push((start, d.len())) }
+    out
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn files_with(all: Vec<str>) -> Vec<TextFile> {
+    let out = Vec.new_linear<TextFile>()
+    for t in all { out.push_linear(TextFile { path: "f${out.len()}", map: std.ReadMap.from_vec(std.bytes.of_str(t)) }) }
+    out
+}
+
+test "CSV guesses names and types and handles quotes" {
+    let files = files_with(["id,name,when,score\n1,\"Ann, \"\"A\"\"\",2024-01-02,1.5\n2,,2024-01-03,2\n"])
+    let got: Result<Chunk, Error> = provide { std.tasks.Tasks.Deterministic, Spill.None } { try {
+        let s = text_set(files.view_linear(), 0, [true], Folders {}, FileArgs { hive: .Some(false) }, [], false)?
+        assert s.set.cols.len() == 4 && s.set.cols[1].name == "name"
+        assert s.set.cols[0].ty == .Int && s.set.cols[2].ty == .Date && s.set.cols[3].ty == .Float
+        s.read(files.view_linear(), 0, [1, 3])?
+    } }
+    files.drain_with({ move f => f.close() })
+    let c = move got?
+    let a = c.cols[0].arg()
+    assert c.len == 2 && std.bytes.eq(a.text(0), b"Ann, \"A\"") && !a.is_valid(1) && c.cols[1].floats[1] == 2.0
+}
+
+test "files are cut between records, whatever is in quotes" {
+    provide { std.tasks.Tasks.Deterministic, Spill.None } {
+        for words in [["a", "bc", "", "def"], ["\"a\nb\"", "\"\"\"\n\"", "x", "\"\n\n\n\""], ["5\" pipe", "a", "\"q\n\"", "it\"s"], ["\"\"", "\"\"\"\"", "\",\n,\"", "1\r"]] {
+            for seed in 0..40u64 {
+                let text = ""
+                let ends: Vec<u64> = [0]
+                for i in 0..30u64 {
+                    text.push(words[(mix_bits(seed * 1000 + i) % 4)])
+                    text.push(",")
+                    text.push(words[(mix_bits(seed * 1000 + i + 500) % 4)])
+                    text.push("\n")
+                    ends.push(text.len())
+                }
+                for size in [1u64, 3, 10, 50] {
+                    let at: u64 = 0
+                    for x in cut_text(std.bytes.of_str(text), 0, ',', size)? { assert x.0 == at && x.1 > at && ends.contains(x.1); at = x.1 }
+                    assert at == text.len()
+                }
+            }
+        }
+    }
+}

@@ -1,17 +1,14 @@
 namespace bloodyduck
 
-@derive(Copy)
-pub struct CsvOptions { pub header: Option<bool> = .None, pub delim: Option<u8> = .None }
-
 /// Rows looked at when guessing column types.
 const SAMPLE: u64 = 2000
 
 /// One field: where its text is, and whether it was quoted.
 @derive(Copy)
-priv struct Cell { from: u64, to: u64, quoted: bool, escaped: bool }
+pub struct Cell { from: u64, to: u64, quoted: bool, escaped: bool }
 
 /// Reads one record starting at `at` and moves `at` past it.
-priv fn record(d: [u8], mut at: u64, delim: u8, mut out: Vec<Cell>) fails { Error } {
+pub fn record(d: [u8], mut at: u64, delim: u8, mut out: Vec<Cell>) fails { Error } {
     out.clear()
     let n = d.len()
     loop {
@@ -81,14 +78,9 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
     }
 }
 
-/// Parses CSV into a table. With `want`, columns get those names and types; otherwise they are guessed.
-pub fn read_csv(move data: Vec<u8>, opts: CsvOptions, want: Vec<ColDef>) -> Table needs { std.tasks.Tasks, Spill } fails { Error } {
-    let (cols, groups) = read_csvs([("", move data)], [true], FileArgs { header: opts.header, delim: opts.delim, hive: .Some(false) }, want, false)?
-    Table { name: "", cols: [ColDef { name: c.name.clone(), ty: c.ty } for c in cols], groups }
-}
-
-/// What the start of a file tells about it. `end` is where it stopped reading.
-pub struct Look { cols: Vec<ColDef>, header: bool, delim: u8, from: u64, first: Vec<str>, end: u64 = 0 }
+/// What the start of a file tells about it. `end` is where it stopped reading, and `width` about how
+/// many bytes a record takes.
+pub struct Look { cols: Vec<ColDef>, header: bool, delim: u8, from: u64, first: Vec<str>, end: u64 = 0, width: f64 = 1.0 }
 
 pub fn look(d: [u8], header: Option<bool>, delim: Option<u8>, want: Vec<ColDef>) -> Look fails { Error } {
     if d.len() >= 4 && std.bytes.eq(d[0..4], b"PAR1") { fail Error.new("Invalid Input Error: this is a Parquet file; read it with read_parquet()") }
@@ -122,92 +114,7 @@ pub fn look(d: [u8], header: Option<bool>, delim: Option<u8>, want: Vec<ColDef>)
             cols.push(ColDef { name: if header && names[i].len() > 0 { names[i].clone() } else { "column$i" }, ty: types[i] })
         }
     }
-    Look { cols, header, delim, from: if header { body } else { start }, first: names, end: at }
-}
-
-/// The start of a file: as much as `look` looks at.
-pub fn csv_start(path: str, key: FileArgs) -> Vec<u8> needs { Files } fails { Error } {
-    let map = Files.map(path)?
-    let d: [u8] = map.view_of()
-    let got: Result<Vec<u8>, Error> = try { d[0..look(d, key.header, key.delim, [])?.end].to_vec() }
-    map.close() catch { std.os.Errno { .. } => {} }
-    match move got { .Ok(v) => v, .Err(e) => { let Error { msg } = move e; fail Error.new("$msg (\"$path\")") } }
-}
-
-/// Reads CSV files, given as paths and contents, as one table. Those that are not in `keep` only have
-/// a say in its columns. `virt` is for `unite`.
-pub fn read_csvs(files: Vec<(str, Vec<u8>)>, keep: Vec<bool>, key: FileArgs, want: Vec<ColDef>, virt: bool) -> (Vec<SetCol>, Vec<Chunk>) needs { std.tasks.Tasks, Spill } fails { Error } {
-    let looks: Vec<Look> = []
-    let found = std.tasks.par_map_dynamic(files, 1, { f => let r: Result<Look, Error> = try look(f.1, key.header, key.delim, want); r })
-    for r in move found { match move r { .Ok(l) => looks.push(move l), .Err(e) => fail in_file(e.msg, files, looks.len()) } }
-    // Empty files say nothing about the columns.
-    let from: Vec<u64> = [k for k in 0..files.len() if files[k].1.len() > 0]
-    if from.len() == 0 { from.push(0) }
-    let head = from[0]
-    for k in from {
-        // The names of the first file, seen again, are a header, even over a column of text.
-        let l = looks[k]
-        if key.header.is_none() && looks[head].header && !l.header && l.first.len() > 0 && l.first.all({ n => looks[head].cols.any({ c => same(c.name, n) }) }) { looks[k] = look(files[k].1, .Some(true), key.delim, want)? }
-    }
-    let set = if want.len() > 0 {
-        FileSet { key: key.clone(), cols: [SetCol { name: c.name.clone(), ty: c.ty } for c in want], parts: [SetPart { cols: Vec.from_fn(want.len(), { i => i }) } for _ in from] }
-    } else { unite(key, [Head { path: files[from[i]].0.clone(), cols: looks[from[i]].cols.clone(), at: from[i] } for i in 0..from.len()], folders_of(key, [f.0.clone() for f in files])?, true, virt)? }
-    for c in mut set.cols { if c.ty == .Null { c.ty = .Str } }
-
-    let pieces: Vec<(u64, u64, u64)> = []
-    for i in 0..from.len() {
-        let k = from[i]
-        if !keep[k] { continue }
-        let d: [u8] = files[k].1
-        // Each column is read as the type it has in the set. The ones that are left out fit in text.
-        for j in 0..looks[k].cols.len() {
-            let ty: Type = .Str
-            for c in 0..set.cols.len() { if set.parts[i].cols[c] == j { ty = set.cols[c].ty } }
-            looks[k].cols[j].ty = ty
-        }
-        // Files without quotes can be cut at any line break and parsed in parallel.
-        let quotes = std.bytes.find_byte(d, looks[k].from, d.len(), '"') < d.len()
-        let size: u64 = 8388608
-        let a = looks[k].from
-        while a < d.len() {
-            let z = if quotes || d.len() - a <= size { d.len() } else { std.num.min(std.bytes.find_byte(d, a + size, d.len(), '\n') + 1, d.len()) }
-            pieces.push((i, a, z))
-            a = z
-        }
-    }
-    let parts = std.tasks.par_map_dynamic(pieces, 1, { p =>
-        let l = looks[from[p.0]]
-        if is_stopping() { return Piece { chunks: [], error: .None } }
-        let got = parse_piece(files[from[p.0]].1, p.1, p.2, l.delim, l.cols)
-        let Piece { chunks, error } = move got
-        let out = Piece { chunks: [], error }
-        for c in move chunks { out.chunks.push(arrange(move c, set, p.0)) }
-        out
-    })
-    Spill.check()?
-    let out: Vec<Chunk> = []
-    let k: u64 = 0
-    for p in move parts {
-        let Piece { chunks, error } = move p
-        if error is .Some(m) { fail in_file(if want.len() == 0 { "$m; name the column types with CREATE TABLE and COPY if the guess was wrong" } else { m.clone() }, files, from[pieces[k].0]) }
-        out.append_move(move chunks)
-        k += 1
-    }
-    let FileSet { cols, .. } = move set
-    (cols, out)
-}
-
-priv fn in_file(m: str, files: Vec<(str, Vec<u8>)>, at: u64) -> Error { Error.new(if files.len() == 1 { m.clone() } else { "$m (\"${files[at].0}\")" }) }
-
-/// Puts the columns of a file in the order of the set, and adds the ones that are not in the file.
-priv fn arrange(move c: Chunk, s: FileSet, part: u64) -> Chunk {
-    let p = s.parts[part]
-    let out = Chunk { len: c.len, cols: [] }
-    for i in 0..s.cols.len() {
-        let from = p.cols[i]
-        out.cols.push(if from == NONE { Column.nulls(s.cols[i].ty, c.len) } else if from >= FIXED { fixed_column(p.fixed[from - FIXED], c.len) } else { std.mem.replace(mut c.cols[from], Column.new(.Null)) })
-    }
-    out.with_stats()
+    Look { cols, header, delim, from: if header { body } else { start }, first: names, end: at, width: if seen > 0 { (at - body).to_f64() / seen.to_f64() } else { std.num.max(at - start, 1).to_f64() } }
 }
 
 priv fn guess_header(d: [u8], first: Vec<Cell>, types: Vec<Type>, want: Vec<ColDef>) -> bool {
@@ -224,38 +131,8 @@ priv fn guess_header(d: [u8], first: Vec<Cell>, types: Vec<Type>, want: Vec<ColD
     all_text && want.len() == 0
 }
 
-priv struct Piece { chunks: Vec<Chunk>, error: Option<str> = .None }
-
-priv fn parse_piece(d: [u8], from: u64, to: u64, delim: u8, cols: Vec<ColDef>) -> Piece {
-    let out: Vec<Chunk> = []
-    try {
-        let part = d[..to]
-        let at = from
-        let cells: Vec<Cell> = []
-        let cur: Vec<Column> = []
-        let len: u64 = 0
-        for c in cols { cur.push(Column.new(c.ty)) }
-        while at < to {
-            record(part, mut at, delim, mut cells)?
-            if cells.len() != cols.len() {
-                if cells.len() == 1 && cells[0].from == cells[0].to { continue }
-                fail Error.new("Invalid Input Error: expected ${cols.len()} CSV columns but found ${cells.len()} near byte ${cells[0].from}")
-            }
-            for i in 0..cells.len() { store(mut cur[i], part, cells[i], cols[i])? }
-            len += 1
-            if len == GROUP_ROWS {
-                out.push(Chunk { len, cols: std.mem.take(mut cur) })
-                for c in cols { cur.push(Column.new(c.ty)) }
-                len = 0
-            }
-        }
-        if len > 0 { out.push(Chunk { len, cols: cur }) }
-        Piece { chunks: out }
-    } catch { Error { msg } => Piece { chunks: [], error: .Some(msg) } }
-}
-
 /// Appends one field. An empty unquoted field is null.
-priv fn store(mut c: Column, d: [u8], cell: Cell, def: ColDef) fails { Error } {
+pub fn store(mut c: Column, d: [u8], cell: Cell, def: ColDef) fails { Error } {
     let s = d[cell.from..cell.to]
     if s.len() == 0 && !cell.quoted {
         if def.not_null { fail Error.new("Constraint Error: column \"${def.name}\" cannot be null") }
@@ -328,14 +205,4 @@ priv fn quote(mut out: Vec<u8>, s: [u8], delim: u8, mark_empty: bool) {
     out.push('"')
     for c in s { if c == '"' { out.push('"') }; out.push(c) }
     out.push('"')
-}
-
-test "CSV guesses names and types and handles quotes" {
-    let text = "id,name,when,score\n1,\"Ann, \"\"A\"\"\",2024-01-02,1.5\n2,,2024-01-03,2\n"
-    let data = std.bytes.of_str(text)
-    let t = provide { std.tasks.Tasks.Deterministic, Spill.None } { read_csv(move data, CsvOptions {}, [])? }
-    assert t.cols.len() == 4 && t.cols[1].name == "name"
-    assert t.cols[0].ty == .Int && t.cols[2].ty == .Date && t.cols[3].ty == .Float
-    let a = t.groups[0].cols[1].arg()
-    assert std.bytes.eq(a.text(0), b"Ann, \"A\"") && !a.is_valid(1)
 }

@@ -58,6 +58,8 @@ pub struct Pipe {
     /// and which columns of the set are read.
     set: Option<view FileSet> = .None
     links: [Link]
+    csvs: [TextSet]
+    texts: [TextFile]
     from: Vec<(u64, u64)>
     set_cols: Vec<u64>
     types: Vec<Type>
@@ -283,7 +285,7 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     let types: Vec<Type> = if linked { [] } else if !ready && cur.kind == .Scan { [db.tables[cur.table].cols[c].ty for c in cols] } else { [f.ty for f in cur.fields] }
     let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
     if left != NONE { width = std.num.min(width, std.num.max(left / 8 / (GROUP_ROWS * 8 * (cols.len() + 1)), 2)) }
-    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: ready || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace }
+    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, csvs: db.csvs, texts: db.texts.view_linear(), from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: ready || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace }
     if db.trace.is_on() {
         let top = if pipe.goal.agg is .Some(a) { a.tag } else if pipe.goal.top is .Some(t) { t.tag } else { NONE }
         pipe.tags = [cur.tag]
@@ -403,7 +405,7 @@ priv fn unpack_early(p: Pipe) -> Vec<Vec<Column>> needs { std.tasks.Tasks, Spill
     for at in 0..p.chunks.len() {
         let c = p.chunks[at]
         // Smaller ones are done before another thread wakes up.
-        if c.cols.len() > 0 || c.len < 16384 || can_skip(p, c) || (p.hints.len() > 0 && c.stats.len() > 0 && hints_skip(p, c)) { continue }
+        if c.cols.len() > 0 || c.len < 16384 || c.is_text() || can_skip(p, c) || (p.hints.len() > 0 && c.stats.len() > 0 && hints_skip(p, c)) { continue }
         for i in 0..p.cols.len() { jobs.push((at, i)) }
     }
     if jobs.len() == 0 { return out }
@@ -448,17 +450,23 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             if p.hints.len() > 0 && c.stats.len() > 0 && hints_skip(p, c) { continue }
             let early = at < p.ready.len() && p.ready[at].len() > 0
             let stored = c.cols.len() == 0
+            let len = c.len
             if early {}
             else if p.set is .Some(q) { held.clear(); for k in p.set_cols { held.push(q.load(p.links, p.from[at].0, p.from[at].1, k)?) } }
+            else if c.is_text() {
+                let x = p.csvs[c.places[0].at].read(p.texts, c.places[0].size, p.cols)?
+                len = x.len
+                held = x.cols
+            }
             else if stored {
                 while held.len() < p.cols.len() { held.push(Column.new(p.types[held.len()])) }
                 for i in 0..p.cols.len() { p.load(c, i, mut held[i])? }
                 if p.once && p.goal.agg.is_none() { c.free_temp() }
             }
             let from: u64 = 0
-            while from < c.len {
+            while from < len {
                 Spill.check()?
-                let to = std.num.min(from + VEC, c.len)
+                let to = std.num.min(from + VEC, len)
                 let cols: Vec<Arg> = []
                 for i in 0..p.cols.len() { if early { cols.push(p.ready[at][i].window(from, to)) } else if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) } }
                 screen(p, Batch { cols, len: to - from, seed: Spill.ticket() }, mut trials, mut s)?
