@@ -46,19 +46,33 @@ jobs:
           fi
           ls -l bin
           bin/bloodyduck -c "select 'it runs' as answer"
+          tools/build-lib.sh
         env: { NAME: "${{ matrix.name }}" }
+      - name: Get the Python packages that the library works with
+        run: |
+          python3 -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/pip" install -q --only-binary :all: pandas==3.1.2 pyarrow==27.0.0
       - name: Make the TPC-H data
         run: bench/tpch_data.sh 0.1
       - name: Test
-        run: python3 tests/all.py 3
+        run: '"$RUNNER_TEMP/python/bin/python" tests/all.py 3'
       - name: Pack
         run: |
           mkdir -p out/bloodyduck
           cp bin/bloodyduck README.md LICENSE out/bloodyduck/
           tar -C out -czf "out/bloodyduck-$NAME.tar.gz" bloodyduck
+          mkdir -p out/libbloodyduck
+          cp bin/libbloodyduck.* lib/bloodyduck.h LICENSE out/libbloodyduck/
+          tar -C out -czf "out/libbloodyduck-$NAME.tar.gz" libbloodyduck
+          python3 tools/build-wheel.py bin/libbloodyduck.* "$NAME"
+          # The wheel has to work where the repository is not.
+          "$RUNNER_TEMP/python/bin/pip" install -q --no-index out/*.whl
+          cd "$RUNNER_TEMP" && python/bin/python -c "import bloodyduck; print(bloodyduck.__file__, bloodyduck.connect().execute('select 40 + 2').fetchall())"
         env: { NAME: "${{ matrix.name }}" }
       - uses: actions/upload-artifact@v7
         with:
           name: bloodyduck-${{ matrix.name }}
-          path: out/bloodyduck-${{ matrix.name }}.tar.gz
+          path: |
+            out/*.tar.gz
+            out/*.whl
           if-no-files-found: error

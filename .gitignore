@@ -7,3 +7,4 @@
 *.bdb.tmp
 __pycache__/
 .claude/settings.local.json
+/out/

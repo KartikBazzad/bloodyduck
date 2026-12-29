@@ -37,6 +37,9 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | `SUMMARIZE`, `DESCRIBE`, `SHOW TABLES`, `EXPLAIN [ANALYZE]` | See [Looking around](#looking-around) |
 | `SET memory_limit = '2GB'`, `SET temp_directory = '...'` | `'none'` turns the limit off |
 
+Programs that use the [Python package](PYTHON.md#values-from-your-program) or the [C library](C.md) can leave values open, as `?`, `$1` or `$name`. They
+can stand wherever an expression can, and in a `LIMIT`, but not in a view or a `DEFAULT`.
+
 A failed statement inside a transaction leaves only one way on: ending the transaction.
 
 ## Changing tables
@@ -601,7 +604,7 @@ which may be columns. `QUALIFY` filters by the result.
 a fixed size, as in `INT[3]`. No BLOB, TIME, UUID or INTERVAL values: an interval can only be written directly after `+` or
 `-`, or in `date_add()`, `time_bucket()` and window frames. No time zones.
 
-**Statements.** No indexes, constraints other than `NOT NULL`, sequences, macros, schemas, `ATTACH`, prepared statements,
+**Statements.** No indexes, constraints other than `NOT NULL`, sequences, macros, schemas, `ATTACH`, `PREPARE` and `EXECUTE`,
 `MERGE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING` or savepoints.
 
 **Queries.**

@@ -1,7 +1,11 @@
 namespace bloodyduck
 
 @derive(Copy, Eq)
-pub enum TokKind { Word, Quoted, Number, Text, Sym, End }
+pub enum TokKind {
+    Word, Quoted, Number, Text, Sym, End
+    /// A value that is left open: `?`, `$1` or `$name`. The text is its name or number.
+    Open
+}
 
 /// `at` and `end` are where it is in the text.
 pub struct Tok { pub kind: TokKind, pub text: str, pub at: u64, pub end: u64 = 0 }
@@ -15,6 +19,8 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
     let n = s.len()
     let out: Vec<Tok> = []
     let i: u64 = 0
+    // How many `?` came so far.
+    let marks: u64 = 0
     while i < n {
         let c = s[i]
         let last = out.len()
@@ -53,6 +59,18 @@ pub fn lex(sql: str) -> Vec<Tok> fails { Error } {
                 i = end + mark.len()
                 continue
             }
+            while k < n && (is_word_start(s[k]) || is_digit(s[k])) { k += 1 }
+            if k > i + 1 {
+                out.push(Tok { kind: .Open, text: std.text.from_utf8_lossy(s[i + 1..k]), at })
+                i = k
+                continue
+            }
+        }
+        if c == '?' {
+            marks += 1
+            i += 1
+            out.push(Tok { kind: .Open, text: "$marks", at })
+            continue
         }
         if is_word_start(c) {
             while i < n && (is_word_start(s[i]) || is_digit(s[i]) || s[i] == '$') { i += 1 }

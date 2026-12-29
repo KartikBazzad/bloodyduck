@@ -30,9 +30,33 @@ for name in ("docs/GUIDE.md", "docs/SQL.md"):
                 elif body != last: bad += 1; print(f"FAIL {name}: the output is not what the document says:\n{last}")
         if out: path.write_text("".join(out) + text[end:])
 
+# The pages for programs. Each block of Python goes on from the ones before, and prints what is behind it.
+def check(name, blocks, got):
+    global bad
+    for (kind, body, want), out in zip(blocks, got):
+        if (want or "") != out: bad += 1; print(f"FAIL {name}: this printed\n{out}\n     and not\n{want}\n     {body[:200]}")
+def examples(name, kind):
+    return re.findall(r"```(" + kind + r")\n(.*?)```(?:\n```text\n(.*?)```)?", (ROOT / name).read_text(), re.S)
+library = next(iter((ROOT / "bin").glob("libbloodyduck.*")), None)
+if library:
+    with tempfile.TemporaryDirectory() as tmp:
+        py = examples("docs/PYTHON.md", "python")
+        try: import pandas, pyarrow
+        except ImportError: py = py[:next(i for i, b in enumerate(py) if ".df()" in b[1])]; print("without pandas and pyarrow, only the first examples of docs/PYTHON.md run")
+        p = subprocess.run([sys.executable, "-c", "\nprint(end='\\x01')\n".join(b[1] for b in py)], capture_output=True, text=True, cwd=tmp, timeout=100, env={**os.environ, "PYTHONPATH": str(ROOT / "python")})
+        if p.returncode: bad += 1; print("FAIL docs/PYTHON.md:", p.stderr[-600:])
+        else: check("docs/PYTHON.md", py, p.stdout.split("\x01"))
+        c = examples("docs/C.md", "c")
+        (pathlib.Path(tmp) / "birds.c").write_text(c[0][1])
+        p = run(f"cc -Wall -Wextra -Werror birds.c -I '{ROOT}/lib' -L '{library.parent}' -lbloodyduck -Wl,-rpath,'{library.parent}' -o birds && ./birds", tmp)
+        if p.returncode: bad += 1; print("FAIL docs/C.md:", p.stderr[-600:])
+        check("docs/C.md", c, [p.stdout])
+        done += len(py) + len(c)
+else: print("skipped: the examples in Python and C, because tools/build-lib.sh has not built the library")
+
 # README examples need files that are not there, so only its links are checked, like all others.
 def anchor(h): return re.sub(r"[^\w\- ]", "", h.lower()).strip().replace(" ", "-")
-for name in ("README.md", "docs/GUIDE.md", "docs/SQL.md", "docs/DESIGN.md", "docs/ROADMAP.md"):
+for name in ("README.md", "docs/GUIDE.md", "docs/SQL.md", "docs/DESIGN.md", "docs/ROADMAP.md", "docs/PYTHON.md", "docs/C.md"):
     for to in re.findall(r"\]\(([^)]+)\)", (ROOT / name).read_text()):
         if to.startswith("http"): continue
         file, _, part = to.partition("#")

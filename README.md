@@ -5,7 +5,7 @@ An analytical SQL database in the style of DuckDB, written in
 it, and a database is one file.
 
 [Try it in your browser](https://kartikbazzad.github.io/bloodyduck/) ·
-[Guide](docs/GUIDE.md) · [SQL reference](docs/SQL.md) · [How it works](docs/DESIGN.md)
+[Guide](docs/GUIDE.md) · [SQL reference](docs/SQL.md) · [Python](docs/PYTHON.md) · [C](docs/C.md) · [How it works](docs/DESIGN.md)
 
 ```sql
 select year, species, count(*) as sightings, median(birds) as typical
@@ -28,6 +28,7 @@ Later versions will read the database files of this one.
   windows move to a temporary file when they have to.
 - **Keeps data safe.** Transactions, checksums on every block, and saves that survive a crash or a
   power cut.
+- **Runs inside your program,** from [Python](docs/PYTHON.md), with results as pandas, Arrow or polars tables, and from [C](docs/C.md).
 - **Has a real shell**, with line editing, history and Tab completion.
 - **Runs in a web page**, as 3.1 MB of WebAssembly.
 
@@ -57,6 +58,15 @@ bloodyduck -c "select species, count(*) from 'sightings.parquet' group by specie
 
 The [guide](docs/GUIDE.md) goes on from here, with made-up data you can create yourself.
 
+In Python it looks like this. The package comes with the releases from version 0.7 on, and until then you can [build it](#work-on-it):
+
+```python
+import bloodyduck
+
+con = bloodyduck.connect("birds.bdb")
+df = con.execute("select species, count(*) as n from 'sightings.parquet' where year = ? group by all", [2024]).df()
+```
+
 ## Speed
 
 TPC-H at scale 1 on an Apple M4, against DuckDB 2.0.0. All 22 answers are the same to the last digit.
@@ -80,7 +90,7 @@ On average, by geometric mean, a query takes 1.05 times as long as in DuckDB. It
 
 ## Not there yet
 
-Maps, a library for C and Python, constraints other than `NOT NULL`, time zones, and DECIMAL
+Maps, constraints other than `NOT NULL`, time zones, and DECIMAL
 values of more than about 18 digits. [The whole list](docs/SQL.md#not-supported) has the details, and the [roadmap](docs/ROADMAP.md) what comes next.
 BloodyDuck refuses what it cannot do, and never rounds behind your back.
 
@@ -93,6 +103,17 @@ blood build bloodyduck.main -o bin/bloodyduck
 ```
 
 `tools/build-linux.sh` makes the programs for Linux, on Linux or a Mac. It also needs clang 16 and zig 0.17.
+
+`tools/build-lib.sh` makes the library for C, `bin/libbloodyduck.dylib` or `.so`, with clang on a Mac and zig on Linux. The Python package in
+`python/` finds it there:
+
+```bash
+tools/build-lib.sh
+PYTHONPATH=python python3 -c "import bloodyduck; print(bloodyduck.connect().execute('select 42').fetchall())"
+```
+
+`python3 tools/build-wheel.py bin/libbloodyduck.dylib macos-arm64` packs both into a file for `pip install`, in `out/`. For
+Linux, name the `.so` and `linux-x64` or `linux-arm64`.
 
 | Command | Checks |
 |---|---|
@@ -111,6 +132,7 @@ blood build bloodyduck.main -o bin/bloodyduck
 | `python3 tests/limits.py` | Queries with very little memory |
 | `python3 tests/durability.py` | Killing the program while it writes |
 | `python3 tests/shell.py` | Typing into the shell |
+| `python3 tests/library.py` | The C library and the Python package, also with pandas and pyarrow if they are there |
 | `python3 tests/docs.py` | Every example in these documents |
 
 Most of them compare with the `duckdb` command, so it has to be installed.

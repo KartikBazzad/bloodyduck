@@ -1,0 +1,144 @@
+namespace bloodyduck
+
+// Results for other programs, in the layout of Apache Arrow: https://arrow.apache.org/docs/format/
+// The C side of the library, lib/bloodyduck.c, takes them piece by piece and builds what Arrow's C
+// interface asks for. An array comes as a node, then its buffers, then the arrays inside it.
+
+/// Who takes the arrays.
+pub shareable service Taker {
+    /// The next array: its rows, the nulls among them, and how many buffers and arrays follow. The first
+    /// buffer is a bitmap of the rows that are not null, which is empty if all are.
+    fn node(rows: u64, nulls: u64, buffers: u32, kids: u32)
+    fn bytes(b: [u8])
+    fn shorts(b: [i32])
+    fn longs(b: [i64])
+    fn reals(b: [f64])
+}
+
+/// Rows of a batch, unless they hold much text.
+const BATCH: u64 = 122880
+/// Bytes of text in a batch. Offsets have 31 bits.
+const MOST_TEXT: u64 = 500000000
+
+/// The format of a type, as Arrow writes it.
+pub fn arrow_format(t: Type) -> str {
+    match t {
+        .Null => "n"
+        .Bool => "b"
+        .Int => "l"
+        .Float => "g"
+        .Str | .Json => "u"
+        .Date => "tdD"
+        .Time => "tsu:"
+        .Dec { w, s } => "d:$w,$s"
+        .List { .. } => "+l"
+        .Struct { .. } => "+s"
+    }
+}
+
+/// The types inside a type. What has no name in SQL gets one: Arrow calls it "item" in lists, and the
+/// fields of `row(1, 2)` are counted.
+pub fn arrow_kids(t: Type) -> Vec<Member> {
+    if t.is_list() { return [Member { name: "item", ty: t.item() }] }
+    let ms = t.members()
+    for i in 0..ms.len() { if ms[i].name.len() == 0 { ms[i].name = "${i + 1}" } }
+    ms
+}
+
+/// Bytes of text in rows `from..to`, or a little more.
+priv fn text_in(c: Column, from: u64, to: u64) -> u64 {
+    if !c.ty.is_bytes() || to == from { return 0 }
+    if c.codes.len() == 0 { return (c.offs[to] - c.offs[from]).to_u64() }
+    let n: u64 = 0
+    for k in c.codes[from..to] { n += (c.offs[k.to_u64() + 1] - c.offs[k.to_u64()]).to_u64() }
+    n
+}
+
+/// How far a batch that starts at row `from` can go.
+pub fn batch_end(c: Chunk, from: u64) -> u64 fails { Error } {
+    let to = std.num.min(from + BATCH, c.len)
+    loop {
+        let most: u64 = 0
+        for x in c.cols { most = std.num.max(most, text_in(x, from, to)) }
+        if most <= MOST_TEXT { return to }
+        if to - from == 1 {
+            if most < 2000000000 { return to }
+            fail Error.new("Out of Range Error: a value of ${show_size(most)} is too large to hand over")
+        }
+        to = from + (to - from) / 2
+    }
+}
+
+priv fn bitmap(b: [u8], mut ones: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>((b.len() + 7) / 8, 0)
+    ones = 0
+    for i in 0..b.len() { if b[i] != 0 { out[i / 8] |= 1u8 << (i % 8).to_u8(); ones += 1 } }
+    out
+}
+
+pub fn put_array(a: Arg) needs { Taker } {
+    if a.ty == .Null { Taker.node(a.len, a.len, 0, 0); return }
+    let good: u64 = a.len
+    let valid = if a.valid.len() > 0 { bitmap(a.valid, mut good) } else { [] }
+    if good == a.len { valid = [] }
+    let nulls = a.len - good
+    let kids: Vec<Column> = [Column.new(m.ty) for m in arrow_kids(a.full())]
+    Taker.node(a.len, nulls, if a.ty == .Struct { 1 } else if a.ty is .Str | .Json { 3 } else { 2 }, kids.len().to_u32())
+    Taker.bytes(valid)
+    match a.ty {
+        .Bool => { let ones: u64 = 0; Taker.bytes(bitmap(a.bools, mut ones)) }
+        .Int | .Time => Taker.longs(a.ints)
+        .Float => Taker.reals(a.floats)
+        .Date => Taker.shorts([x.to_i32() for x in a.ints])
+        .Dec { .. } => {
+            let wide: Vec<i64> = Vec.with_capacity(a.len * 2)
+            for x in a.ints { wide.push(x); wide.push(x >> 63) }
+            Taker.longs(wide)
+        }
+        .Str | .Json => {
+            let ends: Vec<i32> = Vec.with_capacity(a.len + 1)
+            if a.codes.len() == 0 {
+                let first = if a.offs.len() > 0 { a.offs[0] } else { 0 }
+                for x in a.offs { ends.push((x - first).to_i32()) }
+                if ends.len() == 0 { ends.push(0) }
+                Taker.shorts(ends)
+                Taker.bytes(if a.offs.len() > 0 { a.bytes[first.to_u64()..a.offs[a.len].to_u64()] } else { a.bytes[0..0] })
+            } else {
+                let all: Vec<u8> = []
+                ends.push(0)
+                for i in 0..a.len { if a.is_valid(i) { all.push_bytes(a.text(i)) }; ends.push(all.len().to_i32()) }
+                Taker.shorts(ends)
+                Taker.bytes(all)
+            }
+        }
+        .List => {
+            let ends: Vec<i32> = Vec.with_capacity(a.len + 1)
+            ends.push(0)
+            for i in 0..a.len {
+                if a.is_valid(i) {
+                    let s = a.text(i)
+                    let at: u64 = 0
+                    while at < s.len() { let end = elem_end(s, at, a.of); kids[0].push_elem(s[at..end]); at = end }
+                }
+                ends.push(kids[0].len.to_i32())
+            }
+            Taker.shorts(ends)
+        }
+        .Struct => {
+            let of: Vec<Vec<u8>> = [k.ty.shape() for k in kids]
+            for i in 0..a.len {
+                let ok = a.is_valid(i)
+                let s = a.text(i)
+                let at: u64 = 0
+                for k in 0..kids.len() {
+                    if !ok { kids[k].push_elem([TAG_NULL]); continue }
+                    let end = elem_end(s, at, of[k])
+                    kids[k].push_elem(s[at..end])
+                    at = end
+                }
+            }
+        }
+        .Null => {}
+    }
+    for k in kids { put_array(k.arg()) }
+}

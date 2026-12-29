@@ -1,0 +1,69 @@
+namespace bloodyduck
+
+// What the shell and the library both need around the engine.
+
+/// `Compact` rewrites the whole file, and `Commit` ends the open transaction.
+@derive(Copy)
+pub enum Write { Changes, Compact, Commit }
+
+/// Saves changes to the database file, if there is one.
+pub fn write_db(mut db: Db, how: Write) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let problem = ""
+    match move std.mem.replace(mut db.disk, .None) {
+        .None => {}
+        .Some(d) => {
+            try { match how { .Changes => d.save(mut db)?, .Compact => d.compact(mut db)?, .Commit => d.commit_txn(mut db)? } } catch { Error { msg } => { problem = msg } }
+            match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+        }
+    }
+    if problem.len() > 0 { fail Error.new(problem) }
+}
+
+/// Runs a CHECKPOINT, or a COMMIT with changes to save. False if it is another statement.
+pub fn save_or_end(mut db: Db, s: Stmt) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if s.kind == .Checkpoint {
+        db.allow(s)?
+        write_db(mut db, .Compact)?
+        return true
+    }
+    if s.kind != .Commit || !db.can_commit() || !db.has_changes() { return false }
+    // The changes are safe before anyone is told so.
+    if db.disk.is_some() { write_db(mut db, .Commit)? } else { let _ = db.keep() }
+    true
+}
+
+/// Microseconds since 1970 by the clock on the wall.
+pub fn local_time() -> i64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let zone = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => 0 }
+    t.ns.div_floor(1000) + zone * 1000000
+}
+
+extern service Machine {
+    fn sysconf(name: i32) -> i64 = "sysconf"
+}
+
+/// Temporary data goes next to the database: /tmp may itself be in memory.
+pub fn keep_near(path: str) needs { Spill } {
+    let dir: Option<str> = try std.path.parent(path)
+    Spill.set_folder(dir ?? ".")
+}
+
+/// Bytes of memory that the program may use: the machine's, or fewer in a container.
+pub fn memory_size() -> u64 needs { Machine, std.sys.Fs } {
+    // The page count and page size have different numbers on Linux and macOS.
+    let linux = std.os.target() == .Linux
+    let pages = Machine.sysconf(if linux { 85 } else { 200 })
+    let page = Machine.sysconf(if linux { 30 } else { 29 })
+    let all = if pages > 0 && page > 0 { pages.to_u64() * page.to_u64() } else { NONE }
+    if linux {
+        for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+            // Without a limit this is "max", or more than any machine has.
+            let text = std.sys.Fs.read_text(path) catch { _ => continue }
+            let own: Option<u64> = try std.num.parse_u64(text.trim())
+            if own is .Some(n) { all = std.num.min(all, n) }
+        }
+    }
+    all
+}
+

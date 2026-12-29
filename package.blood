@@ -6,6 +6,6 @@ Package {
     // The browser build hands results to JavaScript through one imported function. sysconf tells how
         // much memory the machine has.
     ffi: Ffi {
-        symbols: ["bduck_emit", "bduck_clock", "bduck_run", "sysconf"]
+        symbols: ["bduck_*", "sysconf"]
     }
 }

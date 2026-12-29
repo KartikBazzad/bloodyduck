@@ -9,7 +9,7 @@ every core. This document explains how it works inside. To use it, read the [gui
 - [Storage](#storage) · [Transactions](#transactions) · [Larger than memory](#larger-than-memory)
 - [Subqueries](#subqueries) · [Recursion and ASOF joins](#recursion-and-asof-joins) · [Regular expressions](#regular-expressions) · [Views and defaults](#views-and-defaults)
 - [Parquet](#parquet) · [Many files as one table](#many-files-as-one-table)
-- [Shell](#shell) · [How it is tested](#how-it-is-tested) · [Known weak spots](#known-weak-spots)
+- [Shell](#shell) · [The library](#the-library) · [How it is tested](#how-it-is-tested) · [Known weak spots](#known-weak-spots)
 - [Measurements that started it](#measurements-that-started-it)
 
 ## Layers
@@ -85,6 +85,10 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
 | `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
+| `library` `arrow` | [The library](#the-library), and results as Arrow arrays |
+| `host` | What the program and the library need from the machine: memory, the clock, saving |
+
+`lib/` has the C side of the library, and `python/` the package on top of it.
 
 ## Storage
 
@@ -354,9 +358,28 @@ it does no input or output. `src/shell.blood` does the rest.
   the session.
 - **Plain lines** are read, as before, when input or output is not a terminal or `TERM` is `dumb`.
 
+## The library
+
+`lib/bloodyduck.c` is a thin layer of C around the engine, and `lib/bloodyduck.h` is all that others see of it. Blood wants to own
+the thread it runs in, and a program that calls a library owns its threads itself. So each open database has a thread
+of its own, which never leaves Blood. It waits for a statement, runs it with the workers it always uses, and hands
+over the rows as Arrow arrays.
+
+- **Rows** go through a queue that holds 8 batches or 256 MB. When it is full the engine waits, so a result can be larger than
+  memory. Tables have no locks for readers, so only one statement can run. When another one comes, the rest of the
+  first result is moved out of the way into memory, up to 1 GB.
+- **Leaving early** is not an error: a program that reads ten rows of a million and goes on keeps its transaction.
+- **Stopping** uses the file descriptor of the shell's Ctrl-C, here a pipe that `bduck_interrupt()` writes to.
+- **Open values** are constants by the time the query is planned. The parser puts them in, so row groups and folders are
+  skipped as if the value had been typed. Nothing is pasted into the SQL text. The query is parsed and planned anew for each run, which takes well under a millisecond for most.
+- **Python** reaches the library with `ctypes`, so one package fits every version of Python, and there is no compiler or
+  other package in the way. Columns are copied as a whole and taken apart by Python's own C code: a million rows of tuples take about 0.1 s.
+  Ctrl-C needs a trick, as Python cannot react while it waits for C: a thread reads the signals from
+  `signal.set_wakeup_fd()` and interrupts the query.
+
 ## Linux
 
-The program for Linux is one static file, linked with the musl C library, so it does not matter which
+The library for Linux needs glibc 2.28 or newer, since Python needs a C library too. The program for Linux is one static file, linked with the musl C library, so it does not matter which
 distribution runs it, or how old it is. `tools/build-linux.sh` makes it on Linux and on macOS: Blood and
 clang compile, and `zig cc` links. The x86-64 build needs a processor with AVX2.
 
@@ -404,7 +427,8 @@ kinds of processor.
 | `tests/json_files.py` | JSON files in every layout, with odd white space, texts full of quotes and brackets, and types that differ from row to row, compared with DuckDB. Also options, files written here and there, files larger than the memory limit, and files damaged at random, which must be refused when DuckDB does. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
-| `tests/docs.py` | Runs every example in the guide and the reference, compares the output that is shown, and checks that the reference names every function. |
+| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, and files. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` and results that are left unread. At last the 2,394 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas. |
+| `tests/docs.py` | Runs every example in the guide, the reference and the pages for Python and C, compares the output that is shown, and checks that the reference names every function. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 
 ## Known weak spots

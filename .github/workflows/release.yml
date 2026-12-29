@@ -36,8 +36,8 @@ jobs:
       - name: Publish
         run: |
           cd out
-          sha256sum bloodyduck-*.tar.gz | tee SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" bloodyduck-*.tar.gz SHA256SUMS --verify-tag --title "BloodyDuck ${GITHUB_REF_NAME#v}" --notes-file ../docs/RELEASE.md
+          sha256sum *.tar.gz *.whl | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" *.tar.gz *.whl SHA256SUMS --verify-tag --title "BloodyDuck ${GITHUB_REF_NAME#v}" --notes-file ../docs/RELEASE.md
         env: { GH_TOKEN: "${{ github.token }}" }
       - name: Install it as anyone would
         run: |

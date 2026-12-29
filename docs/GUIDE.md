@@ -618,3 +618,5 @@ bin/bloodyduck birds.bdb -readonly -json -c "select max(day) as last from sighti
 
 The program ends with a status other than 0 when a statement fails, and writes the message to standard
 error. `-c` can be given more than once.
+
+Programs in [Python](PYTHON.md) and [C](C.md) can also have the database inside of them, with no second process.

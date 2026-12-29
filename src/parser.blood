@@ -1,6 +1,17 @@
 namespace bloodyduck
 
-pub struct Parser { pub toks: Vec<Tok>, pub i: u64 = 0, pub src: str = "", pub deep: u64 = 0, pub nest: u64 = 0 }
+pub struct Parser {
+    pub toks: Vec<Tok>
+    pub i: u64 = 0
+    pub src: str = ""
+    pub deep: u64 = 0
+    pub nest: u64 = 0
+    /// What stands for the values that are left open.
+    pub given: Vec<Given> = []
+}
+
+/// A value for `?`, `$1` or `$name` in a statement: a constant, or a cast of one.
+pub struct Given { pub name: str, pub value: Expr }
 
 /// Words that end an expression or table, so they cannot be a bare alias.
 const RESERVED: [str; 44] = [
@@ -17,8 +28,18 @@ pub fn is_reserved(w: str) -> bool {
 }
 
 /// Parses one or more statements separated by `;`.
-pub fn parse(sql: str) -> Vec<Stmt> fails { Error } {
-    let p = Parser { toks: lex(sql)?, src: sql.clone() }
+pub fn parse(sql: str) -> Vec<Stmt> fails { Error } { parse_with(sql, [])? }
+
+/// The names of the values that are left open in `sql`, each once.
+pub fn open_values(sql: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for t in lex(sql)? { if t.kind == .Open && !out.any({ x => x == t.text }) { out.push(t.text.clone()) } }
+    out
+}
+
+/// The same, with values for what is left open.
+pub fn parse_with(sql: str, move given: Vec<Given>) -> Vec<Stmt> fails { Error } {
+    let p = Parser { toks: lex(sql)?, src: sql.clone(), given }
     let out: Vec<Stmt> = []
     loop {
         while p.eat(";") {}
@@ -74,7 +95,22 @@ pub fn Parser.ident(mut p: Parser) -> str fails { Error } {
     s
 }
 
+/// Whether text in quotes comes next, or a value that is given as text.
+pub fn Parser.is_text(p: Parser) -> bool {
+    let t = p.toks[p.i]
+    t.kind == .Text || (t.kind == .Open && p.given.any({ g => g.name == t.text && g.value.op == .Const && g.value.ty == .Str }))
+}
+
+/// The value for the `?` or `$name` that comes next.
+priv fn Parser.given(mut p: Parser) -> Expr fails { Error } {
+    let name = p.toks[p.i].text.clone()
+    for g in p.given { if g.name == name { p.i += 1; return g.value.clone() } }
+    let number: Option<u64> = try std.num.parse_u64(name)
+    fail bad(if number.is_some() { "there is no value for parameter $name" } else { "there is no value for the parameter \"$$$name\"" })
+}
+
 pub fn Parser.text(mut p: Parser) -> str fails { Error } {
+    if p.toks[p.i].kind == .Open && p.is_text() { return p.given()?.text.clone() }
     if p.toks[p.i].kind != .Text { fail p.unexpected("a quoted string") }
     let s = p.toks[p.i].text.clone()
     p.i += 1
@@ -138,6 +174,11 @@ pub fn Parser.table_name(mut p: Parser) -> str fails { Error } {
 /// The text from token `from` up to the current one.
 pub fn Parser.text_since(p: Parser, from: u64) -> str { std.text.from_utf8_lossy(std.bytes.of_str(p.src)[p.toks[from].at..p.toks[p.i - 1].end]) }
 
+/// What is kept as text cannot have values that are only given now.
+priv fn Parser.no_open(p: Parser, from: u64) fails { Error } {
+    for t in p.toks[from..p.i] { if t.kind == .Open { fail bad("a view or a DEFAULT cannot have parameters") } }
+}
+
 pub fn Parser.is_query(p: Parser) -> bool { p.is("select") || p.is("with") || p.is("values") || p.is("from") }
 
 pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
@@ -193,7 +234,7 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         if p.eat("show_tables") { return Stmt { kind: .ShowTables } }
         if !p.eat("table_info") { fail Error.new("Not implemented: PRAGMA ${p.toks[p.i].text}; there is table_info('t') and show_tables") }
         p.need("(")?
-        let f = From { kind: .Func, name: "pragma_table_info", args: [Expr.str_const(if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? })] }
+        let f = From { kind: .Func, name: "pragma_table_info", args: [Expr.str_const(if p.is_text() { p.text()? } else { p.ident()? })] }
         p.need(")")?
         return Stmt { kind: .Query, query: [Select { items: [Item { expr: Expr.leaf(.Star) }], from: [move f] }] }
     }
@@ -230,6 +271,7 @@ pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
     if p.eat("as") {
         let from = p.i
         s.query.push(p.select()?)
+        if s.kind == .CreateView { p.no_open(from)? }
         s.text = p.text_since(from)
         if s.kind == .CreateTable && p.eat("with") { s.empty = p.eat("no"); p.need("data")? }
         return s
@@ -261,6 +303,7 @@ pub fn Parser.column(mut p: Parser) -> ColDef fails { Error } {
 pub fn Parser.default_text(mut p: Parser) -> str fails { Error } {
     let from = p.i
     if has_query(p.other()?) { fail bad("a DEFAULT cannot have subqueries") }
+    p.no_open(from)?
     p.text_since(from)
 }
 
@@ -349,7 +392,7 @@ pub fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
                 if d.len() != 1 { fail Error.new("Parser Error: a delimiter must be one byte") }
                 s.delim = .Some(d.byte(0))
             } else if p.eat("format") {
-                s.format = if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? }
+                s.format = if p.is_text() { p.text()? } else { p.ident()? }
                 if !one_of(s.format.lower(), ["csv", "parquet", "json"]) { fail Error.new("Not implemented: files can be CSV, JSON or Parquet, not ${s.format}") }
             } else if p.eat("array") {
                 s.form = .Some(if p.on_or_off() { JsonForm.Array } else { JsonForm.Lines })
@@ -357,7 +400,7 @@ pub fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
                 if s.split.by.len() > 0 { fail Error.new("Parser Error: PARTITION_BY is given twice") }
                 let many = p.eat("(")
                 loop {
-                    s.split.by.push(if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? })
+                    s.split.by.push(if p.is_text() { p.text()? } else { p.ident()? })
                     if !many || !p.eat(",") { break }
                 }
                 if many { p.need(")")? }
@@ -595,7 +638,7 @@ pub fn Parser.items(mut p: Parser) -> Vec<Item> fails { Error } {
         if first { p.i += 1 }
         let expr = p.expr()?
         if first {}
-        else if p.eat("as") { alias = if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? } }
+        else if p.eat("as") { alias = if p.is_text() { p.text()? } else { p.ident()? } }
         else if p.toks[p.i].kind == .Quoted || (p.toks[p.i].kind == .Word && !is_reserved(p.toks[p.i].text)) { alias = p.ident()? }
         out.push(Item { expr, alias })
         if !p.eat(",") { break }
@@ -1073,7 +1116,7 @@ priv fn Parser.struct_items(mut p: Parser) -> Expr fails { Error } {
     let e = Expr { op: .Call, text: "struct_pack" }
     if p.is("}") { fail Error.new("Not implemented: a struct without fields") }
     loop {
-        let name = if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? }
+        let name = if p.is_text() { p.text()? } else { p.ident()? }
         p.need(":")?
         e.args.push(Expr { op: .Call, text: NAMED, qual: name, args: [p.expr()?] })
         if !p.eat(",") { break }
@@ -1163,6 +1206,7 @@ pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
         return e
     }
     if kind == .Text { return Expr.str_const(p.text()?) }
+    if kind == .Open { return p.given()? }
     if p.eat("*") { return p.star("")? }
     if p.eat("[") { return p.list_items()? }
     if p.eat("{") { return p.struct_items()? }
@@ -1236,7 +1280,7 @@ pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
         }
         if p.is("extract") && p.is_at(1, "(") {
             p.i += 2
-            let part = if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? }
+            let part = if p.is_text() { p.text()? } else { p.ident()? }
             p.need("from")?
             let e = p.expr()?
             p.need(")")?

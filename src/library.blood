@@ -1,0 +1,160 @@
+namespace bloodyduck
+
+// The engine as a library for other programs, see lib/bloodyduck.h. Each open database has a thread
+// of its own, which stays in `bduck_serve` until the database is closed. There it has its tables, its workers
+// and its settings, and waits for requests. The C side, lib/bloodyduck.c, hands them in, and takes the rows
+// out while they are worked out. It lets this side wait when nobody reads them, so a result need not fit in memory.
+
+/// The other side. `at` is the database that a call is about.
+shareable extern service Client {
+    /// Waits for the next request: 1 to look at a statement, 2 to run it, 0 to close.
+    fn wait(at: u64) -> i32 = "bduck_client_wait"
+    /// The parts of a request: 0 is the text, or first of all the path. After that come three for each
+    /// value: its name, the type to cast it to, and the value.
+    fn parts(at: u64) -> u32 = "bduck_client_parts"
+    fn size(at: u64, part: u32) -> u64 = "bduck_client_size"
+    /// What a value is: 0 NULL, 1 BOOLEAN, 2 BIGINT, 3 DOUBLE, 4 VARCHAR, 5 text to cast.
+    fn kind(at: u64, part: u32) -> i32 = "bduck_client_kind"
+    fn take(at: u64, part: u32, mut into: [u8]) = "bduck_client_take"
+    fn number(at: u64, part: u32) -> i64 = "bduck_client_number"
+    fn real(at: u64, part: u32) -> f64 = "bduck_client_real"
+    fn flags(at: u64) -> u32 = "bduck_client_flags"
+    /// Has something to read when the statement should stop.
+    fn stop_fd(at: u64) -> i32 = "bduck_client_stop_fd"
+    fn parameter(at: u64, name: [u8]) = "bduck_client_parameter"
+    /// A column of the result, or what is inside the one before. `ty` is its type in SQL.
+    fn field(at: u64, name: [u8], format: [u8], ty: [u8], kids: u32) = "bduck_client_field"
+    fn node(at: u64, rows: u64, nulls: u64, buffers: u32, kids: u32) = "bduck_client_node"
+    fn bytes(at: u64, b: [u8]) = "bduck_client_bytes"
+    fn shorts(at: u64, b: [i32]) = "bduck_client_shorts"
+    fn longs(at: u64, b: [i64]) = "bduck_client_longs"
+    fn reals(at: u64, b: [f64]) = "bduck_client_reals"
+    /// The batch is complete. Waits while there are enough of them. 1 if nobody wants more.
+    fn batch(at: u64) -> i32 = "bduck_client_batch"
+    /// The request is done. `changed` is -1 for statements that change no rows.
+    fn done(at: u64, changed: i64, problem: [u8]) = "bduck_client_done"
+}
+
+layer Taker.Client(at: u64): Taker needs { Client } {
+    fn node(rows: u64, nulls: u64, buffers: u32, kids: u32) { Client.node(at, rows, nulls, buffers, kids) }
+    fn bytes(b: [u8]) { Client.bytes(at, b) }
+    fn shorts(b: [i32]) { Client.shorts(at, b) }
+    fn longs(b: [i64]) { Client.longs(at, b) }
+    fn reals(b: [f64]) { Client.reals(at, b) }
+}
+
+priv fn part(at: u64, i: u32) -> str needs { Client } {
+    let b = Vec.filled<u8>(Client.size(at, i), 0)
+    if b.len() > 0 { Client.take(at, i, mut b) }
+    std.text.from_utf8_lossy(b)
+}
+
+/// The values that the request gives.
+priv fn values(at: u64) -> Vec<Given> needs { Client } fails { Error } {
+    let out: Vec<Given> = []
+    let i: u32 = 1
+    while i + 2 < Client.parts(at) {
+        let value = match Client.kind(at, i + 2) {
+            1 => Expr.bool_const(Client.number(at, i + 2) != 0)
+            2 => Expr.int_const(Client.number(at, i + 2))
+            3 => Expr { op: .Const, ty: .Float, float: Client.real(at, i + 2) }
+            4 => Expr.str_const(part(at, i + 2))
+            5 => Expr { op: .Cast, ty: read_type(part(at, i + 1))?, args: [Expr.str_const(part(at, i + 2))] }
+            _ => Expr.leaf(.Const)
+        }
+        out.push(Given { name: part(at, i), value })
+        i += 3
+    }
+    out
+}
+
+priv fn put_field(at: u64, name: str, ty: Type) needs { Client } {
+    let kids = arrow_kids(ty)
+    Client.field(at, name, arrow_format(ty), ty.name(), kids.len().to_u32())
+    for k in kids { put_field(at, k.name, k.ty) }
+}
+
+priv fn put_rows(at: u64, chunks: Vec<Chunk>) needs { Client, Taker } fails { Error } {
+    for c in chunks {
+        let from: u64 = 0
+        while from < c.len {
+            let to = batch_end(c, from)?
+            Taker.node(to - from, 0, 1, c.cols.len().to_u32())
+            Taker.bytes([])
+            for x in c.cols { put_array(x.window(from, to)) }
+            if Client.batch(at) != 0 { fail Error.new(ENOUGH.clone()) }
+            from = to
+        }
+    }
+}
+
+/// Runs the statements of a request. The rows of the last one go out.
+priv fn serve(mut db: Db, at: u64) -> i64 needs { Client, Taker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Files, Spill } fails { Error } {
+    let all = parse_with(part(at, 0), values(at)?)?
+    let changed: i64 = -1
+    for i in 0..all.len() {
+        Spill.check()?
+        changed = -1
+        if save_or_end(mut db, all[i])? { continue }
+        db.set_clock(local_time())
+        let last = i + 1 == all.len()
+        let first = true
+        let o = run_showing(mut db, all[i], { fields, move chunks, _ => try {
+            if !last { return Result.Ok(()) }
+            if first { for f in fields { put_field(at, f.name, f.ty) } }
+            first = false
+            put_rows(at, chunks)?
+        } })?
+        if last && o.rel is .Some(r) {
+            for f in r.fields { put_field(at, f.name, f.ty) }
+            put_rows(at, r.chunks)?
+        }
+        if o.changed is .Some(n) { changed = n.to_i64() }
+        if o.dirty { write_db(mut db, .Changes)? }
+    }
+    changed
+}
+
+/// Stays until the database is closed. Returns 1, or 0 if there was a bug and it had to stop.
+@export("bduck_serve")
+@target(os = "linux", os = "macos")
+pub fn bduck_serve(at: u64) -> i32 {
+    provide { Client, Machine, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        provide { Files.Disk, Spill.Disk, Taker.Client(at) } {
+            let most = memory_size()
+            if most != NONE { Spill.set_limit(most / 10 * 6) }
+            Spill.set_folder(std.sys.temp_dir())
+            let db = Db.new()
+            let path = part(at, 0)
+            let readonly = Client.flags(at) & 1 != 0
+            let problem = ""
+            if path.len() > 0 {
+                try { let d = open_disk(path, readonly, mut db)?; match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
+                if problem.len() == 0 && !readonly { keep_near(path) }
+            }
+            Client.done(at, -1, problem)
+            Spill.watch(Client.stop_fd(at))
+            loop {
+                let what = Client.wait(at)
+                if what == 0 { break }
+                let changed: i64 = -1
+                problem = ""
+                try {
+                    if what == 1 {
+                        for name in open_values(part(at, 0))? { Client.parameter(at, name) }
+                        // Anything can stand for a value here, as only the grammar is looked at.
+                        let _ = parse_with(part(at, 0), [Given { name: n.clone(), value: Expr.str_const("csv") } for n in open_values(part(at, 0))?])?
+                    } else { changed = serve(mut db, at)? }
+                } catch { Error { msg } => { problem = msg } }
+                Spill.clear()
+                Client.done(at, changed, if problem == ENOUGH { "" } else { problem })
+            }
+            Spill.watch(-1)
+            db.take_back()
+            db.trim()
+            match move std.mem.replace(mut db.disk, .None) { .Some(d) => d.close(), .None => {} }
+            db.close()
+        }
+    }
+    1
+}

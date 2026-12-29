@@ -30,6 +30,9 @@ pub fn query(db: Db, q: Select) -> Rel needs { std.tasks.Tasks, Files, Spill } f
     execute(move p, db)?
 }
 
+/// What `show` fails with when it wants no more rows.
+pub const ENOUGH: str = "enough"
+
 /// Runs one statement against `db`. In a transaction, only COMMIT makes the outcome `dirty`, and an
 /// error leaves nothing to do but to end it.
 pub fn run_stmt(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
@@ -61,7 +64,8 @@ pub fn run_showing(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         o
     } catch { Error { msg } => {
         Spill.clear()
-        db.break_txn()
+        // Nothing went wrong with a query if only nobody wants more of its rows.
+        if msg != ENOUGH { db.break_txn() }
         if db.txn.is_none() { db.trim() }
         fail Error { msg }
     } }
