@@ -52,6 +52,13 @@ pub fn put_elem(mut out: Vec<u8>, a: Arg, i: u64) {
     }
 }
 
+/// Adds a null of type `ty`.
+pub fn put_no_elem(mut out: Vec<u8>, ty: Type) {
+    out.push(TAG_NULL)
+    let pad: u64 = match ty { .Str | .List { .. } | .Struct { .. } | .Null => 0, .Bool => 1, .Dec { w, .. } => if w > 18 { 16 } else { 8 }, _ => 8 }
+    for _ in 0..pad { out.push(0) }
+}
+
 pub fn put_escaped(mut out: Vec<u8>, s: [u8]) {
     let plain = for c in s { if c < 2 { break false } } else { true }
     if plain { out.push_bytes(s) } else { for c in s { if c < 2 { out.push(1); out.push(c + 1) } else { out.push(c) } } }
@@ -163,9 +170,11 @@ pub fn check_size(c: Column, name: str) fails { Error } { if c.bytes.len() > 400
 
 // ---------------------------------------------------------------- as text
 
+priv fn is_white(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
 /// Text inside a list is put in quotes when it could be read as something else.
 pub fn put_quoted(mut out: Vec<u8>, s: [u8]) {
-    let plain = s.len() > 0 && s[0] > ' ' && s[s.len() - 1] > ' ' && !(s.len() == 4 && std.text.from_utf8_lossy(s).lower() == "null")
+    let plain = s.len() > 0 && !is_white(s[0]) && !is_white(s[s.len() - 1]) && !(s.len() == 4 && std.text.from_utf8_lossy(s).lower() == "null")
     for c in s { if c is '\'' | '"' | '\\' | ',' | '[' | ']' | '{' | '}' | '(' | ')' | ':' | '=' { plain = false; break } }
     if plain { out.push_bytes(s); return }
     out.push('\'')

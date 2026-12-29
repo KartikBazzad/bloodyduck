@@ -4,24 +4,23 @@ What comes next, in order, and why. What works today is in the [SQL reference](S
 
 BloodyDuck answers all 22 TPC-H queries at about DuckDB's speed, there are programs to download for macOS and
 Linux, and most of the SQL people type every day works. Files larger than memory can be imported, changed and
-exported. Regular expressions, lists and structs work too.
-What gets in the way now is reading nested data from files.
+exported. Regular expressions work too, and so do lists and structs, also in Parquet files.
+What gets in the way now is JSON, the other common form of nested data.
 
 | | Step | Size | What you can do after it |
 |---|---|---|---|
-| 1 | [Nested Parquet and JSON](#1-nested-parquet-and-json) | Large | Read nested Parquet and JSON files |
+| 1 | [JSON files](#1-json-files) | Medium | Query JSON files as they are |
 | 2 | [Use it from other programs](#2-use-it-from-other-programs) | Medium | Call it from C and Python |
 
-Medium is about as much as transactions or reading many files, and large is several of those.
+Medium is about as much as transactions or reading many files.
 
-## 1. Nested Parquet and JSON
+## 1. JSON files
 
-Lists and structs are done, in tables and in CSV files. What is left, in parts that each work on their own:
+`read_json()` and `from 'x.json'`, for files with one array or with one object per line. The types come from
+the first rows, as for CSV: objects become structs and arrays become lists, which now exist everywhere else. Then
+`copy ... to 'x.json'`, and functions such as `json_extract()` for JSON inside a column of text.
 
-1. Lists and structs in Parquet files, for reading and writing.
-2. `read_json()`, which now has types to read into.
-
-**Done when** Parquet files with nested columns, from Spark and DuckDB, read the same in both.
+**Done when** JSON files, also many at once and larger than memory, read the same as in DuckDB.
 
 ## 2. Use it from other programs
 
@@ -37,7 +36,8 @@ change once others use it. If somebody wants it earlier, it can move up.
   schemas and `ATTACH`.
 - **Safari, Firefox and a phone** for the web page. So far it has been tested in Chrome.
 - **Speed.** On average a TPC-H query takes 1.05 times as long as in DuckDB. Q18 (1.8 times) and Q1 (1.4 times) are the
-  worst, and both are about grouping. Reading Parquet takes 1.2 times as long and writing it 1.3 times.
+  worst, and both are about grouping. Reading Parquet takes 1.2 times as long and writing it 1.3 times. A query for one
+  field of a struct in a Parquet file still reads all of its fields.
 - **DECIMAL with 38 digits**, which also gives exact sums of large numbers. Lists and structs already have room for it.
 - **Time zones, TIME and INTERVAL values**, when somebody needs them.
 - **The shell:** searching the history with Ctrl-R, and tables that line up with wide characters.

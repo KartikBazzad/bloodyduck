@@ -79,7 +79,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `nested` `list_funcs` `structs` | [Lists and structs](#lists-and-structs) and their functions |
 | `regex` `pattern` `automaton` `unicode` | [Regular expressions](#regular-expressions) |
 | `load` | Rows on their way into a table, and out of memory |
-| `parquet` `csv` `texts` `files` | Reading other files, one or many |
+| `parquet` `parquet_nested` `csv` `texts` `files` | Reading other files, one or many |
 | `export` `parquet_write` `partition` | Writing files, and folders of them |
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
@@ -266,14 +266,19 @@ scan: a Parquet row group is a row group, its min/max statistics skip it, and on
 query needs are decoded. Dictionary-coded text keeps its codes. The number of entries in a
 dictionary tells the optimizer how many distinct texts there are.
 
-- **Reads** all page versions and encodings of flat columns, with no compression, Snappy, Gzip,
+- **Reads** all page versions and encodings, with no compression, Snappy, Gzip,
   Zstandard or LZ4_RAW. Snappy and LZ4 are written here; the other two come from Blood's library.
-- **Refuses** nested columns, binary, UUID, TIME, INTERVAL and half floats, but only when a query
+- **Refuses** binary, UUID, TIME, INTERVAL and half floats, but only when a query
   uses them. Timestamps finer than a microsecond, decimals over 64 bits, Brotli and encrypted
   files are errors too.
 - **Changes** FLOAT to DOUBLE, and gives timestamps with a time zone in UTC.
 - **Writes** version 1 pages with Snappy, a dictionary where it is smaller, and min/max for
   integers, dates, timestamps and decimals.
+- **Nested columns** are flat ones in a file, one for each leaf of the type. With each value come two small numbers:
+  how much of the way down to it is there, and which of the lists around it goes on. `parquet_nested` puts the leaves
+  back together in the bytes that [lists and structs](#lists-and-structs) are made of, and takes them apart for writing.
+  There are several ways to write a list down in a schema, and it knows those that the format describes. A query for one field still reads the whole struct, and
+  no block is skipped by what is inside one.
 
 ## Many files as one table
 
@@ -376,6 +381,7 @@ kinds of processor.
 | `tests/regex.py` | Random patterns, options and texts, with patterns as constants and out of a column, compared with DuckDB. Also that what DuckDB refuses is refused. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
+| `tests/parquet_nested.py` | The same for lists and structs. The hand-made files have random types, nested up to four deep, in the layouts that other programs use, with rows that go on in the next page. The values that went in must come out, also after a copy. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
 | `tests/docs.py` | Runs every example in the guide and the reference, compares the output that is shown, and checks that the reference names every function. |
@@ -384,7 +390,7 @@ kinds of processor.
 ## Known weak spots
 
 - Q18 and Q1 of TPC-H take 1.8 and 1.4 times as long as in DuckDB. Both are heavy aggregations.
-- Queries on Parquet take 1.2 times as long, and writing it 1.3 times.
+- Queries on Parquet take 1.2 times as long, and writing it 1.3 times. With lists and structs it is 1.1 to 1.7 times.
 - Temporary tables and the hashed side of some joins have to fit in memory. The
   [reference](SQL.md#not-supported) lists the cases.
 - The first change to a file of an older version rewrites all of it, and needs the space for both.

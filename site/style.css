@@ -118,12 +118,21 @@ h3 { font-weight: 700; font-size: 1.3125rem; line-height: 1.3; letter-spacing: -
 .support { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2.5rem 4rem; margin-top: 2.5rem; }
 .support ul { padding-left: 1.15rem; margin-top: .75rem; max-width: 34rem; } .support li { padding: .2rem 0; } .support li::marker { color: var(--blood); }
 .support div + div li::marker { color: var(--bill); }
+.road { display: grid; grid-template-columns: 3fr 2fr; gap: 2.5rem 4rem; margin-top: 2.75rem; }
+.road ul { padding-left: 1.15rem; margin: .75rem 0 2.25rem; } .road li { padding: .2rem 0; } .road ul li::marker { color: var(--bill); }
+/* The line is solid as far as the work has come, and dashed from there. */
+.steps { list-style: none; margin: 0; padding: 0; } .steps li { position: relative; display: grid; grid-template-columns: 3.25rem 1fr; gap: 2.75rem; padding: 0 0 1.5rem; }
+.steps span { line-height: 1.7; color: var(--soft); font-variant-numeric: tabular-nums; } .steps p { max-width: 30rem; color: var(--soft); }
+.steps li::before { content: ""; position: absolute; left: 3.85rem; top: .3rem; box-sizing: border-box; width: 1.35rem; height: 1.35rem; border-radius: 50%; border: 3px solid var(--bill); background: #fff; z-index: 1; }
+.steps li::after { content: ""; position: absolute; left: calc(4.525rem - 1.5px); top: .8rem; height: 100%; border-left: 3px dashed var(--bill); }
+.steps .done::before { background: var(--blood); border-color: var(--blood); } .steps .done::after { border-left: 3px solid var(--blood); }
+.steps .done:has(+ li:not(.done))::after { border-left: 3px dashed var(--bill); } .steps li:last-child::after { display: none; }
 pre { margin-top: 1.75rem; background: var(--mist); border-radius: 6px; padding: 1.25rem 1.5rem; overflow-x: auto; font: .9375rem/1.7 var(--mono); }
 p code { font: .92em var(--mono); }
 .caution { margin-top: 1.5rem; max-width: 40rem; }
 
 @media (max-width: 60rem) {
-  .sky, .bench, .parts, .support { grid-template-columns: 1fr; }
+  .sky, .bench, .parts, .support, .road { grid-template-columns: 1fr; }
   .sky { gap: 0; } .pitch { padding: 1rem 0 2rem; }
   .bench > .answer { height: 15rem; } textarea { height: 13rem; }
 }

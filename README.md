@@ -79,7 +79,7 @@ On average, by geometric mean, a query takes 1.05 times as long as in DuckDB. It
 
 ## Not there yet
 
-JSON, lists and structs in Parquet files, maps, constraints other than `NOT NULL`, time zones, and DECIMAL
+JSON files, maps, constraints other than `NOT NULL`, time zones, and DECIMAL
 values of more than about 18 digits. [The whole list](docs/SQL.md#not-supported) has the details, and the [roadmap](docs/ROADMAP.md) what comes next.
 BloodyDuck refuses what it cannot do, and never rounds behind your back.
 
@@ -103,6 +103,7 @@ blood build bloodyduck.main -o bin/bloodyduck
 | `python3 tests/files.py` | Many files as one table |
 | `python3 tests/partition.py` | Writing folders with `PARTITION_BY` |
 | `python3 tests/parquet.py` | Parquet in every encoding, and damaged files |
+| `python3 tests/parquet_nested.py` | Lists and structs in Parquet files |
 | `python3 tests/transactions.py 100 1` | Random statements in and out of transactions |
 | `python3 tests/regex.py` | Random regular expressions against DuckDB |
 | `python3 tests/limits.py` | Queries with very little memory |

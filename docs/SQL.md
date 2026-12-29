@@ -362,7 +362,8 @@ Folder values are BIGINT, DATE or TIMESTAMP when every one of them is written in
 otherwise. `month=01` is text, because of the zero. `__HIVE_DEFAULT_PARTITION__` is NULL.
 
 Parquet files may use any page version or encoding, and Snappy, Gzip, Zstandard, LZ4_RAW or no
-compression. Lists, structs, binary, UUID, TIME and half floats are refused, but only if a query uses them.
+compression. Nested columns become [lists](#lists) and [structs](#structs), and a MAP a list of structs with a `key` and a
+`value`. Binary, UUID, TIME and half floats are refused, but only if a query uses them.
 
 ## Writing files
 
@@ -372,8 +373,14 @@ copy (select species, count(*) as n from birds group by species) to 'counts.csv'
 copy birds to 'export.txt' (format parquet);
 ```
 
-CSV files hold [lists](#lists) and [structs](#structs) as text like `[1, 2]` and `{'a': 1}`, which `COPY ... FROM` reads back into
-columns of these types. They cannot go into Parquet files yet.
+[Lists](#lists) and [structs](#structs) keep their types in Parquet files, where other programs can read them too:
+
+```sql
+copy (select species, list(birds) as counts, {'first': min(day), 'last': max(day)} as seen from birds group by species) to 'seen.parquet';
+select species, len(counts), seen.first from 'seen.parquet';
+```
+
+In CSV files they are text like `[1, 2]` and `{'a': 1}`, which `COPY ... FROM` reads back into columns of these types.
 
 The format follows from the name, or from `FORMAT csv` or `FORMAT parquet`. Parquet files are compressed
 with Snappy. The file is written while the query runs, under another name. It gets its own name when it is
@@ -477,6 +484,10 @@ which may be columns. `QUALIFY` filters by the result.
   never rounded. A written number that does not fit is read as DOUBLE.
 - **`list_distinct`** keeps the order of the list. DuckDB's result comes in any order.
 - **`[]` on its own** makes a column of BIGINT[] in a new table. DuckDB's cannot hold values.
+- **`-0.0` in a list or struct** becomes `0.0`.
+- **A MAP in a Parquet file** is read as a list of structs. DuckDB has a type for it.
+- **Lists of structs with one field, from old Parquet writers:** where the format says that the struct is the element,
+  BloodyDuck keeps it. DuckDB gives a list of the field.
 - **A struct with a number in one row and text in another** needs a CAST, as do lists. DuckDB makes both text.
 - **`now()`** is a TIMESTAMP in local time. DuckDB's has a time zone.
 - **`approx_quantile`** gives the exact value, and `approx_count_distinct` another estimate than DuckDB's, usually
@@ -513,7 +524,7 @@ a fixed size, as in `INT[3]`. No BLOB, TIME, UUID or INTERVAL values: an interva
 **Functions.** No `\C` in a pattern. No `format()`, `printf()`, `hash()` or `uuid()`, and no functions behind a point, as in
 `s.upper()`. `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
 
-**Files.** No lists or structs in Parquet, neither for reading nor for writing. No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No JSON or Excel, and no files from the web.
+**Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No JSON or Excel, and no files from the web.
 
 **Size.** These have to fit in memory, whatever the limit says: temporary tables, a database without a file, the
 rows a recursive query finds, the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg`, `list` or `mode`, and the hashed side of an outer,

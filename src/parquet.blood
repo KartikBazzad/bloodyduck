@@ -29,40 +29,48 @@ pub struct PqCol {
     leaf: u64
     /// Why the column cannot be read, if it cannot.
     pub why: str
+    /// The levels of a value that is there, for a leaf of a nested column.
+    max_def: u8 = 0
+    max_rep: u8 = 0
+    /// How a nested column is built from its leaves. Empty for others.
+    tree: Vec<PqNode> = []
 }
 
 /// Where a column of a row group sits in the file.
 @derive(Copy)
-priv struct Span { at: u64, size: u64, codec: i64 }
+priv struct Span { at: u64, size: u64, codec: i64, n: u64 }
 
 pub struct Parquet {
     pub cols: Vec<PqCol>
     /// Row counts and value ranges. The chunks hold no columns.
     pub groups: Vec<Chunk>
+    /// The leaves of all nested columns.
+    leaves: Vec<PqCol> = []
+    /// For each row group, those of `cols` and then those of `leaves`. The first are unused for nested columns.
     spans: Vec<Vec<Span>>
 }
 
 /// An opened Parquet file, mapped into memory while a statement uses it.
 pub linear struct Link { pub path: str, pub map: std.ReadMap, pub pq: Parquet }
 
-priv fn torn() -> Error { Error.new("IO Error: the Parquet file is damaged") }
+fn torn() -> Error { Error.new("IO Error: the Parquet file is damaged") }
 
 // ---------------------------------------------------------------- Thrift
 
 /// Any Thrift value. Fields of a struct and elements of a list are `kids`, told apart by `id`.
-priv struct Node { id: i64, kind: u8 = 0, int: i64 = 0, from: u64 = 0, to: u64 = 0, kids: Vec<Node> = [] }
+struct Node { id: i64, kind: u8 = 0, int: i64 = 0, from: u64 = 0, to: u64 = 0, kids: Vec<Node> = [] }
 
 const T_DOUBLE: u8 = 7
 const T_BYTES: u8 = 8
 const T_LIST: u8 = 9
 const T_STRUCT: u8 = 12
 
-priv fn Node.get(n: Node, id: i64) -> Option<view Node> from { n } {
+fn Node.get(n: Node, id: i64) -> Option<view Node> from { n } {
     for i in 0..n.kids.len() { if n.kids[i].id == id { return n.kids.get_view(i) } }
     .None
 }
 
-priv fn Node.num(n: Node, id: i64) -> Option<i64> { if n.get(id) is .Some(k) { .Some(k.int) } else { .None } }
+fn Node.num(n: Node, id: i64) -> Option<i64> { if n.get(id) is .Some(k) { .Some(k.int) } else { .None } }
 
 priv fn Node.count(n: Node, id: i64) -> u64 fails { Error } {
     let v = n.num(id) ?? fail torn()
@@ -70,7 +78,7 @@ priv fn Node.count(n: Node, id: i64) -> u64 fails { Error } {
     v.to_u64()
 }
 
-priv fn Node.bytes(n: Node, id: i64, d: [u8]) -> [u8] from { d } { if n.get(id) is .Some(k) { d[k.from..k.to] } else { d[0..0] } }
+fn Node.bytes(n: Node, id: i64, d: [u8]) -> [u8] from { d } { if n.get(id) is .Some(k) { d[k.from..k.to] } else { d[0..0] } }
 
 priv fn varint(d: [u8], mut at: u64) -> u64 fails { Error } {
     let v: u64 = 0
@@ -166,9 +174,11 @@ pub fn read_footer(d: [u8], path: str) -> Parquet fails { Error } {
     let leaf: u64 = 0
     for _ in 0..(schema.kids[0].num(5) ?? 0).to_u64() {
         let e = schema.kids.get_view(i) ?? fail torn()
-        if e.num(5) is .Some(_) {
-            q.cols.push(PqCol { name: std.text.from_utf8_lossy(e.bytes(4, meta)), ty: .Str, phys: P_BYTES, size: 0, fix: .None, optional: true, leaf, why: "a nested type" })
-            skip_branch(schema.kids, mut i, mut leaf, 0)?
+        if e.num(1).is_none() || e.num(3) == .Some(2) {
+            let name = std.text.from_utf8_lossy(e.bytes(4, meta))
+            let why = ""
+            let tree = branch(schema.kids, mut i, mut leaf, meta, 0, 0, 0, mut q.leaves, mut why)?
+            q.cols.push(PqCol { name, ty: tree.ty.clone(), phys: P_BYTES, size: 0, fix: .None, optional: true, leaf: 0, why, tree: [tree] })
             continue
         }
         q.cols.push(column_of(e, leaf, meta)?)
@@ -181,7 +191,10 @@ pub fn read_footer(d: [u8], path: str) -> Parquet fails { Error } {
         let parts = g.get(1) ?? fail torn()
         let c = Chunk { len: g.count(3)?, cols: [] }
         let spans: Vec<Span> = []
-        for k in q.cols {
+        for i in 0..q.cols.len() + q.leaves.len() {
+            let inner = i >= q.cols.len()
+            let k: view PqCol = if inner { q.leaves[i - q.cols.len()] } else { q.cols[i] }
+            if k.tree.len() > 0 { spans.push(Span { at: 0, size: 0, codec: 0, n: 0 }); c.stats.push(Stat {}); continue }
             let part = parts.kids.get_view(k.leaf) ?? fail torn()
             if part.bytes(1, meta).len() > 0 { fail Error.new("Not implemented: \"$path\" keeps its data in other files") }
             let m = part.get(3) ?? fail torn()
@@ -190,9 +203,10 @@ pub fn read_footer(d: [u8], path: str) -> Parquet fails { Error } {
             if m.num(11) is .Some(p) && p > 0 && p.to_u64() < start { start = p.to_u64() }
             let len = m.count(7)?
             if start > end || len > end - start { fail torn() }
-            if k.why.len() == 0 && m.count(5)? != c.len { fail torn() }
-            spans.push(Span { at: start, size: len, codec: m.num(4) ?? 0 })
-            c.stats.push(stat_of(m, k, meta))
+            let n = m.count(5)?
+            if k.why.len() == 0 && !inner && n != c.len { fail torn() }
+            spans.push(Span { at: start, size: len, codec: m.num(4) ?? 0, n })
+            if !inner { c.stats.push(stat_of(m, k, meta)) }
         }
         q.spans.push(move spans)
         if c.len > 0 { q.groups.push(move c) } else { let _ = q.spans.try_pop() }
@@ -200,23 +214,12 @@ pub fn read_footer(d: [u8], path: str) -> Parquet fails { Error } {
     q
 }
 
-/// Steps over a nested column, counting its leaves.
-priv fn skip_branch(all: Vec<Node>, mut i: u64, mut leaf: u64, depth: u64) fails { Error } {
-    let e = all.get_view(i) ?? fail torn()
-    if depth > 100 { fail torn() }
-    i += 1
-    let n = e.num(5) ?? 0
-    if n <= 0 { leaf += 1; return }
-    for _ in 0..n.to_u64() { skip_branch(all, mut i, mut leaf, depth + 1)? }
-}
-
 /// Maps a leaf of the schema to one of our types.
-priv fn column_of(e: Node, leaf: u64, d: [u8]) -> PqCol fails { Error } {
+fn column_of(e: Node, leaf: u64, d: [u8]) -> PqCol fails { Error } {
     let phys = e.num(1) ?? fail torn()
     let c = PqCol { name: std.text.from_utf8_lossy(e.bytes(4, d)), ty: .Null, phys, size: 0, fix: .None, optional: e.num(3) == .Some(1), leaf, why: "" }
     c.size = match phys { P_I32 | P_F32 => 4, P_I64 | P_F64 => 8, P_I96 => 12, P_FIXED => e.count(2)?, _ => 0 }
     if phys < 0 || phys > 7 || (phys == P_FIXED && (c.size == 0 || c.size > 65536)) { fail torn() }
-    if e.num(3) == .Some(2) { c.ty = .Str; c.why = "a list"; return c }
     // Files say what a value means in a newer way (field 10) and an older one (field 6).
     let old = e.num(6) ?? -1
     let new: i64 = -1
@@ -446,13 +449,33 @@ pub fn Parquet.dict_len(q: Parquet, file: [u8], group: u64, col: u64) -> u64 {
 pub fn Parquet.load(q: Parquet, file: [u8], group: u64, col: u64) -> Column fails { Error } {
     let c = q.cols[col]
     if c.why.len() > 0 { fail Error.new("Not implemented: column \"${c.name}\" holds ${c.why}, which cannot be read; name the other columns instead of using *") }
-    let sp = q.spans[group][col]
-    let len = q.groups[group].len
+    if c.tree.len() > 0 { return q.load_nested(file, group, c)? }
+    let none = Levels {}
+    let x = read_pages(c, q.spans[group][col], file, q.groups[group].len, mut none)?
+    x
+}
+
+/// The levels of every entry of a leaf in a nested column. See `parquet_nested.blood`.
+struct Levels { defs: Vec<u8> = [], reps: Vec<u8> = [] }
+
+/// Levels out of `d[at..end]`, for `n` entries.
+priv fn read_levels(d: [u8], at: u64, end: u64, max: u8, n: u64, mut out: Vec<u8>) fails { Error } {
+    let at = at
+    let v = runs(Src { d, end }, mut at, 64 - max.to_u64().leading_zeros(), n)?
+    out.reserve(n)
+    for x in v { if x > max.to_u32() { fail torn() }; out.push(x.to_u8()) }
+}
+
+/// The values of a column chunk with `len` entries. For a leaf of a nested column these are only the ones
+/// that are there, and `lv` gets the levels.
+fn read_pages(c: PqCol, sp: Span, file: [u8], len: u64, mut lv: Levels) -> Column fails { Error } {
     let d = file[0..sp.at + sp.size]
     let raw = raw_type(c)
     let r = Reading { col: Column.new(raw), dict: Column.new(raw) }
     let at = sp.at
-    while r.col.len < len {
+    let deep = c.max_def > 0
+    let seen: u64 = 0
+    while seen < len {
         let h = thrift(d, mut at, 0, T_STRUCT, 0)?
         let size = h.count(2)?
         let packed = h.count(3)?
@@ -477,8 +500,21 @@ pub fn Parquet.load(q: Parquet, file: [u8], group: u64, col: u64) -> Column fail
                 let x = Src { d: page, end: size }
                 let from: u64 = 0
                 let set: Vec<u8> = []
-                if n > len - r.col.len { fail torn() }
-                if c.optional && n > 0 {
+                if n > len - seen { fail torn() }
+                seen += n
+                if deep {
+                    // How often a value repeats, and then how much of it is there, each after its length.
+                    for round in 0..2u64 {
+                        let max = if round == 0 { c.max_rep } else { c.max_def }
+                        if max == 0 || n == 0 { continue }
+                        if from + 4 > size || k.num(if round == 0 { 4 } else { 3 }) != .Some(3) { fail torn() }
+                        let end = from + 4 + std.bytes.load_u32_le(page, from).to_u64()
+                        if end > size { fail torn() }
+                        if round == 0 { read_levels(page, from + 4, end, max, n, mut lv.reps)? } else { read_levels(page, from + 4, end, max, n, mut lv.defs)? }
+                        from = end
+                    }
+                    n = there(c, lv, n)
+                } else if c.optional && n > 0 {
                     if size < 4 || k.num(3) != .Some(3) { fail torn() }
                     from = 4 + std.bytes.load_u32_le(page, 0).to_u64()
                     if from > size { fail torn() }
@@ -489,11 +525,18 @@ pub fn Parquet.load(q: Parquet, file: [u8], group: u64, col: u64) -> Column fail
             3 => {
                 let k = h.get(8) ?? fail torn()
                 let n = k.count(1)?
-                let skip = k.count(6)? + k.count(5)?
-                if n > len - r.col.len || skip > packed || skip > size { fail torn() }
+                let reps = k.count(6)?
+                let skip = reps + k.count(5)?
+                if n > len - seen || skip > packed || skip > size { fail torn() }
+                seen += n
                 let set: Vec<u8> = []
-                if c.optional && k.count(5)? > 0 {
-                    let lv = unpack_page(body[k.count(6)?..skip], 0, skip - k.count(6)?)?
+                if deep && n > 0 {
+                    let lv2 = unpack_page(body[0..skip], 0, skip)?
+                    if c.max_rep > 0 { read_levels(lv2, 0, reps, c.max_rep, n, mut lv.reps)? }
+                    read_levels(lv2, reps, skip, c.max_def, n, mut lv.defs)?
+                    n = there(c, lv, n)
+                } else if c.optional && skip > reps {
+                    let lv = unpack_page(body[reps..skip], 0, skip - reps)?
                     set = levels(Src { d: lv, end: lv.len() - PAD }, 0, n)?
                 }
                 let page = unpack_page(body[skip..], if k.num(7) == .Some(0) { 0 } else { sp.codec }, size - skip)?
@@ -503,6 +546,13 @@ pub fn Parquet.load(q: Parquet, file: [u8], group: u64, col: u64) -> Column fail
         }
     }
     finish(c, move r)?
+}
+
+/// How many of the last `n` entries have a value.
+priv fn there(c: PqCol, lv: Levels, n: u64) -> u64 {
+    let have: u64 = 0
+    for d in lv.defs[lv.defs.len() - n..] { if d == c.max_def { have += 1 } }
+    have
 }
 
 /// Appends a page of `n` rows. `set` marks the rows that have a value, and is empty when all do.

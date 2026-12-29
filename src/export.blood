@@ -68,17 +68,11 @@ pub fn stretches(chunks: Vec<Chunk>, most: u64) -> Vec<(u64, u64)> {
 /// How many bytes of rows are turned into text or pages before those are written.
 pub fn at_once() -> u64 needs { Spill } { if Spill.room() == NONE { 256000000 } else { std.num.min(Spill.room() / 4, 256000000) } }
 
-/// Fails for columns that cannot go in a Parquet file.
-pub fn no_lists(fields: Vec<Field>) fails { Error } {
-    for f in fields { if f.ty.is_list() || f.ty.is_struct() { fail Error.new("Not implemented: writing ${if f.ty.is_list() { "lists" } else { "structs" }} to Parquet; cast \"${f.name}\" to VARCHAR, or write CSV") } }
-}
-
 /// Runs a query and writes its rows to a file. Returns how many there were.
 pub fn copy_to(db: Db, q: Select, s: Stmt, parquet: bool) -> u64 needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let p = planned(db, q)?
+    let p = if parquet { planned_table(db, q)? } else { planned(db, q)? }
     resolve(mut p, [f.id for f in p.fields])?
     let fields = p.fields.clone()
-    if parquet { no_lists(fields)? }
     let delim = s.delim ?? ','
     let rows: u64 = 0
     // Rows for Parquet wait here until there are enough for a row group.

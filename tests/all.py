@@ -24,6 +24,7 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "structs, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "150", "51", "structs"],
     "wider, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "150", "47", "wider"],
     "parquet": [PY, "tests/parquet.py"],
+    "nested parquet": [PY, "tests/parquet_nested.py"],
     "partition": [PY, "tests/partition.py", "60", "700"],
     "sql": [PY, "tests/compare.py", "sql"],
     "shell": [PY, "tests/shell.py"],
