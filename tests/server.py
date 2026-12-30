@@ -589,7 +589,7 @@ def answers(part=0, of=1):
         qs = [x for part in queries for x in re.split(r";[^;\n]*(?:\n|$)", part.strip() + "\n") if x.strip()]
         # Those that change something or set something up would be in the way of the others.
         # And `[1,]` is taken for JSON, but Python cannot read it.
-        qs = [q for q in qs if "'[1,]'" not in q and not re.search(r"(^|;)\s*(create|insert|update|delete|merge|with (?:(?!select).)*insert|truncate|alter|drop|begin|start|commit|end|abort|rollback|copy|set|pragma|reset|checkpoint|vacuum|\.)", q, re.I | re.M)]
+        qs = [q for q in qs if "'[1,]'" not in q and not re.search(r"(^|;)\s*(create|insert|update|delete|merge|with\b[^;]*\)\s*(?:insert|update|delete|merge)\b|truncate|alter|drop|begin|start|commit|end|abort|rollback|copy|set|pragma|reset|checkpoint|vacuum|\.)", q, re.I | re.M)]
         jobs.append((f.stem, db, qs))
     def one(job):
         name, db, qs = job
