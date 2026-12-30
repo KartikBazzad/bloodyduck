@@ -466,12 +466,19 @@ def shuffled(t, r):
     whole = [other_layout(c.combine_chunks() if c.num_chunks != 1 else c.chunk(0), r) for c in t.columns]
     return pyarrow.concat_tables([pyarrow.table([w[a:b] for w in whole], names=t.column_names) for a, b in zip([0, *cuts], [*cuts, t.num_rows])])
 
+def same_outside(q):
+    """Whether a query reads only what an outside table has too: no keys and no row numbers, and nothing can change it."""
+    if not re.match(r"\s*(--.*\n\s*)*(select|from|with|describe|summarize|\()", q, re.I): return False
+    if re.search(r"random|now\(|current|today|uuid|duckdb_tables|_type from info|is_nullable|^describe t$", q, re.I): return False
+    if re.search(r"\browid\b|duckdb_constraints|duckdb_indexes|constraint_type|\bkey from \(describe|\bpk\b", q, re.I): return False
+    return not re.match(r"\s*(--.*\n\s*)*with\b.*\b(insert\s+(or\s+\w+\s+)?into|update\s+\w+\s+set|delete\s+from|merge\s+into)\b", q, re.I | re.S)
+
 def query_outside(job):
     """A query of tests/sql has to give the same if its tables come from outside."""
     name, setup, q = job
     a, b = bloodyduck.connect(), bloodyduck.connect()
     try:
-        if not re.match(r"\s*(--.*\n\s*)*(select|from|with|describe|summarize|\()", q, re.I) or re.search(r"random|now\(|current|today|uuid|duckdb_tables|_type from info|is_nullable|^describe t$", q, re.I): return None, 0
+        if not same_outside(q): return None, 0
         r = random.Random(name)
         try:
             a.execute(setup)
