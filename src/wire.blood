@@ -182,7 +182,7 @@ pub fn code_of(msg: str) -> str {
         "Not implemented" => "0A000"
         "Catalog Error" => if msg.contains("prepared statement") { if msg.contains("already") { "42P05" } else { "26000" } } else if msg.contains("the portal") || msg.contains("the cursor") { "34000" } else if msg.contains("function") { "42883" } else if msg.contains("already") || msg.contains("twice") { "42P07" } else if msg.contains("column") { "42703" } else if msg.contains("setting") { "42704" } else { "42P01" }
         "Binder Error" => if msg.contains("ambiguous") { "42702" } else if msg.contains("column") && msg.contains("not found") { "42703" } else { "42804" }
-        "Constraint Error" => if msg.contains("NULL") { "23502" } else { "23505" }
+        "Constraint Error" => if msg.starts_with("Constraint Error: Duplicate") { "23505" } else if msg.ends_with("cannot be null") || msg.contains("has nulls") { "23502" } else { "23000" }
         "Conversion Error" | "Invalid Input Error" => "22P02"
         "Out of Range Error" => "22003"
         "Conflict Error" => "40001"

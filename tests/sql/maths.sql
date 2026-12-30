@@ -122,3 +122,7 @@ select 4611686018427387903::bigint << 1, 1::bigint << 62, 0::bigint << 70, 5::bi
 select '5' & 1, 5 & '1';
 -- check
 select signbit(-(0.0::double)), signbit(0.0::double * -1), -0.0::double, -(0::double);
+-- check
+select x = x as a, x <> x as b, x > 5 as c, x < 5 as d, x >= 'inf'::double as e, x <= x as f, 'nan'::double > x as g, 'nan'::double = x as h, 'nan'::double < x as i from (select 'nan'::double x union all select 2 union all select 7) order by all;
+-- check
+create table f (x double); insert into f values ('nan'), ('1'), ('2'); select count(*) from f a join f b on a.x > b.x where a.x <> 1 and b.x between 1 and 5;

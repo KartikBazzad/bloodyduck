@@ -7,7 +7,7 @@ priv const FILE: str = "data/t.bdb"
 
 /// Which operation a sweep interrupts.
 @derive(Copy, Eq)
-enum Step { Create, Change, Compact, Upgrade, Commit }
+enum Step { Create, Change, Compact, Upgrade, Commit, Keyed, KeyedCommit }
 
 /// Opens the file, runs SQL and saves, like the shell does.
 priv fn session(sql: str, compact: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -52,6 +52,8 @@ priv fn answer(sql: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
 }
 
 priv const SEED_SQL: str = "create table t as select range as id, 'name ' || (range % 7) as name from range(3000)"
+/// The same table with keys.
+priv const KEYED_SQL: str = "create table t (id bigint primary key, name text); create index n on t (name); create unique index m on t (name, id); insert into t select range as id, 'name ' || (range % 7) as name from range(3000)"
 priv const CHANGE_SQL: str = "insert into t select range + 3000, 'new' from range(2000); create table u as select 1 as one"
 priv const COUNT_SQL: str = "select count(*), sum(id), min(name), max(name) from t"
 
@@ -59,7 +61,7 @@ priv const OLD: str = "[\"3000\",\"4498500\",\"name 0\",\"name 6\"]"
 priv const NEW: str = "[\"5000\",\"12497500\",\"name 0\",\"new\"]"
 
 priv fn before(step: Step) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    if step != .Create { session(SEED_SQL, false)? }
+    if step != .Create { session(if step is .Keyed | .KeyedCommit { KEYED_SQL } else { SEED_SQL }, false)? }
     if step == .Upgrade { age()? }
 }
 
@@ -92,9 +94,9 @@ priv fn formats() -> (u64, u64) needs { std.sys.Fs } fails { Error } {
 priv fn during(step: Step) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     match step {
         .Create => session(SEED_SQL, false)?
-        .Change | .Upgrade => session(CHANGE_SQL, false)?
+        .Change | .Upgrade | .Keyed => session(CHANGE_SQL, false)?
         .Compact => session(CHANGE_SQL, true)?
-        .Commit => session("begin; $CHANGE_SQL; commit", false)?
+        .Commit | .KeyedCommit => session("begin; $CHANGE_SQL; commit", false)?
     }
 }
 
@@ -102,6 +104,7 @@ priv fn during(step: Step) needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
 priv fn intact(step: Step) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let got = answer(COUNT_SQL)
     let other = answer("select * from u")
+    if step is .Keyed | .KeyedCommit && answer("select count(*), sum(mistakes) from check_indexes()") != "[\"3\",\"0\"]" { return false }
     match step {
         .Create => got == OLD || got == "Catalog Error: table \"t\" does not exist"
         _ => (got == NEW && other == "[\"1\"]") || (got == OLD && other == "Catalog Error: table \"u\" does not exist")
@@ -176,6 +179,17 @@ test "a power cut during COMMIT leaves all of the transaction or none of it" {
         provide { Target(.Commit) } {
             let s = std.sim.sim_fs_cut_sweep()?
             assert s.passed() && s.edges() > 3
+        }
+    }
+}
+
+test "a power cut while saving a table with keys leaves both the table and its indexes as they were or as they should be" {
+    for step in [Step.Keyed, Step.KeyedCommit] {
+        provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+            provide { Target(step) } {
+                let s = std.sim.sim_fs_cut_sweep()?
+                assert s.passed() && s.edges() > 3
+            }
         }
     }
 }

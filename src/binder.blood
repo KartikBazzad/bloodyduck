@@ -1039,6 +1039,8 @@ priv fn scan(mut c: Ctx, t: Table, at: u64, alias: str, zone: Vec<u8>) -> Plan {
         p.fields.push(Field { id: c.id(), name: t.cols[i].name.clone(), qual: alias.clone(), ty: t.cols[i].ty.in_zone(zone), ndv })
         p.cols.push(i)
     }
+    p.fields.push(Field { id: c.id(), name: "rowid", also: PLACE.clone(), virt: true, qual: alias.clone(), ty: .Int, ndv: est_rows(t) })
+    p.cols.push(PLACE_COL)
     p
 }
 

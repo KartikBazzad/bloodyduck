@@ -259,7 +259,9 @@ priv fn Shell.command(mut s: Shell, line: str) needs { std.sys.Clock, std.sys.Fs
             catch_up(mut s.db) catch { Error { msg } => s.fail_with(msg) }
             for t in s.db.tables {
                 if arg.len() > 0 && !same(arg, t.name) { continue }
-                out.push("${create_text(t)}\n")
+                if t.index.is_some() { continue }
+                out.push("${create_text(s.db, t)}\n")
+                for k in s.db.keys(.Some(t.name.clone())) { if k.made { out.push("${k.text()}\n") } }
             }
             s.print(out)
         }

@@ -132,7 +132,7 @@ priv fn put_away(mut disk: Option<Disk>, mut tables: Vec<Table>) needs { std.tas
 }
 
 /// Maps the database file again, because it has grown.
-priv fn Db.see_file(mut db: Db) needs { Files } fails { Error } {
+pub fn Db.see_file(mut db: Db) needs { Files } fails { Error } {
     let got: Option<Result<std.ReadMap, Error>> = if db.disk is .Some(d) { .Some(try Files.map_disk(d)) } else { .None }
     match move got {
         .Some(r) => match move r { .Ok(m) => db.set_file(move m), .Err(e) => { let Error { msg } = move e; fail Error { msg } } }

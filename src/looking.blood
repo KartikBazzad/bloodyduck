@@ -41,7 +41,7 @@ pub struct Seen { pub name: str, pub cols: Vec<ColDef>, pub kind: str }
 
 pub fn all_seen(db: Db) -> Vec<Seen> {
     let out: Vec<Seen> = []
-    for t in db.tables { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: if t.view.len() > 0 { "VIEW" } else if t.temp { "LOCAL TEMPORARY" } else { "BASE TABLE" } }) }
+    for t in db.tables { if t.index.is_none() { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: if t.view.len() > 0 { "VIEW" } else if t.temp { "LOCAL TEMPORARY" } else { "BASE TABLE" } }) } }
     for t in db.given { if t.stays { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: "VIEW" }) } }
     out
 }
@@ -58,15 +58,32 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
                 if f.args.len() != 1 || f.args[0].ty != .Str { fail bad("pragma_table_info() takes the name of a table") }
                 let given: Option<u64> = if db.find(f.args[0].text) is .Some(_) { .None } else { db.find_given(f.args[0].text) }
                 let cols = if given is .Some(i) { db.given[i].cols.clone() } else { db.tables[db.find(f.args[0].text) ?? db.need(f.args[0].text)?].cols.clone() }
-                for i in 0..cols.len() { rows.push([.Some("$i"), .Some(cols[i].name.clone()), .Some(cols[i].ty.name()), .Some("${cols[i].not_null}"), default_of(cols[i]), .Some("false")]) }
+                let keys = db.keys(.Some(f.args[0].text.clone()))
+                for i in 0..cols.len() { rows.push([.Some("$i"), .Some(cols[i].name.clone()), .Some(cols[i].ty.name()), .Some("${cols[i].not_null}"), default_of(cols[i]), .Some("${keys.any({ k => k.primary && k.cols.contains(i) })}")]) }
                 return .Some(made_table(mut c, ["cid", "name", "type", "notnull", "dflt_value", "pk"], "issbsb", rows)?)
             }
             "duckdb_tables" => {
-                for t in db.tables { if t.view.len() == 0 { rows.push([.Some("main"), .Some(t.name.clone()), .Some("${t.temp}"), .Some("${t.rows()}"), .Some("${t.cols.len()}"), .Some(create_text(t))]) } }
-                return .Some(made_table(mut c, ["schema_name", "table_name", "temporary", "estimated_size", "column_count", "sql"], "ssbiis", rows)?)
+                for t in db.tables {
+                    if t.view.len() > 0 || t.index.is_some() { continue }
+                    let keys = db.keys(.Some(t.name.clone()))
+                    rows.push([.Some("main"), .Some(t.name.clone()), .Some("${t.temp}"), .Some("${keys.any({ k => k.primary })}"), .Some("${t.rows()}"), .Some("${t.cols.len()}"), .Some("${keys.len()}"), .Some(create_text(db, t))])
+                }
+                return .Some(made_table(mut c, ["schema_name", "table_name", "temporary", "has_primary_key", "estimated_size", "column_count", "index_count", "sql"], "ssbbiiis", rows)?)
+            }
+            "check_indexes" => {
+                for x in check_indexes(db)? { rows.push([.Some(x.0.clone()), .Some("${x.1}")]) }
+                return .Some(made_table(mut c, ["index_name", "mistakes"], "si", rows)?)
+            }
+            "duckdb_indexes" => {
+                for k in db.keys(.None) { if k.made { rows.push([.Some("main"), .Some(k.name.clone()), .Some(k.of.clone()), .Some("${k.unique}"), .Some("${k.primary}"), .Some("[${std.text.join(k.names, ", ")}]"), .Some(k.text())]) } }
+                return .Some(made_table(mut c, ["schema_name", "index_name", "table_name", "is_unique", "is_primary", "expressions", "sql"], "sssbbss", rows)?)
+            }
+            "duckdb_constraints" => {
+                for x in constraints(db) { rows.push([.Some("main"), .Some(x.table.clone()), .Some("${rows.len()}"), .Some(x.kind.clone()), .Some(x.text.clone()), .None, .Some("[${std.text.join(["$i" for i in x.cols], ", ")}]"), .Some("[${std.text.join([in_quotes(n) for n in x.names], ", ")}]"), .Some(x.name.clone()), .None, .Some("[]")]) }
+                return .Some(made_table(mut c, ["schema_name", "table_name", "constraint_index", "constraint_type", "constraint_text", "expression", "constraint_column_indexes", "constraint_column_names", "constraint_name", "referenced_table", "referenced_column_names"], "ssisssISssS", rows)?)
             }
             "duckdb_views" => {
-                for t in db.tables { if t.view.len() > 0 { rows.push([.Some("main"), .Some(t.name.clone()), .Some("false"), .Some("${t.temp}"), .Some("${t.cols.len()}"), .Some(create_text(t))]) } }
+                for t in db.tables { if t.view.len() > 0 { rows.push([.Some("main"), .Some(t.name.clone()), .Some("false"), .Some("${t.temp}"), .Some("${t.cols.len()}"), .Some(create_text(db, t))]) } }
                 return .Some(made_table(mut c, ["schema_name", "view_name", "internal", "temporary", "column_count", "sql"], "ssbbis", rows)?)
             }
             "duckdb_columns" => {
@@ -95,18 +112,46 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
             for t in all_seen(db) { if t.kind == "VIEW" { rows.push([.Some(base_name(db)), .Some("main"), .Some(t.name.clone()), if db.find(t.name) is .Some(i) { .Some(db.tables[i].view.clone()) } else { .None }]) } }
             .Some(made_table(mut c, ["table_catalog", "table_schema", "table_name", "view_definition"], "ssss", rows)?)
         }
+        "table_constraints" => {
+            for x in constraints(db) { rows.push([.Some(base_name(db)), .Some("main"), .Some(x.name.clone()), .Some(base_name(db)), .Some("main"), .Some(x.table.clone()), .Some(if x.kind == "NOT NULL" { "CHECK" } else { x.kind.clone() }), .Some("NO"), .Some("NO"), .Some("YES"), .Some("YES")]) }
+            .Some(made_table(mut c, ["constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "constraint_type", "is_deferrable", "initially_deferred", "enforced", "nulls_distinct"], "sssssssssss", rows)?)
+        }
+        "key_column_usage" => {
+            for x in constraints(db) { if x.kind != "NOT NULL" { for i in 0..x.names.len() { rows.push([.Some(base_name(db)), .Some("main"), .Some(x.name.clone()), .Some(base_name(db)), .Some("main"), .Some(x.table.clone()), .Some(x.names[i].clone()), .Some("${i + 1}"), .None]) } } }
+            .Some(made_table(mut c, ["constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "position_in_unique_constraint"], "sssssssii", rows)?)
+        }
+        "constraint_column_usage" => {
+            for x in constraints(db) { if x.kind != "NOT NULL" { for n in x.names { rows.push([.Some(base_name(db)), .Some("main"), .Some(x.table.clone()), .Some(n.clone()), .Some(base_name(db)), .Some("main"), .Some(x.name.clone()), .Some(x.kind.clone()), .Some(x.text.clone())]) } } }
+            .Some(made_table(mut c, ["table_catalog", "table_schema", "table_name", "column_name", "constraint_catalog", "constraint_schema", "constraint_name", "constraint_type", "constraint_text"], "sssssssss", rows)?)
+        }
+        "referential_constraints" => .Some(made_table(mut c, ["constraint_catalog", "constraint_schema", "constraint_name", "unique_constraint_catalog", "unique_constraint_schema", "unique_constraint_name", "match_option", "update_rule", "delete_rule"], "sssssssss", rows)?)
         "schemata" => .Some(made_table(mut c, ["catalog_name", "schema_name"], "ss", [[.Some(base_name(db)), .Some("main")], [.Some(base_name(db)), .Some("information_schema")], [.Some(base_name(db)), .Some("pg_catalog")]])?)
-        _ => fail Error.new("Catalog Error: information_schema has tables, columns, views and schemata, but no \"${f.name}\"")
+        _ => fail Error.new("Catalog Error: information_schema has tables, columns, views, schemata, table_constraints, key_column_usage, constraint_column_usage and referential_constraints, but no \"${f.name}\"")
     }
 }
 
-/// A name as it has to be written in SQL.
+/// What has to be true of the rows of a table. `kind` is NOT NULL, UNIQUE or PRIMARY KEY.
+priv struct Constraint { table: str, name: str, kind: str, text: str, cols: Vec<u64>, names: Vec<str> }
+
+priv fn constraints(db: Db) -> Vec<Constraint> {
+    let out: Vec<Constraint> = []
+    for t in db.tables {
+        if t.index.is_some() { continue }
+        for i in 0..t.cols.len() { if t.cols[i].not_null { out.push(Constraint { table: t.name.clone(), name: "${t.name}_${t.cols[i].name}_not_null", kind: "NOT NULL", text: "NOT NULL", cols: [i], names: [t.cols[i].name.clone()] }) } }
+        for k in db.keys(.Some(t.name.clone())) { if !k.made { out.push(Constraint { table: t.name.clone(), name: k.name.clone(), kind: k.kind(), text: "${k.kind()}(${k.columns()})", cols: k.cols.clone(), names: k.names.clone() }) } }
+    }
+    out
+}
+
+priv fn in_quotes(s: str) -> str { "'${s.replace("'", "''")}'" }
+
 /// A field inside the name of a type. Unlike `quoted`, capitals need no quotes, as in DuckDB.
 pub fn field_name(name: str) -> str {
     let low = name.lower()
     if quoted(low) == low { name.clone() } else { "\"${name.replace("\"", "\"\"")}\"" }
 }
 
+/// A name as it has to be written in SQL.
 pub fn quoted(name: str) -> str {
     let b: [u8] = name
     let plain = b.len() > 0 && !(b[0] >= '0' && b[0] <= '9') && !is_reserved(name)
@@ -115,21 +160,33 @@ pub fn quoted(name: str) -> str {
 }
 
 /// The statement that makes such a table or view.
-pub fn create_text(t: Table) -> str {
+pub fn create_text(db: Db, t: Table) -> str {
     let temp = if t.temp { "TEMP " } else { "" }
     if t.view.len() > 0 { return "CREATE ${temp}VIEW ${quoted(t.name)} AS ${t.view};" }
-    let cols = ["${quoted(d.name)} ${d.ty.name()}${if d.default.len() > 0 { " DEFAULT ${d.default}" } else { "" }}${if d.not_null { " NOT NULL" } else { "" }}" for d in t.cols]
+    let keys = [k.clone() for k in db.keys(.Some(t.name.clone())) if !k.made]
+    let cols: Vec<str> = []
+    for i in 0..t.cols.len() {
+        let d = t.cols[i]
+        let line = "${quoted(d.name)} ${d.ty.name()}"
+        if d.default.len() > 0 { line.push(" DEFAULT ${d.default}") }
+        // A primary key says that by itself.
+        if d.not_null && !keys.any({ k => k.primary && k.cols.contains(i) }) { line.push(" NOT NULL") }
+        for k in keys { if k.cols.len() == 1 && k.cols[0] == i && !k.has_own_name() { line.push(" ${k.kind()}") } }
+        cols.push(move line)
+    }
+    for k in keys { if k.cols.len() > 1 || k.has_own_name() { cols.push("${if k.has_own_name() { "CONSTRAINT ${quoted(k.name)} " } else { "" }}${k.kind()}(${k.columns()})") } }
     "CREATE ${temp}TABLE ${quoted(t.name)}(${std.text.join(cols, ", ")});"
 }
 
 priv fn describe(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let fields = plan_select(mut c, db, q)?.fields
     let own: Vec<ColDef> = []
+    let keys: Vec<KeyInfo> = []
     if plain_table(q) is .Some(f) && f.kind == .Table && f.schema.len() == 0 && !c.ctes.any({ x => same(x.name, f.name) }) {
-        if db.find(f.name) is .Some(i) { own = db.tables[i].cols.clone() }
+        if db.find(f.name) is .Some(i) { own = db.tables[i].cols.clone(); keys = [k.clone() for k in db.keys(.Some(f.name.clone())) if !k.made] }
     }
     let rows: Vec<Vec<Option<str>>> = []
-    for i in 0..fields.len() { if !fields[i].virt { rows.push([.Some(fields[i].name.clone()), .Some(fields[i].ty.name()), .Some(yes_no(i >= own.len() || !own[i].not_null)), .None, if i < own.len() { default_of(own[i]) } else { .None }, .None]) } }
+    for i in 0..fields.len() { if !fields[i].virt { rows.push([.Some(fields[i].name.clone()), .Some(fields[i].ty.name()), .Some(yes_no(i >= own.len() || !own[i].not_null)), if keys.any({ k => k.primary && k.cols.contains(i) }) { .Some("PRI") } else if keys.any({ k => k.cols.contains(i) }) { .Some("UNI") } else { .None }, if i < own.len() { default_of(own[i]) } else { .None }, .None]) } }
     made_table(mut c, ["column_name", "column_type", "null", "key", "default", "extra"], "ssssss", rows)?
 }
 

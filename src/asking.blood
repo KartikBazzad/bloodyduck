@@ -87,14 +87,40 @@ priv fn ask_cell(mut db: Db, mut e: Expr, to: Type) {
     e = null_const(to)
 }
 
+/// The values for some columns of table `at`, or for all of them, as something to select.
+priv fn ask_values(mut db: Db, at: u64, names: Vec<str>, exprs: Vec<Expr>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..exprs.len() {
+        let e = exprs[i].clone()
+        if e.op == .Name && e.qual.len() == 0 && same(e.text, "default") { continue }
+        let k = if names.len() == 0 { i } else if i < names.len() { db.tables[at].cols.find_index({ c => same(c.name, names[i]) }) ?? NONE } else { NONE }
+        if k < db.tables[at].cols.len() { let ty = db.tables[at].cols[k].ty.clone(); ask_cell(mut db, mut e, ty) }
+        out.push(Item { expr: move e })
+    }
+    out
+}
+
+/// Puts the name of the table before its columns.
+priv fn qualify(mut e: Expr, t: Table, name: str) {
+    if e.op == .Name && e.qual.len() == 0 && t.cols.any({ c => same(c.name, e.text) }) { e.qual = name.clone() }
+    for a in mut e.args { qualify(mut a, t, name) }
+}
+
+/// Puts a text in the place of `merge_action`.
+priv fn fill_action(mut e: Expr) {
+    if e.op == .Name && same(e.text, "merge_action") { e = Expr.str_const("") }
+    for a in mut e.args { fill_action(mut a) }
+}
+
 /// Notes in `db.asked` what `s` returns and takes. Files that it reads are open already.
 pub fn ask(mut db: Db, s: Stmt) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     match s.kind {
         .Query => { let f = ask_query(mut db, s.query[0])?; db.asked.fields = f; db.asked.rows = true }
         .Explain => { db.asked.fields = [Field { id: 0, name: "plan", ty: .Str }]; db.asked.rows = true }
         .ShowTables => { db.asked.fields = [Field { id: 0, name: "name", ty: .Str }, Field { id: 1, name: "rows", ty: .Int }]; db.asked.rows = true }
-        .Insert | .Update | .Delete => {
+        .Insert | .Update | .Delete | .Merge => {
             let at = db.need(s.name)?
+            let own = From { kind: .Table, name: s.name.clone(), alias: s.alias.clone() }
             if s.kind == .Insert {
                 let q = s.query[0].clone()
                 if !(q.rows.len() == 1 && q.rows[0].len() == 0) {
@@ -106,19 +132,33 @@ pub fn ask(mut db: Db, s: Stmt) needs { std.tasks.Tasks, Files, Spill } fails { 
                     if q.arms.len() == 0 { for i in 0..q.items.len() { if i < to.len() { ask_cell(mut db, mut q.items[i].expr, to[i]) } } }
                     let _ = ask_query(mut db, q)?
                 }
-            } else {
-                let q = Select { from: [From { kind: .Table, name: s.name.clone(), alias: s.alias.clone() }], filter: s.filter.clone() }
-                for i in 0..s.exprs.len() {
-                    let e = s.exprs[i].clone()
-                    if e.op == .Name && e.qual.len() == 0 && same(e.text, "default") { continue }
-                    if db.tables[at].cols.find_index({ c => same(c.name, s.names[i]) }) is .Some(k) { let ty = db.tables[at].cols[k].ty.clone(); ask_cell(mut db, mut e, ty) }
-                    q.items.push(Item { expr: move e })
+                for c in s.conflict {
+                    if !c.update || c.all { continue }
+                    let set = Select { from: [own.clone(), From { kind: .Table, name: s.name.clone(), alias: EXCLUDED.clone() }], filter: c.filter.clone(), items: ask_values(mut db, at, c.names, c.exprs) }
+                    // A column without a name before it is one of the table, not one of `excluded`.
+                    for x in mut set.items { qualify(mut x.expr, db.tables[at], own_name(s)) }
+                    for x in mut set.filter { qualify(mut x, db.tables[at], own_name(s)) }
+                    let _ = ask_query(mut db, set)?
                 }
+            } else if s.kind == .Merge {
+                let j = From { kind: .Join, join: .Inner, kids: [own.clone(), s.query[0].from[0].clone()], on: s.filter.clone(), using_cols: s.names.clone() }
+                let q = Select { from: [move j], ctes: s.query[0].ctes.clone() }
+                for w in s.whens {
+                    for x in w.cond { q.items.push(Item { expr: x.clone() }) }
+                    if !w.all { q.items.append_move(ask_values(mut db, at, w.names, w.exprs)) }
+                }
+                if q.items.len() == 0 { q.items.push(Item { expr: Expr.int_const(1) }) }
+                let _ = ask_query(mut db, q)?
+            } else {
+                let q = Select { from: [own.clone()], filter: s.filter.clone(), items: ask_values(mut db, at, s.names, s.exprs) }
+                for x in s.query { q.from.append_cloned(x.from); q.ctes = x.ctes.clone() }
                 if q.items.len() == 0 { q.items.push(Item { expr: Expr.int_const(1) }) }
                 let _ = ask_query(mut db, q)?
             }
             if s.returning.len() > 0 {
-                let f = ask_query(mut db, Select { items: s.returning.clone(), from: [From { kind: .Table, name: s.name.clone(), alias: s.alias.clone() }] })?
+                let items = s.returning.clone()
+                if s.kind == .Merge { for x in mut items { if x.alias.len() == 0 && x.expr.op == .Name { x.alias = x.expr.text.clone() }; fill_action(mut x.expr) } }
+                let f = ask_query(mut db, Select { items, from: [own.clone()] })?
                 db.asked.fields = f
                 db.asked.rows = true
             }

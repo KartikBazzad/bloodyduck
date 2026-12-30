@@ -123,7 +123,7 @@ pub fn Db.allow(db: Db, s: Stmt) fails { Error } {
     // Dropping a table that is not there changes nothing, and temporary ones are never saved.
     let at = db.find(s.name)
     let temp = s.temp || (at is .Some(i) && db.tables[i].temp)
-    if t.readonly && !temp && (s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update || (s.kind == .Drop && at.is_some())) { fail txn_error("cannot change data in a transaction that is READ ONLY") }
+    if t.readonly && !temp && (s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge | .CreateIndex | .DropIndex || (s.kind == .Drop && at.is_some())) { fail txn_error("cannot change data in a transaction that is READ ONLY") }
     if s.kind == .Checkpoint && t.saves { fail txn_error("cannot CHECKPOINT: the current transaction has made changes") }
 }
 

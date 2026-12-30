@@ -1,0 +1,947 @@
+namespace bloodyduck
+
+// Keys and indexes. An index is a list of (code, row), sorted by code: which code a key has, and which
+// row that key is in. It is kept in a few runs, each sorted by itself: a change adds a run, and runs that
+// are about as large as the ones after them are merged. The runs are the row groups of a table of its
+// own that no query sees, so they are saved, shared and rolled back like everything else.
+//
+// A row is known by the number of its row group and its position in it. UPDATE leaves both alone. A row
+// group that loses rows gets a new number, and its rows are entered again. So an index can have entries
+// for rows that are gone, or that have another key by now. Whoever finds one looks at the row itself.
+
+/// Bits of a place or a row number that say where in its row group a row is. The others are the
+/// position of the row group in the table for a place, and its number (`Chunk.id`) for a row number.
+pub const PLACE_BITS: u64 = 17
+const OFFSET: u64 = 131071
+/// Stands for the place of a row among the columns that a scan reads. Queries can call it `rowid`.
+pub const PLACE_COL: u64 = NONE - 7
+/// And this finds it even in a table that has a column `rowid`.
+pub const PLACE: str = "the place of this row"
+
+/// What makes a table an index. Its own columns are the code and the row number.
+pub struct Index {
+    /// The table, and which of its columns are the key.
+    pub of: str
+    pub cols: Vec<u64>
+    pub unique: bool
+    pub primary: bool = false
+    /// From CREATE INDEX, rather than from a constraint of the table.
+    pub made: bool = false
+    /// How many row groups each run has.
+    pub runs: Vec<u64> = []
+}
+
+/// The rows at `rows` in a row group, or those from `from` to `to`, whose keys are new. If only some
+/// columns have changed, `cols` says which.
+priv struct KeyPart { id: u64, rows: Vec<u32> = [], from: u64 = 0, to: u64 = 0, cols: Vec<u64> = [] }
+
+/// Codes with the numbers of the rows that have them.
+pub struct KeyRows { codes: Vec<i64> = [], rows: Vec<i64> = [] }
+
+/// Where the row group with a number is.
+pub fn Table.groups_by_id(t: Table) -> Map<u64, u64> {
+    let m: Map<u64, u64> = Map.new()
+    for i in 0..t.groups.len() { let _ = m.insert(t.groups[i].id, i) }
+    m
+}
+
+/// Gives every row group that has none a number.
+priv fn Table.number(mut t: Table) { for i in 0..t.groups.len() { if t.groups[i].id == 0 { t.next_id += 1; t.groups[i].id = t.next_id } } }
+
+/// The indexes of a table, as positions in `Db.tables`.
+pub fn Db.indexes_of(db: Db, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..db.tables.len() { if db.tables[i].index is .Some(x) && same(x.of, name) { out.push(i) } }
+    out
+}
+
+pub fn Db.find_index(db: Db, name: str) -> Option<u64> {
+    for i in 0..db.tables.len() { if db.tables[i].index is .Some(x) && x.made && same(db.tables[i].name, name) { return .Some(i) } }
+    .None
+}
+
+/// A key or an index, as lists of them show it.
+pub struct KeyInfo { pub name: str, pub of: str, pub cols: Vec<u64>, pub names: Vec<str>, pub types: Vec<Type>, pub unique: bool, pub primary: bool, pub made: bool, pub temp: bool }
+
+/// All keys and indexes, or those of one table.
+pub fn Db.keys(db: Db, of: Option<str>) -> Vec<KeyInfo> {
+    let out: Vec<KeyInfo> = []
+    for t in db.tables {
+        let .Some(x) = t.index else { continue }
+        if of is .Some(name) { if !same(name, x.of) { continue } }
+        let .Some(i) = db.find(x.of) else { continue }
+        let on = db.tables[i]
+        out.push(KeyInfo { name: t.name.clone(), of: on.name.clone(), cols: x.cols.clone(), names: [on.cols[c].name.clone() for c in x.cols], types: key_types(on, x), unique: x.unique, primary: x.primary, made: x.made, temp: t.temp })
+    }
+    out
+}
+
+pub fn KeyInfo.columns(k: KeyInfo) -> str { std.text.join([quoted(n) for n in k.names], ", ") }
+
+pub fn KeyInfo.kind(k: KeyInfo) -> str { if k.primary { "PRIMARY KEY" } else { "UNIQUE" } }
+
+/// The statement that makes an index.
+pub fn KeyInfo.text(k: KeyInfo) -> str { "CREATE ${if k.unique { "UNIQUE " } else { "" }}INDEX ${quoted(k.name)} ON ${quoted(k.of)}(${k.columns()});" }
+
+/// What a key is called if the statement does not say.
+priv fn usual_name(table: str, cols: Vec<str>, primary: bool) -> str { "${table}_${std.text.join(cols, "_")}_${if primary { "pkey" } else { "key" }}" }
+
+pub fn KeyInfo.has_own_name(k: KeyInfo) -> bool { k.name != usual_name(k.of, k.names, k.primary) }
+
+// ---------------------------------------------------------------- codes
+
+/// Whether two keys with the same code are always equal, and codes have the order of the keys.
+priv fn is_exact(types: Vec<Type>) -> bool { types.len() == 1 && (types[0] is .Float | .Bool || (types[0].is_int_like() && !types[0].is_big())) }
+
+/// The codes of `n` keys. They are in the database file, so they must never change. A number is its own
+/// code. The codes of a longer key that starts with a number are near each other for nearby numbers,
+/// so that rows that come in order stay together. Everything else is hashed.
+@overflow(wrap)
+priv fn key_codes(keys: [Arg], n: u64, exact: bool) -> Vec<i64> {
+    let first = keys[0]
+    if exact {
+        return match first.ty {
+            .Float => Vec.from_fn(n, { i =>
+                let b = (if first.floats[i].is_nan() { std.f64.NAN } else { first.floats[i] + 0.0 }).to_bits().to_i64()
+                if b < 0 { b ^ std.i64.MAX } else { b }
+            })
+            .Bool => Vec.from_fn(n, { i => first.bools[i].to_i64() })
+            _ => first.ints[0..n].to_vec()
+        }
+    }
+    if keys.len() > 1 && first.ty.is_int_like() && !first.ty.is_big() {
+        let h = hash_keys(keys[1..], n)
+        return Vec.from_fn(n, { i => ((first.ints[i].to_u64() << 16) + (h[i] & 0xffffffff)).to_i64() })
+    }
+    let h = hash_keys(keys, n)
+    Vec.from_fn(n, { i => h[i].to_i64() })
+}
+
+test "codes stay what they are, as they are in files" {
+    let i = Column { ty: .Int, len: 2, ints: [7, -7] }
+    let s = Column { ty: .Str }
+    s.push_text("duck")
+    s.push_text("a somewhat longer duck")
+    s.len = 2
+    let f = Column { ty: .Float, len: 2, floats: [-0.0, -1.5] }
+    assert key_codes([i.arg()], 2, true) == [7, -7] && key_codes([f.arg()], 2, true) == [0, -4609434218613702657]
+    let b = Column { ty: .Bool, len: 2, bools: [1, 0] }
+    assert key_codes([s.arg()], 2, false) == [1794935320812728306, -4216736118267342935]
+    assert key_codes([i.arg(), s.arg()], 2, false) == [266285042, 1997967273] && key_codes([i.arg(), i.arg()], 2, false) == [864696394, 1785969513]
+    assert key_codes([s.arg(), i.arg()], 2, false) == [3106398225946319408, -844825038129647757]
+    assert key_codes([f.arg(), b.arg()], 2, false) == [4717996019076358352, 5133851108465358789]
+}
+
+/// Columns of a row group, read from the file if they are not in memory.
+priv fn read_cols(db: Db, t: Table, g: Chunk, cols: Vec<u64>) -> Vec<Column> fails { Error } {
+    let out: Vec<Column> = []
+    for c in cols { out.push(if g.cols.len() > 0 { g.cols[c].clone() } else { g.load(db.file.view_of(), db.checked, c, t.cols[c].ty)? }) }
+    out
+}
+
+priv fn key_types(t: Table, x: Index) -> Vec<Type> { [t.cols[c].ty.clone() for c in x.cols] }
+
+/// The entries for the rows in `parts`, in order. Keys with a NULL in them have none.
+priv fn entries_of(db: Db, t: Table, x: Index, at: Map<u64, u64>, parts: Vec<KeyPart>) -> KeyRows needs { std.tasks.Tasks } fails { Error } {
+    let exact = is_exact(key_types(t, x))
+    let got: Vec<Result<KeyRows, Error>> = std.tasks.par_map_dynamic(parts, 1, { p => try {
+        let g = t.groups[at.get_cloned(p.id) ?? 0]
+        let cols = read_cols(db, t, g, x.cols)?
+        let args = args_of(cols)
+        let rows = if p.rows.len() > 0 { p.rows.clone() } else { Vec.from_fn(p.to - p.from, { i => (p.from + i).to_u32() }) }
+        if args.any({ a => a.valid.len() > 0 }) { rows = [r for r in rows if args.all({ a => a.is_valid(r.to_u64()) })] }
+        let codes = key_codes(args, g.len, exact)
+        let out = KeyRows { codes: [codes[r] for r in rows], rows: [((p.id << PLACE_BITS) | r.to_u64()).to_i64() for r in rows] }
+        out
+    } })
+    let all = KeyRows {}
+    for r in move got { match move r { .Ok(e) => { all.codes.append_copy(e.codes); all.rows.append_copy(e.rows) }, .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
+    all.put_in_order()
+    all
+}
+
+pub fn KeyRows.put_in_order(mut e: KeyRows) needs { std.tasks.Tasks } {
+    let n = e.codes.len()
+    if for i in 1..n { if e.codes[i] < e.codes[i - 1] { break false } } else { true } { return }
+    let order = sort_rows([Column { ty: .Int, len: n, ints: e.codes.clone() }], [OrderBy { expr: Expr.leaf(.Const) }], n)
+    let old = std.mem.replace(mut e, KeyRows {})
+    let parts: Vec<KeyRows> = std.tasks.par_map(cut_rows(n), { p => KeyRows { codes: [old.codes[i] for i in order[p.0..p.1]], rows: [old.rows[i] for i in order[p.0..p.1]] } })
+    for p in parts { e.codes.append_copy(p.codes); e.rows.append_copy(p.rows) }
+}
+
+/// `n` rows in parts of a row group: from where to where.
+priv fn cut_rows(n: u64) -> Vec<(u64, u64)> { Vec.from_fn((n + GROUP_ROWS - 1) / GROUP_ROWS, { i => (i * GROUP_ROWS, std.num.min((i + 1) * GROUP_ROWS, n)) }) }
+
+// ---------------------------------------------------------------- finding rows
+
+/// The first of `v`, which are in order, that is not below `x`.
+priv fn first_from(v: [i64], x: i64) -> u64 {
+    let a: u64 = 0
+    let b = v.len()
+    while a < b { let m = (a + b) / 2; if v[m] < x { a = m + 1 } else { b = m } }
+    a
+}
+
+/// The entries of an index that have one of `codes`, which are in order: which code, and the row number.
+priv fn find_codes(db: Db, x: Table, codes: Vec<i64>) -> Vec<(u32, u64)> needs { std.tasks.Tasks } fails { Error } {
+    let jobs: Vec<(u64, u64, u64)> = []
+    for g in 0..x.groups.len() {
+        let s = x.groups[g].stats[0]
+        let a = first_from(codes, s.lo)
+        if a < codes.len() && codes[a] <= s.hi { jobs.push((g, a, if s.hi == std.i64.MAX { codes.len() } else { first_from(codes, s.hi + 1) })) }
+    }
+    let got: Vec<Result<Vec<(u32, u64)>, Error>> = if jobs.len() <= 2 { [try find_in_group(db, x, x.groups[j.0], codes, j.1, j.2) for j in jobs] } else { std.tasks.par_map_dynamic(jobs, 1, { j => try find_in_group(db, x, x.groups[j.0], codes, j.1, j.2) }) }
+    let out: Vec<(u32, u64)> = []
+    for r in move got { match move r { .Ok(v) => out.append_copy(v), .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
+    out
+}
+
+priv fn find_in_group(db: Db, x: Table, g: Chunk, codes: Vec<i64>, from: u64, to: u64) -> Vec<(u32, u64)> fails { Error } {
+    let hits: Vec<(u32, u32)> = []
+    let have = read_cols(db, x, g, [0])?
+    let v: [i64] = have[0].ints
+    let few = (to - from) * 16 < v.len()
+    let k: u64 = 0
+    for i in from..to {
+        if few { k = first_from(v, codes[i]) } else { while k < v.len() && v[k] < codes[i] { k += 1 } }
+        let m = k
+        while m < v.len() && v[m] == codes[i] { hits.push((i.to_u32(), m.to_u32())); m += 1 }
+    }
+    if hits.len() == 0 { return [] }
+    let rows = read_cols(db, x, g, [1])?
+    [(h.0, rows[0].ints[h.1].to_u64()) for h in hits]
+}
+
+/// Where the row with a number is now, unless it is gone.
+priv fn place_now(t: Table, at: Map<u64, u64>, row: u64) -> Option<u64> {
+    if at.get_cloned(row >> PLACE_BITS) is .Some(g) && (row & OFFSET) < t.groups[g].len { .Some((g << PLACE_BITS) | (row & OFFSET)) } else { .None }
+}
+
+/// The numbers from 0 on in the order of `v`, or nothing if that is in order already.
+priv fn order_of(v: Vec<u64>) -> Vec<u32> needs { std.tasks.Tasks } {
+    if for i in 1..v.len() { if v[i] < v[i - 1] { break false } } else { true } { return [] }
+    sort_rows([Column { ty: .Int, len: v.len(), ints: [x.to_i64() for x in v] }], [OrderBy { expr: Expr.leaf(.Const) }], v.len())
+}
+
+/// Parts of `places`, which are in order, that are in the same row group: the group, from where, to where.
+priv fn by_group(places: Vec<u64>) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    while i < places.len() {
+        let g = places[i] >> PLACE_BITS
+        let from = i
+        while i < places.len() && places[i] >> PLACE_BITS == g { i += 1 }
+        out.push((g, from, i))
+    }
+    out
+}
+
+/// Columns of the rows at `places`, which can be in any order.
+pub fn rows_at(db: Db, t: Table, cols: Vec<u64>, places: Vec<u64>) -> Chunk needs { std.tasks.Tasks } fails { Error } {
+    let order = order_of(places)
+    let sorted: Vec<u64> = if order.len() > 0 { [places[i] for i in order] } else { places.clone() }
+    let groups = by_group(sorted)
+    let jobs: Vec<(u64, u64)> = []
+    for g in 0..groups.len() { for c in 0..cols.len() { jobs.push((g, c)) } }
+    let got: Vec<Result<Column, Error>> = if jobs.len() <= 4 { [try pick_places(db, t, cols[j.1], groups[j.0], sorted) for j in jobs] } else { std.tasks.par_map_dynamic(jobs, 1, { j => try pick_places(db, t, cols[j.1], groups[j.0], sorted) }) }
+    let out: Vec<Column> = [Column.new(if c == PLACE_COL { Type.Int } else { t.cols[c].ty.clone() }) for c in cols]
+    let k: u64 = 0
+    for r in move got {
+        match move r { .Ok(c) => if k < cols.len() { out[jobs[k].1] = move c } else { out[jobs[k].1].append(c.arg()) }, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
+        k += 1
+    }
+    if order.len() > 0 {
+        let back = Vec.filled<u32>(order.len(), 0)
+        for i in 0..order.len() { back[order[i]] = i.to_u32() }
+        for c in mut out { c = gather(c.arg(), back) }
+    }
+    Chunk { len: places.len(), cols: out }
+}
+
+/// One column of the rows of one row group, which are `places` from `part.1` to `part.2`.
+priv fn pick_places(db: Db, t: Table, col: u64, part: (u64, u64, u64), places: Vec<u64>) -> Column fails { Error } {
+    let (g, a, b) = part
+    if col == PLACE_COL { return Column { ty: .Int, len: b - a, ints: [places[i].to_i64() for i in a..b] } }
+    pick_rows(db, t.groups[g], col, t.cols[col].ty, [(places[i] & OFFSET).to_u32() for i in a..b])?
+}
+
+/// Some rows, in order, of one column of a row group. If there are only a few, the rest of a block
+/// that can be read in pieces is left alone.
+priv fn pick_rows(db: Db, g: Chunk, col: u64, ty: Type, rows: Vec<u32>) -> Column fails { Error } {
+    if g.cols.len() > 0 { return gather(g.cols[col].arg(), rows) }
+    let file = db.file.view_of()
+    if rows.len() <= 8 && g.len > SLICE_ROWS {
+        let piece = Column.new(ty)
+        let r = start_reader(file, g.block(file, db.checked, col)?, mut piece, ty, g.len)?
+        if !r.whole {
+            let out = Column.new(ty)
+            let have = NONE
+            for x in rows {
+                let at = x.to_u64() / SLICE_ROWS
+                if at != have { r.skip(file, at * SLICE_ROWS)?; r.next(file, mut piece)?; have = at }
+                out.append(gather(piece.arg(), [(x.to_u64() % SLICE_ROWS).to_u32()]).arg())
+            }
+            return out
+        }
+    }
+    let all = g.load(file, db.checked, col, ty)?
+    gather(all.arg(), rows)
+}
+
+/// The most keys that rows are looked up for. With more, a scan is as fast.
+const MOST_KEYS: u64 = 65536
+
+/// An index that finds the rows a query wants, and for each of its columns the values to look for.
+pub struct Lookup { pub index: u64, vals: Vec<Column> }
+
+/// The indexes that have a value, or a few, for each of their columns, best first. `cols` are the columns of
+/// the table that a scan reads, `conds` what has to be true of its rows, and `hints` the keys they are joined with.
+pub fn Db.lookups(db: Db, t: Table, cols: Vec<u64>, conds: [Expr], hints: Vec<Hint>) -> Vec<Lookup> {
+    let out: Vec<Lookup> = []
+    if db.tables.all({ x => x.index.is_none() }) { return out }
+    for i in db.indexes_of(t.name) {
+        let .Some(x) = db.tables[i].index else { continue }
+        let l = Lookup { index: i, vals: [] }
+        let n: u64 = 1
+        for k in x.cols {
+            let at = cols.find_index({ c => c == k }) ?? NONE
+            let best: Option<Column> = .None
+            if at != NONE {
+                for e in conds { if values_for(e, at) is .Some(v) { if best is .Some(b) { if b.len <= v.len { continue } }; best = .Some(v.clone()) } }
+                for h in hints { if h.col == at && h.keys.len() > 0 { if best is .Some(b) { if b.len <= h.keys.len() { continue } }; best = .Some(Column { ty: t.cols[k].ty.clone(), len: h.keys.len(), ints: h.keys.clone() }) } }
+            }
+            let .Some(v) = best else { break }
+            n = n.saturating_mul(v.len)
+            l.vals.push(v.clone())
+        }
+        if l.vals.len() == x.cols.len() && n <= MOST_KEYS { out.push(move l) }
+    }
+    out.sort_by { a, b => a.size().cmp(b.size()) }
+    out
+}
+
+priv fn Lookup.size(l: Lookup) -> u64 { let n: u64 = 1; for v in l.vals { n *= v.len }; n }
+
+/// The values that column `at` can only have if `e` is true, unless that says nothing about it.
+priv fn values_for(e: Expr, at: u64) -> Option<Column> {
+    if e.op == .Eq {
+        for k in 0..2u64 {
+            let c = e.args[k]
+            let v = e.args[1 - k]
+            if c.op == .Col && c.index == at && v.op == .Const && v.ty == c.ty { return .Some(if is_null_const(v) { Column.new(c.ty) } else { splat(v, 1) }) }
+        }
+        return .None
+    }
+    if e.op != .InList || e.args[0].op != .Col || e.args[0].index != at { return .None }
+    let out = Column.new(e.args[0].ty)
+    for v in e.args[1..] {
+        if v.op != .Const { return .None }
+        if is_null_const(v) { continue }
+        if v.ty != e.args[0].ty { return .None }
+        out.append(splat(v, 1).arg())
+    }
+    .Some(out)
+}
+
+/// The rows of `t` that a query can want, found with an index, as the columns `cols` and in the order of
+/// the table. Nothing if no index is of use, or if there are so many of them that a scan is faster.
+pub fn Db.look_up(db: Db, t: Table, cols: Vec<u64>, conds: [Expr], hints: Vec<Hint>) -> Option<Chunk> needs { std.tasks.Tasks } fails { Error } {
+    let most = t.rows() / 50 + 100
+    for l in db.lookups(t, cols, conds, hints) {
+        let x = db.tables[l.index]
+        let .Some(own) = x.index else { continue }
+        let n = l.size()
+        if n > most { continue }
+        // Every value of the first column with every one of the second, and so on.
+        let keys: Vec<Column> = []
+        let each = n
+        for v in l.vals {
+            each = if v.len == 0 { 0 } else { each / v.len }
+            keys.push(if l.vals.len() == 1 { v.clone() } else { gather(v.arg(), Vec.from_fn(n, { i => (i / each % v.len).to_u32() })) })
+        }
+        let codes = key_codes(args_of(keys), n, is_exact(key_types(t, own)))
+        codes.sort()
+        codes.dedup()
+        // Row groups with one code only say how many rows there are at least.
+        let sure: u64 = 0
+        for g in x.groups { let s = g.stats[0]; if s.lo == s.hi { let a = first_from(codes, s.lo); if a < codes.len() && codes[a] == s.lo { sure += g.len } } }
+        if sure > most { continue }
+        let found = find_codes(db, x, codes)?
+        if found.len() > most { continue }
+        let at = t.groups_by_id()
+        let places: Vec<u64> = []
+        for f in found { if place_now(t, at, f.1) is .Some(p) { places.push(p) } }
+        places.sort()
+        places.dedup()
+        return .Some(rows_at(db, t, cols, places)?)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- unique keys
+
+priv struct KeyCheck { t: view Table, at: view Map<u64, u64>, x: view Index, pairs: Vec<(u64, u64)> = [] }
+
+/// Notes two rows whose keys have the same code.
+priv fn KeyCheck.note(mut c: KeyCheck, db: Db, a: u64, b: u64) needs { std.tasks.Tasks } fails { Error } {
+    if a == b { return }
+    if place_now(c.t, c.at, a) is .Some(p) && place_now(c.t, c.at, b) is .Some(q) { c.pairs.push((p, q)) }
+    if c.pairs.len() >= 65536 { c.look(db)? }
+}
+
+/// Fails if any two of the rows noted have the same key now.
+priv fn KeyCheck.look(mut c: KeyCheck, db: Db) needs { std.tasks.Tasks } fails { Error } {
+    if c.pairs.len() == 0 { return }
+    let a = rows_at(db, c.t, c.x.cols, [p.0 for p in c.pairs])?
+    let b = rows_at(db, c.t, c.x.cols, [p.1 for p in c.pairs])?
+    for i in 0..c.pairs.len() {
+        if !is_same_key(a.cols, i, b.cols, i) { continue }
+        fail duplicate(c.t, c.x, b.cols, i)
+    }
+    c.pairs.clear()
+}
+
+/// Whether two keys are equal and have no NULL in them.
+priv fn is_same_key(a: Vec<Column>, i: u64, b: Vec<Column>, k: u64) -> bool {
+    for c in 0..a.len() { let x = a[c].arg(); if !x.is_valid(i) || !row_eq(x, i, b[c].arg(), k) { return false } }
+    true
+}
+
+priv fn duplicate(t: Table, x: Index, keys: Vec<Column>, i: u64) -> Error {
+    let parts: Vec<str> = []
+    for k in 0..x.cols.len() {
+        let shown = cast(keys[k].window(i, i + 1), .Str, true) catch { Error { .. } => Column.nulls(.Str, 1) }
+        parts.push("${t.cols[x.cols[k]].name}: ${std.text.from_utf8_lossy(shown.arg().text(0))}")
+    }
+    Error.new("Constraint Error: Duplicate key \"${std.text.join(parts, ", ")}\" violates ${if x.primary { "primary key" } else { "unique" }} constraint.")
+}
+
+/// Fails if a key in `new` is there twice, or already in the index `was`, for a row that still has it.
+priv fn check_unique(db: Db, t: Table, at: Map<u64, u64>, x: Index, was: Table, new: KeyRows) needs { std.tasks.Tasks } fails { Error } {
+    let c = KeyCheck { t, at, x }
+    let i: u64 = 0
+    let n = new.codes.len()
+    while i < n {
+        let to = i + 1
+        while to < n && new.codes[to] == new.codes[i] { to += 1 }
+        for a in i..to { for b in a + 1..to { c.note(db, new.rows[a].to_u64(), new.rows[b].to_u64())? } }
+        i = to
+    }
+    c.look(db)?
+    for f in find_codes(db, was, new.codes)? { c.note(db, f.1, new.rows[f.0].to_u64())? }
+    c.look(db)?
+}
+
+// ---------------------------------------------------------------- runs
+
+priv fn entry_chunk(move e: KeyRows) -> Chunk {
+    let n = e.codes.len()
+    let c = Chunk { len: n, cols: [Column { ty: .Int, len: n, ints: std.mem.take(mut e.codes) }, Column { ty: .Int, len: n, ints: std.mem.take(mut e.rows) }] }
+    c.with_stats()
+}
+
+/// Enters rows of `t` in the index `was`. The rows are only taken `most` at a time, or there would not
+/// be enough memory.
+priv fn enter_rows(mut db: Db, t: Table, mut was: Table, move parts: Vec<KeyPart>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let .Some(x) = was.index else { return }
+    let own = x.clone()
+    let at = t.groups_by_id()
+    let most = if Spill.room() == NONE { 33554432 } else { std.num.max(std.num.min(Spill.room() / 64, 33554432), GROUP_ROWS) }
+    let some: Vec<KeyPart> = []
+    let n: u64 = 0
+    let left = parts.len()
+    for p in move parts {
+        left -= 1
+        n += if p.rows.len() > 0 { p.rows.len() } else { p.to - p.from }
+        if at.contains(p.id) { some.push(move p) }
+        if n < most && left > 0 { continue }
+        Spill.check()?
+        let new = entries_of(db, t, own, at, some)?
+        if own.unique { check_unique(db, t, at, own, was, new)? }
+        some.clear()
+        n = 0
+        let size = new.codes.len()
+        if size == 0 { continue }
+        let cut = cut_rows(size)
+        own.runs.push(cut.len())
+        was.groups.append_move(std.tasks.par_map(cut, { p => entry_chunk(KeyRows { codes: new.codes[p.0..p.1].to_vec(), rows: new.rows[p.0..p.1].to_vec() }) }))
+        was.index = .Some(own.clone())
+        db.stow(mut was)?
+    }
+    merge_runs(mut db, mut was, at)?
+}
+
+/// Merges the last runs, as long as the one before is no larger than all that come after it. The row groups
+/// of a run are in no particular order.
+priv fn merge_runs(mut db: Db, mut t: Table, at: Map<u64, u64>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let .Some(x) = t.index else { return }
+    let own = x.clone()
+    let first = own.runs.len()
+    let start = t.groups.len()
+    let size: u64 = 0
+    while first > 0 {
+        let n: u64 = 0
+        for g in start - own.runs[first - 1]..start { n += t.groups[g].len }
+        if size > 0 && n > size { break }
+        size += n
+        first -= 1
+        start -= own.runs[first]
+    }
+    if own.runs.len() - first < 2 { return }
+    // A row group stays as it is if no other one has codes like its own.
+    let big: u64 = GROUP_ROWS / 2
+    let out = Table { name: t.name.clone(), cols: t.cols.clone(), temp: t.temp }
+    let order: Vec<u64> = []
+    for g in start..t.groups.len() { let s = t.groups[g].stats[0]; if s.lo == s.hi && t.groups[g].len >= big { out.groups.push(t.groups[g].clone()) } else { order.push(g) } }
+    order.sort_by { a, b => t.groups[a].stats[0].lo.cmp(t.groups[b].stats[0].lo) }
+    let jobs: Vec<MergeJob> = []
+    let some: Vec<u64> = []
+    let i: u64 = 0
+    while i < order.len() {
+        let from = i
+        let hi = t.groups[order[i]].stats[0].hi
+        i += 1
+        while i < order.len() && t.groups[order[i]].stats[0].lo <= hi { hi = std.num.max(hi, t.groups[order[i]].stats[0].hi); i += 1 }
+        if i == from + 1 && t.groups[order[from]].len >= big {
+            out.groups.push(t.groups[order[from]].clone())
+            split_merge(t, std.mem.take(mut some), mut jobs)
+        } else { some.append_copy(order[from..i].to_vec()) }
+    }
+    split_merge(t, move some, mut jobs)
+    let from: u64 = 0
+    while from < jobs.len() {
+        Spill.check()?
+        let to = std.num.min(from + groups_at_once(), jobs.len())
+        let own_db: view Db = db
+        let was: view Table = t
+        let made: Vec<Result<Vec<Chunk>, Error>> = std.tasks.par_map_dynamic(jobs[from..to], 1, { j => try j.run(own_db, was, at) })
+        for r in move made { match move r { .Ok(v) => out.groups.append_move(move v), .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
+        db.stow(mut out)?
+        from = to
+    }
+    t.groups.truncate(start)
+    own.runs.truncate(first)
+    if out.groups.len() > 0 { own.runs.push(out.groups.len()) }
+    t.groups.append_move(std.mem.take(mut out.groups))
+    t.index = .Some(move own)
+}
+
+/// The entries of some row groups whose codes are from `from` to `to`, to be put in order.
+priv struct MergeJob { from: i64, to: i64, groups: Vec<u64> }
+
+/// Splits the merge of `groups`, which are in the order of their first codes, into jobs of a few row groups each.
+priv fn split_merge(t: Table, move groups: Vec<u64>, mut jobs: Vec<MergeJob>) {
+    if groups.len() == 0 { return }
+    let n: u64 = 0
+    for g in groups { n += t.groups[g].len }
+    let parts = std.num.max(n / (GROUP_ROWS * 4), 1)
+    let from = std.i64.MIN
+    for k in 1..parts + 1 {
+        let to = std.i64.MAX
+        if k < parts { let next = t.groups[groups[k * groups.len() / parts]].stats[0].lo; if next <= from { continue }; to = next - 1 }
+        jobs.push(MergeJob { from, to, groups: [g for g in groups if t.groups[g].stats[0].lo <= to && t.groups[g].stats[0].hi >= from] })
+        if k < parts { from = to + 1 }
+    }
+}
+
+/// Row groups whose codes come one after the other, and what is left of the one that is being read.
+priv struct Feed { groups: Vec<u64>, hi: i64, next: u64 = 0, codes: Vec<i64> = [], rows: Vec<i64> = [], pos: u64 = 0, end: u64 = 0 }
+
+priv fn MergeJob.run(j: MergeJob, db: Db, t: Table, at: Map<u64, u64>) -> Vec<Chunk> fails { Error } {
+    let feeds: Vec<Feed> = []
+    for g in j.groups {
+        let s = t.groups[g].stats[0]
+        let k = feeds.find_index({ f => f.hi <= s.lo }) ?? NONE
+        if k == NONE { feeds.push(Feed { groups: [g], hi: s.hi }) } else { feeds[k].groups.push(g); feeds[k].hi = s.hi }
+    }
+    let codes: Vec<i64> = []
+    let rows: Vec<i64> = []
+    loop {
+        // The feed with the lowest code, and the lowest code of the others.
+        let k = NONE
+        let low = std.i64.MAX
+        let limit = std.i64.MAX
+        for i in 0..feeds.len() {
+            while feeds[i].pos == feeds[i].end && feeds[i].next < feeds[i].groups.len() {
+                let cols = read_cols(db, t, t.groups[feeds[i].groups[feeds[i].next]], [0, 1])?
+                feeds[i].next += 1
+                feeds[i].codes = std.mem.take(mut cols[0].ints)
+                feeds[i].rows = std.mem.take(mut cols[1].ints)
+                feeds[i].pos = first_from(feeds[i].codes, j.from)
+                feeds[i].end = if j.to == std.i64.MAX { feeds[i].codes.len() } else { first_from(feeds[i].codes, j.to + 1) }
+            }
+            if feeds[i].pos == feeds[i].end { continue }
+            let h = feeds[i].codes[feeds[i].pos]
+            if k == NONE || h < low { if k != NONE { limit = low }; low = h; k = i } else { limit = std.num.min(limit, h) }
+        }
+        if k == NONE { break }
+        let f = std.mem.replace(mut feeds[k], Feed { groups: [], hi: 0 })
+        while f.pos < f.end && f.codes[f.pos] <= limit {
+            // Entries for rows that are gone are left out.
+            if at.contains(f.rows[f.pos].to_u64() >> PLACE_BITS) { codes.push(f.codes[f.pos]); rows.push(f.rows[f.pos]) }
+            f.pos += 1
+        }
+        feeds[k] = move f
+    }
+    let n = codes.len()
+    let parts = (n + GROUP_ROWS - 1) / GROUP_ROWS
+    Vec.from_fn(parts, { i => entry_chunk(KeyRows { codes: codes[i * n / parts..(i + 1) * n / parts].to_vec(), rows: rows[i * n / parts..(i + 1) * n / parts].to_vec() }) })
+}
+
+// ---------------------------------------------------------------- the database file
+
+/// Writes what a table that is still being made has in memory to the database file, once it is a lot.
+priv fn Db.stow(mut db: Db, mut t: Table) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if t.temp || !db.can_store() || Spill.limit() == NONE { return }
+    let todo: Vec<u64> = []
+    let size: u64 = 0
+    for g in 0..t.groups.len() { if t.groups[g].cols.len() > 0 { for c in t.groups[g].cols { size += c.size() }; if t.groups[g].len * 2 >= GROUP_ROWS { todo.push(g) } } }
+    if size < std.num.min(share(Spill.room()) / 4, 134217728) { return }
+    // The last one stays if there is room in it.
+    if todo.len() > 0 && todo[todo.len() - 1] + 1 == t.groups.len() && t.groups[t.groups.len() - 1].len < GROUP_ROWS { let _ = todo.try_pop() }
+    db.store_groups(mut t, todo)?
+    // Some may have been in the file already, but after what is mapped of it.
+    db.see_file()?
+    for g in todo { t.groups[g].cols = [] }
+}
+
+/// Whether there is a file that row groups can go to.
+priv fn Db.can_store(db: Db) -> bool { db.disk is .Some(d) && !d.readonly }
+
+/// Writes row groups of a table that is still being made to the database file, unless they are there.
+priv fn Db.store_groups(mut db: Db, mut t: Table, groups: Vec<u64>) needs { std.tasks.Tasks, Files } fails { Error } {
+    let todo: Vec<(u64, u64)> = [(0, g) for g in groups if t.groups[g].places.len() == 0]
+    if todo.len() == 0 { return }
+    let .Some(d) = std.mem.replace(mut db.disk, .None) else { return }
+    let own: Vec<Table> = [std.mem.replace(mut t, Table { name: "", cols: [] })]
+    let r: Result<(), Error> = try Files.store(mut d, mut own, todo)
+    match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.forget(), .None => {} }
+    t = own.try_pop() ?? Table { name: "", cols: [] }
+    passed(move r)?
+    know(mut db.checked, mut t.groups)
+    db.see_file()?
+}
+
+// ---------------------------------------------------------------- changes
+
+/// A table that is being changed, together with its indexes. Nothing of it can be seen before `finish`.
+pub struct Edit {
+    at: u64
+    pub t: Table
+    indexes: Vec<u64>
+    parts: Vec<KeyPart> = []
+    /// No row of before is left.
+    cleared: bool = false
+}
+
+pub fn Db.edit(db: Db, at: u64) -> Edit {
+    let e = Edit { at, t: db.tables[at].clone(), indexes: db.indexes_of(db.tables[at].name) }
+    if e.indexes.len() > 0 { e.t.number() }
+    e
+}
+
+pub fn Edit.clear(mut e: Edit) { e.t.groups = []; e.parts = []; e.cleared = true }
+
+/// How many row groups are changed at a time, so that not all of them have to be in memory.
+priv fn groups_at_once() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.width() * 2 }
+
+/// Gives columns of the rows at `places`, which are in order and all different, new values.
+pub fn Edit.set(mut e: Edit, mut db: Db, places: Vec<u64>, cols: Vec<u64>, vals: Vec<Column>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    for c in 0..cols.len() { check_nulls(e.t.name, e.t.cols[cols[c]], vals[c].valid)? }
+    let groups = by_group(places)
+    let from: u64 = 0
+    while from < groups.len() {
+        Spill.check()?
+        let now = groups[from..std.num.min(from + groups_at_once(), groups.len())].to_vec()
+        from += now.len()
+        let jobs: Vec<(u64, u64)> = []
+        for g in 0..now.len() { for c in 0..cols.len() { jobs.push((g, c)) } }
+        let t: view Table = e.t
+        let own: view Db = db
+        let made: Vec<Result<Column, Error>> = std.tasks.par_map_dynamic(jobs, 1, { j => try {
+            let (g, a, b) = now[j.0]
+            let c = cols[j.1]
+            if b - a == t.groups[g].len { return Result.Ok(vals[j.1].window(a, b).to_column()) }
+            let old = if t.groups[g].cols.len() > 0 { t.groups[g].cols[c].arg().to_column() } else { t.groups[g].load(own.file.view_of(), own.checked, c, t.cols[c].ty)?.arg().to_column() }
+            let n = old.len
+            old.append(vals[j.1].window(a, b))
+            let sel: Vec<u32> = Vec.from_fn(n, { i => i.to_u32() })
+            for i in a..b { sel[places[i] & OFFSET] = (n + i - a).to_u32() }
+            gather(old.arg(), sel)
+        } })
+        // Row groups that are in the file get new blocks for these columns, and keep the others.
+        let w = Table { name: e.t.name.clone(), cols: [e.t.cols[c].clone() for c in cols] }
+        let to: Vec<u64> = []
+        let k: u64 = 0
+        let part: Vec<Column> = []
+        for r in move made {
+            match move r { .Ok(c) => part.push(move c), .Err(x) => { let Error { msg } = move x; fail Error { msg } } }
+            k += 1
+            if part.len() < cols.len() { continue }
+            let g = now[k / cols.len() - 1].0
+            let new = Chunk { len: e.t.groups[g].len, cols: std.mem.take(mut part) }.with_stats()
+            for i in 0..cols.len() { e.t.groups[g].stats[cols[i]] = new.stats[i] }
+            if e.t.groups[g].cols.len() == 0 && !e.t.temp && db.can_store() { w.groups.push(move new); to.push(g); continue }
+            if e.t.groups[g].cols.len() == 0 { e.t.groups[g].cols = read_cols(db, e.t, e.t.groups[g], Vec.from_fn(e.t.cols.len(), { i => i }))? }
+            for i in 0..cols.len() { e.t.groups[g].cols[cols[i]] = std.mem.replace(mut new.cols[i], Column.new(.Null)) }
+            e.t.groups[g].places = []
+        }
+        if to.len() > 0 { db.store_groups(mut w, Vec.from_fn(to.len(), { i => i }))? }
+        for i in 0..to.len() { for c in 0..cols.len() { e.t.groups[to[i]].places[cols[c]] = w.groups[i].places[c] } }
+    }
+    if e.indexes.len() == 0 { return }
+    for g in groups { e.parts.push(KeyPart { id: e.t.groups[g.0].id, rows: [(places[i] & OFFSET).to_u32() for i in g.1..g.2], cols: cols.clone() }) }
+}
+
+/// Removes the rows in `marks`.
+pub fn Edit.remove(mut e: Edit, mut db: Db, marks: Marks) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let groups: Vec<u64> = [g for g in 0..marks.groups.len() if marks.groups[g].len() > 0]
+    if groups.len() == 0 { return }
+    let all = Vec.from_fn(e.t.cols.len(), { i => i })
+    let old = std.mem.take(mut e.t.groups)
+    let done: u64 = 0
+    let from: u64 = 0
+    while from < groups.len() {
+        Spill.check()?
+        let now = groups[from..std.num.min(from + groups_at_once(), groups.len())].to_vec()
+        from += now.len()
+        let own: view Db = db
+        let t: view Table = e.t
+        let was: view Vec<Chunk> = old
+        let kept: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(now, 1, { x => try {
+            let g = was[x]
+            let sel: Vec<u32> = []
+            for i in 0..g.len { if marks.groups[x][i] == 0 { sel.push(i.to_u32()) } }
+            if sel.len() == 0 { return Result.Ok(Chunk { len: 0, cols: [] }) }
+            let cols: Vec<Column> = []
+            for c in 0..t.cols.len() { cols.push(if g.cols.len() > 0 { gather(g.cols[c].arg(), sel) } else { gather(g.load(own.file.view_of(), own.checked, c, t.cols[c].ty)?.arg(), sel) }) }
+            Chunk { len: sel.len(), cols }.with_stats()
+        } })
+        let k: u64 = 0
+        for r in move kept {
+            let c = match move r { .Ok(c) => move c, .Err(x) => { let Error { msg } = move x; fail Error { msg } } }
+            while done < now[k] { e.t.groups.push(old[done].clone()); done += 1 }
+            done += 1
+            k += 1
+            if c.len == 0 { continue }
+            let n = e.t.groups.len()
+            // What is left of a row group goes to the one before if there is room.
+            if n > 0 && c.len * 2 < GROUP_ROWS && e.t.groups[n - 1].len + c.len <= GROUP_ROWS {
+                if e.t.groups[n - 1].cols.len() == 0 { e.t.groups[n - 1].cols = read_cols(db, e.t, e.t.groups[n - 1], all)? }
+                let before = e.t.groups[n - 1].len
+                e.t.append_rows(c, all, 0, c.len)
+                let g = std.mem.replace(mut e.t.groups[n - 1], Chunk { len: 0, cols: [] })
+                e.t.groups[n - 1] = g.with_stats()
+                if e.indexes.len() > 0 { e.parts.push(KeyPart { id: e.t.groups[n - 1].id, from: before, to: before + c.len }) }
+                continue
+            }
+            if e.indexes.len() > 0 { e.t.next_id += 1; c.id = e.t.next_id; e.parts.push(KeyPart { id: c.id, to: c.len }) }
+            e.t.groups.push(move c)
+        }
+        db.stow(mut e.t)?
+    }
+    while done < old.len() { e.t.groups.push(old[done].clone()); done += 1 }
+    // The last row group has to be in memory if there is room in it.
+    let n = e.t.groups.len()
+    if n > 0 && e.t.groups[n - 1].len < GROUP_ROWS && e.t.groups[n - 1].cols.len() == 0 { e.t.groups[n - 1].cols = [c.arg().to_column() for c in read_cols(db, e.t, e.t.groups[n - 1], all)?] }
+}
+
+/// Adds a column whose values are those of `fill`.
+pub fn Edit.widen(mut e: Edit, mut db: Db, d: ColDef, fill: Expr) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let all = Vec.from_fn(e.t.cols.len(), { i => i })
+    let from: u64 = 0
+    while from < e.t.groups.len() {
+        Spill.check()?
+        let now = Vec.from_fn(std.num.min(groups_at_once(), e.t.groups.len() - from), { i => from + i })
+        from += now.len()
+        let t: view Table = e.t
+        let made: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(now, 1, { g => try {
+            let c = eval(fill, Batch { cols: [], len: t.groups[g].len, seed: Spill.ticket() })?
+            check_nulls(t.name, d, c.valid)?
+            Chunk { len: c.len, cols: [move c] }.with_stats()
+        } })
+        let w = Table { name: e.t.name.clone(), cols: [d.clone()] }
+        let to: Vec<u64> = []
+        let k: u64 = 0
+        for r in move made {
+            let new = match move r { .Ok(c) => move c, .Err(x) => { let Error { msg } = move x; fail Error { msg } } }
+            let g = now[k]
+            k += 1
+            e.t.groups[g].stats.push(new.stats[0])
+            if e.t.groups[g].cols.len() == 0 && !e.t.temp && db.can_store() { w.groups.push(move new); to.push(g); continue }
+            if e.t.groups[g].cols.len() == 0 { e.t.groups[g].cols = read_cols(db, e.t, e.t.groups[g], all)? }
+            e.t.groups[g].cols.push(std.mem.replace(mut new.cols[0], Column.new(.Null)))
+            e.t.groups[g].places = []
+        }
+        if to.len() > 0 { db.store_groups(mut w, Vec.from_fn(to.len(), { i => i }))? }
+        for i in 0..to.len() { e.t.groups[to[i]].places.push(w.groups[i].places[0]) }
+    }
+    e.t.cols.push(d.clone())
+}
+
+/// Adds rows at the end.
+pub fn Edit.add(mut e: Edit, move rows: Loaded) {
+    let n = e.t.groups.len()
+    let before = if n > 0 { e.t.groups[n - 1].len } else { 0 }
+    rows.into(mut e.t)
+    if e.indexes.len() == 0 { return }
+    e.t.number()
+    if n > 0 && e.t.groups[n - 1].len > before { e.parts.push(KeyPart { id: e.t.groups[n - 1].id, from: before, to: e.t.groups[n - 1].len }) }
+    for g in n..e.t.groups.len() { e.parts.push(KeyPart { id: e.t.groups[g].id, to: e.t.groups[g].len }) }
+}
+
+/// Puts the table and its indexes in place, unless a key would be there twice.
+pub fn Edit.finish(move e: Edit, mut db: Db) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let Edit { at, t, indexes, parts, cleared } = move e
+    let made: Vec<Option<Table>> = []
+    for i in indexes {
+        let x = db.tables[i].clone()
+        let .Some(own) = x.index else { made.push(.None); continue }
+        let cols = own.cols.clone()
+        let mine = [p.clone() for p in parts if p.cols.len() == 0 || p.cols.any({ c => cols.contains(c) })]
+        if mine.len() == 0 && !cleared { made.push(.None); continue }
+        if cleared { x.groups = []; own.runs = []; x.index = .Some(own.clone()) }
+        if mine.len() > 0 {
+            let more: u64 = 0
+            for p in mine { more += if p.rows.len() > 0 { p.rows.len() } else { p.to - p.from } }
+            // With too many entries for what is gone, it is made anew.
+            if x.rows() + more > t.rows() * 2 + GROUP_ROWS { made.push(.Some(new_index(mut db, t, x)?)); continue }
+            enter_rows(mut db, t, mut x, move mine)?
+        }
+        made.push(.Some(move x))
+    }
+    db.put_table(at, move t)
+    let k: u64 = 0
+    for m in move made { if move m is .Some(x) { db.put_table(indexes[k], move x) }; k += 1 }
+}
+
+/// Puts `t`, which has other row groups than before, in the place of table `at`, and makes its indexes anew.
+pub fn Db.remake(mut db: Db, at: u64, move t: Table) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let indexes = db.indexes_of(db.tables[at].name)
+    let made: Vec<Table> = []
+    if indexes.len() > 0 {
+        t.next_id = db.tables[at].next_id
+        for g in mut t.groups { g.id = 0 }
+        t.number()
+        for i in indexes { let x = db.tables[i].clone(); made.push(new_index(mut db, t, x)?) }
+    }
+    db.put_table(at, move t)
+    let k: u64 = 0
+    for x in move made { db.put_table(indexes[k], move x); k += 1 }
+}
+
+/// The index `was` with entries for all rows of `t`, whose row groups have numbers.
+pub fn new_index(mut db: Db, t: Table, was: Table) -> Table needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let x = Table { name: was.name.clone(), cols: was.cols.clone(), temp: t.temp }
+    let .Some(own) = was.index else { return x }
+    x.index = .Some(Index { of: own.of.clone(), cols: own.cols.clone(), unique: own.unique, primary: own.primary, made: own.made })
+    enter_rows(mut db, t, mut x, [KeyPart { id: g.id, to: g.len } for g in t.groups])?
+    x
+}
+
+// ---------------------------------------------------------------- making and dropping them
+
+/// Checks the keys of a new table, and makes the columns of a primary key NOT NULL.
+pub fn check_key_defs(mut t: Table, keys: Vec<KeyDef>) fails { Error } {
+    let first = true
+    for k in keys {
+        if k.primary { if !first { fail Error.new("Parser Error: table \"${t.name}\" has more than one primary key") }; first = false }
+        for i in key_columns(t, k)? { if k.primary { t.cols[i].not_null = true } }
+    }
+}
+
+priv fn key_columns(t: Table, k: KeyDef) -> Vec<u64> fails { Error } {
+    let cols: Vec<u64> = []
+    for n in k.cols {
+        let i = t.cols.find_index({ c => same(c.name, n) }) ?? fail Error.new("Catalog Error: table \"${t.name}\" does not have a column named \"$n\"")
+        if cols.contains(i) { fail Error.new("Parser Error: column \"$n\" appears twice in the key") }
+        if t.cols[i].ty is .List { .. } | .Map { .. } | .Struct { .. } | .Span | .Null { fail Error.new("Invalid Type Error: \"$n\" is ${t.cols[i].ty.name()}, which cannot be in a key or an index") }
+        cols.push(i)
+    }
+    cols
+}
+
+/// Adds a key or an index to table `at`, with entries for the rows that are there.
+pub fn add_key(mut db: Db, at: u64, k: KeyDef, made: bool) needs { std.tasks.Tasks, Files, Spill } fails { Error } { add_index(mut db, at, k, !made, made)? }
+
+priv fn add_index(mut db: Db, at: u64, k: KeyDef, unique: bool, made: bool) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let t = db.tables[at].clone()
+    let cols = key_columns(t, k)?
+    let name = k.name.clone()
+    if name.len() == 0 { name = usual_name(t.name, [t.cols[c].name.clone() for c in cols], k.primary) }
+    if db.indexes_of(t.name).len() == 0 { for g in mut t.groups { g.id = 0 } }
+    t.number()
+    let x = Table { name, cols: [ColDef { name: "code", ty: .Int, not_null: true }, ColDef { name: "row", ty: .Int, not_null: true }], temp: t.temp, index: .Some(Index { of: t.name.clone(), cols, unique, primary: k.primary, made }) }
+    let full = new_index(mut db, t, x)?
+    if t.groups.len() > 0 { db.put_table(at, move t) }
+    db.add_table(move full)
+}
+
+pub fn create_index(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if db.find_index(s.text).is_some() {
+        if s.if_exists { return Outcome { note: "\"${s.text}\" already exists" } }
+        fail Error.new("Catalog Error: Index with name \"${s.text}\" already exists!")
+    }
+    let at = db.need(s.name)?
+    let k = s.keys[0].clone()
+    k.name = s.text.clone()
+    add_index(mut db, at, k, s.readonly, true)?
+    Outcome { note: "created \"${s.text}\"", dirty: !db.tables[at].temp }
+}
+
+/// Drops the indexes of a table that is gone or replaced.
+pub fn drop_indexes(mut db: Db, name: str) {
+    loop {
+        let all = db.indexes_of(name)
+        if all.len() == 0 { return }
+        db.drop_table(all[all.len() - 1])
+    }
+}
+
+// ---------------------------------------------------------------- looking for mistakes
+
+/// For each index: its name, and how much is wrong with it. This reads everything, and is for tests.
+pub fn check_indexes(db: Db) -> Vec<(str, u64)> needs { std.tasks.Tasks } fails { Error } {
+    let out: Vec<(str, u64)> = []
+    for n in 0..db.tables.len() {
+        let x = db.tables[n]
+        let .Some(own) = x.index else { continue }
+        let bad: u64 = 0
+        let .Some(of) = db.find(own.of) else { out.push((x.name.clone(), 1)); continue }
+        let t = db.tables[of]
+        let at = t.groups_by_id()
+        if at.len() != t.groups.len() || t.groups.any({ g => g.id == 0 || g.id > t.next_id }) { bad += 1 }
+        let sum: u64 = 0
+        for r in own.runs { sum += r }
+        if sum != x.groups.len() { bad += 1 }
+        let have = KeyRows {}
+        for g in x.groups {
+            let cols = read_cols(db, x, g, [0, 1])?
+            let v: [i64] = cols[0].ints
+            if v.len() != g.len || g.len == 0 || g.stats[0].lo != v[0] || g.stats[0].hi != v[v.len() - 1] { bad += 1 }
+            for i in 1..v.len() { if v[i] < v[i - 1] { bad += 1 } }
+            have.codes.append_copy(cols[0].ints)
+            have.rows.append_copy(cols[1].ints)
+        }
+        have.put_in_order()
+        let want = entries_of(db, t, own, at, [KeyPart { id: g.id, to: g.len } for g in t.groups])?
+        let i: u64 = 0
+        while i < want.codes.len() {
+            let c = want.codes[i]
+            let to = if c == std.i64.MAX { have.codes.len() } else { first_from(have.codes, c + 1) }
+            let rows = have.rows[first_from(have.codes, c)..to].to_vec()
+            rows.sort()
+            while i < want.codes.len() && want.codes[i] == c {
+                let k = first_from(rows, want.rows[i])
+                if k == rows.len() || rows[k] != want.rows[i] { bad += 1 }
+                i += 1
+            }
+        }
+        if own.unique { check_unique(db, t, at, own, Table { name: "", cols: [] }, want) catch { Error { .. } => bad += 1 } }
+        out.push((x.name.clone(), bad))
+    }
+    out
+}
+
+/// How much is wrong with the indexes.
+priv fn mistakes(db: Db) -> u64 needs { std.tasks.Tasks } fails { Error } { let n: u64 = 0; for x in check_indexes(db)? { n += x.1 }; n }

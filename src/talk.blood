@@ -439,7 +439,7 @@ priv fn Talk.asked_of(mut t: Talk, r: Prepared, move values: Vec<Given>) -> Aske
         }
         .Run => {
             let s = parse_tokens(w.toks, r.sql, move values)?
-            if !(s.kind is .Query | .Explain | .ShowTables | .Insert | .Update | .Delete | .CreateTable) { return Asked { types: [g.value.ty.clone() for g in open_values_of(r)] } }
+            if !(s.kind is .Query | .Explain | .ShowTables | .Insert | .Update | .Delete | .Merge | .CreateTable) { return Asked { types: [g.value.ty.clone() for g in open_values_of(r)] } }
             t.db.set_clock(time_now())
             describe_open(mut t.db, s, [g.value.ty.clone() for g in open_values_of(r)])?
         }
@@ -630,7 +630,7 @@ priv fn Talk.run(mut t: Talk, mut d: Door, most: u64) needs { std.os.Libc, Procs
     t.w.tag(match w.tag {
         "SELECT" => "SELECT $n"
         "INSERT" => "INSERT 0 $n"
-        "UPDATE" | "DELETE" | "COPY" => "${w.tag} $n"
+        "UPDATE" | "DELETE" | "COPY" | "MERGE" => "${w.tag} $n"
         "COMMIT" if broken => "ROLLBACK"
         _ => w.tag.clone()
     })

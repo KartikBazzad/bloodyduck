@@ -76,6 +76,8 @@ pub struct Pipe {
     held: std.sync.Atomic<u64>
     /// Set once a worker has too many groups, so that the others stop too.
     full: std.sync.Atomic<u32>
+    /// Which of `cols` is where the row is in its table, see `PLACE_COL`.
+    place_at: u64 = NONE
     /// How many workers there are.
     width: u64 = 1
     /// For EXPLAIN ANALYZE: the time spent in each stage and all after it. The first is the source and
@@ -273,11 +275,15 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     let ready = made || !(cur.kind is .Scan | .Rows)
     if ready && !made { own = run(cur, db, known, left, share(left))? }
     let linked = !made && cur.kind == .Scan && cur.link != NONE
+    let conds: [Expr] = if stages.len() > 0 && stages[0].kind == .Filter { stages[0].exprs } else { [] }
+    let found = false
+    if !ready && !linked && cur.kind == .Scan && (conds.len() > 0 || known.len() > 0) {
+        if db.look_up(db.tables[cur.table], cur.cols, conds, known)? is .Some(c) { own.push(c.clone()); found = true; ready = true }
+    }
     let links = db.links.view_linear()
     let from: Vec<(u64, u64)> = []
     if linked {
         let set = db.sets[cur.link]
-        let conds: [Expr] = if stages.len() > 0 && stages[0].kind == .Filter { stages[0].exprs } else { [] }
         for k in 0..set.parts.len() {
             if set.rules_out(k, cur.cols, conds) { continue }
             let groups: [Chunk] = links[set.parts[k].link].pq.groups
@@ -289,10 +295,10 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     }
     let chunks: [Chunk] = if ready || linked { own } else if cur.kind == .Scan { db.tables[cur.table].groups } else { cur.rows }
     let cols: Vec<u64> = if ready || linked { Vec.from_fn(cur.fields.len(), { i => i }) } else { cur.cols.clone() }
-    let types: Vec<Type> = if linked { [] } else if !ready && cur.kind == .Scan { [db.tables[cur.table].cols[c].ty.clone() for c in cols] } else { [f.ty.clone() for f in cur.fields] }
+    let types: Vec<Type> = if linked { [] } else if !ready && cur.kind == .Scan { [if c == PLACE_COL { Type.Int } else { db.tables[cur.table].cols[c].ty.clone() } for c in cols] } else { [f.ty.clone() for f in cur.fields] }
     let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
     if left != NONE { width = std.num.min(width, std.num.max(left / 8 / (GROUP_ROWS * 8 * (cols.len() + 1)), 2)) }
-    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, csvs: db.csvs, texts: db.texts.view_linear(), from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: ready || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace }
+    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, csvs: db.csvs, texts: db.texts.view_linear(), from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: (ready && !found) || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace }
     if db.trace.is_on() {
         let top = if pipe.goal.agg is .Some(a) { a.tag } else if pipe.goal.top is .Some(t) { t.tag } else { NONE }
         pipe.tags = [cur.tag]
@@ -300,6 +306,7 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
         pipe.tags.push(top)
         pipe.work = Vec.from_fn(pipe.tags.len(), { _ => std.sync.Atomic.new(0u64) })
     }
+    if !ready && !linked && cur.kind == .Scan { pipe.place_at = pipe.cols.find_index({ c => c == PLACE_COL }) ?? NONE }
     let t0 = if db.trace.is_on() { std.perf.now_ns() } else { 0 }
     pipe.parts = split_last(pipe)
     if pipe.parts.len() > 0 && left == NONE { pipe.width = std.num.min(std.tasks.Tasks.width(), pipe.parts.len()) }
@@ -431,7 +438,7 @@ priv fn split_last(p: Pipe) -> Vec<(u64, u64, u64)> needs { std.tasks.Tasks } {
 priv fn Pipe.divides(p: Pipe, c: Chunk) -> bool {
     if c.cols.len() > 0 { return true }
     if c.in_temp() || c.is_made() || c.is_given() || c.is_text() || can_skip(p, c) { return false }
-    p.cols.all({ k => c.places[k].at < p.file.len() && in_pieces(p.file[c.places[k].at..]) })
+    p.cols.all({ k => k == PLACE_COL || (c.places[k].at < p.file.len() && in_pieces(p.file[c.places[k].at..])) })
 }
 
 /// With fewer chunks than half the workers, unpacks the columns of each side by side instead of
@@ -449,6 +456,7 @@ priv fn unpack_early(p: Pipe) -> Vec<Vec<Column>> needs { std.tasks.Tasks, Spill
     if jobs.len() == 0 { return out }
     let done = std.tasks.par_map_dynamic(jobs, 1, { j =>
         let c = Column.new(p.types[j.1])
+        if j.1 == p.place_at { return Option.Some(move c) }
         let r: Result<(), Error> = try p.load(p.chunks[j.0], j.1, mut c)
         if r.is_ok() { Option.Some(move c) } else { Option.None }
     })
@@ -507,9 +515,10 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             }
             else if stored {
                 while held.len() < p.cols.len() { held.push(Column.new(p.types[held.len()])) }
-                if c.in_temp() || c.is_made() || c.is_given() || len <= SLICE_ROWS { for i in 0..p.cols.len() { p.load(c, i, mut held[i])? } }
+                if c.in_temp() || c.is_made() || c.is_given() || len <= SLICE_ROWS { for i in 0..p.cols.len() { if i != p.place_at { p.load(c, i, mut held[i])? } } }
                 else {
                     for i in 0..p.cols.len() {
+                        if i == p.place_at { readers.push(Reader { whole: true }); continue }
                         let r = start_reader(p.file, c.block(p.file, p.checked, p.cols[i])?, mut held[i], p.types[i], len)?
                         if !r.whole { r.skip(p.file, from)? }
                         if r.whole { p.load(c, i, mut held[i])? }
@@ -520,7 +529,7 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             }
             // How large the numbers are is known for whole chunks.
             let tops: Vec<i64> = []
-            if p.set.is_none() && !c.is_text() && c.stats.len() > 0 { for k in p.cols { tops.push(c.stats[k].top()) } }
+            if p.set.is_none() && !c.is_text() && c.stats.len() > 0 { for k in p.cols { tops.push(if k == PLACE_COL { 0 } else { c.stats[k].top() }) } }
             len = std.num.min(len, until)
             while from < len {
                 Spill.check()?
@@ -528,8 +537,9 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
                 let cols: Vec<Arg> = []
                 if from % SLICE_ROWS == 0 { for i in 0..readers.len() { if !readers[i].whole { readers[i].next(p.file, mut held[i])? } } }
                 let base = from % SLICE_ROWS
+                let places = if p.place_at == NONE { Column.new(.Int) } else { Column { ty: .Int, len: to - from, ints: Vec.from_fn(to - from, { k => ((at << PLACE_BITS) + from + k).to_i64() }) } }
                 for i in 0..p.cols.len() {
-                    if early { cols.push(p.ready[at][i].window(from, to)) } else if i < readers.len() && !readers[i].whole { cols.push(held[i].window(base, base + to - from)) } else if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) }
+                    if i == p.place_at { cols.push(places.arg()) } else if early { cols.push(p.ready[at][i].window(from, to)) } else if i < readers.len() && !readers[i].whole { cols.push(held[i].window(base, base + to - from)) } else if stored { cols.push(held[i].window(from, to)) } else { cols.push(c.cols[p.cols[i]].window(from, to)) }
                     if i < tops.len() { cols[i].top = tops[i] }
                 }
                 screen(p, Batch { cols, len: to - from, seed: Spill.ticket() }, mut trials, mut s)?
@@ -549,9 +559,13 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
 
 // ---------------------------------------------------------------- key hints
 
+/// With no more keys than this, a join looks its rows up in an index if there is one.
+const FEW_KEYS: u64 = 10000
+
 /// The integer keys of a finished hash table: their range and a bitmap. Rows that cannot match are
 /// dropped at the scan. False positives are fine, because the join still checks every row.
-pub struct Hint { col: u64, lo: i64, hi: i64, bits: Vec<u64>, mask: u64 }
+/// If there are only a few keys, `keys` are all of them, or some more than once, for a scan that can look them up.
+pub struct Hint { pub col: u64, lo: i64, hi: i64, bits: Vec<u64>, mask: u64, pub keys: Vec<i64> = [] }
 
 @inline
 @overflow(wrap)
@@ -575,6 +589,11 @@ priv fn make_hint(k: Column, col: u64) -> Hint {
         if k.valid.len() > 0 && k.valid[i] == 0 { continue }
         let at = (k.ints[i] - s.lo).to_u64() & h.mask
         h.bits[at >> 6] = h.bits[at >> 6] | (1u64 << (at & 63))
+    }
+    if k.len <= FEW_KEYS {
+        h.keys = if k.valid.len() == 0 { k.ints.clone() } else { [k.ints[i] for i in 0..k.len if k.valid[i] == 1] }
+        h.keys.sort()
+        h.keys.dedup()
     }
     h
 }
@@ -657,6 +676,7 @@ priv fn screen(p: Pipe, b: Batch, mut trials: Vec<(u64, u64)>, mut s: Sink) need
 /// True when a chunk's value range misses every join key.
 priv fn hints_skip(p: Pipe, c: Chunk) -> bool {
     for h in p.hints {
+        if h.col == p.place_at { continue }
         let st = c.stats[p.cols[h.col]]
         if st.known && (st.lo > h.hi || st.hi < h.lo) { return true }
     }
@@ -686,7 +706,7 @@ pub fn Pipe.stow(p: Pipe, move c: Chunk) -> Chunk needs { Spill } fails { Error 
 priv fn can_skip(p: Pipe, c: Chunk) -> bool {
     if p.stages.len() == 0 || c.stats.len() == 0 || p.stages[0].kind != .Filter { return false }
     for e in p.stages[0].exprs {
-        if e.args.len() != 2 || e.args[0].op != .Col || e.args[1].op != .Const || e.args[1].flag || e.args[1].is_long() { continue }
+        if e.args.len() != 2 || e.args[0].op != .Col || e.args[1].op != .Const || e.args[1].flag || e.args[1].is_long() || e.args[0].index == p.place_at { continue }
         let st = c.stats[p.cols[e.args[0].index]]
         if !st.known { continue }
         let k = e.args[1].int

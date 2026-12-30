@@ -29,9 +29,9 @@ const CATALOG: [(str, str); 47] = [
     ("pg_collation", "oid:i collname:s collnamespace:i=11 collowner:i=10 collprovider:s=c collisdeterministic:b=true collencoding:i=-1 collcollate:s collctype:s colliculocale:s collicurules:s collversion:s")
     ("pg_tablespace", "oid:i spcname:s spcowner:i=10 spcacl:S spcoptions:S")
     ("pg_matviews", "schemaname:s matviewname:s matviewowner:s tablespace:s hasindexes:b ispopulated:b definition:s")
-    ("pg_index", "indexrelid:i indrelid:i indnatts:i indnkeyatts:i indisunique:b indnullsnotdistinct:b indisprimary:b indisexclusion:b indimmediate:b indisclustered:b indisvalid:b indcheckxmin:b indisready:b indislive:b indisreplident:b indkey:I indcollation:I indclass:I indoption:I indexprs:s indpred:s")
-    ("pg_indexes", "schemaname:s tablename:s indexname:s tablespace:s indexdef:s")
-    ("pg_constraint", "oid:i conname:s connamespace:i contype:s condeferrable:b condeferred:b convalidated:b conrelid:i contypid:i conindid:i conparentid:i confrelid:i confupdtype:s confdeltype:s confmatchtype:s conislocal:b coninhcount:i connoinherit:b conkey:I confkey:I conpfeqop:I conppeqop:I conffeqop:I confdelsetcols:I conexclop:I conbin:s")
+    ("pg_index", "indexrelid:i indrelid:i indnatts:i indnkeyatts:i indisunique:b indnullsnotdistinct:b=false indisprimary:b indisexclusion:b=false indimmediate:b=true indisclustered:b=false indisvalid:b=true indcheckxmin:b=false indisready:b=true indislive:b=true indisreplident:b=false indkey:I indcollation:I indclass:I indoption:I indexprs:s indpred:s")
+    ("pg_indexes", "schemaname:s=main tablename:s indexname:s tablespace:s indexdef:s")
+    ("pg_constraint", "oid:i conname:s connamespace:i=2200 contype:s condeferrable:b=false condeferred:b=false convalidated:b=true conrelid:i contypid:i=0 conindid:i conparentid:i=0 confrelid:i=0 confupdtype:s confdeltype:s confmatchtype:s conislocal:b=true coninhcount:i=0 connoinherit:b=true conkey:I confkey:I conpfeqop:I conppeqop:I conffeqop:I confdelsetcols:I conexclop:I conbin:s")
     ("pg_description", "objoid:i classoid:i objsubid:i description:s")
     ("pg_shdescription", "objoid:i classoid:i description:s")
     ("pg_proc", "oid:i proname:s pronamespace:i=11 proowner:i=10 prolang:i=12 procost:i=1 prorows:i=0 provariadic:i=0 prosupport:s=- prokind:s=f prosecdef:b=false proleakproof:b=false proisstrict:b=true proretset:b=false provolatile:s=i proparallel:s=s pronargs:i=1 pronargdefaults:i=0 prorettype:i proargtypes:I proallargtypes:I proargmodes:S proargnames:S proargdefaults:s protrftypes:I prosrc:s probin:s prosqlbody:s proconfig:S proacl:S")
@@ -114,21 +114,41 @@ priv fn catalog_rows(db: Db, name: str) -> Vec<Vec<(str, str)>> needs { Spill } 
     let own: Vec<bool> = [t.temp for t in db.tables]
     match name {
         "pg_namespace" => for s in [(IN_CATALOG, "pg_catalog"), (IN_MAIN, "main"), (IN_INFORMATION, "information_schema")] { out.push([("oid", "${s.0}"), ("nspname", s.1.clone())]) }
-        "pg_class" => for t in all_seen(db) {
-            let i = db.find(t.name)
-            let row: Vec<(str, str)> = [("oid", "${table_oid(t.name)}"), ("relname", t.name.clone()), ("relnamespace", "$IN_MAIN"), ("relnatts", "${t.cols.len()}"), ("relkind", if t.kind == "VIEW" { "v" } else { "r" })]
-            if t.kind != "VIEW" { row.push(("relam", "2")); if i is .Some(k) { row.push(("reltuples", "${db.tables[k].rows()}")); if own[k] { row.push(("relpersistence", "t")) } } }
-            out.push(move row)
-        }
-        "pg_attribute" => for t in all_seen(db) {
-            for i in 0..t.cols.len() {
-                let d = t.cols[i]
-                let oid = oid_of(d.ty)
-                out.push([
-                    ("attrelid", "${table_oid(t.name)}"), ("attname", d.name.clone()), ("atttypid", "$oid"), ("attlen", "${size_of_oid(oid)}"), ("attnum", "${i + 1}"), ("atttypmod", "${typmod_of(d.ty)}")
-                    ("attndims", if d.ty.is_list() && oid != OID_JSON { "1" } else { "0" }), ("attnotnull", "${d.not_null}"), ("atthasdef", "${d.default.len() > 0}")
-                ])
+        "pg_class" => {
+            for t in all_seen(db) {
+                let i = db.find(t.name)
+                let row: Vec<(str, str)> = [("oid", "${table_oid(t.name)}"), ("relname", t.name.clone()), ("relnamespace", "$IN_MAIN"), ("relnatts", "${t.cols.len()}"), ("relkind", if t.kind == "VIEW" { "v" } else { "r" })]
+                if t.kind != "VIEW" { row.push(("relam", "2")); if i is .Some(k) { row.push(("reltuples", "${db.tables[k].rows()}")); if own[k] { row.push(("relpersistence", "t")) } } }
+                row.push(("relhasindex", "${db.keys(.Some(t.name.clone())).len() > 0}"))
+                out.push(move row)
             }
+            for k in db.keys(.None) { out.push([("oid", "${index_oid(k)}"), ("relname", k.name.clone()), ("relnamespace", "$IN_MAIN"), ("relnatts", "${k.cols.len()}"), ("relkind", "i"), ("relam", "403"), ("relpersistence", if k.temp { "t" } else { "p" })]) }
+        }
+        "pg_attribute" => {
+            for t in all_seen(db) {
+                for i in 0..t.cols.len() {
+                    let d = t.cols[i]
+                    let oid = oid_of(d.ty)
+                    out.push([
+                        ("attrelid", "${table_oid(t.name)}"), ("attname", d.name.clone()), ("atttypid", "$oid"), ("attlen", "${size_of_oid(oid)}"), ("attnum", "${i + 1}"), ("atttypmod", "${typmod_of(d.ty)}")
+                        ("attndims", if d.ty.is_list() && oid != OID_JSON { "1" } else { "0" }), ("attnotnull", "${d.not_null}"), ("atthasdef", "${d.default.len() > 0}")
+                    ])
+                }
+            }
+            for k in db.keys(.None) { for i in 0..k.cols.len() {
+                let oid = oid_of(k.types[i])
+                out.push([("attrelid", "${index_oid(k)}"), ("attname", k.names[i].clone()), ("atttypid", "$oid"), ("attlen", "${size_of_oid(oid)}"), ("attnum", "${i + 1}"), ("atttypmod", "${typmod_of(k.types[i])}")])
+            } }
+        }
+        "pg_index" => for k in db.keys(.None) {
+            out.push([
+                ("indexrelid", "${index_oid(k)}"), ("indrelid", "${table_oid(k.of)}"), ("indnatts", "${k.cols.len()}"), ("indnkeyatts", "${k.cols.len()}"), ("indisunique", "${k.unique}"), ("indisprimary", "${k.primary}")
+                ("indkey", numbers_of(k)), ("indcollation", zeros(k)), ("indclass", zeros(k)), ("indoption", zeros(k))
+            ])
+        }
+        "pg_indexes" => for k in db.keys(.None) { out.push([("tablename", k.of.clone()), ("indexname", k.name.clone()), ("indexdef", index_text(k))]) }
+        "pg_constraint" => for k in db.keys(.None) {
+            if !k.made { out.push([("oid", "${key_oid(k)}"), ("conname", k.name.clone()), ("contype", if k.primary { "p" } else { "u" }), ("conrelid", "${table_oid(k.of)}"), ("conindid", "${index_oid(k)}"), ("conkey", numbers_of(k))]) }
         }
         "pg_attrdef" => for t in all_seen(db) {
             for i in 0..t.cols.len() { if t.cols[i].default.len() > 0 { out.push([("oid", "${table_oid(t.name) + i.to_i64() + 1}"), ("adrelid", "${table_oid(t.name)}"), ("adnum", "${i + 1}"), ("adbin", t.cols[i].default.clone())]) } }
@@ -142,8 +162,8 @@ priv fn catalog_rows(db: Db, name: str) -> Vec<Vec<(str, str)>> needs { Spill } 
         "pg_database" => out.push([("oid", "5"), ("datname", base_name(db))])
         "pg_roles" => out.push([("rolname", owner(db))])
         "pg_user" => out.push([("usename", owner(db))])
-        "pg_am" => out.push([("oid", "2"), ("amname", "heap"), ("amhandler", "heap_tableam_handler"), ("amtype", "t")])
-        "pg_tables" => for t in all_seen(db) { if t.kind != "VIEW" { out.push([("tablename", t.name.clone())]) } }
+        "pg_am" => { out.push([("oid", "2"), ("amname", "heap"), ("amhandler", "heap_tableam_handler"), ("amtype", "t")]); out.push([("oid", "403"), ("amname", "btree"), ("amhandler", "bthandler"), ("amtype", "i")]) }
+        "pg_tables" => for t in all_seen(db) { if t.kind != "VIEW" { out.push([("tablename", t.name.clone()), ("hasindexes", "${db.keys(.Some(t.name.clone())).len() > 0}")]) } }
         "pg_views" => for t in all_seen(db) { if t.kind == "VIEW" { out.push([("viewname", t.name.clone()), ("definition", if db.find(t.name) is .Some(i) { db.tables[i].view.clone() } else { "" })]) } }
         "pg_settings" => {
             for k in knobs() { out.push([("name", k.0.clone()), ("setting", if k.0 == "timezone" { setting(db, k.0)? } else { k.1.clone() })]) }
@@ -155,6 +175,17 @@ priv fn catalog_rows(db: Db, name: str) -> Vec<Vec<(str, str)>> needs { Spill } 
     }
     out
 }
+
+priv fn index_oid(k: KeyInfo) -> i64 { table_oid("index ${k.name} on ${k.of}") }
+
+priv fn key_oid(k: KeyInfo) -> i64 { table_oid("key ${k.name} on ${k.of}") }
+
+priv fn numbers_of(k: KeyInfo) -> str { "[${std.text.join(["${c + 1}" for c in k.cols], ", ")}]" }
+
+priv fn zeros(k: KeyInfo) -> str { "[${std.text.join(["0" for _ in k.cols], ", ")}]" }
+
+/// The statement for an index as PostgreSQL would say it.
+priv fn index_text(k: KeyInfo) -> str { "CREATE ${if k.unique { "UNIQUE " } else { "" }}INDEX ${quoted(k.name)} ON main.${quoted(k.of)} USING btree (${k.columns()})" }
 
 /// A table of `pg_catalog` as a plan.
 pub fn catalog_table(mut c: Ctx, db: Db, name: str) -> Plan needs { Spill } fails { Error } {
@@ -216,7 +247,15 @@ priv fn number_of(db: Db, what: str, text: str) -> Option<i64> {
     if what.starts_with("regproc") { for p in type_procs() { if p.1 == name { return .Some(p.0) } }; return .None }
     if what == "regnamespace" { return match name { "main" => .Some(IN_MAIN), "pg_catalog" => .Some(IN_CATALOG), "information_schema" => .Some(IN_INFORMATION), _ => .None } }
     if what == "regrole" { return if name == owner(db) { .Some(10) } else { .None } }
+    for k in db.keys(.None) { if same(k.name, name) && db.find(name).is_none() { return .Some(index_oid(k)) } }
     if all_seen(db).any({ t => same(t.name, name) }) || is_catalog(name) { .Some(table_oid(name)) } else { .None }
+}
+
+/// The OIDs of the tables, views and indexes, with their names.
+priv fn relations(db: Db) -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = [(table_oid(t.name), quoted(t.name)) for t in all_seen(db)]
+    for k in db.keys(.None) { out.push((index_oid(k), quoted(k.name))) }
+    out
 }
 
 /// CASE with a text for each number. `x` is the number.
@@ -245,8 +284,15 @@ priv fn catalog_formula(db: Db, name: str, mut args: Vec<Expr>) -> Option<str> f
         "pg_encoding_to_char" => "'UTF8'"
         "pg_has_role" => "true"
         _ if (name.starts_with("pg_") && name.ends_with("_is_visible")) || (name.starts_with("has_") && name.ends_with("_privilege")) => "true"
-        "obj_description" | "col_description" | "shobj_description" | "pg_get_constraintdef" | "pg_get_indexdef" | "pg_get_triggerdef" | "pg_get_ruledef" | "pg_get_partkeydef" | "pg_get_function_result" | "pg_get_function_arguments" | "pg_get_function_identity_arguments" | "pg_get_functiondef" | "pg_get_serial_sequence" | "pg_get_statisticsobjdef_columns" => "null::varchar"
+        "obj_description" | "col_description" | "shobj_description" | "pg_get_triggerdef" | "pg_get_ruledef" | "pg_get_partkeydef" | "pg_get_function_result" | "pg_get_function_arguments" | "pg_get_function_identity_arguments" | "pg_get_functiondef" | "pg_get_serial_sequence" | "pg_get_statisticsobjdef_columns" => "null::varchar"
         "pg_table_size" | "pg_relation_size" | "pg_total_relation_size" | "pg_indexes_size" | "pg_database_size" | "pg_tablespace_size" => "null::bigint"
+        "pg_get_constraintdef" => names_case([(key_oid(k), "${k.kind()} (${k.columns()})") for k in db.keys(.None)], "null")
+        // With a second argument that is not 0: the column with that number.
+        "pg_get_indexdef" => {
+            let all = db.keys(.None)
+            let whole = names_case([(index_oid(k), index_text(k)) for k in all], "null")
+            if args.len() < 2 { whole } else { "case when y = 0 then $whole else nullif(split_part(${names_case([(index_oid(k), std.text.join([quoted(n) for n in k.names], "\u{1f}")) for k in all], "null")}, '\u{1f}', y), '') end" }
+        }
         "pg_relation_is_publishable" => "false"
         "pg_size_pretty" => "case when abs(x) < 10240 then x::bigint || ' bytes' when abs(x) < 10484736 then round(x / 1024)::bigint || ' kB' when abs(x) < 10736369664 then round(x / 1048576)::bigint || ' MB' when abs(x) < 10994042535936 then round(x / 1073741824)::bigint || ' GB' else round(x / 1099511627776)::bigint || ' TB' end"
         "pg_get_expr" => "x"
@@ -267,7 +313,7 @@ priv fn catalog_formula(db: Db, name: str, mut args: Vec<Expr>) -> Option<str> f
         "generate_subscripts" => "unnest(range(1, len(x) + 1))"
         "to_regclass" | "to_regtype" if fixed => if number_of(db, name[3..], args[0].text) is .Some(n) { "$n" } else { "null::bigint" }
         "regclass" | "regtype" | "regnamespace" | "regrole" | "regproc" | "regprocedure" if fixed => "${number_of(db, name, args[0].text) ?? fail (if name == "regclass" { no_such_relation(args[0].text) } else { Error.new("Catalog Error: ${if name == "regtype" { "type" } else if name == "regrole" { "role" } else if name.starts_with("regproc") { "function" } else { "schema" }} \"${args[0].text}\" does not exist") })}"
-        "regclass" => names_case([(table_oid(t.name), quoted(t.name)) for t in all_seen(db)], "case when x = 0 then '-' else x::varchar end")
+        "regclass" => names_case(relations(db), "case when x = 0 then '-' else x::varchar end")
         "regtype" => "format_type(x, null)"
         "regnamespace" => names_case([(IN_MAIN, "main"), (IN_CATALOG, "pg_catalog"), (IN_INFORMATION, "information_schema")], "x::varchar")
         "regrole" => names_case([(10, owner(db))], "x::varchar")

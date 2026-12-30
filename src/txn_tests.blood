@@ -58,7 +58,7 @@ priv fn back_to_mark(before: str, after: str) -> bool needs { std.tasks.Tasks, F
     let db = Db.new()
     let same_there = false
     try {
-        let _ = run_all(mut db, "create table a as select 1 x; create table b as select 2 x; create table c as select 3 x")?
+        let _ = run_all(mut db, "create table a as select 1 x; create table b as select 2 x; create table c as select 3 x; alter table c add primary key (x); create index i on b (x)")?
         let start = picture(mut db)?
         let _ = run_all(mut db, "begin; $before")?
         let then = picture(mut db)?
@@ -76,7 +76,8 @@ priv fn back_to_mark(before: str, after: str) -> bool needs { std.tasks.Tasks, F
 
 priv fn picture(mut db: Db) -> str needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let out = ""
-    for name in [t.name.clone() for t in db.tables] { out = "$out $name ${run_all(mut db, "select * from $name")?}" }
+    if mistakes(db)? > 0 { fail Error.new("an index is wrong") }
+    for name in [t.name.clone() for t in db.tables if t.index.is_none()] { out = "$out $name ${run_all(mut db, "select * from $name")?}" }
     out
 }
 
@@ -90,6 +91,8 @@ test "ROLLBACK TO goes back to the savepoint and no further" {
             "delete from c; insert into c values (7); insert into b values (5)"
             "drop table a; create table a as select 6 x; insert into b values (9)"
             "drop table b; create table d as select 5 y; create table b as select 8 x; drop table d; update c set x = 0"
+            "insert into c values (7) on conflict do nothing; update c set x = x + 10; delete from c where x = 17; insert or replace into c values (8); create table e (y int unique); insert into e values (3); drop table e; delete from c; insert into c values (1)"
+            "drop index if exists i; insert into b select range + 100 from range(20); create index i on b (x); delete from b where x % 3 = 0; insert into b values (102); alter table b rename column x to y; alter table b rename column y to x"
             "alter table b add column z int default 3; alter table b drop column z; insert into b values (2)"
         ]
         for p in steps { for q in steps { assert back_to_mark(p, q) } }

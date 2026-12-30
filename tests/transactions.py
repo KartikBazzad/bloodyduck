@@ -29,7 +29,7 @@ class Ours:
         return got[:-6].decode()
     def run(self, q):
         os.write(self.keys, (q + ";\n").encode())
-        got = self.answer()
+        self.said = got = self.answer()
         if FAILED in got: return FAILED
         return sorted(got.splitlines()[1:]) if is_query(q) else []
     def leave(self):
@@ -141,7 +141,8 @@ def script(seed):
             return False, 0, 0, 0
     return True, got.count(FAILED), sum(q.startswith(("commit", "end", "rollback", "abort")) and g != FAILED for q, g in zip(qs, got)), sum(len(x) > 0 for x in instead.values())
 
-with ThreadPoolExecutor(4) as pool: done = list(pool.map(script, range(SEED * 10000, SEED * 10000 + SCRIPTS)))
-ok = sum(d[0] for d in done)
-print(f"{ok} of {SCRIPTS} scripts match DuckDB, with {sum(d[2] for d in done)} transactions ended, {sum(d[3] for d in done)} ways back to a savepoint and {sum(d[1] for d in done)} statements refused")
-sys.exit(ok != SCRIPTS or not ok)
+if __name__ == "__main__":
+    with ThreadPoolExecutor(4) as pool: done = list(pool.map(script, range(SEED * 10000, SEED * 10000 + SCRIPTS)))
+    ok = sum(d[0] for d in done)
+    print(f"{ok} of {SCRIPTS} scripts match DuckDB, with {sum(d[2] for d in done)} transactions ended, {sum(d[3] for d in done)} ways back to a savepoint and {sum(d[1] for d in done)} statements refused")
+    sys.exit(ok != SCRIPTS or not ok)

@@ -128,6 +128,7 @@ priv fn Console.lines_up(c: Console, rows: u64, cols: u64) -> u64 {
 priv fn Console.offer(mut c: Console, db: Db) needs { std.os.Libc, std.sys.Stdio } {
     let names: Vec<str> = []
     for t in db.tables {
+        if t.index is .Some(x) { if x.made { names.push(t.name.clone()) }; continue }
         names.push(t.name.clone())
         for col in t.cols { names.push(col.name.clone()) }
     }

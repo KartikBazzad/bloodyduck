@@ -113,6 +113,7 @@ pub fn insert(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Sp
 
 /// Adds the rows of `p`, which are values for the columns `to`.
 pub fn add_rows(mut db: Db, at: u64, s: Stmt, to: Vec<u64>, move p: Plan) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if s.conflict.len() > 0 { return insert_or(mut db, at, s, to, move p)? }
     if s.returning.len() > 0 {
         let fit = fitting(db, db.tables[at], to, p.fields)?
         let Rel { chunks, .. } = execute(move p, db)?
@@ -121,7 +122,7 @@ pub fn add_rows(mut db: Db, at: u64, s: Stmt, to: Vec<u64>, move p: Plan) -> Out
     let t = Table { name: db.tables[at].name.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp }
     let rows = load(mut db, move p, t, to)?
     let n = rows.rows
-    db.take_in(at, move rows)
+    add_loaded(mut db, at, move rows)?
     Outcome { changed: .Some(n), dirty: n > 0 && !db.tables[at].temp }
 }
 
@@ -131,9 +132,17 @@ priv fn add_chunks(mut db: Db, at: u64, s: Stmt, fit: Fit, move chunks: Vec<Chun
     let n: u64 = 0
     for c in ready { n += c.len }
     let back: Option<Rel> = if s.returning.len() > 0 { .Some(returned(db, at, s, ready.clone())?) } else { .None }
-    db.will_add(at)
-    load_chunks(mut db.tables[at], move ready)
+    add_loaded(mut db, at, Loaded { rows: n, loose: ready })?
     Outcome { rel: move back, changed: .Some(n), dirty: n > 0 && !db.tables[at].temp }
+}
+
+/// Adds rows to a table and its indexes.
+pub fn add_loaded(mut db: Db, at: u64, move rows: Loaded) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if rows.rows == 0 { return }
+    if db.indexes_of(db.tables[at].name).len() == 0 { db.take_in(at, move rows); return }
+    let e = db.edit(at)
+    e.add(move rows)
+    e.finish(mut db)?
 }
 
 /// A plan that reads `chunks`.
@@ -145,11 +154,15 @@ priv fn plan_of_rows(fields: Vec<Field>, move chunks: Vec<Chunk>) -> Plan {
 }
 
 /// What RETURNING says about rows of table `at`.
-priv fn returned(db: Db, at: u64, s: Stmt, move chunks: Vec<Chunk>) -> Rel needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+priv fn returned(db: Db, at: u64, s: Stmt, move chunks: Vec<Chunk>) -> Rel needs { std.tasks.Tasks, Files, Spill } fails { Error } { returned_more(db, at, s, move chunks, [])? }
+
+/// The same for rows that have `more` columns behind those of the table.
+pub fn returned_more(db: Db, at: u64, s: Stmt, move chunks: Vec<Chunk>, more: Vec<Field>) -> Rel needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let c = Ctx {}
     let name = if s.alias.len() > 0 { s.alias.clone() } else { db.tables[at].name.clone() }
     let fields: Vec<Field> = []
     for d in db.tables[at].cols { fields.push(Field { id: c.id(), name: d.name.clone(), ty: d.ty.clone() }) }
+    for m in more { let f = m.clone(); f.id = c.id(); fields.push(move f) }
     c.ctes.push(Cte { name: name.clone(), cols: [], sel: Select {}, uses: 2, done: [plan_of_rows(fields, move chunks)] })
     let p = plan_select(mut c, db, Select { items: s.returning.clone(), from: [From { kind: .Table, name }] })?
     if has_step(p, .Agg) || has_step(p, .Window) { fail bad("RETURNING cannot have aggregates or window functions") }
@@ -158,92 +171,143 @@ priv fn returned(db: Db, at: u64, s: Stmt, move chunks: Vec<Chunk>) -> Rel needs
 
 priv fn has_step(p: Plan, k: PlanKind) -> bool { p.kind == k || p.kids.any({ x => has_step(x, k) }) }
 
-/// The rows of `r` for which its last column is true, or those for which it is not, without that column.
-priv fn split_rows(db: Db, r: Rel, want: bool) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
-    let fields = r.fields.clone()
-    for i in 0..fields.len() { fields[i].id = i + 1 }
-    let mark = fields[fields.len() - 1].col()
-    let rows = plan_of_rows(fields, r.chunks.clone())
-    let kept = Plan { kind: .Filter, fields: fields.clone(), exprs: [if want { mark } else { Expr { op: .Not, ty: .Bool, args: [mark] } }], est: rows.est, kids: [move rows] }
-    let p = Plan { kind: .Project, est: kept.est }
-    for i in 0..fields.len() - 1 {
-        p.exprs.push(fields[i].col())
-        p.fields.push(Field { id: fields.len() + 1 + i, name: fields[i].name.clone(), ty: fields[i].ty.clone() })
-    }
-    p.kids.push(move kept)
-    let Rel { chunks, .. } = execute(move p, db)?
-    chunks
+/// Rows of a table that a change is for, each once.
+pub struct Marks { groups: Vec<Vec<u8>> = [], pub n: u64 = 0 }
+
+/// Whether the row at `place` was not there yet.
+pub fn Marks.add(mut m: Marks, place: u64, t: Table) -> bool {
+    let g = place >> PLACE_BITS
+    while m.groups.len() <= g { m.groups.push([]) }
+    if m.groups[g].len() == 0 { m.groups[g] = Vec.filled<u8>(t.groups[g].len, 0) }
+    let at = place & OFFSET
+    if m.groups[g][at] == 1 { return false }
+    m.groups[g][at] = 1
+    m.n += 1
+    true
 }
 
-/// UPDATE and DELETE rebuild the table from a query over it.
-pub fn rewrite(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+/// Some of the first of `rest`, which are taken out of it: as many as may be in memory at once.
+priv fn next_rows(mut rest: Vec<Chunk>, fields: Vec<Field>) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let most = share(Spill.room())
+    let part: Vec<Chunk> = []
+    let size: u64 = 0
+    while rest.len() > 0 && size <= most && rest.try_remove(0) is .Some(c) {
+        size += if c.in_temp() { c.size } else { c.cost() }
+        part.push(move c)
+    }
+    all_from_temp(move part, fields)?
+}
+
+/// The rows of a query, of which only some are in memory.
+priv fn rows_of(db: Db, q: Select) -> (Vec<Field>, Vec<Chunk>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let p = planned(db, q)?
+    resolve(mut p, [f.id for f in p.fields])?
+    let rows = run(p, db, [], Spill.room(), share(Spill.room()))?
+    (p.fields.clone(), move rows)
+}
+
+/// The name that a statement calls its table.
+priv fn own_name(s: Stmt) -> str { if s.alias.len() > 0 { s.alias.clone() } else { s.name.clone() } }
+
+/// What UPDATE and DELETE read: their table, what is in FROM or USING, and their conditions.
+priv fn rows_to_change(s: Stmt) -> Select {
+    let q = Select { from: [From { kind: .Table, name: s.name.clone(), alias: s.alias.clone() }], filter: s.filter.clone() }
+    for x in s.query { q.from.append_cloned(x.from); q.ctes = x.ctes.clone() }
+    q.items.push(Item { expr: Expr.name(own_name(s), PLACE.clone()) })
+    q
+}
+
+/// What a value in SET is for column `c`, whose type it gets.
+priv fn value_for(t: Table, c: u64, e: Expr) -> Expr fails { Error } {
+    Expr { op: .Cast, ty: t.cols[c].ty.clone(), args: [if is_default(e) && t.find_column("default").is_none() { default_expr(t.cols[c])? } else { e.clone() }] }
+}
+
+pub fn delete(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let at = db.need(s.name)?
-    let t = Table { name: db.tables[at].name.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp }
-    let from = From { kind: .Table, name: t.name.clone(), alias: s.alias.clone() }
-    let hit: Expr = if s.filter.len() > 0 { Expr.bin(.NotDistinct, Expr { op: .Cast, ty: .Bool, args: [s.filter[0].clone()] }, Expr.bool_const(true)) } else { Expr.bool_const(true) }
-    let targets = if s.kind == .Update { pick_columns(t, s.names)? } else { [] }
-    let n: u64 = 0
-    // A condition with random() must not be asked twice.
-    let once = is_random(hit)
-    if !once {
-        let count = Select { items: [Item { expr: Expr { op: .Call, text: "count" } }], from: [from.clone()], filter: [hit.clone()] }
-        n = query(db, count)?.chunks[0].cols[0].ints[0].to_u64()
-        if n == 0 { return Outcome { rel: if s.returning.len() > 0 { .Some(returned(db, at, s, [])?) } else { .None }, changed: .Some(0) } }
-    }
-    let marked = once || s.returning.len() > 0
-    let q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [move from] }
-    if s.kind == .Update {
-        let own = if s.alias.len() > 0 { s.alias.clone() } else { t.name.clone() }
-        q.items = []
-        for i in 0..t.cols.len() {
-            let e = Expr.name(own.clone(), t.cols[i].name.clone())
-            if targets.find_index({ x => x == i }) is .Some(k) {
-                let to = if is_default(s.exprs[k]) && t.find_column("default").is_none() { default_expr(t.cols[i])? } else { s.exprs[k].clone() }
-                let made = Expr { op: .Cast, ty: t.cols[i].ty.clone(), args: [move to] }
-                // The condition is worked out once, as a column of its own, if it has to be the same everywhere.
-                e = Expr { op: .Case, ty: t.cols[i].ty.clone(), flag: true, args: [if once { Expr.name("", MARK.clone()) } else { hit.clone() }, move made, move e] }
-            }
-            q.items.push(Item { expr: move e, alias: t.cols[i].name.clone() })
-        }
-        if once {
-            let inner = Select { items: [Item { expr: Expr.leaf(.Star) }, Item { expr: hit.clone(), alias: MARK.clone() }], from: move q.from }
-            q.from = [From { kind: .Sub, alias: move own, sub: [move inner] }]
-        }
-    }
-    if marked { q.items.push(Item { expr: if once && s.kind == .Update { Expr.name("", MARK.clone()) } else { hit.clone() }, alias: MARK.clone() }) }
-    else if s.kind == .Delete { q.filter.push(Expr.un(.Not, hit.clone())) }
-    let out = Outcome {}
-    if !marked {
-        let p = planned(db, q)?
-        let rows = load(mut db, move p, t, pick_columns(t, [])?)?
-        rows.into(mut t)
+    let out = Outcome { dirty: !db.tables[at].temp }
+    let e = db.edit(at)
+    if s.filter.len() == 0 && s.query.len() == 0 && s.returning.len() == 0 {
+        let n = e.t.rows()
         out.changed = .Some(n)
-        out.dirty = !t.temp
-        db.put_table(at, move t)
+        if n == 0 { out.dirty = false; return out }
+        e.clear()
+        e.finish(mut db)?
         return out
     }
-    let r = query(db, q)?
-    {
-        let changed = split_rows(db, r, true)?
-        n = 0
-        for c in changed { n += c.len }
-        if s.kind == .Delete { r.chunks = split_rows(db, r, false)? }
-        else { for c in mut r.chunks { let _ = c.cols.try_pop(); c.stats = [] } }
-        let _ = r.fields.try_pop()
-        if s.returning.len() > 0 { out.rel = .Some(returned(db, at, s, move changed)?) }
-    }
-    out.changed = .Some(n)
-    if n == 0 { return out }
-    let fit = fitting(db, t, pick_columns(t, [])?, r.fields)?
-    let Rel { chunks, .. } = move r
-    load_chunks(mut t, fit.all(move chunks)?)
-    out.dirty = !t.temp
-    db.put_table(at, move t)
+    let (fields, rest) = rows_of(db, rows_to_change(s))?
+    let marks = Marks {}
+    let places: Vec<u64> = []
+    while rest.len() > 0 { for c in next_rows(mut rest, fields)? { for x in c.cols[0].ints { if marks.add(x.to_u64(), e.t) && s.returning.len() > 0 { places.push(x.to_u64()) } } } }
+    if s.returning.len() > 0 { out.rel = .Some(returned(db, at, s, whole_rows(db, e.t, places)?)?) }
+    out.changed = .Some(marks.n)
+    if marks.n == 0 { out.dirty = false; return out }
+    e.remove(mut db, marks)?
+    e.finish(mut db)?
     out
 }
 
-/// A name for a column that no table can have by accident.
-const MARK: str = "is this row changed"
+/// The rows at `places`, for RETURNING.
+priv fn whole_rows(db: Db, t: Table, places: Vec<u64>) -> Vec<Chunk> needs { std.tasks.Tasks } fails { Error } {
+    if places.len() == 0 { return [] }
+    [rows_at(db, t, Vec.from_fn(t.cols.len(), { i => i }), places)?]
+}
+
+pub fn update(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let at = db.need(s.name)?
+    let e = db.edit(at)
+    let to = pick_columns(e.t, s.names)?
+    let q = rows_to_change(s)
+    for k in 0..to.len() { q.items.push(Item { expr: value_for(e.t, to[k], s.exprs[k])? }) }
+    let (fields, rest) = rows_of(db, q)?
+    let new: Vec<Field> = [fields[i].clone() for i in 1..fields.len()]
+    let fit = fitting(db, only_columns(e.t, to), Vec.from_fn(to.len(), { i => i }), new)?
+    let places: Vec<u64> = []
+    let marks = Marks {}
+    let n: u64 = 0
+    while rest.len() > 0 {
+        let now = set_rows(mut db, mut e, to, fit, next_rows(mut rest, fields)?)?
+        // Only a join can find a row more than once.
+        if s.query.len() > 0 { now = [p for p in now if marks.add(p, e.t)] }
+        n += now.len()
+        if s.returning.len() > 0 { places.append_move(move now) }
+    }
+    let out = Outcome { changed: .Some(n), dirty: n > 0 && !e.t.temp }
+    if s.returning.len() > 0 { out.rel = .Some(returned(db, at, s, whole_rows(db, e.t, places)?)?) }
+    if n > 0 { e.finish(mut db)? }
+    out
+}
+
+/// A table like `t`, with some of its columns and no rows.
+priv fn only_columns(t: Table, cols: Vec<u64>) -> Table { Table { name: t.name.clone(), cols: [t.cols[c].clone() for c in cols], temp: t.temp } }
+
+/// Sets columns to new values. The first column of `chunks` says for which rows. If one is there more than once, the last
+/// counts. Returns which rows these were, in order.
+priv fn set_rows(mut db: Db, mut e: Edit, to: Vec<u64>, fit: Fit, move chunks: Vec<Chunk>) -> Vec<u64> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let places: Vec<u64> = []
+    let vals: Vec<Chunk> = []
+    for c in move chunks {
+        if c.cols.try_remove(0) is .Some(p) { for x in p.ints { places.push(x.to_u64()) } }
+        c.stats = []
+        vals.push(move c)
+    }
+    if places.len() == 0 { return places }
+    let all = concat(fit.all(move vals)?, [Field { id: i, name: "", ty: fit.cols[i].ty.clone() } for i in 0..to.len()])
+    let order = order_of(places)
+    if order.len() > 0 || for i in 1..places.len() { if places[i] == places[i - 1] { break true } } else { false } {
+        if order.len() == 0 { order = Vec.from_fn(places.len(), { i => i.to_u32() }) }
+        let keep: Vec<u32> = []
+        for i in 0..order.len() { if i + 1 == order.len() || places[order[i + 1]] != places[order[i]] { keep.push(order[i]) } }
+        places = [places[i] for i in keep]
+        all = Chunk { len: keep.len(), cols: [gather(c.arg(), keep) for c in all.cols] }
+    }
+    e.set(mut db, places, to, all.cols)?
+    places
+}
+
+priv fn has_nulls(db: Db, table: str, col: str) -> bool needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let none = Select { items: [Item { expr: Expr { op: .Call, text: "count" } }], from: [From { kind: .Table, name: table.clone() }], filter: [Expr.un(.IsNull, Expr.name("", col.clone()))] }
+    query(db, none)?.chunks[0].cols[0].ints[0] > 0
+}
 
 pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let .Some(at) = db.find(s.name) else {
@@ -257,6 +321,10 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
     if s.alter == .Rename {
         let to = s.names[0]
         if db.find(to) is .Some(i) && i != at { fail Error.new("Catalog Error: \"$to\" already exists") }
+        for i in db.indexes_of(db.tables[at].name) {
+            db.will_change(i)
+            if db.tables[i].index is .Some(x) { let own = x.clone(); own.of = to.clone(); db.tables[i].index = .Some(move own) }
+        }
         db.will_change(at)
         db.tables[at].name = to.clone()
         return done
@@ -269,13 +337,28 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
             fail Error.new("Catalog Error: table \"$name\" already has a column \"${d.name}\"")
         }
         check_default(db, d)?
-        let t = Table { name: name.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp }
-        let old = Vec.from_fn(t.cols.len(), { i => i })
-        t.cols.push(move d)
-        let p = planned(db, all_of(name))?
-        let rows = load(mut db, move p, t, old)?
-        rows.into(mut t)
-        db.put_table(at, move t)
+        let c = Ctx {}
+        let ty = d.ty.in_zone(db.zone)
+        let fill = if d.default.len() == 0 { null_const(ty) } else { coerce(bind_default(mut c, db, d)?, ty)? }
+        let e = db.edit(at)
+        e.widen(mut db, d, fill)?
+        e.finish(mut db)?
+        return done
+    }
+    if s.alter == .AddKey {
+        let k = s.keys[0].clone()
+        if k.primary {
+            if db.indexes_of(name).any({ i => db.tables[i].index is .Some(x) && x.primary }) { fail Error.new("Catalog Error: table \"$name\" has a primary key already") }
+            for n in k.cols {
+                let i = db.tables[at].find_column(n) ?? continue
+                if has_nulls(db, name, db.tables[at].cols[i].name)? { fail Error.new("Constraint Error: column \"$n\" of \"$name\" has nulls, so it cannot be in a primary key") }
+            }
+        }
+        add_key(mut db, at, k, false)?
+        if k.primary {
+            db.will_change(at)
+            for n in k.cols { if db.tables[at].find_column(n) is .Some(i) { db.tables[at].cols[i].not_null = true } }
+        }
         return done
     }
     let .Some(i) = db.tables[at].find_column(s.names[0]) else {
@@ -286,6 +369,11 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
     match s.alter {
         .DropColumn => {
             if db.tables[at].cols.len() == 1 { fail Error.new("Catalog Error: \"${d.name}\" is the only column of \"$name\"; use DROP TABLE") }
+            for x in db.indexes_of(name) { if db.tables[x].index is .Some(own) && own.cols.contains(i) { fail Error.new("Dependency Error: \"${d.name}\" is in ${if own.primary { "the primary key" } else if own.made { "the index \"${db.tables[x].name}\"" } else { "a UNIQUE key" }} of \"$name\", so it cannot be dropped") } }
+            for x in db.indexes_of(name) {
+                db.will_change(x)
+                if db.tables[x].index is .Some(own) { let new = own.clone(); for c in mut new.cols { if c > i { c -= 1 } }; db.tables[x].index = .Some(move new) }
+            }
             db.will_change(at)
             let _ = db.tables[at].cols.try_remove(i)
             for g in mut db.tables[at].groups {
@@ -301,16 +389,19 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
         }
         .SetDefault => { d.default = s.text.clone(); check_default(db, d)? }
         .DropDefault => d.default = ""
-        .DropNotNull => d.not_null = false
+        .DropNotNull => {
+            if db.indexes_of(name).any({ x => db.tables[x].index is .Some(own) && own.primary && own.cols.contains(i) }) { fail Error.new("Catalog Error: \"${d.name}\" is in the primary key of \"$name\", so it cannot be NULL") }
+            d.not_null = false
+        }
         .SetNotNull => {
-            let none = Select { items: [Item { expr: Expr { op: .Call, text: "count" } }], from: [From { kind: .Table, name: name.clone() }], filter: [Expr.un(.IsNull, Expr.name("", d.name.clone()))] }
-            if query(db, none)?.chunks[0].cols[0].ints[0] > 0 { fail Error.new("Constraint Error: column \"${d.name}\" of \"$name\" has nulls") }
+            if has_nulls(db, name, d.name)? { fail Error.new("Constraint Error: column \"${d.name}\" of \"$name\" has nulls") }
             d.not_null = true
         }
         _ => {
             d.ty = s.cols[0].ty.clone()
             let t = Table { name: name.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp }
             t.cols[i] = d.clone()
+            if db.indexes_of(name).any({ x => db.tables[x].index is .Some(own) && own.cols.contains(i) }) { let _ = key_columns(t, KeyDef { cols: [d.name.clone()] })? }
             let q = Select { from: [From { kind: .Table, name: name.clone() }] }
             for k in 0..t.cols.len() {
                 let e = Expr.name("", t.cols[k].name.clone())
@@ -320,7 +411,7 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
             let p = planned(db, q)?
             let rows = load(mut db, move p, t, pick_columns(t, [])?)?
             rows.into(mut t)
-            db.put_table(at, move t)
+            db.remake(at, move t)?
             return done
         }
     }

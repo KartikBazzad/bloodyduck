@@ -19,6 +19,8 @@ pub struct Chunk {
     pub places: Vec<Place> = []
     /// For a chunk in the temporary file, see `spill.blood`: its cost in memory.
     pub size: u64 = 0
+    /// The number of a row group of a table that has an index, see `keys.blood`.
+    pub id: u64 = 0
 }
 
 pub struct Table {
@@ -29,6 +31,10 @@ pub struct Table {
     pub view: str = ""
     /// Gone when the database is closed.
     pub temp: bool = false
+    /// The last number that a row group got. No other one gets it, even if that one is gone.
+    pub next_id: u64 = 0
+    /// Set if this is an index of another table.
+    pub index: Option<Index> = .None
 }
 
 /// All tables, and the mapped database file their saved row groups are read from.
@@ -256,7 +262,7 @@ pub fn Table.rows(t: Table) -> u64 {
 }
 
 pub fn Db.find(db: Db, name: str) -> Option<u64> {
-    for i in 0..db.tables.len() { if same(db.tables[i].name, name) { return .Some(i) } }
+    for i in 0..db.tables.len() { if db.tables[i].index.is_none() && same(db.tables[i].name, name) { return .Some(i) } }
     .None
 }
 

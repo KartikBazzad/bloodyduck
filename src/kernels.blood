@@ -33,34 +33,42 @@ pub fn gt_int(a: [i64], k: i64, flip: u8, mut out: [u8]) {
     for i in 0..n { out[i] = (if a[i] > k { 1u8 } else { 0u8 }) ^ flip }
 }
 
+// NaN is equal to itself and larger than every other number, as when sorting.
+
+@inline
+priv fn yes(b: bool) -> u8 { if b { 1 } else { 0 } }
+
 pub fn eq_floats(a: [f64], b: [f64], flip: u8, mut out: [u8]) {
     let n = out.len()
     if a.len() != n || b.len() != n { return }
-    for i in 0..n { out[i] = (if a[i] == b[i] { 1u8 } else { 0u8 }) ^ flip }
+    for i in 0..n { out[i] = (yes(a[i] == b[i]) | (yes(a[i] != a[i]) & yes(b[i] != b[i]))) ^ flip }
 }
 
 pub fn lt_floats(a: [f64], b: [f64], flip: u8, mut out: [u8]) {
     let n = out.len()
     if a.len() != n || b.len() != n { return }
-    for i in 0..n { out[i] = (if a[i] < b[i] { 1u8 } else { 0u8 }) ^ flip }
+    for i in 0..n { out[i] = ((yes(a[i] >= b[i]) ^ 1) & yes(a[i] == a[i])) ^ flip }
 }
 
 pub fn eq_float(a: [f64], k: f64, flip: u8, mut out: [u8]) {
     let n = out.len()
     if a.len() != n { return }
+    if k.is_nan() { for i in 0..n { out[i] = yes(a[i] != a[i]) ^ flip }; return }
     for i in 0..n { out[i] = (if a[i] == k { 1u8 } else { 0u8 }) ^ flip }
 }
 
 pub fn lt_float(a: [f64], k: f64, flip: u8, mut out: [u8]) {
     let n = out.len()
     if a.len() != n { return }
+    if k.is_nan() { for i in 0..n { out[i] = yes(a[i] == a[i]) ^ flip }; return }
     for i in 0..n { out[i] = (if a[i] < k { 1u8 } else { 0u8 }) ^ flip }
 }
 
 pub fn gt_float(a: [f64], k: f64, flip: u8, mut out: [u8]) {
     let n = out.len()
     if a.len() != n { return }
-    for i in 0..n { out[i] = (if a[i] > k { 1u8 } else { 0u8 }) ^ flip }
+    if k.is_nan() { for i in 0..n { out[i] = flip }; return }
+    for i in 0..n { out[i] = yes(a[i] <= k) ^ 1 ^ flip }
 }
 
 /// Wrapping sum; the result is negative when any row overflowed.
@@ -420,6 +428,8 @@ pub fn Column.nulls(ty: Type, n: u64) -> Column {
 /// Appends every row of `a`.
 pub fn Column.append(mut c: Column, a: Arg) {
     if a.len == 0 { return }
+    // What `gather` made can have a dictionary.
+    if c.codes.len() > 0 { let whole = c.arg().to_column(); c = move whole }
     c.top = 0
     if a.valid.len() > 0 || c.valid.len() > 0 {
         if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
@@ -456,6 +466,13 @@ pub fn Arg.to_column(a: Arg) -> Column {
     let c = Column { ty: a.full() }
     c.append(a)
     c
+}
+
+test "text can be added to a column with a dictionary" {
+    let c = Column { ty: .Str, len: 40, codes: Vec.filled<u32>(40, 0), offs: [0, 1], bytes: b"a".to_vec() }
+    c.append(gather(c.arg(), [0]).arg())
+    c.append(Column.nulls(.Str, 1).arg())
+    assert c.len == 42 && std.slice.eq(c.arg().text(40), b"a") && !c.arg().is_valid(41) && c.arg().is_valid(3)
 }
 
 test "gather keeps nulls and text" {

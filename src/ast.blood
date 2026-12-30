@@ -166,18 +166,49 @@ pub struct Select {
 pub fn Select.is_cut(s: Select) -> bool { s.limit.is_some() || s.percent.is_some() || s.offset > 0 || s.limit_by.len() > 0 || s.offset_by.len() > 0 }
 
 @derive(Copy, Eq)
-pub enum StmtKind { Query, Explain, CreateTable, CreateView, Alter, Insert, Drop, CopyFrom, CopyTo, Delete, Update, ShowTables, Checkpoint, Begin, Commit, Rollback, Savepoint, RollbackTo, Release, Set }
+pub enum StmtKind { Query, Explain, CreateTable, CreateView, Alter, Insert, Drop, CopyFrom, CopyTo, Delete, Update, Merge, CreateIndex, DropIndex, ShowTables, Checkpoint, Begin, Commit, Rollback, Savepoint, RollbackTo, Release, Set }
 
 /// `default` is what follows DEFAULT, as text.
 pub struct ColDef { pub name: str, pub ty: Type, pub not_null: bool = false, pub default: str = "" }
 
 @derive(Copy, Eq)
-pub enum AlterKind { AddColumn, DropColumn, RenameColumn, Rename, Retype, SetDefault, DropDefault, SetNotNull, DropNotNull }
+pub enum AlterKind { AddColumn, DropColumn, RenameColumn, Rename, Retype, SetDefault, DropDefault, SetNotNull, DropNotNull, AddKey }
+
+/// PRIMARY KEY or UNIQUE.
+pub struct KeyDef { pub cols: Vec<str>, pub primary: bool = false, pub name: str = "" }
+
+/// What INSERT does with rows whose keys are there already: nothing, or with `update` it changes those that are.
+pub struct Conflict {
+    /// The columns of the key, or nothing for all keys.
+    pub cols: Vec<str> = []
+    pub update: bool = false
+    /// OR REPLACE: every column that is given gets its new value.
+    pub all: bool = false
+    pub names: Vec<str> = []
+    pub exprs: Vec<Expr> = []
+    pub filter: Vec<Expr> = []
+}
+
+@derive(Copy, Eq)
+pub enum WhenAct { Update, Insert, Delete, Nothing, Fail }
+
+/// One WHEN of MERGE. Without `matched`, `source` says that the row is of the source rather than of the table.
+pub struct When {
+    pub matched: bool = false
+    pub source: bool = false
+    pub cond: Vec<Expr> = []
+    pub act: WhenAct = .Nothing
+    pub names: Vec<str> = []
+    pub exprs: Vec<Expr> = []
+    /// Everything that the source has, by position or by name.
+    pub all: bool = false
+    pub by_name: bool = false
+}
 
 pub struct Stmt {
     pub kind: StmtKind
     pub name: str = ""
-    /// UPDATE t AS x.
+    /// UPDATE t AS x. For CREATE INDEX, `name` is the table and `text` the index.
     pub alias: str = ""
     pub path: str = ""
     /// COPY: what FORMAT says, if anything.
@@ -189,6 +220,9 @@ pub struct Stmt {
     pub query: Vec<Select> = []
     pub exprs: Vec<Expr> = []
     pub filter: Vec<Expr> = []
+    pub keys: Vec<KeyDef> = []
+    pub conflict: Vec<Conflict> = []
+    pub whens: Vec<When> = []
     /// RETURNING, after INSERT, UPDATE and DELETE.
     pub returning: Vec<Item> = []
     /// ALTER TABLE: what to do. The column is `names[0]`, a new name or column follows it.
@@ -200,7 +234,7 @@ pub struct Stmt {
     pub view: bool = false
     /// CREATE TABLE ... WITH NO DATA.
     pub empty: bool = false
-    /// CREATE VIEW: the query as it was written.
+    /// CREATE VIEW: the query as it was written. CREATE INDEX: its name.
     pub text: str = ""
     /// EXPLAIN ANALYZE.
     pub analyze: bool = false

@@ -1,0 +1,280 @@
+namespace bloodyduck
+
+// Statements that do different things with different rows: INSERT ... ON CONFLICT and MERGE. Both first
+// find the row of the table for each new row. Then they work out what comes of it, with nothing
+// changed yet.
+
+/// The name of the new rows in DO UPDATE.
+const EXCLUDED: str = "excluded"
+
+/// For each row of `new`, which are rows for `t`: the row of the table with the same key, or `NONE`. `twin` gets the
+/// first row of `new` with that key, or `NONE` if the key has a NULL in it.
+priv fn conflicts(db: Db, t: Table, index: Table, new: Chunk, mut twin: Vec<u64>) -> Vec<u64> needs { std.tasks.Tasks } fails { Error } {
+    let out = Vec.filled<u64>(new.len, NONE)
+    let .Some(x) = index.index else { return out }
+    let keys: Vec<Column> = [new.cols[c].clone() for c in x.cols]
+    let args = args_of(keys)
+    let codes = key_codes(args, new.len, is_exact(key_types(t, x)))
+    let rows = KeyRows {}
+    // NULL is not equal to anything.
+    for i in 0..new.len { if args.all({ a => a.is_valid(i) }) { rows.codes.push(codes[i]); rows.rows.push(i.to_i64()) } }
+    rows.put_in_order()
+    let n = rows.codes.len()
+    let i: u64 = 0
+    while i < n {
+        let to = i + 1
+        while to < n && rows.codes[to] == rows.codes[i] { to += 1 }
+        let first: Vec<u64> = []
+        for k in i..to {
+            let r = rows.rows[k].to_u64()
+            twin[r] = if first.find_index({ f => is_same_key(keys, f, keys, r) }) is .Some(f) { first[f] } else { first.push(r); r }
+        }
+        i = to
+    }
+    let at = t.groups_by_id()
+    let who: Vec<u32> = []
+    let there: Vec<u64> = []
+    for f in find_codes(db, index, rows.codes)? { if place_now(t, at, f.1) is .Some(p) { who.push(rows.rows[f.0].to_u32()); there.push(p) } }
+    if who.len() == 0 { return out }
+    let old = rows_at(db, t, x.cols, there)?
+    for k in 0..who.len() { if is_same_key(old.cols, k, keys, who[k].to_u64()) { out[who[k]] = there[k] } }
+    out
+}
+
+/// The unique indexes that ON CONFLICT is about.
+priv fn keys_for(db: Db, t: Table, c: Conflict) -> Vec<u64> fails { Error } {
+    let all = [i for i in db.indexes_of(t.name) if db.tables[i].index is .Some(x) && x.unique]
+    if c.cols.len() > 0 {
+        let cols = pick_columns(t, c.cols)?
+        for i in all { if db.tables[i].index is .Some(x) && x.cols.len() == cols.len() && x.cols.all({ k => cols.contains(k) }) { return [i] } }
+        fail bad("The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT or INDEX")
+    }
+    if all.len() == 0 { fail bad("There are no UNIQUE/PRIMARY KEY constraints that refer to this table, specify ON CONFLICT columns manually") }
+    if c.update && all.len() > 1 { fail bad("Conflict target has to be provided for a DO UPDATE operation when the table has multiple UNIQUE/PRIMARY KEY constraints") }
+    all
+}
+
+priv fn some_rows(c: Chunk, rows: Vec<u32>) -> Chunk { Chunk { len: rows.len(), cols: [gather(x.arg(), rows) for x in c.cols] } }
+
+/// INSERT with ON CONFLICT. `p` makes the rows, which are values for the columns `to`.
+pub fn insert_or(mut db: Db, at: u64, s: Stmt, to: Vec<u64>, move p: Plan) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let c = s.conflict[0].clone()
+    let keys = keys_for(db, db.tables[at], c)?
+    let e = db.edit(at)
+    let set = if c.all { let k = db.tables[keys[0]].index; [x for x in to if !(k is .Some(own) && own.cols.contains(x))] } else { pick_columns(e.t, c.names)? }
+    let fit = fitting(db, e.t, to, p.fields)?
+    let types: Vec<Field> = [Field { id: i, name: fit.cols[i].name.clone(), ty: fit.cols[i].ty.clone() } for i in 0..fit.cols.len()]
+    let Rel { chunks, .. } = execute(move p, db)?
+    let new = concat(fit.all(move chunks)?, types)
+    let hits: Vec<u64> = []
+    let who: Vec<u32> = []
+    // A row is out if the table has one of its keys, or a row before it that is not out itself.
+    let out_there = Vec.filled<u8>(new.len, 0)
+    let twins: Vec<Vec<u64>> = []
+    for k in keys {
+        let twin = Vec.filled<u64>(new.len, NONE)
+        let there = conflicts(db, e.t, db.tables[k], new, mut twin)?
+        for i in 0..new.len {
+            if there[i] == NONE { continue }
+            out_there[i] = 1
+            if c.update && twin[i] == i { hits.push(there[i]); who.push(i.to_u32()) }
+        }
+        twins.push(move twin)
+    }
+    let taken: Vec<Vec<u8>> = [Vec.filled<u8>(new.len, 0) for _ in keys]
+    let keep: Vec<u32> = []
+    for i in 0..new.len {
+        if out_there[i] == 1 { continue }
+        if for k in 0..twins.len() { if twins[k][i] != NONE && taken[k][twins[k][i]] == 1 { break true } } else { false } { continue }
+        for k in 0..twins.len() { if twins[k][i] != NONE { taken[k][twins[k][i]] = 1 } }
+        keep.push(i.to_u32())
+    }
+    if c.update { let more = some_rows(new, who); set_from(mut db, mut e, s, c, set, hits, more, mut who)? }
+    if keep.len() < new.len { new = some_rows(new, keep) }
+    let changed: Vec<u64> = [x.to_u64() for x in who]
+    let n = changed.len() + new.len
+    let out = Outcome { changed: .Some(n), dirty: n > 0 && !e.t.temp }
+    if s.returning.len() > 0 {
+        let rows = whole_rows(db, e.t, [hits[i] for i in changed])?
+        if new.len > 0 { rows.push(new.clone()) }
+        out.rel = .Some(returned(db, at, s, move rows)?)
+    }
+    if n == 0 { return out }
+    if new.len > 0 { e.add(Loaded { rows: new.len, loose: [move new] }) }
+    e.finish(mut db)?
+    out
+}
+
+/// DO UPDATE for the rows at `places`, to which the rows of `new` belong. `who` gets which of them were changed.
+priv fn set_from(mut db: Db, mut e: Edit, s: Stmt, how: Conflict, to: Vec<u64>, places: Vec<u64>, new: Chunk, mut who: Vec<u32>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    who.clear()
+    if places.len() == 0 { return }
+    let c = Ctx {}
+    let old = rows_at(db, e.t, Vec.from_fn(e.t.cols.len(), { i => i }), places)?
+    let fields: Vec<Field> = []
+    let both = Chunk { len: places.len(), cols: [] }
+    for i in 0..e.t.cols.len() { fields.push(Field { id: c.id(), name: e.t.cols[i].name.clone(), qual: own_name(s), ty: old.cols[i].ty.clone() }); both.cols.push(old.cols[i].clone()) }
+    for i in 0..e.t.cols.len() { fields.push(Field { id: c.id(), name: e.t.cols[i].name.clone(), qual: EXCLUDED.clone(), ty: new.cols[i].ty.clone(), hidden: true }); both.cols.push(new.cols[i].clone()) }
+    fields.push(Field { id: c.id(), name: PLACE.clone(), ty: .Int, hidden: true })
+    both.cols.push(Column { ty: .Int, len: places.len(), ints: Vec.from_fn(places.len(), { i => i.to_i64() }) })
+    let from = plan_of_rows(fields, [move both])
+    let scope = Scope { fields: fields.clone(), subqueries: false }
+    let conds: Vec<Expr> = []
+    for f in how.filter { conds.push(boolean(bind(mut c, db, f, scope)?, "WHERE")?) }
+    let vals: Vec<Expr> = [fields[fields.len() - 1].col()]
+    for k in 0..to.len() { vals.push(if how.all { fields[e.t.cols.len() + to[k]].col() } else { bind(mut c, db, value_for(e.t, to[k], how.exprs[k])?, scope)? }) }
+    if vals.any({ v => contains_op(v, .Agg) || contains_op(v, .Window) }) || conds.any({ v => contains_op(v, .Agg) || contains_op(v, .Window) }) { fail bad("DO UPDATE cannot have aggregates or window functions") }
+    let Rel { fields: got, chunks } = execute(choose(mut c, move from, move conds, move vals), db)?
+    let rows = concat(move chunks, got)
+    if rows.len == 0 { return }
+    who.append_move([x.to_u32() for x in rows.cols[0].ints])
+    if to.len() == 0 { return }
+    rows.cols[0].ints = [places[i].to_i64() for i in who]
+    let more = Vec.from_fn(to.len(), { i => got[i + 1].clone() })
+    let fit = fitting(db, only_columns(e.t, to), Vec.from_fn(to.len(), { i => i }), more)?
+    let _ = set_rows(mut db, mut e, to, fit, [move rows])?
+}
+
+/// The rows of `from` for which all of `conds` are true, as the values `vals`.
+priv fn choose(mut c: Ctx, move from: Plan, move conds: Vec<Expr>, move vals: Vec<Expr>) -> Plan {
+    let est = from.est
+    let p = Plan { kind: .Project, est }
+    for v in vals { p.fields.push(Field { id: c.id(), name: show_expr(v), ty: v.ty.clone() }) }
+    p.exprs = move vals
+    let fields = from.fields.clone()
+    p.kids.push(if conds.len() == 0 { move from } else { Plan { kind: .Filter, fields, exprs: conds, est, kids: [move from] } })
+    p
+}
+
+// ---------------------------------------------------------------- MERGE
+
+/// Finds out whether a row of the source is there, as all of its columns can be NULL.
+const FROM_SOURCE: str = "is this row there"
+
+pub fn merge(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let at = db.need(s.name)?
+    let e = db.edit(at)
+    let t = db.tables[at].clone()
+    let own = own_name(s)
+    // The source, with a column that is true in each of its rows.
+    let src = s.query[0].from[0].clone()
+    let named = if src.alias.len() > 0 { src.alias.clone() } else { src.name.clone() }
+    if named.len() == 0 { named = "source" }
+    let q = Select { items: [Item { expr: Expr.leaf(.Star) }, Item { expr: Expr.bool_const(true), alias: FROM_SOURCE.clone() }], from: [move src], ctes: s.query[0].ctes.clone() }
+    let by_table = s.whens.any({ w => !w.matched && !w.source })
+    let by_source = s.whens.any({ w => w.source })
+    let join: JoinKind = if by_table && by_source { .Full } else if by_table { .Left } else if by_source { .Right } else { .Inner }
+    let j = From { kind: .Join, join, kids: [From { kind: .Table, name: s.name.clone(), alias: s.alias.clone() }, From { kind: .Sub, alias: named.clone(), sub: [move q] }], on: s.filter.clone(), using_cols: s.names.clone() }
+    let c = Ctx {}
+    let (p, fields) = plan_source(mut c, db, Select { from: [move j] })?
+    let place = find_field(fields, own, PLACE)? ?? fail bad("the source of MERGE has to have another name than \"$own\"")
+    let there = find_field(fields, named, FROM_SOURCE)? ?? fail bad("the source of MERGE has no name")
+    let given: Vec<Field> = [f.clone() for f in fields if same(f.qual, named) && !f.virt && f.id != there.id]
+    // What each WHEN is for, and what it makes. All of it is bound first, as only the columns that are needed get read.
+    let scope = Scope { fields: fields.clone(), subqueries: false }
+    let arms: Vec<(Expr, Expr)> = []
+    let sets: Vec<Vec<u64>> = []
+    let vals: Vec<Vec<Expr>> = []
+    let need: Vec<u64> = [place.id, there.id]
+    for i in 0..s.whens.len() {
+        let w = s.whens[i]
+        let cond = Expr.un(if w.source { .IsNull } else { .IsNotNull }, place.col())
+        cond.ty = .Bool
+        if w.matched || !w.source { let b = Expr.un(if w.matched { .IsNotNull } else { .IsNull }, there.col()); b.ty = .Bool; cond = Expr.bin(.And, move cond, move b); cond.ty = .Bool }
+        for x in w.cond { let b = boolean(bind(mut c, db, x, scope)?, "WHEN")?; cond = Expr.bin(.And, move cond, move b); cond.ty = .Bool }
+        let to: Vec<u64> = []
+        let made: Vec<Expr> = []
+        if w.act is .Update | .Insert {
+            if w.all {
+                // Everything the source has.
+                let from = given.clone()
+                if !w.by_name { from = [f.clone() for f in given if !f.hidden || s.names.any({ n => same(n, f.name) })] }
+                to = if w.by_name { pick_columns(t, [f.name.clone() for f in from])? } else { pick_columns(t, [])? }
+                if to.len() != from.len() { fail bad("table \"${s.name}\" has ${to.len()} columns but the source has ${from.len()}") }
+                for k in 0..to.len() { made.push(coerce_to(from[k].col(), t.cols[to[k]])?) }
+            } else {
+                to = if w.act == .Insert && w.exprs.len() == 0 { [] } else { pick_columns(t, w.names)? }
+                if to.len() != w.exprs.len() { fail bad("table \"${s.name}\" needs ${to.len()} values but ${w.exprs.len()} were given") }
+                for k in 0..to.len() { made.push(bind(mut c, db, value_for(t, to[k], w.exprs[k])?, scope)?) }
+            }
+        }
+        if contains_op(cond, .Agg) || contains_op(cond, .Window) || made.any({ v => contains_op(v, .Agg) || contains_op(v, .Window) }) { fail bad("the WHENs of MERGE cannot have aggregates or window functions") }
+        col_ids(cond, mut need)
+        for v in made { col_ids(v, mut need) }
+        arms.push((move cond, Expr.int_const(i.to_i64())))
+        sets.push(move to)
+        vals.push(move made)
+    }
+    let slim = Plan { kind: .Project, est: p.est, fields: [f.clone() for f in p.fields if need.contains(f.id)] }
+    slim.exprs = [f.col() for f in slim.fields]
+    // Which WHEN each row is for: the first whose condition is true.
+    let which = Expr { op: .Case, ty: .Int, flag: true }
+    for a in arms { which.args.push(a.0.clone()); which.args.push(a.1.clone()) }
+    which.args.push(Expr.int_const(-1))
+    let num = Field { id: c.id(), name: "which", ty: .Int, ndv: s.whens.len().to_f64() }
+    slim.fields.push(num.clone())
+    slim.exprs.push(move which)
+    slim.kids.push(move p)
+    let Rel { fields: have, chunks } = execute(move slim, db)?
+    let out = Outcome {}
+    let marks = Marks {}
+    let gone = Marks {}
+    let n: u64 = 0
+    let act_names: Vec<str> = []
+    let added = Loaded {}
+    let shown: Vec<Chunk> = []
+    for i in 0..s.whens.len() {
+        let w = s.whens[i]
+        if w.act == .Nothing { continue }
+        let rows = plan_of_rows(have, chunks.clone())
+        let mine = Expr.bin(.Eq, num.col(), Expr.int_const(i.to_i64()))
+        mine.ty = .Bool
+        let list: Vec<Expr> = [place.col()]
+        list.append_cloned(vals[i])
+        let Rel { fields: got, chunks: made } = execute(choose(mut c, move rows, [move mine], move list), db)?
+        let size: u64 = 0
+        for m in made { size += m.len }
+        if size == 0 { continue }
+        if w.act == .Fail { fail Error.new("Constraint Error: ${if w.names.len() > 0 { w.names[0] } else { "Merge error condition WHEN ${if w.matched { "MATCHED" } else if w.source { "NOT MATCHED" } else { "NOT MATCHED BY SOURCE" }}" }}") }
+        n += size
+        if !w.source { for m in made { for x in m.cols[0].ints { if !marks.add(x.to_u64(), t) { fail Error.new("Invalid Input Error: MERGE INTO command cannot affect the same target row more than once. A target row matched more than one source row; ensure the source rows are deduplicated or the ON condition is unique.") } } } }
+        match w.act {
+            .Delete => {
+                let places: Vec<u64> = []
+                for m in made { for x in m.cols[0].ints { let _ = gone.add(x.to_u64(), t); places.push(x.to_u64()) } }
+                if s.returning.len() > 0 { shown.append_move(whole_rows(db, t, places)?); act_names.push("DELETE") }
+            }
+            .Update => {
+                let more = Vec.from_fn(sets[i].len(), { k => got[k + 1].clone() })
+                let fit = fitting(db, only_columns(t, sets[i]), Vec.from_fn(more.len(), { k => k }), more)?
+                let places = set_rows(mut db, mut e, sets[i], fit, move made)?
+                if s.returning.len() > 0 { shown.append_move(whole_rows(db, e.t, places)?); act_names.push("UPDATE") }
+            }
+            _ => {
+                for m in mut made { let _ = m.cols.try_remove(0); m.stats = [] }
+                let fit = fitting(db, t, sets[i], Vec.from_fn(sets[i].len(), { k => got[k + 1].clone() }))?
+                let types: Vec<Field> = [Field { id: k, name: fit.cols[k].name.clone(), ty: fit.cols[k].ty.clone() } for k in 0..fit.cols.len()]
+                let new = concat(fit.all(move made)?, types)
+                if s.returning.len() > 0 { shown.push(new.clone()); act_names.push("INSERT") }
+                added.rows += new.len
+                added.loose.push(move new)
+            }
+        }
+    }
+    out.changed = .Some(n)
+    out.dirty = n > 0 && !t.temp
+    if s.returning.len() > 0 {
+        for k in 0..shown.len() { let name = act_names[k].clone(); shown[k].cols.push(splat(Expr.str_const(move name), shown[k].len)); shown[k].stats = [] }
+        out.rel = .Some(returned_more(db, at, s, move shown, [Field { id: 0, name: "merge_action", ty: .Str, virt: true }])?)
+    }
+    if n == 0 { return out }
+    e.remove(mut db, gone)?
+    if added.rows > 0 { e.add(move added) }
+    e.finish(mut db)?
+    out
+}
+
+priv fn coerce_to(move x: Expr, d: ColDef) -> Expr fails { Error } {
+    if !can_store(x.ty, d.ty) { fail bad("column \"${d.name}\" is ${d.ty.name()} but the value is ${x.ty.name()}; add an explicit CAST") }
+    x
+}

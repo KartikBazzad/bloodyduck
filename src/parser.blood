@@ -205,17 +205,48 @@ priv fn Parser.no_open(p: Parser, from: u64) fails { Error } {
 
 pub fn Parser.is_query(p: Parser) -> bool { p.is("select") || p.is("with") || p.is("values") || p.is("from") }
 
+/// Whether what follows a WITH changes a table.
+priv fn Parser.is_with_change(p: Parser) -> bool {
+    if !p.is("with") { return false }
+    let open: i64 = 0
+    for i in p.i + 1..p.toks.len() {
+        let at = i - p.i
+        if p.is_at(at, "(") { open += 1 } else if p.is_at(at, ")") { open -= 1 }
+        else if open == 0 && p.is_at(at - 1, ")") && !p.is_at(at, ",") && !p.is_at(at, "as") { return ["insert", "update", "delete", "merge"].any({ w => p.is_at(at, w) }) }
+    }
+    false
+}
+
 pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
+    if p.is_with_change() {
+        let ctes = p.with_list()?
+        let s = p.statement()?
+        if s.query.len() == 0 { s.query.push(Select {}) }
+        ctes.append_move(std.mem.take(mut s.query[0].ctes))
+        s.query[0].ctes = move ctes
+        return s
+    }
     if p.is_query() || p.is("(") || p.is("summarize") || p.is("describe") || p.is("desc") || p.is("pivot") || p.is("unpivot") { return Stmt { kind: .Query, query: [p.select()?] } }
     if p.eat("explain") { return Stmt { kind: .Explain, analyze: p.eat("analyze"), query: [p.select()?] } }
     if p.eat("create") { return p.create()? }
-    if p.eat2("insert", "into") {
-        let s = Stmt { kind: .Insert, name: p.table_name()? }
+    if p.is("insert") && (p.is_at(1, "into") || (p.is_at(1, "or") && p.is_at(3, "into"))) {
+        p.i += 1
+        let or: Vec<Conflict> = []
+        if p.eat("or") {
+            if p.eat("replace") { or.push(Conflict { update: true, all: true }) } else { p.need("ignore")?; or.push(Conflict {}) }
+        }
+        p.need("into")?
+        let s = Stmt { kind: .Insert, name: p.table_name()?, conflict: or }
+        if p.eat("as") { s.alias = p.ident()? }
         if p.is("(") && !p.is_at(1, "(") && !p.is_at(1, "select") && !p.is_at(1, "with") && !p.is_at(1, "values") && !p.is_at(1, "from") { s.names = p.names()? }
         if p.eat2("by", "name") { s.by_name = true } else { let _ = p.eat2("by", "position") }
         if s.by_name && s.names.len() > 0 { fail Error.new("Parser Error: BY NAME takes the names of the query, so none can be listed") }
         // One row without values.
         s.query.push(if p.eat2("default", "values") { Select { rows: [[]] } } else { p.select()? })
+        if p.eat2("on", "conflict") {
+            if s.conflict.len() > 0 { fail Error.new("Parser Error: ON CONFLICT and INSERT OR say the same, so there can only be one of them") }
+            s.conflict.push(p.on_conflict()?)
+        }
         p.returning(mut s)?
         return s
     }
@@ -232,20 +263,25 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
     if p.eat2("delete", "from") {
         let s = Stmt { kind: .Delete, name: p.table_name()? }
         p.other_name(mut s)?
+        if p.eat("using") { s.query.push(Select { from: p.from_list()? }) }
         if p.eat("where") { s.filter.push(p.expr()?) }
         p.returning(mut s)?
+        return s
+    }
+    if p.eat2("merge", "into") { return p.merge()? }
+    if p.is("drop") && p.is_at(1, "index") {
+        p.i += 2
+        let if_exists = p.eat2("if", "exists")
+        let s = Stmt { kind: .DropIndex, name: p.table_name()?, if_exists }
+        p.end_drop()
         return s
     }
     if p.eat("update") {
         let s = Stmt { kind: .Update, name: p.table_name()? }
         p.other_name(mut s)?
         p.need("set")?
-        loop {
-            s.names.push(p.ident()?)
-            p.need("=")?
-            s.exprs.push(p.expr()?)
-            if !p.eat(",") { break }
-        }
+        p.sets(mut s.names, mut s.exprs)?
+        if p.eat("from") { s.query.push(Select { from: p.from_list()? }) }
         if p.eat("where") { s.filter.push(p.expr()?) }
         p.returning(mut s)?
         return s
@@ -294,7 +330,129 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
 /// The word that may follow BEGIN, COMMIT and ROLLBACK, and means nothing.
 pub fn Parser.txn_word(mut p: Parser) { if !p.eat("transaction") { let _ = p.eat("work") } }
 
+/// `a = 1, b = 2` or `(a, b) = (1, 2)`, after SET.
+priv fn Parser.sets(mut p: Parser, mut names: Vec<str>, mut exprs: Vec<Expr>) fails { Error } {
+    loop {
+        if p.is("(") {
+            let to = p.names()?
+            p.need("=")?
+            let _ = p.eat("row")
+            p.need("(")?
+            let from = p.expr_list()?
+            p.need(")")?
+            if from.len() != to.len() { fail Error.new("Parser Error: ${to.len()} columns cannot be set to ${from.len()} values") }
+            names.append_cloned(to)
+            exprs.append_move(move from)
+        } else {
+            let name = p.ident()?
+            // Also `t.a = 1`.
+            if p.eat(".") { name = p.ident()? }
+            names.push(move name)
+            p.need("=")?
+            exprs.push(p.expr()?)
+        }
+        if !p.eat(",") { break }
+    }
+}
+
+/// What follows ON CONFLICT.
+priv fn Parser.on_conflict(mut p: Parser) -> Conflict fails { Error } {
+    let c = Conflict {}
+    if p.is("(") { c.cols = p.names()? }
+    else if p.is("on") { fail Error.new("Not implemented: ON CONFLICT ON CONSTRAINT; name the columns of the key, as in ON CONFLICT (id)") }
+    if p.is("where") { fail bad("a WHERE after the columns of ON CONFLICT would be for an index on some of the rows, which there are none of; it can come after DO UPDATE SET") }
+    p.need("do")?
+    if p.eat("nothing") { return c }
+    if !p.eat("update") { fail p.unexpected("NOTHING or UPDATE") }
+    p.need("set")?
+    c.update = true
+    p.sets(mut c.names, mut c.exprs)?
+    if p.eat("where") { c.filter.push(p.expr()?) }
+    if c.exprs.any({ e => has_query(e) }) || c.filter.any({ e => has_query(e) }) { fail bad("DO UPDATE cannot have subqueries") }
+    c
+}
+
+/// MERGE INTO t USING s ON ... WHEN ...
+priv fn Parser.merge(mut p: Parser) -> Stmt fails { Error } {
+    let s = Stmt { kind: .Merge, name: p.table_name()? }
+    p.other_name(mut s)?
+    p.need("using")?
+    s.query.push(Select { from: [p.table()?] })
+    if p.eat("using") { s.names = p.names()? } else { p.need("on")?; s.filter.push(p.expr()?) }
+    while p.eat("when") {
+        let w = When {}
+        w.matched = !p.eat("not")
+        p.need("matched")?
+        w.source = !w.matched
+        if !w.matched && p.eat("by") { if p.eat("source") { w.source = false } else { p.need("target")? } }
+        if p.eat("and") { w.cond.push(p.expr()?) }
+        p.need("then")?
+        if p.eat("delete") { w.act = .Delete }
+        else if p.eat("update") {
+            w.act = .Update
+            if p.eat("set") { if p.eat("*") { w.all = true } else { p.sets(mut w.names, mut w.exprs)? } }
+            else { w.all = true; w.by_name = p.eat2("by", "name"); if !w.by_name { let _ = p.eat2("by", "position") } }
+        } else if p.eat("insert") {
+            w.act = .Insert
+            if p.is("(") { w.names = p.names()? }
+            if p.eat("values") {
+                p.need("(")?
+                w.exprs = p.expr_list()?
+                p.need(")")?
+            } else if p.eat2("default", "values") { w.exprs = [] }
+            else if w.names.len() == 0 { w.all = true; if !p.eat("*") { w.by_name = p.eat2("by", "name"); if !w.by_name { let _ = p.eat2("by", "position") } } }
+            else { fail p.unexpected("VALUES") }
+        } else if p.eat("do") { p.need("nothing")? }
+        else if p.eat("error") { w.act = .Fail; if p.is_text() { w.names.push(p.text()?) } }
+        else { fail p.unexpected("UPDATE, INSERT, DELETE, DO NOTHING or ERROR") }
+        if w.source && w.act is .Update | .Delete { fail Error.new("Parser Error: WHEN NOT MATCHED has no row of the table to ${if w.act == .Update { "UPDATE" } else { "DELETE" }}; that takes WHEN MATCHED or WHEN NOT MATCHED BY SOURCE") }
+        if !w.source && w.act == .Insert { fail Error.new("Parser Error: only WHEN NOT MATCHED can INSERT") }
+        if w.cond.any({ e => has_query(e) }) || w.exprs.any({ e => has_query(e) }) { fail bad("the WHENs of MERGE cannot have subqueries; put them into the source") }
+        s.whens.push(move w)
+    }
+    if s.whens.len() == 0 { fail p.unexpected("WHEN") }
+    p.returning(mut s)?
+    s
+}
+
+/// CREATE [UNIQUE] INDEX, after CREATE.
+priv fn Parser.create_index(mut p: Parser) -> Stmt fails { Error } {
+    let k = KeyDef { cols: [] }
+    let s = Stmt { kind: .CreateIndex, readonly: p.eat("unique") }
+    p.need("index")?
+    if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
+    s.text = p.table_name()?
+    p.need("on")?
+    s.name = p.table_name()?
+    if p.eat("using") { let _ = p.ident()? }
+    p.need("(")?
+    loop {
+        if !(p.toks[p.i].kind is .Word | .Quoted) || p.is_at(1, "(") { fail Error.new("Not implemented: an index is on columns, not on expressions") }
+        k.cols.push(p.ident()?)
+        if !p.eat("asc") { let _ = p.eat("desc") }
+        if !p.eat(",") { break }
+    }
+    p.need(")")?
+    if p.is("where") { fail Error.new("Not implemented: an index on some of the rows") }
+    s.keys.push(move k)
+    s
+}
+
+/// A constraint for a whole table, if there is one here.
+priv fn Parser.table_key(mut p: Parser, mut keys: Vec<KeyDef>) -> bool fails { Error } {
+    let named = p.is("constraint") && (p.is_at(2, "primary") || p.is_at(2, "unique") || p.is_at(2, "check") || p.is_at(2, "foreign"))
+    if named { p.i += 1 }
+    let name = if named { p.ident()? } else { "" }
+    if p.eat2("primary", "key") { keys.push(KeyDef { cols: p.names()?, primary: true, name }); return true }
+    if p.is("unique") && p.is_at(1, "(") { p.i += 1; keys.push(KeyDef { cols: p.names()?, name }); return true }
+    if (p.is("check") && p.is_at(1, "(")) || (p.is("foreign") && p.is_at(1, "key")) { fail no_constraint(p.toks[p.i].text) }
+    false
+}
+
+priv fn no_constraint(what: str) -> Error { Error.new("Not implemented: ${if same(what, "check") { "CHECK" } else { "FOREIGN KEY" }} constraints are not supported") }
+
 pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
+    if p.is("index") || (p.is("unique") && p.is_at(1, "index")) { return p.create_index()? }
     let s = Stmt { kind: .CreateTable, replace: p.eat2("or", "replace"), temp: p.eat("temp") || p.eat("temporary") }
     if p.eat("view") { s.kind = .CreateView } else { p.need("table")? }
     if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
@@ -310,24 +468,26 @@ pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
     }
     p.need("(")?
     loop {
-        s.cols.push(p.column()?)
+        if !p.table_key(mut s.keys)? { s.cols.push(p.column(mut s.keys)?) }
         if !p.eat(",") { break }
     }
     p.need(")")?
+    if s.cols.len() == 0 { fail Error.new("Parser Error: a table needs at least one column") }
     s
 }
 
 /// A column in CREATE TABLE or ALTER TABLE ... ADD.
-pub fn Parser.column(mut p: Parser) -> ColDef fails { Error } {
+pub fn Parser.column(mut p: Parser, mut keys: Vec<KeyDef>) -> ColDef fails { Error } {
     let d = ColDef { name: p.ident()?, ty: p.type_name()? }
     loop {
+        let name = if p.eat("constraint") { p.ident()? } else { "" }
         if p.eat("not") { p.need("null")?; d.not_null = true }
+        else if p.eat2("primary", "key") { keys.push(KeyDef { cols: [d.name.clone()], primary: true, name }) }
+        else if p.eat("unique") { keys.push(KeyDef { cols: [d.name.clone()], name }) }
         else if p.eat("default") { d.default = p.default_text()? }
         else if !p.eat("null") { break }
     }
-    if p.is("primary") || p.is("unique") || p.is("references") || p.is("check") {
-        fail Error.new("Not implemented: ${p.toks[p.i].text.upper()} constraints are not supported")
-    }
+    if p.is("references") || p.is("check") { fail no_constraint(p.toks[p.i].text) }
     d
 }
 
@@ -362,10 +522,12 @@ pub fn Parser.alter(mut p: Parser) -> Stmt fails { Error } {
     s.name = p.table_name()?
     if s.view && !(p.is("rename") && p.is_at(1, "to")) { fail p.unexpected("RENAME TO") }
     if p.eat("add") {
+        if p.table_key(mut s.keys)? { s.alter = .AddKey; return s }
         let _ = p.eat("column")
         if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_column = true }
         s.alter = .AddColumn
-        s.cols.push(p.column()?)
+        s.cols.push(p.column(mut s.keys)?)
+        if s.keys.len() > 0 { fail Error.new("Not implemented: a new column cannot have a key right away; use ALTER TABLE ${s.name} ADD ${if s.keys[0].primary { "PRIMARY KEY" } else { "UNIQUE" }} (...) after this") }
     } else if p.eat("drop") {
         let _ = p.eat("column")
         s.if_column = p.eat2("if", "exists")
@@ -550,26 +712,31 @@ pub fn match_type(w: str) -> Option<Type> {
     .None
 }
 
+/// The queries that WITH gives names to, if there is one.
+priv fn Parser.with_list(mut p: Parser) -> Vec<Cte> fails { Error } {
+    let ctes: Vec<Cte> = []
+    if !p.eat("with") { return ctes }
+    let recursive = p.eat("recursive")
+    loop {
+        let name = p.ident()?
+        p.withs.push(name.clone())
+        let cols: Vec<str> = if p.is("(") { p.names()? } else { [] }
+        p.need("as")?
+        // Whether the rows are kept makes no difference to what they are.
+        if !p.eat("materialized") { let _ = p.eat2("not", "materialized") }
+        p.need("(")?
+        let sel = p.select()?
+        p.need(")")?
+        ctes.push(Cte { name, cols, sel, recursive })
+        if !p.eat(",") { break }
+    }
+    ctes
+}
+
 /// A full query: WITH, set operations, ORDER BY and LIMIT.
 pub fn Parser.select(mut p: Parser) -> Select fails { Error } {
     p.enter()?
-    let ctes: Vec<Cte> = []
-    if p.eat("with") {
-        let recursive = p.eat("recursive")
-        loop {
-            let name = p.ident()?
-            p.withs.push(name.clone())
-            let cols: Vec<str> = if p.is("(") { p.names()? } else { [] }
-            p.need("as")?
-            // Whether the rows are kept makes no difference to what they are.
-            if !p.eat("materialized") { let _ = p.eat2("not", "materialized") }
-            p.need("(")?
-            let sel = p.select()?
-            p.need(")")?
-            ctes.push(Cte { name, cols, sel, recursive })
-            if !p.eat(",") { break }
-        }
-    }
+    let ctes = p.with_list()?
     let s = p.core()?
     loop {
         let op: SetOp = if p.eat("union") { if p.eat("all") { .UnionAll } else { let _ = p.eat("distinct"); .Union } }

@@ -72,7 +72,7 @@ pub fn run_showing(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
     } }
 }
 
-priv fn changes_rows(k: StmtKind) -> bool { k is .CreateTable | .Alter | .Insert | .CopyFrom | .Delete | .Update }
+priv fn changes_rows(k: StmtKind) -> bool { k is .CreateTable | .CreateIndex | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge }
 
 /// Changes a setting, as in DuckDB.
 priv fn change_setting(mut db: Db, name: str, value: str) -> str needs { Files, Spill } fails { Error } {
@@ -285,8 +285,10 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
                 rows.into(mut t)
             }
             check_twice(t)?
+            check_key_defs(mut t, s.keys)?
             for d in t.cols { check_default(db, d)? }
-            if at is .Some(i) { db.put_table(i, move t) } else { db.add_table(move t) }
+            if at is .Some(i) { drop_indexes(mut db, s.name); db.put_table(db.find(s.name) ?? i, move t) } else { db.add_table(move t) }
+            for k in s.keys { add_key(mut db, db.need(s.name)?, k, false)? }
             Outcome { note: "created \"${s.name}\"", dirty: !s.temp }
         }
         .Alter => alter(mut db, s)?
@@ -299,6 +301,7 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             if s.view != (db.tables[i].view.len() > 0) { fail Error.new("Catalog Error: \"${s.name}\" is a ${if s.view { "table, not a view" } else { "view, not a table; use DROP VIEW" }}") }
             let dirty = !db.tables[i].temp
             db.drop_table(i)
+            drop_indexes(mut db, s.name)
             Outcome { note: "dropped \"${s.name}\"", dirty }
         }
         .Insert => insert(mut db, s)?
@@ -321,11 +324,23 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             }
             Outcome { changed: .Some(copy_to(db, q, s)?) }
         }
-        .Delete | .Update => rewrite(mut db, s)?
+        .Delete => delete(mut db, s)?
+        .Update => update(mut db, s)?
+        .Merge => merge(mut db, s)?
+        .CreateIndex => create_index(mut db, s)?
+        .DropIndex => {
+            let .Some(i) = db.find_index(s.name) else {
+                if s.if_exists { return Outcome {} }
+                fail Error.new("Catalog Error: Index with name ${s.name} does not exist!")
+            }
+            let dirty = !db.tables[i].temp
+            db.drop_table(i)
+            Outcome { note: "dropped \"${s.name}\"", dirty }
+        }
         .ShowTables => {
-            let names: Vec<str> = [t.name.clone() for t in db.tables]
+            let names: Vec<str> = [t.name.clone() for t in db.tables if t.index.is_none()]
             let rows = Column.new(.Int)
-            for t in db.tables { rows.append(if t.view.len() > 0 { Column.nulls(.Int, 1).arg() } else { splat(Expr.int_const(t.rows().to_i64()), 1).arg() }) }
+            for t in db.tables { if t.index.is_none() { rows.append(if t.view.len() > 0 { Column.nulls(.Int, 1).arg() } else { splat(Expr.int_const(t.rows().to_i64()), 1).arg() }) } }
             for t in db.given {
                 let n: u64 = 0
                 for c in t.chunks { n += c.len }
@@ -353,6 +368,14 @@ priv fn show_files(s: FileSet) -> str {
     "$short (${if s.parts.len() < s.total { "${s.parts.len()} of " } else { "" }}${s.total} file${if s.total == 1 { "" } else { "s" }})"
 }
 
+/// Which index finds the rows that a filter wants, if one does.
+priv fn by_index(p: Plan, db: Db) -> str {
+    let s = p.kids[0]
+    if s.kind != .Scan || s.link != NONE { return "" }
+    let all = db.lookups(db.tables[s.table], s.cols, p.exprs, [])
+    if all.len() > 0 { " BY INDEX ${db.tables[all[0].index].name}" } else { "" }
+}
+
 pub fn describe_plan(p: Plan, db: Db, depth: u64, trace: Trace, mut out: Vec<str>) {
     let pad = ""
     for _ in 0..depth { pad.push("  ") }
@@ -365,7 +388,7 @@ pub fn describe_plan(p: Plan, db: Db, depth: u64, trace: Trace, mut out: Vec<str
         .Rows if p.rows.len() > 0 && p.rows[0].is_text() => "SCAN ${show_files(db.csvs[p.rows[0].places[0].at].set)} [${std.text.join(named, ", ")}]"
         .Rows if p.rows.len() > 0 && p.rows[0].is_given() => "SCAN ${db.given_name(p.rows[0])} [${std.text.join(named, ", ")}]"
         .Rows => "ROWS"
-        .Filter => "FILTER ${std.text.join(exprs, " AND ")}"
+        .Filter => "FILTER ${std.text.join(exprs, " AND ")}${by_index(p, db)}"
         .Project => "PROJECT ${std.text.join(exprs, ", ")}"
         .Join => {
             let keys = [ "${show_expr(p.lkeys[i])} = ${show_expr(p.rkeys[i])}" for i in 0..p.lkeys.len()]
