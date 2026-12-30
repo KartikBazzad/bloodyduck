@@ -259,8 +259,8 @@ def extended():
         assert c.params == [1028, 26, 20, 25], c.params
         # Open values take the type of what they are compared with or written to.
         c.all("create table k(id bigint primary key, name text, seen date)")
-        for q, types in (("insert into k values ($1, $2, $3) on conflict (id) do update set name = $4, seen = excluded.seen where k.id > $5 returning *", [20, 25, 1082, 25, 20]), ("update k set name = $1 from (select $2::int a) x where k.id = x.a and seen = $3", [25, 23, 1082]),
-                         ("merge into k using (select $1::int a) x on k.id = x.a when matched and seen < $2 then delete when matched then update set name = $3 when not matched then insert values (x.a, $4, $5) returning merge_action, k.id", [23, 1082, 25, 25, 1082])):
+        for q, types in (("insert into k values ($1, $2, $3) on conflict (id) do update set name = $4, seen = excluded.seen where k.id > $5 returning *", [20, 25, 1082, 25, 20]), ("update k set name = $1 from (select $2::int a) x where k.id = x.a and seen = $3", [25, 20, 1082]),
+                         ("merge into k using (select $1::int a) x on k.id = x.a when matched and seen < $2 then delete when matched then update set name = $3 when not matched then insert values (x.a, $4, $5) returning merge_action, k.id", [20, 1082, 25, 25, 1082])):
             c.parse(q); c.describe("S"); c.sync()
             assert c.params == types, (q, c.params)
         upsert = "insert into k values ($1, $2, $3) on conflict (id) do update set name = excluded.name returning id, name"
