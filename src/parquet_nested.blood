@@ -5,8 +5,8 @@ namespace bloodyduck
 // goes up by one at everything that may be null and at every list. The repetition level says which list the
 // value continues, and 0 starts a new row.
 //
-// Reading puts the leaves back together in the bytes that `nested.blood` describes. A MAP becomes a list of
-// structs with a key and a value, which is how it is stored.
+// Reading puts the leaves back together in the bytes that `nested.blood` describes. A MAP is stored as a list
+// of structs with a key and a value, here as there.
 
 const N_LEAF: u8 = 0
 const N_STRUCT: u8 = 1
@@ -75,7 +75,9 @@ priv fn without_repeats(all: Vec<Node>, mut i: u64, mut leaf: u64, d: [u8], def:
         if wraps && all.get_view(i + 1) is .Some(x) && x.num(3) == .Some(2) { wraps = false }
         if wraps { i += 1 }
         let item = if wraps { branch(all, mut i, mut leaf, d, def + 1, rep + 1, deep + 1, mut leaves, mut why)? } else { without_repeats(all, mut i, mut leaf, d, def + 1, rep + 1, deep + 1, mut leaves, mut why)? }
-        return list_of(move item, def, rep + 1)
+        let l = list_of(move item, def, rep + 1)
+        if is_map && why.len() == 0 && l.kids[0].kind == N_STRUCT && l.kids[0].kids.len() == 2 { l.ty = map_type(l.kids[0].kids[0].ty, l.kids[0].kids[1].ty) }
+        return l
     }
     let kids: Vec<PqNode> = []
     let ms: Vec<Member> = []
@@ -193,7 +195,15 @@ fn pq_leaves(cols: Vec<ColDef>) -> Vec<PqLeaf> {
 
 priv fn add_leaves(ty: Type, mut path: Vec<str>, mut out: Vec<PqLeaf>) {
     let n = path.len()
-    if ty.is_list() { path.push("list"); path.push("element"); add_leaves(ty.item(), mut path, mut out) }
+    if ty.is_map() {
+        path.push("key_value")
+        path.push("key")
+        add_leaves(ty.key(), mut path, mut out)
+        let _ = path.try_pop()
+        path.push("value")
+        add_leaves(ty.value(), mut path, mut out)
+    }
+    else if ty.is_list() { path.push("list"); path.push("element"); add_leaves(ty.item(), mut path, mut out) }
     else if ty.is_struct() {
         let ms = ty.members()
         for i in 0..ms.len() { path.push(field_label(ms, i)); add_leaves(ms[i].ty, mut path, mut out); let _ = path.try_pop() }
@@ -201,9 +211,16 @@ priv fn add_leaves(ty: Type, mut path: Vec<str>, mut out: Vec<PqLeaf>) {
     path.truncate(n)
 }
 
-/// The tree of a type of ours, where everything may be null.
+/// The tree of a type of ours, where everything may be null except the keys of a map. `def` is the level of what is
+/// around it, or for a key one less.
 priv fn tree_of(ty: Type, def: u8, rep: u8, mut next: u64) -> PqNode {
     let from = next
+    if ty.is_map() {
+        let key = tree_of(ty.key(), def + 1, rep + 1, mut next)
+        let value = tree_of(ty.value(), def + 2, rep + 1, mut next)
+        let entry = PqNode { kind: N_STRUCT, ty: ty.item(), def: def + 2, rep: rep + 1, from, to: next, kids: [key, value] }
+        return PqNode { kind: N_LIST, ty: ty.clone(), def: def + 1, rep: rep + 1, from, to: next, kids: [entry] }
+    }
     if ty.is_list() {
         let item = tree_of(ty.item(), def + 2, rep + 1, mut next)
         return PqNode { kind: N_LIST, ty: ty.clone(), def: def + 1, rep: rep + 1, from, to: next, kids: [item] }

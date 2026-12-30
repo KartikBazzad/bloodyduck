@@ -13,6 +13,8 @@ pub struct FileArgs {
     pub filename: str = ""
     /// Read `key=value` folders as columns. Without a value: if all files have the same keys.
     pub hive: Option<bool> = .None
+    /// Read bytes of a Parquet file that are not marked as text as if they were.
+    pub as_text: bool = false
     pub header: Option<bool> = .None
     pub delim: Option<u8> = .None
     pub json: JsonArgs = JsonArgs {}
@@ -33,7 +35,7 @@ pub const FIXED: u64 = 0x100000000
 
 /// Files that are read as one table. `at` is the function call that reads them, and `total` how many
 /// files there are with the ones that were ruled out by their names.
-pub struct FileSet { pub key: FileArgs, pub cols: Vec<SetCol>, pub parts: Vec<SetPart>, pub at: u64 = 0, pub total: u64 = 0 }
+pub struct FileSet { pub key: FileArgs, pub cols: Vec<SetCol>, pub parts: Vec<SetPart>, pub at: u64 = 0, pub total: u64 = 0, pub zone: Vec<u8> = [] }
 
 /// The columns of one file. `at` is its place among all files.
 pub struct Head { pub path: str, pub cols: Vec<ColDef>, pub at: u64 = 0 }
@@ -302,7 +304,9 @@ pub fn FileSet.load(s: FileSet, links: [Link], part: u64, group: u64, col: u64) 
     if from >= FIXED { return fixed_column(p.fixed[from - FIXED], n) }
     try {
         let c = l.pq.load(l.map.view_of(), group, from)?
-        if c.ty == ty { c } else { cast(c.arg(), ty, false)? }
+        if c.ty == ty { return c }
+        c.ty = c.ty.in_zone(s.zone)
+        cast(c.arg(), ty.in_zone(s.zone), false)?
     } catch { Error { msg } => fail Error.new(if s.parts.len() == 1 { msg } else { "$msg (column \"${s.cols[col].name}\" of \"${l.path}\")" }) }
 }
 

@@ -85,9 +85,13 @@ header, so there is no other library to link.
 | `DOUBLE` | float64 |
 | `DECIMAL(w,s)` | decimal128(w, s) |
 | `VARCHAR`, `JSON` | utf8 |
+| `BLOB` | binary |
 | `DATE` | date32 |
+| `TIME` | time64 in microseconds |
 | `TIMESTAMP` | timestamp in microseconds, without a time zone |
-| Lists, structs | list, struct |
+| `TIMESTAMPTZ` | timestamp in microseconds, with the time zone of the session |
+| `INTERVAL` | interval of months, days and nanoseconds |
+| Lists, structs, maps | list, struct, map |
 
 ## Your own tables
 
@@ -106,5 +110,5 @@ bduck_unregister(db, "birds");
 - **The stream** is read to its end and released at once, also when something is wrong with it.
 - **For one query only,** `bduck_missing()` says which tables a prepared query reads and the database does not have, and `bduck_bind_table()`
   fills them in. This is how the Python package finds variables.
-- **Types:** all whole numbers, floating point numbers, booleans, text, dates, timestamps, decimals of up to 38 digits, lists, structs, maps (as lists of
-  structs with `key` and `value`), and dictionaries of all but lists and structs.
+- **Types:** all whole numbers, floating point numbers, booleans, text, binary data, dates, times, timestamps with and without a time zone, intervals,
+  decimals of up to 38 digits, lists, structs, maps, and dictionaries of all but lists and structs.

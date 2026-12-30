@@ -71,6 +71,9 @@ names += [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+) => \.Some\("'
 names += [n for m in re.findall(r'^        ((?:"[^"]+"(?: \| )?)+)(?: if [^=]*== "\w+")? => ListInfo', (ROOT / "src/list_funcs.blood").read_text(), re.M) for n in re.findall(r'"(\w+)"', m)]
 names += re.findall(r'"(\w+)"', re.search(r'fn is_struct_func.*?\n}', (ROOT / "src/structs.blood").read_text(), re.S)[0])
 names += re.findall(r'"(\w+)"', re.search(r'pub fn is_json_func.*?\n}', (ROOT / "src/json_funcs.blood").read_text(), re.S)[0])
+for file, func in (("maps", "is_map_func"), ("blobs", "is_blob_func")): names += re.findall(r'"(\w+)"', re.search(rf'pub fn {func}.*?\n?}}', (ROOT / f"src/{file}.blood").read_text(), re.S)[0])
+names += [n for n in re.findall(r'"(\w+)"', re.search(r'unit_of\(name\)\.is_some\(\) \|\| one_of\(name, \[(.*?)\]', (ROOT / "src/moments.blood").read_text(), re.S)[1])]
+names += ["to_" + n for n in re.findall(r'"(\w+)"', re.search(r'one_of\(name\[3\.\.\], \[(.*?)\]', (ROOT / "src/moments.blood").read_text(), re.S)[1])]
 # The reference says once that `array_` can stand for `list_`.
 names = [n for n in names if n != "list_to_string" and not (n.startswith("array_") and "list_" + n[6:] in names)]
 missing = [n for n in names if not re.search(rf"\b{n}\b", known)]

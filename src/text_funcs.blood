@@ -148,7 +148,7 @@ priv fn text_value(f: Func, v: Vec<Arg>, i: u64, mut out: Vec<u8>) fails { Error
                 at = end
             }
         }
-        .Hex => if a.ty == .Str { hex_digits(mut out, a.text(i), false) } else { based(mut out, a.ints[i].to_u64(), 16, 1) }
+        .Hex => if a.ty is .Str | .Blob { hex_digits(mut out, a.text(i), false) } else { based(mut out, a.ints[i].to_u64(), 16, 1) }
         .Bin => if a.ty == .Str { for b in a.text(i) { based(mut out, b.to_u64(), 2, 8) } } else { based(mut out, a.ints[i].to_u64(), 2, 1) }
         .ToBase => {
             let base = v[1].ints[i]

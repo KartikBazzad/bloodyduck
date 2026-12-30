@@ -5,7 +5,7 @@ BloodyDuck follows DuckDB's dialect. What works, works the same, unless
 
 - [Statements](#statements) · [Changing tables](#changing-tables) · [Looking around](#looking-around)
 - [Queries](#queries) · [Joins](#joins) · [Subqueries and recursion](#subqueries-and-recursion) · [Totals and pivots](#totals-and-pivots)
-- [Types](#types) · [Operators](#operators) · [Lists](#lists) · [Structs](#structs) · [JSON](#json) · [Regular expressions](#regular-expressions)
+- [Types](#types) · [Operators](#operators) · [Times and time zones](#times-and-time-zones) · [Lists](#lists) · [Structs](#structs) · [Maps](#maps) · [JSON](#json) · [Regular expressions](#regular-expressions)
 - [Reading files](#reading-files) · [Writing files](#writing-files)
 - [Functions](#functions) · [Aggregates](#aggregates) · [Window functions](#window-functions)
 - [Where answers differ](#where-answers-differ) · [Not supported](#not-supported)
@@ -36,6 +36,7 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | `CHECKPOINT` or `VACUUM` | Rewrites the file without its gaps |
 | `SUMMARIZE`, `DESCRIBE`, `SHOW TABLES`, `EXPLAIN [ANALYZE]` | See [Looking around](#looking-around) |
 | `SET memory_limit = '2GB'`, `SET temp_directory = '...'` | `'none'` turns the limit off |
+| `SET timezone = 'Europe/Paris'`, `RESET timezone` | See [Times and time zones](#times-and-time-zones) |
 
 Programs that use the [Python package](PYTHON.md#values-from-your-program) or the [C library](C.md) can leave values open, as `?`, `$1` or `$name`. They
 can stand wherever an expression can, and in a `LIMIT`, but not in a view or a `DEFAULT`.
@@ -174,10 +175,15 @@ NULL. `PIVOT` finds the columns by itself, or takes them from `IN (...)`. Both `
 | `VARCHAR` | `TEXT`, `STRING` | UTF-8 text |
 | `BOOLEAN` | `BOOL` | `true` or `false` |
 | `DATE` | | `date '2024-03-01'` |
-| `TIMESTAMP` | `DATETIME` | Microseconds, without a time zone |
+| `TIME` | `TIME WITHOUT TIME ZONE` | `time '18:30:00'`, with microseconds |
+| `TIMESTAMP` | `DATETIME` | A date and a time in microseconds, without a time zone |
+| `TIMESTAMP WITH TIME ZONE` | `TIMESTAMPTZ` | A moment, shown in the [time zone](#times-and-time-zones) of the session |
+| `INTERVAL` | | Months, days and microseconds, as in `interval '1 month 2 days'` |
+| `BLOB` | `BYTEA`, `BINARY`, `VARBINARY` | Any bytes, as in `'\xFF\x00ab'::blob` |
 | `INT[]`, `VARCHAR[]`, `INT[][]` and so on | | [Lists](#lists) of any of these, and lists of lists |
 | `STRUCT(a INT, b VARCHAR)` | `ROW(a INT, b VARCHAR)` | [Structs](#structs): several values with names |
 | `TUPLE(INT, VARCHAR)` | | The same without names |
+| `MAP(VARCHAR, INT)` | | [Maps](#maps): any number of keys with their values |
 | `JSON` | | Any [JSON](#json) value, as text that is known to be valid |
 
 Numbers written with a point are DECIMAL, so `0.1 + 0.2` is exactly `0.3`. Division with `/` gives a DOUBLE,
@@ -200,10 +206,58 @@ need a cast.
 | Logic | `AND OR NOT`, `CASE WHEN`, `IF(a, b, c)` |
 | Text | `\|\|`, `LIKE` (`~~`), `ILIKE` (`~~*`), `^@` (starts with), `SIMILAR TO`, `~` and `~*` for [patterns](#regular-expressions) |
 | Bits | `& \| ~ << >>`, `xor()` |
-| Dates | `day + 1`, `day - day`, `day + INTERVAL 2 MONTH` |
+| Dates and times | `day + 1`, `day - day`, `day + time '12:00'`, `t - t`, `t + INTERVAL 2 MONTH`, `t AT TIME ZONE 'UTC'` |
+| Intervals | `+ -` with each other, `* /` with a number |
 | [Lists](#lists) | `l[1]`, `l[2:3]`, `l \|\| [4]`, `&&`, `@>`, `<@`, `x IN l`, `x = ANY(l)`. `+` joins lists too |
 | [Structs](#structs) | `s.a`, `s['a']`, `(a, b) IN (...)` |
+| [Maps](#maps) | `m['a']`, `m.a` |
 | [JSON](#json) | `j->'a'`, `j->>'a'`, `j.a`, `j['a']`, `j[0]` |
+
+## Times and time zones
+
+An `INTERVAL` has three parts that stay apart: months, days and microseconds. So a month after January 31 is
+the last day of February, and a day is a day, also when the clocks change. For comparing, sorting and grouping a month
+has 30 days and a day 24 hours, as in DuckDB.
+
+```sql
+select timestamp '2024-01-31 09:00' + interval '1 month' as pay, interval '1 day' * 2.5 as wait,
+       timestamp '2024-03-01 18:30' - timestamp '2024-02-28 12:00' as gone, age(date '2024-03-01', date '2023-01-15') as age;
+```
+
+```text
+┌─────────────────────┬─────────────────┬─────────────────┬────────────────────────┐
+│ pay                 │ wait            │ gone            │ age                    │
+│ timestamp           │ interval        │ interval        │ interval               │
+├─────────────────────┼─────────────────┼─────────────────┼────────────────────────┤
+│ 2024-02-29 09:00:00 │ 2 days 12:00:00 │ 2 days 06:30:00 │ 1 year 1 month 17 days │
+└─────────────────────┴─────────────────┴─────────────────┴────────────────────────┘
+1 row
+```
+
+These are all intervals: `interval '1 year 3 days 04:05:06'`, `interval 3 day`, `interval (n) hour`, `to_days(n)`.
+
+A `TIMESTAMP WITH TIME ZONE` is a moment. The table keeps it in UTC, and the time zone of the session decides how it looks and in which
+day, hour or month it is. That is the zone of the computer, or on the website that of the browser, until `SET timezone` says otherwise. A text without
+an offset is a time in that zone.
+
+```sql
+set timezone = 'America/New_York';
+select timestamptz '2024-03-10 06:30:00Z' as shown, timestamptz '2024-03-10 06:30:00Z' + interval 1 day as next_day,
+       date_trunc('day', timestamptz '2024-03-10 06:30:00Z') as day, timestamptz '2024-03-10 06:30:00Z' at time zone 'Asia/Tokyo' as in_tokyo;
+```
+
+```text
+┌──────────────────────────┬──────────────────────────┬──────────────────────────┬─────────────────────┐
+│ shown                    │ next_day                 │ day                      │ in_tokyo            │
+│ timestamp with time zone │ timestamp with time zone │ timestamp with time zone │ timestamp           │
+├──────────────────────────┼──────────────────────────┼──────────────────────────┼─────────────────────┤
+│ 2024-03-10 01:30:00-05   │ 2024-03-11 01:30:00-04   │ 2024-03-10 00:00:00-05   │ 2024-03-10 15:30:00 │
+└──────────────────────────┴──────────────────────────┴──────────────────────────┴─────────────────────┘
+1 row
+```
+
+`AT TIME ZONE` turns a moment into the `TIMESTAMP` that clocks in the zone show, and such a `TIMESTAMP` back into the moment. The
+rules for the zones come from the operating system. The website knows only UTC and the zone of the browser.
 
 ## Lists
 
@@ -295,6 +349,37 @@ select species, day from birds where (species, day) in (select species, max(day)
 
 Structs with different fields, in a list, a `CASE` or a `UNION`, become one with the fields of both, and NULL where one is
 missing. Structs compare field by field, in their order. Inside them NULL is equal to NULL and greater than everything else.
+
+## Maps
+
+A map has keys and values. All keys have one type and all values another, and each row can have other keys. Use a struct when the names are always
+the same.
+
+```sql
+create table visits (lake varchar, seen map(varchar, int));
+insert into visits values ('north', map {'teal': 4, 'smew': 1}), ('south', map {'teal': 2});
+select lake, seen['teal'] as teals, seen['smew'] as smews, cardinality(seen) as kinds, map_keys(seen) as names from visits;
+```
+
+```text
+┌─────────┬────────┬────────┬────────┬──────────────┐
+│ lake    │ teals  │ smews  │ kinds  │ names        │
+│ varchar │ bigint │ bigint │ bigint │ varchar[]    │
+├─────────┼────────┼────────┼────────┼──────────────┤
+│ north   │      4 │      1 │      2 │ [teal, smew] │
+│ south   │      2 │   NULL │      1 │ [teal]       │
+└─────────┴────────┴────────┴────────┴──────────────┘
+2 rows
+```
+
+| | |
+|---|---|
+| Making them | `map {'a': 1}`, `map(['a', 'b'], [1, 2])`, `map_from_entries([('a', 1)])`, `map_concat(m, n)`, where the last map with a key wins |
+| One value | `m['a']` (`map_extract_value(m, 'a')`), NULL if the key is not there. `map_extract(m, 'a')` (`element_at`) gives a list with it, or an empty one |
+| All of it | `map_keys(m)` `map_values(m)` `map_entries(m)`, the last as a list of structs with `key` and `value`, and `cardinality(m)`, how many there are |
+| Asking | `map_contains(m, key)` `map_contains_value(m, value)` `map_contains_entry(m, key, value)` |
+
+A key is there once and is not NULL. Two maps are equal when they have the same entries in the same order.
 
 ## JSON
 
@@ -414,10 +499,11 @@ Each takes one name or a list `['a', 'b']`. All but `glob` also take options:
 | `hive_partitioning=false` | Ignores folders like `year=2024`. Otherwise they are columns, if all files have the same ones |
 | `header=true` | CSV: the first line has the names |
 | `delim=';'`, `sep=';'` | CSV: what is between the values |
+| `binary_as_string=true` | Parquet: binary columns are text, as some old programs do not mark their text |
 
 JSON files have one value after another, usually one on each line, or a single array with all of them. If the values are
 objects, their fields are the columns. The types come from the first 20,480 values of each file: objects become
-[structs](#structs), arrays [lists](#lists), and texts that are all dates or timestamps get these types. Where no type
+[structs](#structs), or [maps](#maps) when there are very many different names in them, arrays [lists](#lists), and texts that are all dates, times or timestamps get these types. Where no type
 fits everything, the column is JSON. A field that some objects lack is NULL there.
 
 | Option for JSON | Does |
@@ -439,8 +525,7 @@ Folder values are BIGINT, DATE or TIMESTAMP when every one of them is written in
 otherwise. `month=01` is text, because of the zero. `__HIVE_DEFAULT_PARTITION__` is NULL.
 
 Parquet files may use any page version or encoding, and Snappy, Gzip, Zstandard, LZ4_RAW or no
-compression. Nested columns become [lists](#lists) and [structs](#structs), and a MAP a list of structs with a `key` and a
-`value`. Binary, UUID, TIME and half floats are refused, but only if a query uses them.
+compression. Nested columns become [lists](#lists), [structs](#structs) and [maps](#maps). A UUID becomes text, and small and half floats DOUBLE.
 
 ## Writing files
 
@@ -499,17 +584,21 @@ digits and `-_.~` become `%2F` and the like. If anything goes wrong, the new fil
 | Angles | `sin` `cos` `tan` `cot` `asin` `acos` `atan` `atan2` `sinh` `cosh` `tanh` `asinh` `acosh` `atanh` `degrees` `radians` `pi` |
 | Tests | `isnan` `isinf` `isfinite` `signbit` |
 | Bits and bases | `xor` `bit_count` `hex` (`to_hex`) `bin` (`to_binary`) `to_base` |
+| Binary data | `encode` (text to BLOB) `decode` `to_base64` (`base64`) `from_base64` `hex` `unhex` (`from_hex`) `octet_length` `md5` `sha256`, and `repeat`, `array_slice` and `\|\|` |
 | Text | `length` (`len`, `char_length`, `character_length`) `strlen` `bit_length` `lower` (`lcase`) `upper` (`ucase`) `trim` `ltrim` `rtrim` `lpad` `rpad` `left` `right` `substr` (`substring`) `split_part` `replace` `translate` `repeat` `reverse` `concat` `concat_ws` |
 | Searching text | `contains` `starts_with` (`prefix`) `ends_with` (`suffix`) `strpos` (`instr`) `levenshtein` (`editdist3`) `hamming` (`mismatches`) `jaccard` |
-| [Lists](#lists) | See there |
+| [Lists](#lists), [maps](#maps) | See there |
 | [JSON](#json) | See there |
 | [Regular expressions](#regular-expressions) | `regexp_matches` `regexp_full_match` `regexp_extract` `regexp_replace` `regexp_escape` |
 | Characters and hashes | `chr` `ascii` `unicode` (`ord`) `md5` `sha1` `sha256` |
 | NULL and choice | `coalesce` (`ifnull`) `nullif` `if` `typeof` |
 | Parts of a date | `date_part` (`datepart`) `extract(year from x)` `year` `quarter` `month` `week` `day` `hour` `minute` `second` `dayname` `monthname` `epoch` and the like |
 | Date arithmetic | `date_trunc` (`datetrunc`) `date_diff` (`datediff`) `date_sub` (`datesub`) `date_add` `last_day` `time_bucket` |
-| Now | `now` (`current_timestamp`) `current_date` (`today`), the same in the whole statement |
-| Making and showing dates | `make_date` `make_timestamp` `make_timestamp_ms` `epoch_ms` `epoch_us` `epoch_ns` `strftime` `strptime` (`try_strptime`) |
+| Now | `now` (`current_timestamp`, `transaction_timestamp`, `get_current_timestamp`) with time zone, `current_localtimestamp` (`localtimestamp`) without, `current_date` (`today`), `current_time` (`localtime`, `current_localtime`, `get_current_time`), the same in the whole statement |
+| Making and showing dates | `make_date` `make_timestamp` `make_timestamp_ms` `make_timestamptz` `make_time` `to_timestamp` `epoch_ms` `epoch_us` `epoch_ns` `strftime` `strptime` (`try_strptime`) |
+| Intervals | `to_years` `to_quarters` `to_months` `to_weeks` `to_days` `to_hours` `to_minutes` `to_seconds` `to_milliseconds` `to_microseconds` `to_decades` `to_centuries` `to_millennia` `age` `normalized_interval` |
+| Time zones | `timezone(zone, t)`, the same as `t AT TIME ZONE zone`, `timezone(t)` `timezone_hour` `timezone_minute` |
+| Settings | `current_setting('timezone')`, also `memory_limit` and `temp_directory` |
 | Chance | `random` |
 | Rows from nothing | `range(n)` `range(from, to, step)` `generate_series(from, to)`, in `FROM` |
 
@@ -569,20 +658,23 @@ which may be columns. `QUALIFY` filters by the result.
 - **`list_distinct`** keeps the order of the list. DuckDB's result comes in any order.
 - **`[]` on its own** makes a column of BIGINT[] in a new table. DuckDB's cannot hold values.
 - **`-0.0` in a list or struct** becomes `0.0`.
-- **A MAP in a Parquet file** is read as a list of structs. DuckDB has a type for it.
 - **Lists of structs with one field, from old Parquet writers:** where the format says that the struct is the element,
   BloodyDuck keeps it. DuckDB gives a list of the field.
 - **A struct with a number in one row and text in another** needs a CAST, as do lists. DuckDB makes both text.
 - **Whole numbers in JSON files** are BIGINT, or DOUBLE if they do not fit. DuckDB also has HUGEINT and UBIGINT, which
   `json_structure` shows too.
-- **Objects with ever new fields in JSON files**, like `{"2024-01-01": 5}`, stay JSON. DuckDB makes a MAP. So do objects without any fields.
-- **Times in JSON files:** one with a `Z` or an offset is a TIMESTAMP in UTC, and DuckDB's has a time zone. A UUID or a
-  time of day is text.
+- **Objects without any fields in JSON files** stay JSON.
+- **A UUID** is text, in JSON and Parquet files too.
 - **A field that is `null` everywhere** is JSON. DuckDB has a type `NULL` for it.
 - **`a->'b' = c` and `a->'b' IS NULL`** do what they look like. In DuckDB `->` comes last, and they need brackets.
 - **`json_type`, `json_exists` and the like** take no path with `*` or `..` in it.
 - **A cast of JSON that is not an object to a STRUCT** gives NULL with `TRY_CAST`. DuckDB gives a struct of NULLs.
-- **`now()`** is a TIMESTAMP in local time. DuckDB's has a time zone.
+- **`current_time`** is a TIME. DuckDB's has a time zone.
+- **`avg()` of intervals** is rounded to the nearest microsecond. DuckDB cuts off the rest of each part.
+- **Groups of equal intervals**, such as `1 month` and `30 days`, show the form with the largest units. DuckDB shows the first one it finds.
+- **`greatest()` and `least()` of intervals** go by their length, like `<`. DuckDB's go by months first.
+- **The hour that a clock shows twice in autumn:** `date_trunc('hour')` and `date_diff('hour')` keep the two apart.
+- **Timestamps finer than a microsecond**, like `TIMESTAMP_NS`, are not there. `TIMESTAMP_S` and `TIMESTAMP_MS` are TIMESTAMP.
 - **`approx_quantile`** gives the exact value, and `approx_count_distinct` another estimate than DuckDB's, usually
   within 5%.
 - **A temporary table** cannot have the name of one in the file. In DuckDB it hides that one.
@@ -599,9 +691,10 @@ which may be columns. `QUALIFY` filters by the result.
 
 ## Not supported
 
-**Types.** No maps, so no `histogram`, and no `list_zip`. No structs without fields, as in `{}`. No lists of quantiles, and no `arg_min(x, y, n)`. No lists of
-a fixed size, as in `INT[3]`. No BLOB, TIME, UUID or INTERVAL values: an interval can only be written directly after `+` or
-`-`, or in `date_add()`, `time_bucket()` and window frames. No time zones.
+**Types.** No `histogram` and no `list_zip`. No structs without fields, as in `{}`. No lists of quantiles, and no `arg_min(x, y, n)`. No lists of
+a fixed size, as in `INT[3]`. No UUID, ENUM, UNION or BIT, and no TIME with a time zone.
+
+**Time zones.** `AT TIME ZONE` takes a constant, not a column. A timestamp as text can have an offset, `Z` or `UTC`, but no other name of a zone.
 
 **Statements.** No indexes, constraints other than `NOT NULL`, sequences, macros, schemas, `ATTACH`, `PREPARE` and `EXECUTE`,
 `MERGE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING` or savepoints.
@@ -615,7 +708,7 @@ a fixed size, as in `INT[3]`. No BLOB, TIME, UUID or INTERVAL values: an interva
 - `EXCLUDE` in window frames, and `DISTINCT` and `IGNORE NULLS` in window functions.
 
 **Functions.** No `\C` in a pattern. No `json_each()` or `json_tree()`. No `format()`, `printf()`, `hash()` or `uuid()`, and no functions behind a point, as in
-`s.upper()`. `strptime()` reads neither week numbers nor time zones, and takes one format, not a list.
+`s.upper()`. `strptime()` reads neither week numbers nor the names of time zones, and takes one format, not a list.
 
 **Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No Excel, no compressed CSV or JSON,
 no `dateformat` for JSON, and no files from the web.

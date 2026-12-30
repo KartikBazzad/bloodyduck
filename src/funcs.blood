@@ -24,6 +24,14 @@ pub enum Func {
     TextSplit, TextSlice, RxSplit, RxAll
     // structs.blood
     StructPack, StructGet
+    // blobs.blood
+    AsBlob, Decode, ToBase64, FromBase64, Unhex, BlobSlice
+    // spans.blood
+    SpanOf, SpanSum, SpanTimes, SpanEven, SpanCut, SpanMean, SpanGap, MomentLess, Age, MomentPlus, SpanPart, SpanWhole
+    // maps.blood
+    MapMake, MapGet, MapJoin, MapPart, MapSize, MapHas
+    // date_funcs.blood, for times and time zones
+    InZone, MakeClock, ZonePart, MomentMean
     // json_funcs.blood
     JsonGet, JsonText, JsonValue, JsonType, JsonLen, JsonKeys, JsonValid, JsonQuote, JsonPairs, JsonObject, JsonArray, JsonPretty, JsonShape, JsonHolds, JsonMerge
 }
@@ -384,6 +392,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         .DateTrunc => {
             let t = v[1]
             let p = PARTS[e.int.to_u64()]
+            if t.ty == .Zoned { return map_int(t, e.ty, { x => trunc_zoned(p, x, t.of) }) }
             if t.ty == .Date { map_int(t, .Time, { x => date_trunc(p, x.wrapping_mul(DAY_US)) }) }
             else { map_int(t, .Time, { x => date_trunc(p, x) }) }
         }
@@ -419,18 +428,46 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
             let c = Column { ty: .Int, len: n, valid: both_valid(x, y), ints: Vec.filled<i64>(n, 0) }
             for i in 0..n {
                 if c.valid.len() > 0 && c.valid[i] == 0 { continue }
-                c.ints[i] = if p is .Week | .YearWeek { (y.ints[i].div_floor(DAY_US) - x.ints[i].div_floor(DAY_US)) / 7 } else { boundaries(p, y.ints[i]) - boundaries(p, x.ints[i]) }
+                if x.ty == .Zoned && p is .Hour | .Minute {
+                    // They start where they do by the clocks there.
+                    c.ints[i] = (trunc_zoned(p, y.ints[i], y.of) - trunc_zoned(p, x.ints[i], x.of)) / if p == .Hour { 3600000000 } else { 60000000 }
+                    continue
+                }
+                let (from, to) = (seen_as(p, x, i), seen_as(p, y, i))
+                c.ints[i] = if p is .Week | .YearWeek { (to.div_floor(DAY_US) - from.div_floor(DAY_US)) / 7 } else { boundaries(p, to) - boundaries(p, from) }
             }
             c
         }
-        .DayName | .MonthName | .LastDay | .Strftime | .Strptime | .MakeTime | .EpochUs | .EpochMs | .EpochNs | .FromEpoch | .DateSub | .TimeBucket => date_func(e, v, n)?
+        .DayName | .MonthName | .LastDay | .Strftime | .Strptime | .MakeTime | .EpochUs | .EpochMs | .EpochNs | .FromEpoch | .DateSub | .TimeBucket | .MakeClock | .ZonePart | .MomentMean => date_func(e, v, n)?
         .Chr | .Ascii | .Unicode | .ByteLen | .BitLen | .Levenshtein | .Hamming | .Jaccard | .ConcatWs | .Translate | .TrimSet | .LTrimSet | .RTrimSet | .Hex | .Bin | .ToBase | .Md5 | .Sha1 | .Sha256 => text_func(e, v, n)?
         .ListValue | .ListOne | .ListGet | .ListSlice | .ListLen | .ListHas | .ListAt | .ListAny | .ListCat | .ListSort | .ListGrade | .ListReverse | .ListDistinct | .ListUnique | .ListHasAny | .ListHasAll | .ListIntersect | .ListResize | .ListSelect | .ListWhere | .ListFlat | .ListJoin | .ListRepeat | .ListMath | .ListRange | .TextSplit | .TextSlice => list_func(e, v, n)?
+        .AsBlob | .Decode | .ToBase64 | .FromBase64 | .Unhex | .BlobSlice => blob_func(e, v, n)?
+        .SpanOf | .SpanSum | .SpanTimes | .SpanEven | .SpanCut | .SpanMean | .SpanGap | .MomentLess | .Age | .MomentPlus | .SpanPart | .SpanWhole => span_func(e, v, n)?
+        .MapMake | .MapGet | .MapJoin | .MapPart | .MapSize | .MapHas => map_func(e, v, n)?
+        // The same moment, seen from the zone of the session.
+        .InZone => { let c = a.to_column(); c.ty = e.ty.clone(); c }
         .StructPack => close_structs(v, e.ty, n, [])
         .StructGet => take_field(a, e.int.to_u64(), e.ty)
         .JsonGet | .JsonText | .JsonValue | .JsonType | .JsonLen | .JsonKeys | .JsonValid | .JsonQuote | .JsonPairs | .JsonObject | .JsonArray | .JsonPretty | .JsonShape | .JsonHolds | .JsonMerge => json_func(e, v, n)?
         _ => math_func(e, v, n)?
     }
+}
+
+/// Row `i` as microseconds to count units in: by the clock of the zone for days and more. Hours are counted as they
+/// go by.
+pub fn seen_as(p: Part, a: Arg, i: u64) -> i64 {
+    let us = a.ints[i]
+    if a.ty != .Zoned { return us }
+    if p is .Hour | .Minute | .Second | .Epoch | .Milli | .Micro { return us }
+    to_local(a.of, us)
+}
+
+/// The start of the unit that a moment is in, by the clock of the zone.
+priv fn trunc_zoned(p: Part, us: i64, z: [u8]) -> i64 {
+    let local = to_local(z, us)
+    let cut = date_trunc(p, local)
+    // Both hours that a clock shows twice stay what they are.
+    if p is .Hour | .Minute | .Second | .Epoch | .Milli | .Micro | .Nano { us - (local - cut) } else { from_local(z, cut) }
 }
 
 /// How many boundaries of this unit lie before a timestamp. Weeks are not
@@ -465,7 +502,7 @@ priv fn strip(s: [u8], front: bool, back: bool) -> [u8] {
 const MAX_TEXT: u64 = 1073741824
 
 priv fn text_rows(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
-    let c = Column { ty: .Str, len: n, offs: [0] }
+    let c = Column { ty: e.ty.clone(), len: n, offs: [0] }
     for i in 0..n {
         let ok = true
         for a in v { if !a.is_valid(i) { ok = false } }

@@ -93,7 +93,8 @@ BDUCK_API int bduck_bind_bool(bduck_query *q, const char *name, int value);
 BDUCK_API int bduck_bind_int64(bduck_query *q, const char *name, int64_t value);
 BDUCK_API int bduck_bind_double(bduck_query *q, const char *name, double value);
 BDUCK_API int bduck_bind_text(bduck_query *q, const char *name, const char *text, size_t length);
-// The value that CAST(text AS type) gives, for all other types: "DATE", "DECIMAL(9,2)", "VARCHAR[]" and so on.
+BDUCK_API int bduck_bind_blob(bduck_query *q, const char *name, const void *bytes, size_t length);
+// The value that CAST(text AS type) gives, for all other types: "DATE", "DECIMAL(9,2)", "INTERVAL", "VARCHAR[]" and so on.
 BDUCK_API int bduck_bind_as(bduck_query *q, const char *name, const char *type, const char *text);
 
 // The rows of a missing table, for this query only. They are kept until others come or the query is finished. What
@@ -127,16 +128,16 @@ BDUCK_API int bduck_next(bduck_query *q);
 
 // The values of the current row. Columns count from 0. For NULL they give 0, 0.0 and NULL.
 BDUCK_API int bduck_is_null(bduck_query *q, int column);
-// BOOLEAN and BIGINT, the days since 1970 of a DATE, the microseconds since 1970 of a TIMESTAMP, and DOUBLE
-// and DECIMAL without what is behind the point.
+// BOOLEAN and BIGINT, the days since 1970 of a DATE, the microseconds since 1970 of a TIMESTAMP, which count in UTC
+// if it has a time zone, the microseconds since midnight of a TIME, and DOUBLE and DECIMAL without what is behind the point.
 BDUCK_API int64_t bduck_int64(bduck_query *q, int column);
 // All the types of bduck_int64().
 BDUCK_API double bduck_double(bduck_query *q, int column);
-// VARCHAR and JSON, and NULL for other types: use CAST(x AS VARCHAR) in the query to get them as text. There is a
+// VARCHAR, JSON and the bytes of a BLOB, and NULL for other types: use CAST(x AS VARCHAR) in the query to get them as text. There is a
 // 0 behind it, but there can also be some inside, so *length says how long it is. Valid until the next row.
 BDUCK_API const char *bduck_text(bduck_query *q, int column, size_t *length);
 
-// ---- Results as Arrow, the fast way for many rows and the only one for lists and structs
+// ---- Results as Arrow, the fast way for many rows and the only one for lists, structs, maps and intervals
 //
 // https://arrow.apache.org/docs/format/CDataInterface.html
 

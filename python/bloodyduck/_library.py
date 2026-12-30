@@ -63,6 +63,7 @@ for name, result, *args in (
     ("bind_int64", c_int, c_void_p, c_char_p, c_int64),
     ("bind_double", c_int, c_void_p, c_char_p, c_double),
     ("bind_text", c_int, c_void_p, c_char_p, c_char_p, c_size_t),
+    ("bind_blob", c_int, c_void_p, c_char_p, c_char_p, c_size_t),
     ("bind_as", c_int, c_void_p, c_char_p, c_char_p, c_char_p),
     ("start", c_int, c_void_p),
     ("query_error", c_char_p, c_void_p),

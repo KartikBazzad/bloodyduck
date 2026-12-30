@@ -22,8 +22,9 @@ pub fn fitting(db: Db, t: Table, to: Vec<u64>, fields: Vec<Field>) -> Fit needs 
         if !can_store(fields[i].ty, ty) { fail bad("column \"${t.cols[to[i]].name}\" is ${ty.name()} but the value is ${fields[i].ty.name()}; add an explicit CAST") }
     }
     let f = Fit { name: t.name.clone(), cols: t.cols.clone(), from: [to.find_index({ x => x == i }) for i in 0..t.cols.len()], fill: [] }
+    for c in mut f.cols { c.ty = c.ty.in_zone(db.zone) }
     let c = Ctx {}
-    for i in 0..t.cols.len() { f.fill.push(if f.from[i].is_some() || t.cols[i].default.len() == 0 { null_const(t.cols[i].ty) } else { coerce(bind_default(mut c, db, t.cols[i])?, t.cols[i].ty)? }) }
+    for i in 0..t.cols.len() { f.fill.push(if f.from[i].is_some() || t.cols[i].default.len() == 0 { null_const(f.cols[i].ty) } else { coerce(bind_default(mut c, db, t.cols[i])?, f.cols[i].ty)? }) }
     f
 }
 

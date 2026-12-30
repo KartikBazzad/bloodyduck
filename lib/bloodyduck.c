@@ -39,7 +39,7 @@ void bduck_emit(uint32_t kind, const uint8_t *b, size_t n) { (void)kind; (void)b
 double bduck_clock(void) { return 0; }
 
 enum { CLOSE = 0, LOOK = 1, RUN = 2, ADD = 3, TAKE_BACK = 4 };
-enum { IS_NULL, IS_BOOL, IS_INT, IS_REAL, IS_TEXT, IS_CAST };
+enum { IS_NULL, IS_BOOL, IS_INT, IS_REAL, IS_TEXT, IS_CAST, IS_BLOB };
 
 typedef struct {
     char *name, *type, *text;
@@ -182,6 +182,8 @@ static int fill_schema(struct ArrowSchema *out, const Field *f, int *at) {
     const Field *me = &f[(*at)++];
     if (make_schema(out, me->format, me->name, me->kids)) return -1;
     for (uint32_t i = 0; i < me->kids; i++) if (fill_schema(out->children[i], f, at)) { release_schema(out); return -1; }
+    // An entry of a map and its key are never null.
+    if (!strcmp(me->format, "+m")) out->children[0]->flags = out->children[0]->children[0]->flags = 0;
     return 0;
 }
 
@@ -720,6 +722,10 @@ int bduck_bind_text(bduck_query *q, const char *name, const char *text, size_t l
     if (!text) return bduck_bind_null(q, name);
     return bind(q, name, (Value){.kind = IS_TEXT, .text = copy(text, length), .size = length});
 }
+int bduck_bind_blob(bduck_query *q, const char *name, const void *bytes, size_t length) {
+    if (!bytes && length) return bduck_bind_null(q, name);
+    return bind(q, name, (Value){.kind = IS_BLOB, .text = copy(bytes ? bytes : "", length), .size = length});
+}
 int bduck_bind_as(bduck_query *q, const char *name, const char *type, const char *text) {
     if (!text) return bduck_bind_null(q, name);
     return bind(q, name, (Value){.kind = IS_CAST, .type = copy(type, strlen(type)), .text = copy(text, strlen(text)), .size = strlen(text)});
@@ -859,7 +865,7 @@ static void number(bduck_query *q, int i, int64_t *n, double *x) {
         *n = *x >= 9223372036854775808.0 ? INT64_MAX : *x < -9223372036854775808.0 ? INT64_MIN : *x != *x ? 0 : (int64_t)*x;
         return;
     } else if (!strncmp(f, "td", 2)) *n = ((const int32_t *)b)[q->row];
-    else if (!strncmp(f, "ts", 2)) *n = ((const int64_t *)b)[q->row];
+    else if (!strncmp(f, "ts", 2) || !strncmp(f, "tt", 2)) *n = ((const int64_t *)b)[q->row];
     else if (*f == 'd') {
         const int64_t *half = (const int64_t *)b + q->row * 2;
         Big v = (Big)half[1] << 64 | (uint64_t)half[0], by = 1;

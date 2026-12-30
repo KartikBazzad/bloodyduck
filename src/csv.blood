@@ -61,18 +61,22 @@ priv fn fit(ty: Type, s: [u8]) -> Type {
             .Int => { let v: Option<i64> = try std.num.parse_i64_bytes(s); v.is_some() }
             .Float => { let v: Option<f64> = try std.num.parse_f64_bytes(s); v.is_some() }
             .Date => parse_date(s).is_some()
-            .Time => parse_time(s).is_some()
+            .Time => parse_time(s).is_some() && !ends_in_zone(s)
+            .Zoned { .. } => parse_with_zone(s, []).is_some()
+            .Clock => parse_clock(s).is_some() && parse_time(s).is_none() && parse_with_zone(s, []).is_none()
             .Dec { w, s: digits } => parse_decimal(s, w, digits).is_some()
-            .Str | .Json | .List { .. } | .Struct { .. } => true
+            .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => true
         }
         if ok { return if t == .Null { .Bool } else { t.clone() } }
         let next: Type = match t {
             // Once a type has matched something, only a compatible widening may follow.
             .Null => .Int
-            .Int => if ty == .Null { .Date } else { .Float }
+            .Int => if ty == .Null { .Clock } else { .Float }
+            .Clock => if ty == .Null { .Date } else { .Str }
             .Float => .Str
             .Date => .Time
-            .Time => if ty == .Null { .Float } else { .Str }
+            .Time => .Zoned { of: [] }
+            .Zoned { .. } => if ty == .Null { .Float } else { .Str }
             _ => .Str
         }
         t = move next
@@ -148,7 +152,7 @@ pub fn store(mut c: Column, d: [u8], cell: Cell, def: ColDef) fails { Error } {
             let v: Option<f64> = try std.num.parse_f64_bytes(s)
             c.floats.push(v ?? fail bad_cell(s, def))
         }
-        .List { .. } | .Struct { .. } => {
+        .List { .. } | .Struct { .. } | .Map { .. } | .Blob | .Span => {
             let one = Column { ty: .Str, len: 1 }
             if cell.escaped { one.push_text(plain_cell(s)) } else { one.push_text(s) }
             let made = cast(one.arg(), c.ty, false) catch { Error { .. } => fail bad_cell(s, def) }
@@ -202,7 +206,7 @@ priv fn push_csv(mut out: Vec<u8>, c: Chunk, delim: u8) {
             if k > 0 { out.push(delim) }
             let a = c.cols[k].arg()
             if a.ty is .Str | .Json { if a.is_valid(i) { quote(mut out, a.text(i), delim, true) } }
-            else { cell.clear(); write_value(mut cell, a, i); if a.ty is .List | .Struct { quote(mut out, cell, delim, false) } else { out.push_bytes(cell) } }
+            else { cell.clear(); write_value(mut cell, a, i); if a.ty is .List | .Struct | .Map | .Blob { quote(mut out, cell, delim, false) } else { out.push_bytes(cell) } }
         }
         out.push('\n')
     }

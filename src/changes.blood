@@ -30,6 +30,7 @@ priv fn Table.find_column(t: Table, name: str) -> Option<u64> { t.cols.find_inde
 
 priv fn can_store(from: Type, to: Type) -> bool {
     if from.is_list() && to.is_list() { return can_store(from.item(), to.item()) }
+    if from.is_map() && to.is_map() { return can_store(from.key(), to.key()) && can_store(from.value(), to.value()) }
     if from.is_struct() && to.is_struct() {
         let at = match_members(from, to) catch { Error { .. } => return false }
         let a = from.members()
@@ -37,7 +38,7 @@ priv fn can_store(from: Type, to: Type) -> bool {
         for i in 0..b.len() { if at[i] != NONE && !can_store(a[at[i]].ty, b[i].ty) { return false } }
         return true
     }
-    from == to || from is .Null | .Str | .Json || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time && to is .Date | .Time) || to is .Str | .Json
+    from == to || from is .Null | .Str | .Json || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time | .Zoned { .. } && to is .Date | .Time | .Zoned { .. }) || (from == .Time && to == .Clock) || to is .Str | .Json
 }
 
 /// What DEFAULT says, or NULL.

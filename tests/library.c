@@ -45,6 +45,19 @@ static void values(void) {
     CHECK(!strcmp(bduck_text(q, 9, NULL), "{\"a\":1}") && !bduck_text(q, 1, NULL) && !bduck_text(q, 10, NULL) && !bduck_text(q, 99, NULL) && bduck_is_null(q, 99));
     CHECK(bduck_next(q) == 0 && bduck_next(q) == 0 && !*bduck_query_error(q));
     bduck_finish(q);
+    FINE(db, bduck_prepare(db, "select 'a\\x00\\xFF'::blob, time '00:00:01.5', timestamptz '1970-01-01 01:00:02+01', interval '1 day', map([1], ['x']), ? as given, typeof(given)", &q));
+    CHECK(!bduck_bind_blob(q, "1", "\0\xfe", 2) && bduck_next(q) == 1);
+    const char *raw = bduck_text(q, 0, &n);
+    CHECK(raw && n == 3 && !memcmp(raw, "a\0\xff", 4) && bduck_int64(q, 1) == 1500000 && bduck_int64(q, 2) == 2000000 && bduck_double(q, 2) == 2e6);
+    CHECK(bduck_int64(q, 3) == 0 && !bduck_is_null(q, 3) && !bduck_text(q, 3, NULL) && !bduck_text(q, 4, NULL));
+    raw = bduck_text(q, 5, &n);
+    CHECK(raw && n == 2 && !memcmp(raw, "\0\xfe", 3) && !strcmp(bduck_text(q, 6, NULL), "BLOB"));
+    struct ArrowSchema types;
+    CHECK(!bduck_schema(q, &types) && !strcmp(types.children[3]->format, "tin") && !strcmp(types.children[4]->format, "+m"));
+    CHECK(types.children[4]->flags == 2 && types.children[4]->children[0]->flags == 0 && types.children[4]->children[0]->children[0]->flags == 0 && types.children[4]->children[0]->children[1]->flags == 2);
+    types.release(&types);
+    CHECK(!bduck_bind_blob(q, "1", NULL, 0) && bduck_next(q) == 1 && !bduck_is_null(q, 5) && !bduck_bind_blob(q, "1", NULL, 1) && bduck_next(q) == 1 && bduck_is_null(q, 5));
+    bduck_finish(q);
     // DECIMALs beyond 64 bits: cut to what fits, as a whole number.
     FINE(db, bduck_prepare(db, "select 12345678901234567890123.75, -12345678901234567890123.75, 9223372036854775807.99, -4611686018427387904.5, -0.00000000000000000000000000000000000005, 99999999999999999999999999999999999999", &q));
     CHECK(bduck_next(q) == 1 && !strcmp(bduck_column_type(q, 0), "DECIMAL(25,2)"));
@@ -275,8 +288,8 @@ static void tables(void) {
     // What cannot be a table is released all the same, and what was there stays.
     s = source(5, 10, 3, "l");
     CHECK(bduck_register(db, "birds", &s) == -1 && strstr(bduck_error(db), "the source is broken") && !s.release && alive == 8);
-    s = source(5, 10, -1, "ttu");
-    CHECK(bduck_register(db, "birds", &s) == -1 && strstr(bduck_error(db), "times without a date") && !s.release && alive == 8);
+    s = source(5, 10, -1, "d:50,2,256");
+    CHECK(bduck_register(db, "birds", &s) == -1 && strstr(bduck_error(db), "more than 38 digits") && !s.release && alive == 8);
     s = source(5, 10, -1, "nonsense");
     CHECK(bduck_register(db, "birds", &s) == -1 && alive == 8);
     s = source(1, 10, -1, "l");

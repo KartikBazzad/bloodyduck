@@ -612,7 +612,7 @@ pub fn AggCol.step(mut a: AggCol, x: Arg, i: u64, g: u64) {
                     let o = float_cmp(v, a.f[g])
                     if first || (a.kind != .First && o == want) { a.f[g] = v }
                 }
-                .Str | .Json | .List { .. } | .Struct { .. } => {
+                .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => {
                     if first || (a.kind != .First && std.bytes.cmp(x.text(i), a.text[g]) == want) { a.text[g] = x.text(i).to_vec() }
                 }
                 .Dec { w, .. } if w > 18 => {
@@ -759,7 +759,7 @@ priv fn AggCol.merge(mut a: AggCol, o: AggCol, ids: [u32], to: [u32]) {
                 let any = a.kind != .First
                 match a.input {
                     .Float => { if first || (any && float_cmp(o.f[i], a.f[g]) == want) { a.f[g] = o.f[i] } }
-                    .Str | .Json | .List { .. } | .Struct { .. } => { if first || (any && std.bytes.cmp(o.text[i], a.text[g]) == want) { a.text[g] = o.text[i].clone() } }
+                    .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => { if first || (any && std.bytes.cmp(o.text[i], a.text[g]) == want) { a.text[g] = o.text[i].clone() } }
                     .Dec { w, .. } if w > 18 => { if first || (any && o.best(i).cmp(a.best(g)) == want) { a.lo[g] = o.lo[i]; a.hi[g] = o.hi[i] } }
                     _ => { if first || (any && o.lo[i].cmp(a.lo[g]) == want) { a.lo[g] = o.lo[i] } }
                 }
@@ -811,7 +811,7 @@ pub fn AggCol.finish(a: AggCol, kind: AggKind, g: u64, mut out: Column) fails { 
         .StdPop => out.floats.push((a.f2[g] / n.to_f64()).sqrt())
         _ => match a.input {
             .Float => out.floats.push(a.f[g])
-            .Str | .Json | .List { .. } | .Struct { .. } => out.push_text(a.text[g])
+            .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => out.push_text(a.text[g])
             .Bool => out.bools.push(a.lo[g].to_u8())
             .Dec { w, .. } if w > 18 => out.push_big(a.best(g))
             _ => out.ints.push(a.lo[g])

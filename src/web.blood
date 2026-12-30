@@ -9,16 +9,19 @@ const EMIT_ERROR: u32 = 3
 
 extern service Page {
     fn emit(kind: u32, bytes: [u8]) = "bduck_emit"
-    /// Milliseconds since 1970 by the local clock.
+    /// Milliseconds since 1970 in UTC.
     fn clock() -> f64 = "bduck_clock"
 }
 
 /// Runs `sql` against a database image and emits one JSON object per statement, then the new image
-/// if anything changed. An empty image is an empty database.
+/// if anything changed. An empty image is an empty database. `zone` is the time zone of the browser, in the
+/// form of `zones.blood`.
 @export("bduck_run")
-pub fn bduck_run(image: [u8], sql: [u8]) -> i32 needs { Page } {
+pub fn bduck_run(image: [u8], sql: [u8], zone: [u8]) -> i32 needs { Page } {
     provide { std.tasks.Tasks.Deterministic, Files.None, Spill.None } {
         let db = Db.new()
+        db.zone = zone.to_vec()
+        db.home = zone.to_vec()
         let code: i32 = 0
         try {
             if image.len() > 0 { let _ = db.read_image(std.ReadMap.from_vec(image.to_vec()), "the image")? }

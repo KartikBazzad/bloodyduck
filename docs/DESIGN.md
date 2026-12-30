@@ -20,8 +20,14 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
                               catalog  <-------------  storage
 ```
 
-- **Types:** BOOLEAN, BIGINT, DOUBLE, VARCHAR, DECIMAL, DATE, TIMESTAMP. Smaller integer names map
-  to BIGINT.
+- **Types:** BOOLEAN, BIGINT, DOUBLE, VARCHAR, BLOB, DECIMAL, DATE, TIME, TIMESTAMP with and without time zone, INTERVAL, lists, structs, maps and JSON.
+  Smaller integer names map to BIGINT.
+- **TIMESTAMP WITH TIME ZONE** is a 64-bit integer, microseconds in UTC, so filters, joins and skipping are those of a TIMESTAMP. The zone
+  of the session is part of the type while a statement runs, as a few bytes with its rules, so whoever writes, reads or cuts a value has them. Two such types are the same type whatever their zones, and
+  a table keeps none. The rules come from the files of the operating system. The browser build gets those of the browser's zone.
+- **INTERVAL** is a text of 18 bytes in a column: its length in microseconds, with 30 days to a month, and then months, days and microseconds. Its first bytes sort, compare and group it
+  with the code for text.
+- **MAP** is a list of structs with `key` and `value` under another name, and **BLOB** a text that need not be UTF-8.
 - **DECIMAL(w,s)** is a 64-bit integer times 10^s, so it uses the integer code for filters,
   joins, grouping, sorting and min/max skipping. Types, rounding and overflow follow DuckDB:
   numbers written with a point are DECIMAL, `/` gives DOUBLE, products add their scales, and sums
@@ -114,7 +120,8 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 ## Storage
 
 A database is one file, at format version `BDUCK002`, or `BDUCK003` if it has views or defaults, `BDUCK004` with
-lists, `BDUCK005` with structs, `BDUCK006` with JSON and `BDUCK007` with DECIMALs of more than 18 digits:
+lists, `BDUCK005` with structs, `BDUCK006` with JSON, `BDUCK007` with DECIMALs of more than 18 digits and `BDUCK008` with a BLOB, TIME,
+INTERVAL, MAP or TIMESTAMP WITH TIME ZONE:
 
 ```text
 header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | catalog
@@ -156,7 +163,7 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
   and this one refuses later formats by name. A file is only marked `BDUCK003` while it has a view or a default,
   so version 0.1 can open all others, and `BDUCK004` while a table has a list, which versions up to 0.3 refuse,
   `BDUCK005` while one has a struct, which 0.4 refuses as well, and `BDUCK006` while one has a column of JSON, which 0.5 refuses.
-  `BDUCK007` is for a table with a DECIMAL of more than 18 digits, of which 0.6 would read half.
+  `BDUCK007` is for a table with a DECIMAL of more than 18 digits, of which 0.6 would read half, and `BDUCK008` for the types that 0.6 does not know.
 - **Locking:** one process can write, or several can read with `-readonly`.
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
@@ -297,10 +304,9 @@ dictionary tells the optimizer how many distinct texts there are.
 
 - **Reads** all page versions and encodings, with no compression, Snappy, Gzip,
   Zstandard or LZ4_RAW. Snappy and LZ4 are written here; the other two come from Blood's library.
-- **Refuses** binary, UUID, TIME, INTERVAL and half floats, but only when a query
-  uses them. Timestamps finer than a microsecond, Brotli and encrypted
-  files are errors too.
-- **Changes** FLOAT to DOUBLE, and gives timestamps with a time zone in UTC.
+- **Refuses** Brotli and encrypted files, and timestamps and times finer than a microsecond when a query uses them. Writing refuses
+  negative intervals, which the format cannot hold.
+- **Changes** FLOAT and half floats to DOUBLE and UUIDs to text. Binary columns that the file does not call text are BLOB, unless `binary_as_string=true`.
 - **Writes** version 1 pages with Snappy, a dictionary where it is smaller, and min/max for
   integers, dates, timestamps and decimals of up to 18 digits.
 - **Nested columns** are flat ones in a file, one for each leaf of the type. With each value come two small numbers:

@@ -15,7 +15,7 @@ const P_FIXED: i64 = 7
 
 /// What has to happen to a stored value to make it one of ours.
 @derive(Copy, Eq)
-pub enum Fix { None, U32, U64, Millis, Nanos, Decimal, Utf8, Json }
+pub enum Fix { None, U32, U64, Millis, Nanos, Decimal, Utf8, Json, Half, Uuid, Gap }
 
 pub struct PqCol {
     pub name: str
@@ -51,7 +51,8 @@ pub struct Parquet {
 }
 
 /// An opened Parquet file, mapped into memory while a statement uses it.
-pub linear struct Link { pub path: str, pub map: std.ReadMap, pub pq: Parquet }
+/// `as_text` says that `binary_as_string` was asked for.
+pub linear struct Link { pub path: str, pub as_text: bool, pub map: std.ReadMap, pub pq: Parquet }
 
 fn torn() -> Error { Error.new("IO Error: the Parquet file is damaged") }
 
@@ -158,7 +159,7 @@ priv fn thrift(d: [u8], mut at: u64, id: i64, kind: u8, depth: u64) -> Node fail
 // ---------------------------------------------------------------- footer
 
 /// Reads the footer of a Parquet file.
-pub fn read_footer(d: [u8], path: str) -> Parquet fails { Error } {
+pub fn read_footer(d: [u8], path: str, as_text: bool) -> Parquet fails { Error } {
     if d.len() < 12 || !std.bytes.eq(d[0..4], b"PAR1") { fail Error.new("IO Error: \"$path\" is not a Parquet file") }
     if std.bytes.eq(d[d.len() - 4..], b"PARE") { fail Error.new("Not implemented: \"$path\" is encrypted") }
     let size = std.bytes.load_u32_le(d, d.len() - 8).to_u64()
@@ -168,6 +169,7 @@ pub fn read_footer(d: [u8], path: str) -> Parquet fails { Error } {
     let at = end - size
     let root = thrift(meta, mut at, 0, T_STRUCT, 0)?
     let q = Parquet { cols: [], groups: [], spans: [] }
+    if as_text { for k in mut root.kids { if k.id == 2 { for e in mut k.kids { if e.num(1) == .Some(P_BYTES) && e.num(6).is_none() && e.get(10).is_none() { e.kids.push(Node { id: 6, int: AS_TEXT }) } } } } }
     let schema = root.get(2) ?? fail torn()
     if schema.kids.len() == 0 { fail torn() }
     let i: u64 = 1
@@ -214,6 +216,8 @@ pub fn read_footer(d: [u8], path: str) -> Parquet fails { Error } {
     q
 }
 
+const AS_TEXT: i64 = -2
+
 /// Maps a leaf of the schema to one of our types.
 fn column_of(e: Node, leaf: u64, d: [u8]) -> PqCol fails { Error } {
     let phys = e.num(1) ?? fail torn()
@@ -226,12 +230,14 @@ fn column_of(e: Node, leaf: u64, d: [u8]) -> PqCol fails { Error } {
     let precision = e.num(8) ?? 0
     let scale = e.num(7) ?? 0
     let unit: i64 = match old { 9 => 1, 10 => 2, _ => 0 }
+    let zoned = false
     let bits: i64 = match old { 11 => 8, 12 => 16, 13 => 32, 14 => 64, _ => 0 }
     if e.get(10) is .Some(kinds) && kinds.kids.len() == 1 {
         let k = kinds.kids.get_view(0) ?? fail torn()
         new = k.id
         if new == 5 { scale = k.num(1) ?? 0; precision = k.num(2) ?? 0 }
-        if new == 8 && k.get(2) is .Some(u) && u.kids.len() == 1 { unit = u.kids[0].id }
+        if new is 7 | 8 && k.get(2) is .Some(u) && u.kids.len() == 1 { unit = u.kids[0].id }
+        if new == 8 { zoned = k.num(1) == .Some(1) }
         if new == 10 { bits = if k.num(2) == .Some(0) { k.num(1) ?? 0 } else { 0 } }
     }
     if new == 5 || (new < 0 && old == 5) {
@@ -240,23 +246,33 @@ fn column_of(e: Node, leaf: u64, d: [u8]) -> PqCol fails { Error } {
         if phys is P_BYTES | P_FIXED { c.fix = .Decimal } else if !(phys is P_I32 | P_I64) { c.why = "an unknown type" }
         return c
     }
-    let other = match new { 7 => "a TIME", 13 => "BSON", 14 => "a UUID", 15 => "a half-precision number", _ => if new > 15 { "an unknown type" } else { "" } }
-    if other.len() == 0 && new < 0 { other = match old { 7 | 8 => "a TIME", 20 => "BSON", 21 => "an INTERVAL", _ => "" } }
-    if other.len() > 0 { c.ty = .Str; c.why = other; return c }
+    if new > 15 { c.ty = .Str; c.why = "an unknown type"; return c }
+    if new == 7 || (new < 0 && old is 7 | 8) {
+        c.ty = .Clock
+        let units: i64 = if new == 7 { unit } else { old - 6 }
+        if phys == P_I32 && units == 1 { c.fix = .Millis } else if phys == P_I64 && units is 2 | 3 { c.fix = if units == 2 { .None } else { .Nanos } } else { c.why = "an unknown type" }
+        return c
+    }
     match phys {
         P_BOOL => { c.ty = .Bool }
         P_F32 | P_F64 => { c.ty = .Float }
         P_I96 => { c.ty = .Time; c.fix = .Nanos }
         P_BYTES => {
             if new == 12 || (new < 0 && old == 19) { c.ty = .Json; c.fix = .Json; return c }
-            c.ty = .Str
-            if new < 0 && old < 0 { c.fix = .Utf8 }
+            // A text says that it is one. AS_TEXT stands for `binary_as_string`.
+            c.ty = if new == 13 || (new < 0 && (old == -1 || old == 20)) { .Blob } else { .Str }
+            if old == AS_TEXT { c.fix = .Utf8 }
         }
-        P_FIXED => { c.ty = .Str; c.why = "binary data" }
+        P_FIXED => {
+            if new == 14 && c.size == 16 { c.ty = .Str; c.fix = .Uuid }
+            else if new == 15 && c.size == 2 { c.ty = .Float; c.fix = .Half }
+            else if new < 0 && old == 21 && c.size == 12 { c.ty = .Span; c.fix = .Gap }
+            else { c.ty = .Blob }
+        }
         _ => {
             if phys == P_I32 && (new == 6 || old == 6) { c.ty = .Date; return c }
             if phys == P_I64 && unit > 0 {
-                c.ty = .Time
+                c.ty = if zoned { .Zoned { of: [] } } else { .Time }
                 c.fix = match unit { 1 => .Millis, 2 => .None, _ => .Nanos }
                 return c
             }
@@ -762,7 +778,28 @@ priv fn finish(c: PqCol, move r: Reading) -> Column fails { Error } {
                 out.ints[i] = out.ints[i] / 1000
             }
         }
-        .Utf8 => if !std.bytes.is_valid_utf8(out.bytes) { fail Error.new("Not implemented: column \"${c.name}\" holds binary data, which cannot be read; name the other columns instead of using *") }
+        .Utf8 => if !std.bytes.is_valid_utf8(out.bytes) { fail Error.new("Invalid Input Error: column \"${c.name}\" is not text, so it cannot be read with binary_as_string") }
+        .Half | .Uuid | .Gap => {
+            let v = Column { ty: c.ty.clone(), len: n, valid: out.valid.clone() }
+            if c.fix != .Half { v.offs.push(0) }
+            let a = out.arg()
+            for i in 0..n {
+                let s: [u8] = if a.is_valid(i) { a.text(i) } else { b"" }
+                match c.fix {
+                    .Half => v.floats.push(if s.len() == 2 { half(std.bytes.load_u16_le(s, 0).to_u64()) } else { 0.0 })
+                    .Uuid => {
+                        put_uuid(mut v.bytes, s)
+                        v.offs.push(v.bytes.len().to_u32())
+                    }
+                    _ => {
+                        // Months, days and milliseconds, none of which can be negative here.
+                        if s.len() == 12 { v.push_span(Interval { months: std.bytes.load_u32_le(s, 0).to_i64(), days: std.bytes.load_u32_le(s, 4).to_i64(), us: std.bytes.load_u32_le(s, 8).to_i64() * 1000 })? }
+                        else { v.offs.push(v.bytes.len().to_u32()) }
+                    }
+                }
+            }
+            return v
+        }
         .Json => {
             // Other programs can store anything here, and the functions for JSON count on it being JSON.
             let done = Vec.filled<bool>(if out.codes.len() > 0 { out.offs.len() } else { 0 }, false)
@@ -787,6 +824,16 @@ priv fn finish(c: PqCol, move r: Reading) -> Column fails { Error } {
             return v
         }
     }
+    if c.ty == .Clock { for v in out.ints { if v < 0 || v > DAY_US { fail Error.new("Out of Range Error: a time in \"${c.name}\" is not within a day") } } }
     out.ty = c.ty.clone()
     out
+}
+
+/// A number of 16 bits, which has 10 for the digits and 5 for the exponent.
+priv fn half(b: u64) -> f64 {
+    let digits = (b & 1023).to_f64()
+    let e = (b >> 10) & 31
+    let x = if e == 31 { if b & 1023 == 0 { std.f64.INFINITY } else { std.f64.NAN } }
+        else if e == 0 { digits / 16777216.0 } else { (1024.0 + digits) * (1u64 << e).to_f64() / 33554432.0 }
+    if b >> 15 == 1 { -x } else { x }
 }

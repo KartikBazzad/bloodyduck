@@ -118,12 +118,12 @@ pub fn pack(c: Column) -> Vec<u8> {
             put_nums(mut out, [b.hi for b in v])
             put_nums(mut out, [b.lo.to_i64() for b in v])
         }
-        .Int | .Date | .Time | .Dec { .. } => {
+        .Int | .Date | .Time | .Clock | .Zoned { .. } | .Dec { .. } => {
             head(mut out, K_NUMS, nulls, 0)
             if nulls { put_nums(mut out, fill_nulls(c.ints, c.valid)) } else { put_nums(mut out, c.ints) }
         }
         .Float => if nulls { pack_floats(mut out, fill_nulls(c.floats, c.valid), nulls) } else { pack_floats(mut out, c.floats, nulls) }
-        .Str | .Json | .List { .. } | .Struct { .. } => pack_text(mut out, c, nulls)
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => pack_text(mut out, c, nulls)
     }
     if nulls { put_nums(mut out, Vec.from_fn(c.len, { i => if c.valid[i] != 0 { 1i64 } else { 0 } })) }
     out.push_u64_le(0)
@@ -225,8 +225,8 @@ priv fn fits(kind: u8, ty: Type) -> bool {
     match ty {
         .Bool | .Null => kind == K_BITS || kind == K_BOOL
         .Float => kind == K_FLOAT || kind == K_RAW || kind == K_SCALED
-        .Str | .Json | .List { .. } | .Struct { .. } => kind == K_WORDS || kind == K_CODES || kind == K_TEXT || kind == K_DICT
-        .Int | .Date | .Time | .Dec { .. } => kind == K_NUMS || kind == K_INT || (kind == K_LONG && ty.is_big())
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => kind == K_WORDS || kind == K_CODES || kind == K_TEXT || kind == K_DICT
+        .Int | .Date | .Time | .Clock | .Zoned { .. } | .Dec { .. } => kind == K_NUMS || kind == K_INT || (kind == K_LONG && ty.is_big())
     }
 }
 

@@ -3,9 +3,8 @@
 import ctypes
 import datetime
 import decimal
-import math
 import uuid
-from operator import itemgetter
+import zoneinfo
 
 from ._library import C
 
@@ -33,7 +32,10 @@ def _plain(v):
     if type(v).__name__ in ("NaTType", "NAType"):
         return None
     if type(v).__module__ == "numpy" and hasattr(v, "tolist"):
-        v = v.astype("datetime64[us]").item() if type(v).__name__ == "datetime64" else v.tolist()
+        if type(v).__name__ == "timedelta64" and v.dtype.str[4:] in ("[Y]", "[M]"):
+            raise Unfit("numpy's months and years cannot become an INTERVAL; write them in SQL")
+        unit = {"datetime64": "datetime64[us]", "timedelta64": "timedelta64[us]"}.get(type(v).__name__)
+        v = v.astype(unit).item() if unit else v.tolist()
     return v
 
 
@@ -46,7 +48,7 @@ def _decimal(v):
 
 
 def _merge(a, b):
-    """The type for values of both types. A type is a name, or a tuple for DECIMAL, lists and structs."""
+    """The type for values of both types. A type is a name, or a tuple for DECIMAL, lists, structs and maps."""
     if a == b or b is None:
         return a
     if a is None:
@@ -65,6 +67,8 @@ def _merge(a, b):
         return ("dec", max(a[1] - a[2], b[1] - b[2]) + scale, scale)
     if a[0] == b[0] == "list":
         return ("list", _merge(a[1], b[1]))
+    if a[0] == b[0] == "map":
+        return ("map", _merge(a[1], b[1]), _merge(a[2], b[2]))
     if a[0] == b[0] == "struct":
         names = list(dict.fromkeys([n for n, _ in a[1]] + [n for n, _ in b[1]]))
         one, two = dict(a[1]), dict(b[1])
@@ -81,6 +85,12 @@ def micros(v):
     return (v - _EPOCH) // datetime.timedelta(microseconds=1)
 
 
+def days_of(v):
+    """The days and the microseconds of a timedelta. Both have the same sign, which Python does not mind."""
+    days, rest = v.days, v.seconds * 1000000 + v.microseconds
+    return (days + 1, rest - 86400000000) if days < 0 and rest else (days, rest)
+
+
 def _name(t):
     if t is None:
         return "VARCHAR"
@@ -90,7 +100,17 @@ def _name(t):
         return f"DECIMAL({min(t[1], _DIGITS)},{t[2]})"
     if t[0] == "list":
         return _name(t[1]) + "[]"
+    if t[0] == "map":
+        return f"MAP({_name(t[1])}, {_name(t[2])})"
     return "STRUCT(" + ", ".join('"' + n.replace('"', '""') + '" ' + _name(x) for n, x in t[1]) + ")"
+
+
+def _inside(t, s):
+    """How a value is written in a list, a struct or a map."""
+    return _quoted(s) if t in _TEXTS else s
+
+
+_TEXTS = {"VARCHAR", "BLOB", "DATE", "TIME", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "INTERVAL"}
 
 
 def _written(v):
@@ -118,10 +138,19 @@ def _written(v):
         return ("dec", w, s), format(v, "f")
     if isinstance(v, datetime.datetime):
         if v.tzinfo is not None:
-            v = v.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            return "TIMESTAMP WITH TIME ZONE", v.astimezone(datetime.timezone.utc).isoformat(" ")
         return "TIMESTAMP", v.isoformat(" ")
     if isinstance(v, datetime.date):
         return "DATE", v.isoformat()
+    if isinstance(v, datetime.time):
+        if v.tzinfo is not None:
+            raise Unfit("there is no type for a time with a time zone and without a date")
+        return "TIME", v.isoformat()
+    if isinstance(v, datetime.timedelta):
+        return "INTERVAL", "{} days {} microseconds".format(*days_of(v))
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        digits = bytes(v).hex()
+        return "BLOB", "".join(["\\x" + digits[i : i + 2] for i in range(0, len(digits), 2)])
     if isinstance(v, uuid.UUID):
         return "VARCHAR", str(v)
     if isinstance(v, (list, tuple, set, frozenset)):
@@ -129,20 +158,30 @@ def _written(v):
         for x in v:
             t, s = _written(x)
             kind = _merge(kind, t)
-            out.append(_quoted(s) if t in ("VARCHAR", "TIMESTAMP", "DATE") else s)
+            out.append(_inside(t, s))
         return ("list", kind), "[" + ", ".join(out) + "]"
     if isinstance(v, dict):
-        if not v:
-            raise Unfit("a STRUCT needs at least one field, and the dict is empty")
         kinds, out = [], []
+        if not is_struct(v):
+            key = value = None
+            for n, x in v.items():
+                (a, k), (b, s) = _written(n), _written(x)
+                if a is None:
+                    raise Unfit("the keys of a MAP cannot be NULL")
+                key, value = _merge(key, a), _merge(value, b)
+                out.append(_inside(a, k) + "=" + _inside(b, s))
+            return ("map", key, value), "{" + ", ".join(out) + "}"
         for n, x in v.items():
-            if not isinstance(n, str):
-                raise Unfit(f"the fields of a STRUCT have names, so {n!r} cannot be one")
             t, s = _written(x)
             kinds.append((n, t))
-            out.append(_quoted(n) + ": " + (_quoted(s) if t in ("VARCHAR", "TIMESTAMP", "DATE") else s))
+            out.append(_quoted(n) + ": " + _inside(t, s))
         return ("struct", tuple(kinds)), "{" + ", ".join(out) + "}"
     raise Unfit(f"there is no type for a value of the Python type {type(v).__name__}")
+
+
+def is_struct(v):
+    """A dict is a STRUCT if all its keys are text, and otherwise a MAP."""
+    return bool(v) and all([isinstance(n, str) for n in v])
 
 
 def bind(q, name, v):
@@ -153,6 +192,9 @@ def bind(q, name, v):
         return C.bduck_bind_bool(q, name, v)
     if isinstance(v, float):
         return C.bduck_bind_double(q, name, v)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        v = bytes(v)
+        return C.bduck_bind_blob(q, name, v, len(v))
     kind, text = _written(v)
     if kind == "BIGINT":
         return C.bduck_bind_int64(q, name, int(v))
@@ -187,13 +229,30 @@ def numbers(a, code, size, i=1):
     return memoryview(ctypes.string_at(a.buffers[i], a.length * size)).cast(code)
 
 
-def texts(a):
+def texts(a, blobs=False):
     ends = memoryview(ctypes.string_at(a.buffers[1], (a.length + 1) * 4)).cast("i").tolist()
     all_ = ctypes.string_at(a.buffers[2], ends[-1])
+    if blobs:
+        return [all_[x:y] for x, y in zip(ends, ends[1:])]
     if all_.isascii():
         s = all_.decode("ascii")
         return [s[x:y] for x, y in zip(ends, ends[1:])]
     return [all_[x:y].decode("utf-8", "replace") for x, y in zip(ends, ends[1:])]
+
+
+def spans(a):
+    """INTERVALs as days and microseconds. A month is 30 days, as when SQL compares them."""
+    raw = memoryview(ctypes.string_at(a.buffers[1], a.length * 16))
+    months, days = raw.cast("i")[::4].tolist(), raw.cast("i")[1::4].tolist()
+    return [m * 30 + d for m, d in zip(months, days)], [x // 1000 for x in raw.cast("q")[1::2].tolist()]
+
+
+def zone(f):
+    """The time zone of a format such as `tsu:Asia/Kolkata`."""
+    try:
+        return zoneinfo.ZoneInfo(f[4:])
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
+        return datetime.timezone.utc
 
 
 def column(a, s):
@@ -208,6 +267,8 @@ def column(a, s):
         out = numbers(a, "d", 8).tolist()
     elif f == "u":
         out = texts(a)
+    elif f == "z":
+        out = texts(a, True)
     elif f == "b":
         raw = ctypes.string_at(a.buffers[1], (n + 7) // 8)
         out = [raw[i >> 3] >> (i & 7) & 1 == 1 for i in range(n)]
@@ -217,6 +278,15 @@ def column(a, s):
     elif f == "tsu:":
         step = datetime.timedelta
         out = _each(numbers(a, "q", 8).tolist(), nulls(a), lambda x: _EPOCH + step(microseconds=x))
+    elif f[:4] == "tsu:":
+        z, step, utc = zone(f), datetime.timedelta, _EPOCH.replace(tzinfo=datetime.timezone.utc)
+        out = _each(numbers(a, "q", 8).tolist(), nulls(a), lambda x: (utc + step(microseconds=x)).astimezone(z))
+    elif f == "ttu":
+        def clock(x):
+            return datetime.time(x // 3600000000, x // 60000000 % 60, x // 1000000 % 60, x % 1000000)
+        out = _each(numbers(a, "q", 8).tolist(), nulls(a), clock, "Python has no time 24:00:00")
+    elif f == "tin":
+        out = _each(zip(*spans(a)), nulls(a), lambda x: datetime.timedelta(x[0], 0, x[1]), "Python has only intervals up to 999999999 days")
     elif f[0] == "d":
         scale = -int(f.split(",")[1])
         exact = decimal.Context(prec=40)
@@ -230,6 +300,13 @@ def column(a, s):
         ends = memoryview(ctypes.string_at(a.buffers[1], (n + 1) * 4)).cast("i").tolist()
         items = column(a.children[0].contents, s.children[0].contents)
         out = [items[x:y] for x, y in zip(ends, ends[1:])]
+    elif f == "+m":
+        ends = memoryview(ctypes.string_at(a.buffers[1], (n + 1) * 4)).cast("i").tolist()
+        pairs, types = a.children[0].contents, s.children[0].contents
+        keys, items = (column(pairs.children[i].contents, types.children[i].contents) for i in (0, 1))
+        # Lists and dicts cannot be keys in Python, so a map with such keys is a list of pairs.
+        make = list if types.children[0].contents.format[:1] == b"+" else dict
+        out = [make(zip(keys[x:y], items[x:y])) for x, y in zip(ends, ends[1:])]
     elif f == "+s":
         kids = [s.children[i].contents for i in range(s.n_children)]
         names = [k.name.decode() for k in kids]
@@ -243,7 +320,7 @@ def column(a, s):
     return out
 
 
-def _each(xs, ok, make):
+def _each(xs, ok, make, limits="Python has only dates from the year 1 to 9999"):
     """Dates have few different values, so each is made once. A NULL is any number."""
     known = {}
     out = []
@@ -256,7 +333,7 @@ def _each(xs, ok, make):
             try:
                 v = make(x)
             except (OverflowError, ValueError):
-                raise OverflowError("Python has only dates from the year 1 to 9999; use CAST(x AS VARCHAR) in the query for others") from None
+                raise OverflowError(limits + "; use CAST(x AS VARCHAR) in the query for others") from None
             if len(known) < 100000:
                 known[x] = v
         out.append(v)

@@ -34,5 +34,6 @@ with tempfile.TemporaryDirectory() as tmp:
                 t0 = time.perf_counter()
                 subprocess.run([*cmd, *([f"{tmp}/{name}{i}"] if "create" in sql else []), "-c", sql.format(d=DIR, t=tmp, n=name)], check=True, capture_output=True)
                 best.append(time.perf_counter() - t0)
+                pathlib.Path(f"{tmp}/{name}{i}").unlink(missing_ok=True)
             print(f"{what}, {name}: {min(best):.2f} s", flush=True)
     print(*[f"{n}: {pathlib.Path(f'{tmp}/{n}.parquet').stat().st_size / 1e6:.0f} MB" for n in ("bloodyduck", "duckdb")], sep=", ")

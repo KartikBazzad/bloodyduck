@@ -195,7 +195,7 @@ pub fn common_struct(x: Type, y: Type) -> Type fails { Error } {
     struct_of(out)
 }
 
-priv fn both_types(a: Type, b: Type) -> Type fails { Error } { common(Expr { op: .Col, ty: a.clone() }, Expr { op: .Col, ty: b.clone() })? }
+pub fn both_types(a: Type, b: Type) -> Type fails { Error } { common(Expr { op: .Col, ty: a.clone() }, Expr { op: .Col, ty: b.clone() })? }
 
 /// A struct of these values. Without names it is a row.
 pub fn make_struct(args: Vec<Expr>, names: Vec<str>) -> Expr fails { Error } {
@@ -218,6 +218,7 @@ pub fn get_field(x: Expr, k: u64) -> Expr {
 /// `x.name`.
 pub fn field_of(x: Expr, name: str) -> Expr fails { Error } {
     if x.ty == .Json { return json_field(x, name) }
+    if x.ty.is_map() { return map_get("map_extract_value", x, Expr.str_const(name.clone()), false)? }
     let ms = x.ty.members()
     if !x.ty.is_struct() || !is_named(ms) { fail Error.new("Binder Error: ${x.ty.name()} has no fields with names, so \"$name\" cannot be taken out of it") }
     let k = member_at(ms, name) ?? fail Error.new("Binder Error: the struct has no field \"$name\"; it has ${std.text.join([m.name.clone() for m in ms], ", ")}")
@@ -254,6 +255,7 @@ pub fn bind_struct(name: str, args: Vec<Expr>, names: Vec<str>) -> Option<Expr> 
         return .Some(make_struct(args, names)?)
     }
     if name == LIST_GET && n == 2 && args[0].ty == .Json { return .Some(json_part(args[0], args[1])?) }
+    if name == LIST_GET && n == 2 && args[0].ty.is_map() { return .Some(map_get("map_extract_value", args[0], args[1], false)?) }
     if name == LIST_GET && !(n == 2 && args[0].ty.is_struct()) { return .None }
     if n == 0 { fail wrong(name, "a struct") }
     if args[0].ty == .Null { return .Some(null_const(.Null)) }

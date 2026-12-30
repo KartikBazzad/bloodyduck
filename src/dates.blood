@@ -111,8 +111,46 @@ pub fn parse_time(s: [u8]) -> Option<i64> {
         }
     }
     if at < s.len() && s[at] == 'Z' { at += 1 }
-    if at != s.len() || h > 23 || mi > 59 || sec > 59 { return .None }
+    // Midnight at the end of a day is the one before the next.
+    if at != s.len() || h > 24 || (h == 24 && (mi > 0 || sec > 0 || us > 0)) || mi > 59 || sec > 59 { return .None }
     .Some(day * DAY_US + (h * 3600 + mi * 60 + sec) * 1000000 + us)
+}
+
+/// The same, where a zone may follow, which a TIMESTAMP has no place for.
+pub fn parse_moment(s: [u8]) -> Option<i64> {
+    if parse_time(s) is .Some(us) { return .Some(us) }
+    let i = zone_start(s)
+    if i == s.len() || i == 0 { return .None }
+    let rest = trim_bytes(s[i..])
+    if read_offset(rest).is_none() && std.text.from_utf8_lossy(rest).lower() != "utc" { return .None }
+    parse_time(s[..i])
+}
+
+/// `HH:MM[:SS[.ffffff]]`, or that after a date, as microseconds since midnight.
+pub fn parse_clock(s: [u8]) -> Option<i64> {
+    let at: u64 = 0
+    if date_at(s, mut at).is_some() { return if parse_moment(s) is .Some(us) && at < s.len() { .Some(us.rem_floor(DAY_US)) } else { .None } }
+    // A day of its own keeps it short here.
+    let whole: Vec<u8> = []
+    whole.push_str("1970-01-01 ")
+    whole.push_bytes(s)
+    parse_moment(whole)
+}
+
+pub fn write_clock(mut out: Vec<u8>, us: i64) {
+    let sec = us / 1000000
+    pad(mut out, sec / 3600, 2)
+    out.push(':')
+    pad(mut out, sec / 60 % 60, 2)
+    out.push(':')
+    pad(mut out, sec % 60, 2)
+    let f = us % 1000000
+    if f != 0 {
+        out.push('.')
+        let width: u64 = 6
+        while f % 10 == 0 { f = f / 10; width -= 1 }
+        pad(mut out, f, width)
+    }
 }
 
 priv fn pad(mut out: Vec<u8>, n: i64, width: u64) {
@@ -134,50 +172,43 @@ pub fn write_date(mut out: Vec<u8>, days: i64) {
 
 pub fn write_time(mut out: Vec<u8>, us: i64) {
     write_date(mut out, us.div_floor(DAY_US))
-    let r = us.rem_floor(DAY_US)
-    let sec = r / 1000000
     out.push(' ')
-    pad(mut out, sec / 3600, 2)
-    out.push(':')
-    pad(mut out, sec / 60 % 60, 2)
-    out.push(':')
-    pad(mut out, sec % 60, 2)
-    let f = r % 1000000
-    if f != 0 {
-        out.push('.')
-        let width: u64 = 6
-        while f % 10 == 0 { f = f / 10; width -= 1 }
-        pad(mut out, f, width)
-    }
+    write_clock(mut out, us.rem_floor(DAY_US))
 }
 
 @derive(Copy, Eq)
 pub enum Part { Year, Quarter, Month, Week, Day, Hour, Minute, Second, DayOfWeek, DayOfYear, Epoch, IsoDow, Milli, Micro, Nano, Decade, Century, Millennium, YearWeek, IsoYear, Era, Julian }
 
+/// The words that can stand behind `INTERVAL '3'`. The short ones are names for a column there.
+pub fn is_unit(s: str) -> bool {
+    one_of(s.lower(), ["year", "years", "quarter", "quarters", "month", "months", "week", "weeks", "day", "days", "hour", "hours", "minute", "minutes", "second", "seconds",
+        "millisecond", "milliseconds", "microsecond", "microseconds", "decade", "decades", "century", "centuries", "millennium", "millennia"])
+}
+
 pub fn match_part(s: str) -> Option<Part> {
     let w = s.lower()
-    if one_of(w, ["year", "years", "y"]) { return .Some(.Year) }
+    if one_of(w, ["year", "years", "y", "yr", "yrs"]) { return .Some(.Year) }
     if one_of(w, ["quarter", "quarters"]) { return .Some(.Quarter) }
-    if one_of(w, ["month", "months", "mon"]) { return .Some(.Month) }
+    if one_of(w, ["month", "months", "mon", "mons"]) { return .Some(.Month) }
     if one_of(w, ["week", "weeks", "weekofyear", "w"]) { return .Some(.Week) }
     if one_of(w, ["day", "days", "d", "dayofmonth"]) { return .Some(.Day) }
-    if one_of(w, ["hour", "hours", "h"]) { return .Some(.Hour) }
-    if one_of(w, ["minute", "minutes", "min"]) { return .Some(.Minute) }
-    if one_of(w, ["second", "seconds", "sec", "s"]) { return .Some(.Second) }
+    if one_of(w, ["hour", "hours", "h", "hr", "hrs"]) { return .Some(.Hour) }
+    if one_of(w, ["minute", "minutes", "min", "mins", "m"]) { return .Some(.Minute) }
+    if one_of(w, ["second", "seconds", "sec", "secs", "s"]) { return .Some(.Second) }
     if one_of(w, ["dow", "dayofweek", "weekday"]) { return .Some(.DayOfWeek) }
     if one_of(w, ["doy", "dayofyear"]) { return .Some(.DayOfYear) }
     if w == "isodow" { return .Some(.IsoDow) }
     if w == "epoch" { return .Some(.Epoch) }
-    if one_of(w, ["millisecond", "milliseconds", "ms"]) { return .Some(.Milli) }
+    if one_of(w, ["millisecond", "milliseconds", "ms", "msec", "msecs"]) { return .Some(.Milli) }
     if one_of(w, ["nanosecond", "nanoseconds", "ns"]) { return .Some(.Nano) }
-    if one_of(w, ["decade", "decades", "dec"]) { return .Some(.Decade) }
-    if one_of(w, ["century", "centuries", "cent"]) { return .Some(.Century) }
-    if one_of(w, ["millennium", "millennia", "millenium", "mil"]) { return .Some(.Millennium) }
+    if one_of(w, ["decade", "decades", "dec", "decs"]) { return .Some(.Decade) }
+    if one_of(w, ["century", "centuries", "cent", "c"]) { return .Some(.Century) }
+    if one_of(w, ["millennium", "millennia", "millenniums", "millenium", "mil"]) { return .Some(.Millennium) }
     if w == "yearweek" { return .Some(.YearWeek) }
     if w == "isoyear" { return .Some(.IsoYear) }
     if w == "era" { return .Some(.Era) }
     if w == "julian" { return .Some(.Julian) }
-    if one_of(w, ["microsecond", "microseconds", "us"]) { return .Some(.Micro) }
+    if one_of(w, ["microsecond", "microseconds", "us", "usec", "usecs"]) { return .Some(.Micro) }
     .None
 }
 

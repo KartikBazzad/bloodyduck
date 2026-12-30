@@ -29,7 +29,7 @@ shareable extern service Arrow {
     fn kid(v: u64, i: u64) -> u64 = "bduck_given_kid"
     /// 0 if there is none.
     fn dict(v: u64) -> u64 = "bduck_given_dict"
-    /// What it is, as `Type.shape` starts, and the size and scale of a DECIMAL.
+    /// What it is, as `Type.shape` starts, and `GIVEN_UUID` for the bytes of a UUID. And the size and scale of a DECIMAL.
     fn type_of(v: u64) -> u32 = "bduck_given_type"
     fn digits(v: u64) -> u32 = "bduck_given_digits"
     fn name_size(v: u64) -> u64 = "bduck_given_name_size"
@@ -39,6 +39,8 @@ shareable extern service Arrow {
     /// The values from row `from` on. `ok` is what `valid` said, or empty without nulls.
     fn ints(v: u64, from: u64, ok: [u8], mut into: [i64]) -> u32 = "bduck_given_ints"
     fn longs(v: u64, from: u64, ok: [u8], mut into: [i64]) -> u32 = "bduck_given_longs"
+    /// Three numbers for each interval: months, days and microseconds.
+    fn spans(v: u64, from: u64, ok: [u8], mut into: [i64]) -> u32 = "bduck_given_spans"
     fn reals(v: u64, from: u64, ok: [u8], mut into: [f64]) = "bduck_given_reals"
     fn bools(v: u64, from: u64, ok: [u8], mut into: [u8]) = "bduck_given_bools"
     fn codes(v: u64, from: u64, ok: [u8], mut into: [u32]) = "bduck_given_codes"
@@ -49,6 +51,8 @@ shareable extern service Arrow {
     /// Where the elements of a list start.
     fn start(v: u64, from: u64) -> u64 = "bduck_given_start"
 }
+
+const GIVEN_UUID: u32 = 256
 
 /// Lets workers read tables that a program has handed in.
 pub layer Spill.WithGiven: Spill needs { Spill, Arrow } {
@@ -71,6 +75,9 @@ priv fn given_type(v: u64) -> Type needs { Arrow } {
     match Arrow.type_of(v).to_u8() {
         S_DECIMAL => { let d = Arrow.digits(v); .Dec { w: (d >> 8).to_u8(), s: (d & 255).to_u8() } }
         S_LIST => given_type(Arrow.kid(v, 0)).listed()
+        S_MAP => { let entry = Arrow.kid(v, 0); map_type(given_type(Arrow.kid(entry, 0)), given_type(Arrow.kid(entry, 1))) }
+        // The time zone is that of the session, whatever the program has.
+        S_ZONED => .Zoned { of: [] }
         S_STRUCT => {
             let ms: Vec<Member> = []
             for i in 0..Arrow.kids(v).to_u64() {
@@ -134,10 +141,17 @@ priv fn read_array(v: u64, from: u64, n: u64, ty: Type) -> Column needs { Arrow 
     if n == 0 { c.valid = []; if ty.is_bytes() { c.offs = [0] }; return c }
     if Arrow.type_of(v).to_u8() == S_NULL { return Column.nulls(ty, n) }
     if Arrow.valid(v, from, mut c.valid) == 0 { c.valid = [] }
+    let raw_uuid = Arrow.type_of(v) & GIVEN_UUID != 0
     match ty {
         .Bool => { c.bools = Vec.filled<u8>(n, 0); Arrow.bools(v, from, c.valid, mut c.bools) }
         .Float => { c.floats = Vec.filled<f64>(n, 0.0); Arrow.reals(v, from, c.valid, mut c.floats) }
-        .Str | .Json => {
+        .Str if raw_uuid => {
+            let raw = read_array(v, from, n, .Blob)?
+            c.offs = [0]
+            let a = raw.arg()
+            for i in 0..n { if a.is_valid(i) { put_uuid(mut c.bytes, a.text(i)) }; c.offs.push(c.bytes.len().to_u32()) }
+        }
+        .Str | .Json | .Blob => {
             let d = Arrow.dict(v)
             // A small dictionary stays one, which saves most of the work with the texts.
             if d != 0 && Arrow.rows(d) > 0 && Arrow.rows(d) <= n {
@@ -150,12 +164,22 @@ priv fn read_array(v: u64, from: u64, n: u64, ty: Type) -> Column needs { Arrow 
             }
             c.offs = Vec.filled<u32>(n + 1, 0)
             let size = Arrow.ends(v, from, c.valid, mut c.offs)
-            if size > 4000000000 { fail Error.new("Out of Range Error: $n texts of together ${show_size(size)} are too much at once") }
+            if size > 4000000000 { fail Error.new("Out of Range Error: $n values of together ${show_size(size)} are too much at once") }
             c.bytes = Vec.filled<u8>(size, 0)
             Arrow.text(v, from, n, c.valid, mut c.bytes)
-            if !std.bytes.is_valid_utf8(c.bytes) { fail Error.new("Invalid Input Error: this is not text in UTF-8") }
+            if ty != .Blob && !std.bytes.is_valid_utf8(c.bytes) { fail Error.new("Invalid Input Error: this is not text in UTF-8") }
         }
-        .List { .. } => {
+        .Span => {
+            let x = Vec.filled<i64>(n * 3, 0)
+            match Arrow.spans(v, from, c.valid, mut x) {
+                0 => {}
+                2 => fail Error.new("Not implemented: there are intervals finer than a microsecond")
+                _ => fail Error.new("Out of Range Error: an INTERVAL cannot be that long")
+            }
+            c.offs = [0]
+            for i in 0..n { c.push_span(Interval { months: x[i * 3], days: x[i * 3 + 1], us: x[i * 3 + 2] })? }
+        }
+        .List { .. } | .Map { .. } => {
             let ends = Vec.filled<u32>(n + 1, 0)
             // Nulls can have elements too, which nobody sees.
             let size = Arrow.ends(v, from, [], mut ends)
@@ -163,8 +187,10 @@ priv fn read_array(v: u64, from: u64, n: u64, ty: Type) -> Column needs { Arrow 
             let vals = read_array(Arrow.kid(v, 0), Arrow.start(v, from), size, ty.item())?
             let a = vals.arg()
             c.offs = [0]
+            let of: Vec<u8> = if ty.is_map() { ty.item().shape() } else { [] }
             for i in 0..n {
                 if c.valid.len() == 0 || c.valid[i] != 0 { for k in ends[i].to_u64()..ends[i + 1].to_u64() { put_elem(mut c.bytes, a, k) } }
+                if of.len() > 0 { check_keys(c.bytes[c.offs[i].to_u64()..], of)? }
                 c.offs.push(c.bytes.len().to_u32())
             }
             check_size(c, "this table")?
@@ -179,7 +205,7 @@ priv fn read_array(v: u64, from: u64, n: u64, ty: Type) -> Column needs { Arrow 
             c.ints = Vec.filled<i64>(n, 0)
             match Arrow.ints(v, from, c.valid, mut c.ints) {
                 0 => {}
-                2 => fail Error.new("Not implemented: there are timestamps finer than a microsecond")
+                2 => fail Error.new("Not implemented: there are ${if ty == .Clock { "times" } else { "timestamps" }} finer than a microsecond")
                 _ if ty.is_big() => {
                     // Twice as many numbers, the lower half of each value first.
                     let v2 = Vec.filled<i64>(n * 2, 0)
@@ -189,6 +215,7 @@ priv fn read_array(v: u64, from: u64, n: u64, ty: Type) -> Column needs { Arrow 
                 }
                 _ => fail Error.new("Out of Range Error: a value has more than the 64 bits that ${ty.name()} has room for")
             }
+            if ty == .Clock && c.ints.any({ x => x < 0 || x > DAY_US }) { fail Error.new("Out of Range Error: a time is not between 00:00 and 24:00") }
         }
     }
     c

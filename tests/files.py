@@ -191,6 +191,9 @@ CASES += ["select v from 'cf/*/*.csv' where filename = 'y'"]
 OURS += [("select * from 'cs/*/*.csv' where filename like '%=3/%'", "a,b,y\n5,2.5,3\n"), ("select * from read_csv('cs/*/*.csv', hive_partitioning=false) where filename like '%=1/%'", "a,b\n1,2.0\n")]
 TREE |= {"two/a=1/b=2/x.parquet": "select 1 v", "two/a=2/b=1/x.parquet": "select 2 v", "csv/x1.csv": "id,2024\n1,x\n2,y\n", "csv/x2.csv": "id,2024\n"}
 KINDS = "bool int str dec dbl big".split()
+TREE |= {"t/blob.parquet": "select '\\xFFa'::blob a", "t/time.parquet": "select time '10:20:30.5' a", "t/zone.parquet": "select timestamptz '2024-01-01 10:00:00+00' a", "t/span.parquet": "select interval '1 month 2 days' a", "t/map.parquet": "select map([1], ['x']) a", "t/map2.parquet": "select map(['k'], [2.5::double]) a"}
+CASES += [f"from read_parquet(['t/{a}.parquet','t/{b}.parquet']{u})" for a, b in (("blob", "str"), ("str", "blob"), ("time", "str"), ("str", "zone"), ("ts", "zone"), ("zone", "ts"), ("date", "zone"), ("zone", "date"), ("time", "ts"), ("span", "str"), ("str", "span"), ("map", "map2"), ("map2", "map"), ("map", "str"), ("int", "span"), ("blob", "int")) for u in ("", ", union_by_name=true") if not u or (a, b) not in (("time", "ts"), ("map", "str"), ("int", "span"), ("blob", "int"))]  # DuckDB finds no common type for those.
+CASES += [f"select a, typeof(a) t from read_parquet('t/{k}.parquet'{o})" for k in ("blob", "str") for o in (", binary_as_string=true", ", binary_as_string=false")]
 CASES += [f"from read_parquet(['t/{a}.parquet','t/{b}.parquet']{u})" for a in KINDS + ["date", "ts"] for b in KINDS + ["date", "ts"] for u in ("", ", union_by_name=true") if not u or (a in KINDS) == (b in KINDS) or "str" in (a, b)]
 
 def grow(tree, root):

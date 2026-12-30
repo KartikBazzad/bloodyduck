@@ -109,7 +109,7 @@ def main():
         # Those that change something would find the file read-only.
         if stored: jobs = [j for j in jobs if not re.search(r"^\s*(create|insert|update|delete|truncate|alter|drop|begin|start|copy|set)\b", j[2], re.I | re.M)]
         total = len(jobs)
-        with ThreadPoolExecutor(4) as pool: ok = sum(pool.map(lambda j: check(j[0], j[1] + j[2], files.get(j[1]), may_fail='error' in j[0], ours_sql=j[2] if stored else None), jobs))
+        with ThreadPoolExecutor(4) as pool: ok = sum(pool.map(lambda j: check(j[0], j[1] + j[2], files.get(j[1]), may_fail='error' in j[0], ours_sql=''.join(re.findall(r'^set .*\n', j[1], re.M)) + j[2] if stored else None), jobs))
     print(f"{ok} of {total} match DuckDB")
     sys.exit(ok != total or total == 0)
 

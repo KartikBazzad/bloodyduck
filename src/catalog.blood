@@ -52,9 +52,12 @@ pub linear struct Db {
     pub named: bool = false
     /// The open transaction. See `txn.blood`.
     pub txn: Option<Txn> = .None
-    /// What now() says, in microseconds since 1970 by the local clock, and what random() starts from.
+    /// What now() says, in microseconds since 1970 in UTC, and what random() starts from.
     pub now: i64 = 0
     pub seed: u64 = 0
+    /// The time zone that TIMESTAMP WITH TIME ZONE is shown in, and that of the computer. See `zones.blood`.
+    pub zone: Vec<u8> = []
+    pub home: Vec<u8> = []
     /// For EXPLAIN ANALYZE.
     pub trace: Trace = Trace {}
 }
@@ -77,10 +80,10 @@ pub fn Db.close(move db: Db) {
 
 /// Opens Parquet files, unless they are open already, and says where they are in `links`. They stay
 /// open until `unlink`.
-pub fn Db.open_files(mut db: Db, paths: Vec<str>, many: bool) -> Vec<u64> needs { Files } fails { Error } {
+pub fn Db.open_files(mut db: Db, paths: Vec<str>, many: bool, as_text: bool) -> Vec<u64> needs { Files } fails { Error } {
     let seen: Map<str, u64> = Map.new()
     let k: u64 = 0
-    for l in db.links.view_linear() { let _ = seen.insert(l.path.clone(), k); k += 1 }
+    for l in db.links.view_linear() { if l.as_text == as_text { let _ = seen.insert(l.path.clone(), k) }; k += 1 }
     let out: Vec<u64> = []
     for path in paths {
         if seen.get_cloned(path) is .Some(i) { out.push(i); continue }
@@ -88,8 +91,8 @@ pub fn Db.open_files(mut db: Db, paths: Vec<str>, many: bool) -> Vec<u64> needs 
         let _ = seen.insert(path.clone(), db.links.len())
         let map = Files.map(path)?
         try {
-            let pq = read_footer(map.view_of(), path)?
-            db.links.push_linear(Link { path: path.clone(), map, pq })
+            let pq = read_footer(map.view_of(), path, as_text)?
+            db.links.push_linear(Link { path: path.clone(), as_text, map, pq })
         } catch { Error { msg } => {
             map.close() catch { std.os.Errno { .. } => {} }
             fail Error.new(if !many || msg.contains(path) { msg } else { "$msg (\"$path\")" })
@@ -102,7 +105,7 @@ pub fn Db.open_files(mut db: Db, paths: Vec<str>, many: bool) -> Vec<u64> needs 
 /// is opened in any case, because it says what the columns are.
 pub fn Db.link(mut db: Db, key: FileArgs, at: u64, paths: Vec<str>, folders: Folders, keep: Vec<bool>) needs { Files } fails { Error } {
     let used: Vec<u64> = [i for i in 0..paths.len() if i == 0 || keep[i]]
-    let from = db.open_files([paths[i].clone() for i in used], paths.len() > 1)?
+    let from = db.open_files([paths[i].clone() for i in used], paths.len() > 1, key.as_text)?
     let all = db.links.view_linear()
     let heads: Vec<Head> = [Head { path: paths[used[i]].clone(), cols: [ColDef { name: c.name.clone(), ty: c.ty.clone() } for c in all[from[i]].pq.cols], at: used[i] } for i in 0..used.len()]
     let set = unite(key, heads, folders, false, db.named)?
@@ -110,6 +113,7 @@ pub fn Db.link(mut db: Db, key: FileArgs, at: u64, paths: Vec<str>, folders: Fol
     if !keep[0] { set.parts = [set.parts[i].clone() for i in 1..set.parts.len()] }
     set.at = at
     set.total = paths.len()
+    set.zone = db.zone.clone()
     db.sets.push(move set)
 }
 

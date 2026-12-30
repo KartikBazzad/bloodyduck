@@ -47,7 +47,7 @@ pub fn const_of(a: Arg) -> Expr {
         .Float => { e.float = a.floats[0] }
         .Bool => { e.int = a.bools[0].to_i64() }
         .Str | .Json => { e.text = std.text.from_utf8_lossy(a.text(0)) }
-        .List | .Struct => { e.raw = a.text(0).to_vec() }
+        .List | .Map | .Struct | .Blob | .Span => { e.raw = a.text(0).to_vec() }
         .Dec => { return big_const(a.full(), a.big(0)) }
         _ => { e.int = a.ints[0] }
     }
@@ -103,6 +103,8 @@ pub fn comparable(a: Expr, b: Expr) -> Type fails { Error } {
         }
     }
     if x is .Date | .Time && y is .Date | .Time { return .Time }
+    if x is .Zoned { .. } && y is .Date | .Time { return x.clone() }
+    if y is .Zoned { .. } && x is .Date | .Time { return y.clone() }
     if x == .Str && a.op == .Const { return y.clone() }
     if y == .Str && b.op == .Const { return x.clone() }
     if x.is_list() && y.is_list() {
@@ -112,6 +114,7 @@ pub fn comparable(a: Expr, b: Expr) -> Type fails { Error } {
         return common(Expr { op: .Col, ty: p }, Expr { op: .Col, ty: q })?.listed()
     }
     if x.is_struct() && y.is_struct() { return common_struct(x, y)? }
+    if x.is_map() && y.is_map() { return common_map(x, y)? }
     if x == .Bool && y is .Int | .Float { return y.clone() }
     if y == .Bool && x is .Int | .Float { return x.clone() }
     fail bad("cannot combine ${x.name()} with ${y.name()}; add an explicit CAST")
@@ -230,44 +233,15 @@ priv fn bind_compare(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error }
         r = move t
         flipped = match op { .Lt => .Gt, .Gt => .Lt, .Le => .Ge, .Ge => .Le, _ => op }
     }
+    if ty == .Span { l = even(move l); r = even(move r) }
     let p = narrow_dates(move l, move r)
     if (is_null_const(p.0) || is_null_const(p.1)) && !(op is .Distinct | .NotDistinct) { return null_const(.Bool) }
     fold(Expr { op: flipped, ty: .Bool, args: [p.0.clone(), p.1.clone()] })
 }
 
-/// `date +/- INTERVAL`. The parser leaves the interval as a call with a count and a unit.
-priv fn add_interval(move base: Expr, iv: Expr, move amount: Expr, sign: i64) -> Expr fails { Error } {
-    if !(base.ty is .Date | .Time | .Null) { fail bad("cannot add an INTERVAL to ${base.ty.name()}") }
-    let count = coerce(move amount, .Int)?
-    let unit = iv.args[1].text
-    let ts = coerce(move base, .Time)?
-    let (months, us) = interval_size(unit)?
-    if months > 0 { return fold(Expr { op: .Func, func: .AddMonths, ty: .Time, args: [move ts, times(move count, months * sign)?] }) }
-    fold(Expr { op: .Add, ty: .Time, args: [move ts, times(move count, us * sign)?] })
-}
-
-/// An interval of one `unit`: in months, or else in microseconds.
-priv fn interval_size(unit: str) -> (i64, i64) fails { Error } {
-    let part = match_part(unit) ?? fail bad("unknown interval unit \"$unit\"")
-    match part {
-        .Millennium => (12000, 0), .Century => (1200, 0), .Decade => (120, 0), .Year => (12, 0), .Quarter => (3, 0), .Month => (1, 0)
-        .Week => (0, DAY_US * 7), .Day => (0, DAY_US), .Hour => (0, 3600000000), .Minute => (0, 60000000), .Second => (0, 1000000), .Milli => (0, 1000), .Micro => (0, 1)
-        _ => fail bad("unknown interval unit \"$unit\"")
-    }
-}
-
-priv fn times(move e: Expr, by: i64) -> Expr fails { Error } { fold(Expr { op: .Mul, ty: .Int, args: [move e, Expr.int_const(by)] }) }
-
-priv fn is_interval(e: Expr) -> bool { e.op == .Call && e.text == "interval" }
-
 priv fn bind_arith(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
-    if a.ty is .Date | .Time || b.ty is .Date | .Time {
-        if op is .Add | .Sub && a.ty == .Date && b.ty == .Int { return fold(Expr { op, ty: .Date, args: [move a, move b] }) }
-        if op == .Add && a.ty == .Int && b.ty == .Date { return fold(Expr { op, ty: .Date, args: [move b, move a] }) }
-        if op == .Sub && a.ty == .Date && (b.ty == .Date || (b.ty == .Str && b.op == .Const)) { return fold(Expr { op, ty: .Int, args: [move a, coerce(move b, .Date)?] }) }
-        fail bad("no arithmetic between ${a.ty.name()} and ${b.ty.name()}; use INTERVAL or date_diff")
-    }
-    if a.ty.is_list() || b.ty.is_list() || a.ty.is_struct() || b.ty.is_struct() { fail bad("no arithmetic between ${a.ty.name()} and ${b.ty.name()}") }
+    if is_timely(a.ty) || is_timely(b.ty) { return time_arith(op, move a, move b)? }
+    if a.ty is .List { .. } | .Map { .. } | .Struct { .. } | .Blob || b.ty is .List { .. } | .Map { .. } | .Struct { .. } | .Blob { fail bad("no arithmetic between ${a.ty.name()} and ${b.ty.name()}") }
     let ty = common(a, b)?
     if ty.is_dec() {
         if exact(a.ty) && exact(b.ty) && !(op is .Div | .IntDiv) {
@@ -318,14 +292,14 @@ pub fn match_agg(w: str) -> Option<AggKind> {
     }
 }
 
-priv fn agg_type(k: AggKind, arg: Type) -> Type fails { Error } {
+priv fn agg_type(k: AggKind, arg: Type, median: bool) -> Type fails { Error } {
     match k {
         .StrAgg => .Str
         .Product => if arg is .Int | .Float | .Null | .Dec { .. } { .Float } else { fail bad("product() needs a number, not ${arg.name()}") }
-        .QuantCont => match arg { .Date | .Time => .Time, .Dec { .. } => arg, .Int | .Float | .Null => .Float, _ => fail bad("quantile_cont() needs a number or a date, not ${arg.name()}") }
+        .QuantCont => match arg { .Date | .Time => .Time, .Clock | .Zoned { .. } => arg, .Span if median => arg, .Dec { .. } => arg, .Int | .Float | .Null => .Float, _ => fail bad("quantile_cont() needs a number or a date, not ${arg.name()}") }
         .CovPop | .Entropy => .Float
         .BitAnd | .BitOr | .BitXor => if arg is .Int | .Null { .Int } else { fail bad("bit_and() and its kin need whole numbers, not ${arg.name()}") }
-        .Mad => match arg { .Dec { .. } => arg, .Int | .Float | .Null => .Float, .Date | .Time => fail Error.new("Not implemented: mad() of dates, which is an INTERVAL"), _ => fail bad("mad() needs a number, not ${arg.name()}") }
+        .Mad => match arg { .Dec { .. } => arg, .Int | .Float | .Null => .Float, _ => fail bad("mad() needs a number, not ${arg.name()}") }
         .ApproxCount | .CountStar | .Count | .RowNumber | .Rank | .DenseRank => .Int
         .Sum => if arg == .Float { .Float } else if arg is .Dec { s, .. } { .Dec { w: 38, s } } else if arg is .Int | .Bool | .Null { .Int } else { fail bad("sum() needs a number, not ${arg.name()}") }
         .Avg | .VarSamp | .VarPop | .StdSamp | .StdPop => if arg is .Int | .Float | .Bool | .Null | .Dec { .. } { .Float } else { fail bad("this aggregate needs a number, not ${arg.name()}") }
@@ -413,8 +387,6 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
             bind_compare(e.op, move l, move r)?
         }
         .Add | .Sub | .Mul | .Div | .IntDiv | .Mod => {
-            if is_interval(e.args[1]) && e.op is .Add | .Sub { return add_interval(bind(mut c, db, e.args[0], s)?, e.args[1], bind(mut c, db, e.args[1].args[0], s)?, if e.op == .Add { 1 } else { -1 })? }
-            if is_interval(e.args[0]) && e.op == .Add { return add_interval(bind(mut c, db, e.args[1], s)?, e.args[0], bind(mut c, db, e.args[0].args[0], s)?, 1)? }
             let l = bind(mut c, db, e.args[0], s)?
             let r = bind(mut c, db, e.args[1], s)?
             if e.op == .Add && (l.ty.is_list() && (r.ty.is_list() || r.ty == .Null) || l.ty == .Null && r.ty.is_list()) { return join_lists("+", [move l, move r], false)? }
@@ -422,6 +394,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
         }
         .Neg => {
             let x = bind(mut c, db, e.args[0], s)?
+            if x.ty == .Span { return time_arith(.Mul, move x, Expr.int_const(-1))? }
             if !(x.ty is .Int | .Float | .Null | .Dec { .. }) { fail bad("cannot negate ${x.ty.name()}") }
             let ty: Type = if x.ty == .Null { .Int } else { x.ty.clone() }
             fold(Expr { op: .Neg, ty, args: [coerce(move x, ty)?] })
@@ -430,9 +403,10 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
             let l = bind(mut c, db, e.args[0], s)?
             let r = bind(mut c, db, e.args[1], s)?
             if l.ty.is_list() || r.ty.is_list() { return join_lists("||", [move l, move r], true)? }
-            l = coerce(move l, .Str)?
-            r = coerce(move r, .Str)?
-            fold(Expr { op: .Concat, ty: .Str, args: [move l, move r] })
+            let ty: Type = if l.ty == .Blob && r.ty is .Blob | .Null || r.ty == .Blob && l.ty == .Null { .Blob } else { .Str }
+            l = coerce(move l, ty)?
+            r = coerce(move r, ty)?
+            fold(Expr { op: .Concat, ty, args: [move l, move r] })
         }
         .IsNull | .IsNotNull => fold(Expr { op: e.op, ty: .Bool, args: [bind(mut c, db, e.args[0], s)?] })
         .Like | .ILike => {
@@ -446,14 +420,14 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
             let ty = args[0].ty.clone()
             for i in 1..args.len() { ty = equal_type(Expr { op: args[0].op, ty, int: args[0].int }, args[i])? }
             let out: Vec<Expr> = []
-            for a in move args { out.push(if is_null_const(a) { null_const(.Null) } else { coerce(move a, ty)? }) }
+            for a in move args { out.push(if is_null_const(a) { null_const(.Null) } else { even(coerce(move a, ty)?) }) }
             fold(Expr { op: .InList, ty: .Bool, args: out })
         }
         .Case => {
             let args = bind_all(mut c, db, e.args, s)?
             let pairs = if e.flag { (args.len() - 1) / 2 } else { args.len() / 2 }
             // The fields of structs come in the order that ELSE has them.
-            let seed = if e.flag && args[args.len() - 1].ty.has_struct() { args[args.len() - 1].clone() } else { null_const(.Null) }
+            let seed = if e.flag && args[args.len() - 1].ty.holds({ t => t.is_struct() }) { args[args.len() - 1].clone() } else { null_const(.Null) }
             for i in 0..args.len() {
                 if i >= pairs * 2 || i % 2 == 1 { let ty = common(seed, args[i])?; seed = if ty == args[i].ty { args[i].clone() } else { Expr { op: .Name, ty } } }
             }
@@ -468,13 +442,18 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
         }
         .Cast => {
             let x = bind(mut c, db, e.args[0], s)?
-            if x.ty == e.ty { return x }
-            if is_null_const(x) { return null_const(e.ty) }
-            if !e.flag && x.op == .Const { return coerce(move x, e.ty)? }
-            Expr { op: .Cast, ty: e.ty.clone(), args: [move x], flag: e.flag }
+            let ty = e.ty.in_zone(db.zone)
+            if x.ty == ty { return x }
+            if is_null_const(x) { return null_const(ty) }
+            if !e.flag && x.op == .Const { return coerce(move x, ty)? }
+            Expr { op: .Cast, ty, args: [move x], flag: e.flag }
         }
         .Call => bind_call(mut c, db, e, s)?
-        .Window => { if as_formula(e)? is .Some(x) { return bind(mut c, db, x, s)? }; bind_window(mut c, db, e, s)? }
+        .Window => {
+            if as_formula(e)? is .Some(x) { return bind(mut c, db, x, s)? }
+            if timely_formula(mut c, db, e, s)? is .Some(x) { return bind(mut c, db, x, s)? }
+            bind_window(mut c, db, e, s)?
+        }
         .Subquery => scalar_subquery(mut c, db, e.sub[0], s)?
         .Exists => exists_value(mut c, db, e.sub[0], s)?
         .AnyQuery => any_value(mut c, db, e, s)?
@@ -491,15 +470,40 @@ priv fn head_of(s: str, n: u64) -> str { s[0..s.floor_char_boundary(std.num.min(
 
 /// The time as of the start of the statement, or of the transaction.
 priv fn clock_value(db: Db, name: str) -> Option<Expr> {
-    if one_of(name.lower(), ["current_date", "today"]) { return .Some(Expr { op: .Const, ty: .Date, int: db.now.div_floor(DAY_US) }) }
-    if one_of(name.lower(), ["now", "current_timestamp", "get_current_timestamp", "transaction_timestamp", "localtimestamp", "current_localtimestamp"]) { return .Some(Expr { op: .Const, ty: .Time, int: db.now }) }
+    let here = to_local(db.zone, db.now)
+    if one_of(name.lower(), ["current_date", "today"]) { return .Some(Expr { op: .Const, ty: .Date, int: here.div_floor(DAY_US) }) }
+    if one_of(name.lower(), ["now", "current_timestamp", "get_current_timestamp", "transaction_timestamp"]) { return .Some(Expr { op: .Const, ty: .Zoned { of: db.zone.clone() }, int: db.now }) }
+    if one_of(name.lower(), ["localtimestamp", "current_localtimestamp"]) { return .Some(Expr { op: .Const, ty: .Time, int: here }) }
+    if one_of(name.lower(), ["localtime", "current_localtime", "current_time", "get_current_time"]) { return .Some(Expr { op: .Const, ty: .Clock, int: here.rem_floor(DAY_US) }) }
     .None
 }
 
+/// avg() and mad() of dates and times are formulas over other aggregates.
+priv fn timely_formula(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Option<Expr> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if !one_of(e.text, ["avg", "mean", "mad"]) { return .None }
+    let args = call_parts(e.args[0..std.num.min(e.frame.own, e.args.len())]).args
+    if args.len() != 1 || args[0].op == .Star { return .None }
+    // Bound once more later, so subqueries in it must not be kept.
+    let held = c.pending.clone()
+    let ty = bind(mut c, db, args[0], s)?.ty
+    c.pending = move held
+    let text = time_formula(e.text, ty) ?? return .None
+    used_twice(args[0])?
+    if e.flag { fail Error.new("Not implemented: DISTINCT in ${e.text}() of dates, times and intervals") }
+    .Some(formula_of(text, e, 1, [("x", args[0].clone())])?)
+}
+
+priv fn check_count(e: Expr, info: FuncInfo) fails { Error } {
+    if e.args.len() < info.min || e.args.len() > info.max {
+        fail bad("${e.text}() takes ${if info.min == info.max { "${info.min}" } else { "${info.min} to ${info.max}" }} argument${if info.max == 1 { "" } else { "s" }}, not ${e.args.len()}")
+    }
+}
+
 priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if timely_formula(mut c, db, e, s)? is .Some(x) { return bind(mut c, db, x, s)? }
     if match_agg(e.text) is .Some(kind) { return bind_agg(mut c, db, e, kind, s)? }
     if as_formula(e)? is .Some(x) { return bind(mut c, db, x, s)? }
-    if e.text == "interval" { fail bad("INTERVAL can only be added to or subtracted from a date") }
+    if e.text == "interval" && e.args.len() == 2 { return span_call(bind(mut c, db, e.args[0], s)?, e.args[1].text)? }
     if one_of(e.text, ["count_if", "countif"]) && e.args.len() > 0 { return bind_agg(mut c, db, counted_if(e), .Sum, s)? }
     if e.args.any({ a => a.op == .Call && one_of(a.text, [ORDER_MARK, FILTER_MARK]) }) { fail bad("${e.text}() is not an aggregate, so it cannot have ORDER BY or FILTER") }
     if e.flag { fail bad("${e.text}() is not an aggregate, so it cannot have DISTINCT") }
@@ -526,18 +530,15 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
         let ty = bind(mut c, db, e.args[0], s)?.ty
         return Expr.str_const(if ty == .Null { "\"NULL\"" } else { ty.name() })
     }
-    if e.text == "time_bucket" && e.args.len() == 2 && is_interval(e.args[0]) { return bind_bucket(mut c, db, e, s)? }
     // year(d), month(d) and so on are date_part in disguise.
-    if e.args.len() == 1 && match_part(e.text) is .Some(p) {
-        let x = bind(mut c, db, e.args[0], s)?
-        return date_call(.DatePart, p, move x, .Int)?
+    if e.args.len() == 1 && e.text.len() > 2 && match_part(e.text) is .Some(p) {
+        return time_part(p, bind(mut c, db, e.args[0], s)?)?
     }
     let form = match e.text {
         "add" | "subtract" | "multiply" | "divide" | "date_add" => "takes 2 arguments"
         "if" => "takes a condition and 2 values"
         "pi" => "takes no arguments"
         "typeof" => "takes 1 argument"
-        "time_bucket" => "takes an INTERVAL and a DATE or TIMESTAMP; an origin or offset is not supported"
         _ => ""
     }
     if form.len() > 0 { fail bad("${e.text}() $form") }
@@ -573,22 +574,29 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     }
     if is_json_func(e.text) { let args = bind_all(mut c, db, e.args, s)?; return bind_json(e.text, args)? }
     if e.text == LAMBDA_MARK { fail bad("a lambda can only be given to a list function such as list_transform()") }
-    if e.args.len() == 3 && is_list_func(e.text) && is_interval(e.args[2]) {
-        let args = bind_all(mut c, db, e.args[0..2].to_vec(), s)?
-        let (months, us) = interval_size(e.args[2].args[1].text)?
-        let count = coerce(bind(mut c, db, e.args[2].args[0], s)?, .Int)?
-        args.push(Expr { op: .Call, text: "interval", flag: months > 0, args: [times(move count, months + us)?] })
-        return bind_list(e.text, args)? ?? fail bad("INTERVAL can only be added to or subtracted from a date")
-    }
-    if is_list_func(e.text) { let args = bind_all(mut c, db, e.args, s)?; return bind_list(e.text, args)? ?? fail bad("${e.text}() needs a list") }
-    let info = match_func(e.text) ?? fail Error.new("Catalog Error: function \"${e.text}\" does not exist")
-    if e.args.len() < info.min || e.args.len() > info.max {
-        fail bad("${e.text}() takes ${if info.min == info.max { "${info.min}" } else { "${info.min} to ${info.max}" }} argument${if info.max == 1 { "" } else { "s" }}, not ${e.args.len()}")
-    }
+    let special_name = is_map_func(e.text) || is_blob_func(e.text) || is_time_func(e.text) || is_list_func(e.text) || e.text == "current_setting"
+    let found = match_func(e.text)
+    if !special_name && found.is_none() { fail Error.new("Catalog Error: function \"${e.text}\" does not exist") }
+    if !special_name && found is .Some(x) { check_count(e, x)? }
+    // Bound once: each binding of nested calls would double the work.
     let args = bind_all(mut c, db, e.args, s)?
+    if is_map_func(e.text) { return bind_map(e.text, args)? }
+    if is_blob_func(e.text) { if bind_blob(e.text, args)? is .Some(x) { return x.clone() } }
+    if is_time_func(e.text) { if bind_time(e.text, args, db.zone, to_local(db.zone, db.now))? is .Some(x) { return x.clone() } }
+    if e.text == "current_setting" {
+        if args.len() != 1 || args[0].op != .Const || args[0].ty != .Str { fail bad("current_setting() takes the name of a setting") }
+        return Expr.str_const(setting(db, args[0].text)?)
+    }
+    if is_list_func(e.text) { return bind_list(e.text, args)? ?? fail bad("${e.text}() needs a list") }
+    let info = match move found { .Some(x) => x, .None => fail Error.new("Catalog Error: function \"${e.text}\" does not exist") }
+    check_count(e, info)?
     if bind_list(e.text, args)? is .Some(x) { return x.clone() }
     if info.func is .RxTest | .RxWhole | .RxReplace | .RxExtract { return fold(bind_regex(e.text, info.func, args)?) }
-    if special(e.text, info, args)? is .Some(x) { return x.clone() }
+    if special(e.text, info, args)? is .Some(x) {
+        let y = x.clone()
+        y.ty = y.ty.in_zone(db.zone)
+        return y
+    }
     if info.func is .DatePart | .DateTrunc | .DateDiff | .DateSub {
         if args[0].op != .Const || args[0].ty != .Str { fail bad("the first argument of ${e.text}() must be a unit such as 'month'") }
         let p = match_part(args[0].text) ?? fail bad("unknown date unit \"${args[0].text}\"")
@@ -746,18 +754,6 @@ priv fn rewritten(e: Expr) -> Option<Expr> {
     if e.args.len() == 2 { .Some(Expr { op, args: e.args.clone() }) } else { .None }
 }
 
-/// time_bucket(INTERVAL, moment). `int` is the width in microseconds, or in months below zero.
-priv fn bind_bucket(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let x = bind(mut c, db, e.args[1], s)?
-    if x.ty is .Str | .Null { x = coerce(move x, .Time)? }
-    if !(x.ty is .Date | .Time) { fail bad("time_bucket() needs a DATE or TIMESTAMP, not ${x.ty.name()}") }
-    let count = coerce(bind(mut c, db, e.args[0].args[0], s)?, .Int)?
-    let (months, us) = interval_size(e.args[0].args[1].text)?
-    if count.op != .Const || is_null_const(count) { fail bad("the interval of time_bucket() must be a constant") }
-    if count.int <= 0 || count.int > std.i64.MAX / 4 / std.num.max(us, 1) || count.int > 1000000000 && months > 0 { fail bad("the interval of time_bucket() must be greater than zero and not too long") }
-    fold(Expr { op: .Func, func: .TimeBucket, ty: x.ty.clone(), int: if months > 0 { -months * count.int } else { us * count.int }, args: [coerce(x.clone(), .Time)?], text: e.text.clone() })
-}
-
 /// Functions whose types come from a table, and those that pick a kernel by their arguments.
 priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fails { Error } {
     let f = info.func
@@ -768,10 +764,11 @@ priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fail
     match f {
         .Log10 if args.len() == 2 => { f = .LogBase; letters = "ff"; out = .Float }
         .Trim | .LTrim | .RTrim if args.len() == 2 => { f = if f == .Trim { .TrimSet } else if f == .LTrim { .LTrimSet } else { .RTrimSet }; letters = "ss"; out = .Str }
-        .Hex | .Bin => { letters = if args[0].ty is .Str | .Json | .Null { "s" } else { "i" }; out = .Str }
+        .EpochUs | .EpochMs | .EpochNs if args[0].ty == .Span => return .Some(fold(Expr { op: .Func, func: .SpanWhole, ty: .Int, int: if f == .EpochUs { 1 } else if f == .EpochMs { 1000 } else { -1000 }, args: args.clone(), text: name.clone() }))
+        .Hex | .Bin => { letters = if args[0].ty is .Str | .Json | .Null || (args[0].ty == .Blob && f == .Hex) { "s" } else { "i" }; out = .Str }
         .Strptime => { int = if name == "try_strptime" { 1 } else { 0 } }
         // The format may also come first.
-        .Strftime => if args[1].ty is .Date | .Time { own = [args[1].clone(), args[0].clone()] }
+        .Strftime => if args[1].ty.is_moment() { own = [args[1].clone(), args[0].clone()] }
         .EpochMs if args[0].ty == .Int => { f = .FromEpoch; int = 1000; letters = "i"; out = .Time }
         .FromEpoch => { int = 1000 }
         // One number counts days or microseconds from 1970.
@@ -779,7 +776,7 @@ priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fail
         .MakeTime if args.len() == 1 => { f = .FromEpoch; int = 1; letters = "i" }
         .MakeTime if args.len() < 6 => { fail bad("$name() takes 1 or 6 arguments") }
         .MakeDate if args.len() == 2 => { fail bad("$name() takes 1 or 3 arguments") }
-        .IsFinite | .IsInf if args[0].ty is .Date | .Time => { letters = "t" }
+        .IsFinite | .IsInf if args[0].ty.is_moment() => { letters = "t" }
         _ => {}
     }
     if letters.len() == 0 { return .None }
@@ -792,7 +789,10 @@ priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fail
         match l {
             'i' => { if !free && x.ty != .Int { fail bad("$place a whole number for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Int)?) }
             'f' => { if !free && !(x.ty is .Int | .Float | .Dec { .. }) { fail bad("$place a number for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Float)?) }
+            's' if x.ty == .Blob && f is .Hex | .Md5 | .Sha1 | .Sha256 | .ByteLen => made.push(move x)
             's' => { if !(x.ty is .Str | .Json | .Null) { fail bad("$place text for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Str)?) }
+            't' if x.ty is .Zoned { .. } => made.push(if f == .Strftime { move x } else if f is .DayName | .MonthName | .LastDay { coerce(move x, .Time)? } else { same_bits(move x, .Time) })
+            't' if x.ty == .Clock && f is .EpochUs | .EpochMs | .EpochNs => made.push(same_bits(move x, .Time))
             't' => { if !free && !(x.ty is .Date | .Time) { fail bad("$place a DATE or TIMESTAMP for argument ${i + 1}, not ${x.ty.name()}") }; made.push(coerce(move x, .Time)?) }
             _ => made.push(coerce(move x, .Str)?)
         }
@@ -801,11 +801,12 @@ priv fn special(name: str, info: FuncInfo, args: Vec<Expr>) -> Option<Expr> fail
         if made[1].op != .Const { fail bad("the format of $name() must be a constant") }
         if is_null_const(made[1]) { return .Some(null_const(out)) }
         check_format(made[1].text, f == .Strptime)?
+        if f == .Strptime && reads_offset(made[1].text)? { out = .Zoned { of: [] } }
     }
     .Some(fold(Expr { op: .Func, func: f, ty: out.clone(), int, args: made, text: name.clone() }))
 }
 
-priv fn date_call(f: Func, p: Part, move x: Expr, ty: Type) -> Expr fails { Error } {
+pub fn date_call(f: Func, p: Part, move x: Expr, ty: Type) -> Expr fails { Error } {
     let v = move x
     if v.ty is .Str | .Null { v = coerce(move v, .Time)? }
     if !(v.ty is .Date | .Time) { fail bad("expected a DATE or TIMESTAMP, not ${v.ty.name()}") }
@@ -857,8 +858,9 @@ priv fn bind_agg(mut c: Ctx, db: Db, e: Expr, kind: AggKind, s: Scope) -> Expr n
     if one_of(e.text, ["bool_and", "bool_or"]) && !(x.ty is .Bool | .Null) { fail bad("${e.text}() needs a BOOLEAN, not ${x.ty.name()}") }
     if one_of(e.text, ["bool_and", "bool_or"]) { x = coerce(move x, .Bool)? }
     // The middle one of texts or booleans is one of them.
-    let kind: AggKind = if e.text == "median" && x.ty is .Str | .Bool | .Json { .QuantDisc } else { kind }
-    let ty = agg_type(kind, x.ty)?
+    let kind: AggKind = if e.text == "median" && x.ty is .Str | .Bool | .Json | .Blob { .QuantDisc } else { kind }
+    if x.ty == .Span && (e.flag || kind is .Mode | .ApproxCount | .Entropy) { x = even(move x) }
+    let ty = agg_type(kind, x.ty, e.text == "median")?
     let out = Expr { op: .Agg, agg: kind, ty, flag: e.flag }
     match kind {
         .StrAgg => {
@@ -970,8 +972,8 @@ priv fn bind_window(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.t
         out.args = move a.args
         for o in a.order { out.args.push(o.expr.clone()) }
     } else { fail Error.new("Catalog Error: window function \"${e.text}\" does not exist") }
-    out.part = bind_all(mut c, db, e.part, s)?
-    for o in e.order { out.order.push(OrderBy { expr: bind(mut c, db, o.expr, s)?, desc: o.desc, nulls_first: o.nulls_first }) }
+    out.part = [even(x.clone()) for x in bind_all(mut c, db, e.part, s)?]
+    for o in e.order { out.order.push(OrderBy { expr: even(bind(mut c, db, o.expr, s)?), desc: o.desc, nulls_first: o.nulls_first }) }
     out.text = e.text.clone()
     out.frame = Frame { unit: e.frame.unit, lo: e.frame.lo, hi: e.frame.hi, own: out.args.len() }
     if e.frame.lo_at != NONE { out.frame.lo_at = out.args.len(); bind_edge(mut c, db, e.args[e.frame.lo_at], e, e.frame.lo == .Before, s, mut out)? }
@@ -986,10 +988,9 @@ priv fn bind_edge(mut c: Ctx, db: Db, off: Expr, e: Expr, before: bool, s: Scope
     if e.frame.unit != .Range { out.args.push(coerce(bind(mut c, db, off, s)?, .Int)?); return }
     if e.order.len() != 1 { fail bad("a RANGE frame with an offset needs exactly one ORDER BY expression") }
     let key = out.order[0].expr.clone()
-    if !(key.ty is .Int | .Float | .Date | .Time | .Null | .Dec { .. }) { fail bad("a RANGE frame with an offset cannot order by ${key.ty.name()}") }
+    if !(key.ty is .Int | .Float | .Date | .Time | .Zoned { .. } | .Null | .Dec { .. }) { fail bad("a RANGE frame with an offset cannot order by ${key.ty.name()}") }
     let op: Op = if before != e.order[0].desc { .Sub } else { .Add }
-    let to = if is_interval(off) { add_interval(key.clone(), off, bind(mut c, db, off.args[0], s)?, if op == .Add { 1 } else { -1 })? }
-        else { bind_arith(op, key.clone(), bind(mut c, db, off, s)?)? }
+    let to = bind_arith(op, key.clone(), bind(mut c, db, off, s)?)?
     let ty = comparable(key, to)?
     out.args.push(coerce(move to, ty)?)
     out.args.push(coerce(move key, ty)?)
@@ -1014,7 +1015,7 @@ priv fn range_ndv(groups: Vec<Chunk>, col: u64, most: f64) -> f64 {
     if lo <= hi { std.num.min(most, hi.to_f64() - lo.to_f64() + 1.0) } else { most }
 }
 
-priv fn scan(mut c: Ctx, t: Table, at: u64, alias: str) -> Plan {
+priv fn scan(mut c: Ctx, t: Table, at: u64, alias: str, zone: Vec<u8>) -> Plan {
     let p = Plan { kind: .Scan, table: at, est: est_rows(t) }
     for i in 0..t.cols.len() {
         let ndv = est_rows(t)
@@ -1026,7 +1027,7 @@ priv fn scan(mut c: Ctx, t: Table, at: u64, alias: str) -> Plan {
             if all && most > 0 { ndv = std.num.min(ndv, most.to_f64()) }
         }
         ndv = range_ndv(t.groups, i, ndv)
-        p.fields.push(Field { id: c.id(), name: t.cols[i].name.clone(), qual: alias.clone(), ty: t.cols[i].ty.clone(), ndv })
+        p.fields.push(Field { id: c.id(), name: t.cols[i].name.clone(), qual: alias.clone(), ty: t.cols[i].ty.in_zone(zone), ndv })
         p.cols.push(i)
     }
     p
@@ -1092,11 +1093,12 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
             }
             if db.find(f.name).is_none() && db.find_given(f.name) is .Some(k) {
                 let p = db.given[k].plan([c.id() for _ in db.given[k].cols], alias)
+                p.see_from(db.zone)
                 if f.cols.len() > 0 { requalify(mut p, alias, f.cols)? }
                 return p
             }
             let at = db.need(f.name)?
-            let p = scan(mut c, db.tables[at], at, alias)
+            let p = scan(mut c, db.tables[at], at, alias, db.zone)
             if f.cols.len() > 0 { requalify(mut p, alias, f.cols)? }
             p
         }
@@ -1155,6 +1157,7 @@ pub fn file_args(db: Db, f: From) -> FileArgs needs { std.tasks.Tasks, Files, Sp
         if on && same(o.0, "filename") { out.filename = match yes { .Some(true) => "filename", .Some(false) => "", .None => text } }
         else if on && same(o.0, "union_by_name") { out.union = yes ?? fail bad("${o.0} is true or false") }
         else if on && same(o.0, "hive_partitioning") { out.hive = .Some(yes ?? fail bad("${o.0} is true or false")) }
+        else if reads_parquet(f.name) && same(o.0, "binary_as_string") { out.as_text = yes ?? fail bad("${o.0} is true or false") }
         else if on && csv && same(o.0, "header") { out.header = .Some(yes ?? fail bad("${o.0} is true or false")) }
         else if on && csv && (same(o.0, "delim") || same(o.0, "sep") || same(o.0, "delimiter")) {
             if text.len() != 1 { fail bad("a delimiter must be one byte") }
@@ -1257,7 +1260,9 @@ priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Ta
     if reads_csv(name) || reads_json(name) {
         let at = db.csvs.find_index({ x => x.at == f.at }) ?? fail bad("$name() cannot be used here")
         let ids: Vec<u64> = [c.id() for _ in db.csvs[at].set.cols]
-        return db.csvs[at].plan(at, ids)
+        let p = db.csvs[at].plan(at, ids)
+        p.see_from(db.zone)
+        return p
     }
     if reads_parquet(name) {
         let at = db.file_set(f.at) ?? fail bad("$name() cannot be used here")
@@ -1267,7 +1272,7 @@ priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Ta
         for x in s.parts { for g in db.links.view_linear()[x.link].pq.groups { rows += g.len } }
         p.est = std.num.max(rows, 1).to_f64()
         for i in 0..s.cols.len() {
-            p.fields.push(Field { id: c.id(), name: s.cols[i].name.clone(), ty: s.cols[i].ty.clone(), ndv: set_ndv(db, s, i, p.est), virt: s.cols[i].virt })
+            p.fields.push(Field { id: c.id(), name: s.cols[i].name.clone(), ty: s.cols[i].ty.in_zone(db.zone), ndv: set_ndv(db, s, i, p.est), virt: s.cols[i].virt })
             p.cols.push(i)
         }
         return p
@@ -1284,7 +1289,7 @@ priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Ta
     if opens || one_of(name.lower(), ["range", "generate_series"]) {
         // Names are those of the tables to the left.
         let bound = bind_all(mut c, db, f.args, Scope { fields: [] })?
-        if opens || f.counted || bound.any({ x => x.op != .Const }) {
+        if opens || f.counted || bound.any({ x => x.op != .Const || is_timely(x.ty) }) {
             if opens && (bound.len() != 1 || f.opts.len() > 1) { fail bad("unnest() in FROM takes one list; to go through several side by side, use unnest() in the select list") }
             if !opens && f.opts.len() > 0 { fail bad("$name() does not take named options") }
             let depth: u64 = if f.opts.len() > 0 { depth_of(mut c, db, f.opts[0].0, f.opts[0].1)? } else { 1 }
@@ -1684,7 +1689,7 @@ priv fn spread_structs(mut c: Ctx, db: Db, items: Vec<Item>, fields: [Field]) ->
         let e = it.expr
         if e.op == .Call && one_of(e.text, ["unnest", "unlist"]) && e.args.len() > 0 && !has_query(e.args[0]) {
             let ty = bind(mut c, db, e.args[0], Scope { fields: fields.to_vec() })?.ty
-            if ty.has_struct() {
+            if ty.holds({ t => t.is_struct() }) {
                 let depth = if e.args.len() > 1 { depth_of(mut c, db, e.args[1].text, e.args[1].args[0])? } else { 1 }
                 if ty.is_struct() { spread_struct(e.args[0], ty, depth, mut out); continue }
                 let levels: u64 = 0
@@ -1770,7 +1775,7 @@ priv fn put_column(mut e: Expr, with: Expr) {
 priv fn dedupe(mut c: Ctx, move p: Plan) -> Plan {
     let out = Plan { kind: .Agg, nkeys: p.fields.len(), est: std.num.max(p.est * 0.5, 1.0) }
     for f in p.fields {
-        out.exprs.push(f.col())
+        out.exprs.push(even(f.col()))
         let g = f.clone()
         g.id = c.id()
         out.fields.push(move g)
@@ -1877,7 +1882,7 @@ priv fn output_order(mut c: Ctx, db: Db, order: Vec<OrderBy>, fields: Vec<Field>
     for o in order {
         if o.expr.op == .Star { for f in fields { sort.push(OrderBy { expr: f.col(), desc: o.desc, nulls_first: o.nulls_first }) }; continue }
         let e = if o.expr.op == .Const && o.expr.ty == .Int { output_at(fields, o.expr.int)?.col() } else { bind(mut c, db, o.expr, Scope { fields: fields.clone(), subqueries: false })? }
-        sort.push(OrderBy { expr: move e, desc: o.desc, nulls_first: o.nulls_first })
+        sort.push(OrderBy { expr: even(move e), desc: o.desc, nulls_first: o.nulls_first })
     }
     sort
 }
@@ -1914,7 +1919,7 @@ priv fn plan_arms(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks
         } else {
             let d = dedupe(mut c, move left)
             let j = Plan { kind: .Join, join: if a.op == .Except { .Anti } else { .Semi }, null_eq: true, fields: d.fields.clone(), est: d.est }
-            for i in 0..d.fields.len() { j.lkeys.push(d.fields[i].col()); j.rkeys.push(right.fields[i].col()) }
+            for i in 0..d.fields.len() { j.lkeys.push(d.fields[i].col()); j.rkeys.push(even(right.fields[i].col())) }
             j.kids = [move d, move right]
             left = move j
         }
@@ -2045,7 +2050,7 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
     if has_agg {
         let a = Plan { kind: .Agg }
         for k in keys { a.fields.push(Field { id: c.id(), name: show_expr(k), ty: k.ty.clone() }) }
-        a.exprs = keys.clone()
+        a.exprs = [even(k.clone()) for k in keys]
         a.nkeys = a.exprs.len()
         for i in 0..outs.len() { use_groups(mut outs[i], keys, a.fields) }
         for i in 0..having.len() { use_groups(mut having[i], keys, a.fields) }
@@ -2129,7 +2134,7 @@ priv fn plan_core(mut c: Ctx, db: Db, q: Select, order: Vec<OrderBy>) -> Plan ne
     proj.kids.push(move p)
     p = move proj
     if q.distinct { p = dedupe(mut c, move p) }
-    for i in 0..sort.len() { sort[i].expr = p.fields[sort[i].expr.index].col() }
+    for i in 0..sort.len() { sort[i].expr = even(p.fields[sort[i].expr.index].col()) }
     if on.len() > 0 {
         let place = Expr { op: .Window, agg: .RowNumber, ty: .Int, text: "row_number", part: [p.fields[i].col() for i in on], order: sort.clone(), frame: Frame { own: 0 } }
         let f = Field { id: c.id(), name: "", ty: .Int }

@@ -1,0 +1,44 @@
+create table c (i int, t time, d date);
+insert into c values (1, '10:20:30', '2024-01-01'), (2, '00:00', '2024-02-29'), (3, '23:59:59.999999', '2024-12-31'), (4, null, '2024-01-01'), (5, '10:20:30.5', null), (6, '12:00', '2023-06-15'), (7, '10:20:30', '2024-01-01');
+-- end setup
+-- check
+select * from c order by i;
+select t, typeof(t), t::varchar from c order by i;
+select time '1:2', time '12:34', time '12:34:56.789', time '24:00:00', '00:00:00.000001'::time;
+select '2024-01-01 10:00'::time, '10:00:00+02'::time, timestamp '2024-01-01 10:20:30.25'::time;
+select hour(t), minute(t), second(t), millisecond(t), microsecond(t) from c order by i;
+select extract(hour from t), extract(epoch from t), date_part('minute', t) from c order by i;
+select epoch(t), epoch_ms(t), epoch_us(t), epoch_ns(t) from c order by i;
+select t + interval 3 hour, t - interval 11 hours, t + interval '1 day 1 minute', interval 90 minutes + t from c order by i;
+select d + t, t + d, typeof(d + t) from c order by i;
+select make_time(12, 34, 56.5), make_time(0, 0, 0), make_time(null, 0, 0);
+select date_diff('hour', time '10:59', time '11:01'), date_diff('minute', time '10:59', time '11:01'), date_sub('hour', time '10:59', time '11:01');
+select date_diff('second', t, time '12:00') from c order by i;
+select time_bucket(interval 7 hour, time '10:20'), time_bucket(interval '15 minutes', t) from c order by i;
+select i from c where t = '10:20:30' order by i;
+select i from c where t > time '10:20:30' order by i;
+select i from c where t between '09:00' and '12:00' order by i;
+select i from c where t in ('12:00', '00:00:00') order by i;
+select t, count(*) from c group by t order by t nulls last;
+select distinct t from c order by t desc nulls last;
+select min(t), max(t), count(t), count(distinct t), median(t), avg(t), mode(t) from c;
+select quantile_disc(t, 0.25), quantile_cont(t, 0.25) from c;
+select mad(t) from c;
+select list(t order by i), first(t order by i), arg_max(t, i) from c;
+select a.i, b.i from c a join c b on a.t = b.t order by 1, 2;
+select i, lag(t) over (order by i), rank() over (order by t nulls last) from c order by i;
+select i, avg(t) over (order by i rows 1 preceding) from c order by i;
+select i, max(t) over (order by i) from c order by i;
+select greatest(time '10:00', time '11:00'), least(time '10:00', time '11:00'), coalesce(null, time '10:00');
+select t from c union select time '10:20:30' order by 1 nulls last;
+select [time '10:00', null], {'t': time '10:00:00.5'}, ['10:00'::time] = ['10:00:00'::time];
+select to_json(time '10:00'), to_json([time '10:00:00.5']);
+select try_cast('25:00' as time), try_cast('10' as time), try_cast('10:60' as time), try_cast('10:00' as time);
+select unnest([time '10:00', time '11:00']);
+select t is null, t is not distinct from time '12:00' from c order by i;
+select strftime(d + t, '%H:%M') from c order by i;
+select cast(null as time), time '10:00' + null::interval;
+select case when i = 1 then t else time '01:01' end from c order by i;
+select typeof(localtime), localtime between time '00:00' and time '24:00';
+-- check
+create table e (t time default '09:00', n int); insert into e (n) values (1); insert into e values ('10:00', 2); insert into e select timestamp '2020-01-01 03:04:05', 3; update e set t = t + interval 1 hour where n = 2; select * from e order by n;

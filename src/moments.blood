@@ -1,0 +1,286 @@
+namespace bloodyduck
+
+// What SQL can do with dates, times and intervals: which of them go together, and as what. The arithmetic itself
+// is in `dates.blood`, `spans.blood` and `zones.blood`.
+
+/// A day or a moment.
+pub fn Type.is_moment(t: Type) -> bool { t is .Date | .Time | .Zoned { .. } }
+
+pub fn span_const(x: Interval) -> Expr {
+    let e = Expr { op: .Const, ty: .Span }
+    put_span(mut e.raw, x)
+    e
+}
+
+/// `e` as something else that has the same numbers behind it: a TIMESTAMP WITH TIME ZONE as one in UTC, say.
+pub fn same_bits(move e: Expr, ty: Type) -> Expr { fold(Expr { op: .Func, func: .InZone, ty: ty.clone(), args: [move e], text: "timezone" }) }
+
+/// An INTERVAL for a comparison, where one month is 30 days and a day 24 hours, or anything else as it is.
+pub fn even(move e: Expr) -> Expr {
+    if e.ty != .Span || (e.op == .Func && e.func == .SpanEven && e.int == 1) { return e }
+    fold(Expr { op: .Func, func: .SpanEven, ty: .Span, int: 1, args: [move e], text: "normalized_interval" })
+}
+
+priv fn span_expr(f: Func, int: i64, name: str, move args: Vec<Expr>) -> Expr { fold(Expr { op: .Func, func: f, ty: .Span, int, args, text: name.clone() }) }
+
+/// `INTERVAL (count) unit`. Only seconds and what is shorter can have a fraction.
+pub fn span_call(move count: Expr, unit: str) -> Expr fails { Error } {
+    let p = match_part(unit) ?? fail bad("unknown interval unit \"$unit\"")
+    if span_of(p, 1, 0).is_none() { fail bad("unknown interval unit \"$unit\"") }
+    let n = move count
+    if is_null_const(n) { return null_const(.Span) }
+    if n.ty is .Str | .Dec { .. } { n = coerce(move n, .Float)? }
+    if n.ty == .Float && !(p is .Second | .Milli) { n = fold(Expr { op: .Func, func: .Trunc, ty: .Float, args: [move n], text: "trunc" }) }
+    if n.ty == .Float && n.op == .Const && n.float == n.float.trunc() && n.float.abs() < 1e15 { n = Expr.int_const(n.float.to_i64()) }
+    if !(n.ty is .Int | .Float) { fail bad("INTERVAL needs a number, not ${n.ty.name()}") }
+    span_expr(.SpanOf, part_code(p), "interval", [move n])
+}
+
+/// One of this unit as months, or else as microseconds, if every day has 24 hours.
+priv fn unit_size(p: Part) -> (i64, i64) {
+    let x = span_of(p, 1, 0) ?? Interval {}
+    (x.months, x.days * DAY_US + x.us)
+}
+
+priv fn times(move e: Expr, by: i64) -> Expr { if by == 1 { return e }; fold(Expr { op: .Mul, ty: .Int, args: [move e, Expr.int_const(by)] }) }
+
+/// A moment or a time plus or minus an INTERVAL.
+priv fn shifted(move base: Expr, x: Expr, sign: i64) -> Expr fails { Error } {
+    let a = if base.ty is .Clock | .Zoned { .. } { move base } else { coerce(move base, .Time)? }
+    let ty = a.ty.clone()
+    if is_null_const(a) || is_null_const(x) { return null_const(ty) }
+    // Whole days are always as long in a zone without a summer time, which is what a TIMESTAMP is in. Then it is
+    // an addition like any other, or one of months.
+    let plain = ty == .Time
+    if ty != .Clock && x.op == .Const {
+        let k = read_span(x.raw)
+        if k.months == 0 && (plain || k.days == 0) {
+            let us: Option<i64> = try { k.days.checked_mul(DAY_US)?.checked_add(k.us)? }
+            if us is .Some(v) { return fold(Expr { op: .Add, ty, args: [move a, Expr.int_const(v.wrapping_mul(sign))] }) }
+        }
+        if plain && k.days == 0 && k.us == 0 { return fold(Expr { op: .Func, func: .AddMonths, ty, args: [move a, Expr.int_const(k.months * sign)] }) }
+    }
+    if plain && x.op == .Func && x.func == .SpanOf && x.args[0].ty == .Int {
+        let (months, us) = unit_size(PARTS[x.int.to_u64()])
+        if months > 0 { return fold(Expr { op: .Func, func: .AddMonths, ty, args: [move a, times(x.args[0].clone(), months * sign)] }) }
+        return fold(Expr { op: .Add, ty, args: [move a, times(x.args[0].clone(), us * sign)] })
+    }
+    fold(Expr { op: .Func, func: .MomentPlus, ty, int: sign, args: [move a, x.clone()], text: "date_add" })
+}
+
+/// Whether arithmetic on it is found here.
+pub fn is_timely(t: Type) -> bool { t.is_moment() || t is .Clock | .Span }
+
+/// Arithmetic with at least one date, time or INTERVAL.
+pub fn time_arith(op: Op, move a: Expr, move b: Expr) -> Expr fails { Error } {
+    let sign: i64 = if op == .Sub { -1 } else { 1 }
+    let sums = op is .Add | .Sub
+    // `'2 days'` next to an INTERVAL is one.
+    if sums && a.ty == .Span && b.ty == .Str && b.op == .Const { b = coerce(move b, .Span)? }
+    if op == .Add && b.ty == .Span && a.ty == .Str && a.op == .Const { a = coerce(move a, .Span)? }
+    if sums && b.ty == .Span && (a.ty.is_moment() || a.ty is .Clock | .Null) { return shifted(move a, b, sign)? }
+    if op == .Add && a.ty == .Span && (b.ty.is_moment() || b.ty is .Clock | .Null) { return shifted(move b, a, 1)? }
+    if sums && a.ty == .Span && b.ty is .Span | .Null { return span_expr(.SpanSum, sign, "add", [move a, coerce(move b, .Span)?]) }
+    if op == .Mul && b.ty == .Span && a.ty != .Span { let t = move a; a = move b; b = move t }
+    if a.ty == .Span && op is .Mul | .Div && b.ty is .Int | .Float | .Dec { .. } | .Null {
+        let to: Type = if op == .Mul && b.ty == .Int { .Int } else { .Float }
+        return span_expr(.SpanTimes, if op == .Div { 1 } else { 0 }, if op == .Div { "divide" } else { "multiply" }, [move a, coerce(move b, to)?])
+    }
+    if sums && a.ty == .Date && b.ty is .Int | .Null { return fold(Expr { op, ty: .Date, args: [move a, coerce(move b, .Int)?] }) }
+    if op == .Add && a.ty is .Int | .Null && b.ty == .Date { return fold(Expr { op, ty: .Date, args: [move b, coerce(move a, .Int)?] }) }
+    if op == .Sub && a.ty == .Date && (b.ty == .Date || (b.ty == .Str && b.op == .Const)) { return fold(Expr { op, ty: .Int, args: [move a, coerce(move b, .Date)?] }) }
+    if op == .Sub && a.ty.is_moment() && b.ty.is_moment() {
+        let ty = comparable(a, b)?
+        return span_expr(.MomentLess, 0, "subtract", [coerce(move a, ty)?, coerce(move b, ty)?])
+    }
+    if op == .Add && a.ty == .Clock && b.ty == .Date { let t = move a; a = move b; b = move t }
+    if op == .Add && a.ty == .Date && b.ty == .Clock { return fold(Expr { op, ty: .Time, args: [coerce(move a, .Time)?, same_bits(move b, .Int)] }) }
+    fail bad("no arithmetic between ${a.ty.name()} and ${b.ty.name()}; use INTERVAL or date_diff")
+}
+
+// ---------------------------------------------------------------- functions
+
+/// Units in names like to_days().
+priv fn unit_of(name: str) -> Option<Part> {
+    if !name.starts_with("to_") { return .None }
+    if !one_of(name[3..], ["years", "quarters", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds", "decades", "centuries", "millennia"]) { return .None }
+    match_part(name[3..])
+}
+
+pub fn is_time_func(name: str) -> bool {
+    unit_of(name).is_some() || one_of(name, ["make_time", "timezone", "timezone_hour", "timezone_minute", "to_timestamp", "make_timestamptz", "age", "normalized_interval", "time_bucket", "date_part", "datepart", "date_trunc", "datetrunc", "date_diff", "datediff", "date_sub", "datesub", MEAN_NUMBER, MEAN, MAD_NUMBER, "moment gap", "span months", "span days", "span us", "span mean"])
+}
+
+/// How avg() of dates and times is worked out. A sum of them has more than 64 bits.
+const MEAN: str = "moment mean"
+const MEAN_NUMBER: str = "moment number"
+const MAD_NUMBER: str = "moment bits"
+
+/// The formula for an aggregate over dates, times or intervals that is made of others.
+pub fn time_formula(name: str, t: Type) -> Option<str> {
+    let timely = t.is_moment() || t == .Clock
+    match name {
+        "avg" | "mean" if timely => .Some("\"$MEAN\"(sum(\"$MEAN_NUMBER\"(x)), count(x), any_value(x))")
+        "avg" | "mean" if t == .Span => .Some("\"span mean\"(sum(\"span months\"(x)), sum(\"span days\"(x)), sum(\"span us\"(x)), count(x))")
+        "mad" if timely => .Some("\"moment gap\"(cast(mad(\"$MAD_NUMBER\"(x)) as bigint))")
+        _ => .None
+    }
+}
+
+priv fn wrong_args(name: str, want: str) -> Error { bad("$name() takes $want") }
+
+/// A DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE, for which a text can stand.
+priv fn moment(e: Expr, name: str) -> Expr fails { Error } {
+    if e.ty is .Time | .Zoned { .. } { return e.clone() }
+    if e.ty is .Date | .Null || (e.ty == .Str && e.op == .Const) { return coerce(e.clone(), .Time)? }
+    fail bad("$name() needs a DATE or TIMESTAMP, not ${e.ty.name()}")
+}
+
+/// Two of them in one type.
+pub fn two_moments(a: Expr, b: Expr, name: str) -> (Expr, Expr) fails { Error } {
+    let x = moment(a, name)?
+    let y = moment(b, name)?
+    let ty = comparable(x, y)?
+    (coerce(move x, ty)?, coerce(move y, ty)?)
+}
+
+/// `x AT TIME ZONE z`: what the clocks in `z` show at a moment, or the moment at which they show it.
+priv fn at_zone(z: Expr, x: Expr, own: Vec<u8>) -> Expr needs { Files } fails { Error } {
+    if z.op != .Const || !(z.ty is .Str | .Null) { fail Error.new("Not implemented: the zone of AT TIME ZONE must be a constant, such as 'Asia/Tokyo'") }
+    let v = moment(x, "timezone")?
+    let there: Type = .Zoned { of: if is_null_const(z) { [] } else { find_zone(z.text, own)? } }
+    if v.ty is .Zoned { .. } { return if is_null_const(z) { null_const(.Time) } else { fold(Expr { op: .Cast, ty: .Time, args: [same_bits(move v, there)] }) } }
+    let here: Type = .Zoned { of: own.clone() }
+    if is_null_const(z) || is_null_const(v) { return null_const(here) }
+    same_bits(fold(Expr { op: .Cast, ty: there, args: [move v] }), here)
+}
+
+/// Binds a function about dates and times. `zone` is that of the session, and `now` the time in it.
+pub fn bind_time(name: str, args: Vec<Expr>, zone: Vec<u8>, now: i64) -> Option<Expr> needs { Files } fails { Error } {
+    let n = args.len()
+    if unit_of(name) is .Some(p) {
+        if n != 1 { fail wrong_args(name, "one number") }
+        let x = args[0].clone()
+        if x.ty is .Float | .Dec { .. } && p is .Second | .Milli { return .Some(span_call(move x, name[3..])?) }
+        if !(x.ty is .Int | .Null || (x.ty == .Str && x.op == .Const)) { fail bad("$name() needs a whole number, not ${x.ty.name()}") }
+        return .Some(span_call(coerce(move x, .Int)?, name[3..])?)
+    }
+    let zoned: Type = .Zoned { of: zone.clone() }
+    match name {
+        "timezone" | "timezone_hour" | "timezone_minute" => {
+            if name == "timezone" && n == 2 { return .Some(at_zone(args[0], args[1], zone)?) }
+            if n != 1 { fail wrong_args(name, "a zone and a timestamp") }
+            let x = moment(args[0], name)?
+            return .Some(zone_part(name, x))
+        }
+        "make_time" => {
+            if n != 3 { fail wrong_args(name, "an hour, a minute and seconds") }
+            return .Some(fold(Expr { op: .Func, func: .MakeClock, ty: .Clock, args: [coerce(args[0].clone(), .Int)?, coerce(args[1].clone(), .Int)?, coerce(args[2].clone(), .Float)?], text: name.clone() }))
+        }
+        "to_timestamp" => {
+            if n != 1 || !(args[0].ty is .Int | .Float | .Dec { .. } | .Null) { fail wrong_args(name, "a number of seconds since 1970") }
+            let x = coerce(args[0].clone(), .Float)?
+            let us = Expr { op: .Cast, ty: .Int, args: [fold(Expr { op: .Mul, ty: .Float, args: [move x, Expr { op: .Const, ty: .Float, float: 1000000.0 }] })] }
+            return .Some(same_bits(fold(move us), zoned))
+        }
+        "make_timestamptz" => {
+            if n == 1 { return .Some(same_bits(coerce(args[0].clone(), .Int)?, zoned)) }
+            if n < 6 || n > 7 { fail wrong_args(name, "1, 6 or 7 arguments") }
+            let own: Vec<Expr> = [coerce(args[i].clone(), if i == 5 { Type.Float } else { Type.Int })? for i in 0..6u64]
+            let local = fold(Expr { op: .Func, func: .MakeTime, ty: .Time, args: own, text: name.clone() })
+            return .Some(if n == 7 { at_zone(args[6], local, zone)? } else { coerce(move local, zoned)? })
+        }
+        "age" => {
+            if n == 0 || n > 2 { fail wrong_args(name, "one or two timestamps") }
+            let today = Expr { op: .Const, ty: .Time, int: now - now.rem_floor(DAY_US) }
+            let p = if n == 1 { two_moments(today, args[0], name)? } else { two_moments(args[0], args[1], name)? }
+            return .Some(span_expr(.Age, 0, name, [p.0.clone(), p.1.clone()]))
+        }
+        "normalized_interval" => { if n != 1 { fail wrong_args(name, "an INTERVAL") }; return .Some(span_expr(.SpanEven, 0, name, [coerce(args[0].clone(), .Span)?])) }
+        "time_bucket" => return .Some(bind_bucket(args)?)
+        "moment number" | "moment bits" => {
+            let x = if args[0].ty == .Date { coerce(args[0].clone(), .Time)? } else { args[0].clone() }
+            let bits = same_bits(move x, .Int)
+            return .Some(if name == MAD_NUMBER { move bits } else { coerce(move bits, .Dec { w: 38, s: 0 })? })
+        }
+        "moment mean" => return .Some(Expr { op: .Func, func: .MomentMean, ty: if args[2].ty == .Date { .Time } else { args[2].ty.clone() }, args: [args[0].clone(), args[1].clone()], text: "avg" })
+        "span months" => return .Some(Expr { op: .Func, func: .SpanPart, ty: .Int, int: -1, args: args.clone(), text: name.clone() })
+        "span days" => return .Some(Expr { op: .Func, func: .SpanPart, ty: .Int, int: -2, args: args.clone(), text: name.clone() })
+        "span us" => return .Some(coerce(Expr { op: .Func, func: .SpanPart, ty: .Int, int: -3, args: args.clone(), text: name.clone() }, .Dec { w: 38, s: 0 })?)
+        "moment gap" => return .Some(Expr { op: .Func, func: .SpanGap, ty: .Span, args: args.clone(), text: "mad" })
+        "span mean" => return .Some(Expr { op: .Func, func: .SpanMean, ty: .Span, args: args.clone(), text: "avg" })
+        _ => {}
+    }
+    // The rest starts with a unit, and is only of interest here for the newer types.
+    let two = one_of(name, ["date_diff", "datediff", "date_sub", "datesub"])
+    if n != (if two { 3 } else { 2 }) || args[0].op != .Const || args[0].ty != .Str { return .None }
+    if one_of(name, ["date_part", "datepart"]) && one_of(args[0].text.lower(), ["timezone", "timezone_hour", "timezone_minute"]) { return .Some(zone_part(args[0].text.lower(), moment(args[1], name)?)) }
+    if !is_newer(args[1].ty) && !(two && is_newer(args[2].ty)) { return .None }
+    let p = match_part(args[0].text) ?? fail bad("unknown date unit \"${args[0].text}\"")
+    if two { return .Some(bind_between(name, p, args)?) }
+    .Some(if one_of(name, ["date_part", "datepart"]) { time_part(p, args[1])? } else { cut_time(p, args[1])? })
+}
+
+priv fn is_newer(t: Type) -> bool { t is .Clock | .Zoned { .. } | .Span }
+
+priv fn zone_part(name: str, x: Expr) -> Expr {
+    if !(x.ty is .Zoned { .. }) { return fold(Expr { op: .Case, ty: .Int, args: [Expr { op: .IsNotNull, ty: .Bool, args: [x.clone()] }, Expr.int_const(0)] }) }
+    fold(Expr { op: .Func, func: .ZonePart, ty: .Int, int: if name == "timezone" { 0 } else if name == "timezone_hour" { 1 } else { 2 }, args: [x.clone()], text: name.clone() })
+}
+
+priv fn is_short(p: Part) -> bool { p is .Hour | .Minute | .Second | .Milli | .Micro | .Nano | .Epoch }
+
+/// date_part() of anything that has parts.
+pub fn time_part(p: Part, x: Expr) -> Expr fails { Error } {
+    if x.ty == .Span {
+        if p != .Epoch && part_of_span(p, Interval {}).is_none() { fail bad("an INTERVAL has no such part") }
+        return fold(Expr { op: .Func, func: .SpanPart, ty: if p == .Epoch { .Float } else { .Int }, int: part_code(p), args: [x.clone()], text: "date_part" })
+    }
+    if x.ty == .Clock {
+        if !is_short(p) { fail bad("a TIME has no such part") }
+        return date_call(.DatePart, p, same_bits(x.clone(), .Time), .Int)?
+    }
+    if x.ty is .Zoned { .. } { return date_call(.DatePart, p, if p == .Epoch { same_bits(x.clone(), .Time) } else { coerce(x.clone(), .Time)? }, .Int)? }
+    date_call(.DatePart, p, x.clone(), .Int)?
+}
+
+/// date_trunc()
+priv fn cut_time(p: Part, x: Expr) -> Expr fails { Error } {
+    if x.ty == .Span { return span_expr(.SpanCut, part_code(p), "date_trunc", [x.clone()]) }
+    if !(x.ty is .Zoned { .. }) { fail bad("date_trunc() needs a DATE, a TIMESTAMP or an INTERVAL, not ${x.ty.name()}") }
+    fold(Expr { op: .Func, func: .DateTrunc, ty: x.ty.clone(), int: part_code(p), args: [Expr.str_const("part"), x.clone()] })
+}
+
+/// date_diff() and date_sub()
+priv fn bind_between(name: str, p: Part, args: Vec<Expr>) -> Expr fails { Error } {
+    let f: Func = if one_of(name, ["date_diff", "datediff"]) { .DateDiff } else { .DateSub }
+    if p == .Era { fail bad("$name() cannot use the unit \"era\"") }
+    let made: Vec<Expr> = [args[0].clone()]
+    if args[1].ty == .Clock || args[2].ty == .Clock {
+        if !is_short(p) { fail bad("two TIMEs are less than a day apart, so $name() needs a shorter unit") }
+        for i in 1..3u64 { made.push(same_bits(coerce(args[i].clone(), .Clock)?, .Time)) }
+    } else {
+        let (a, b) = two_moments(args[1], args[2], name)?
+        made.append_move([move a, move b])
+    }
+    fold(Expr { op: .Func, func: f, ty: .Int, int: part_code(p), args: move made })
+}
+
+/// time_bucket(INTERVAL, moment). `int` is the width in microseconds, or in months below zero.
+priv fn bind_bucket(args: Vec<Expr>) -> Expr fails { Error } {
+    if args.len() != 2 { fail bad("time_bucket() takes an INTERVAL and a DATE or TIMESTAMP; an origin or offset is not supported") }
+    let w = coerce(args[0].clone(), .Span)?
+    let x = args[1].clone()
+    if x.ty is .Str | .Null { x = coerce(move x, .Time)? }
+    if !(x.ty.is_moment() || x.ty == .Clock) { fail bad("time_bucket() needs a DATE or TIMESTAMP, not ${x.ty.name()}") }
+    if w.op != .Const || is_null_const(w) { fail bad("the interval of time_bucket() must be a constant") }
+    let k = read_span(w.raw)
+    if k.months != 0 && (k.days != 0 || k.us != 0) { fail Error.new("Not implemented: months together with days or hours in time_bucket()") }
+    let us: Option<i64> = try { k.days.checked_mul(DAY_US)?.checked_add(k.us)? }
+    let size = if k.months != 0 { -k.months } else { us ?? 0 }
+    if size == 0 || (size < 0) != (k.months > 0) || size > std.i64.MAX / 4 { fail bad("the interval of time_bucket() must be greater than zero and not too long") }
+    let ty = x.ty.clone()
+    let bits = if ty is .Zoned { .. } | .Clock { same_bits(move x, .Time) } else { coerce(move x, .Time)? }
+    let made = fold(Expr { op: .Func, func: .TimeBucket, ty: if ty == .Date { .Date } else { .Time }, int: size, args: [move bits], text: "time_bucket" })
+    if ty is .Zoned { .. } | .Clock { same_bits(move made, ty) } else { made }
+}

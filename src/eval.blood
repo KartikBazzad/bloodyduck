@@ -8,7 +8,7 @@ pub struct Batch { pub cols: Vec<Arg>, pub len: u64, pub seed: u64 = 0, pub para
 /// Evaluates `e` for every row of `b` into a new column.
 pub fn eval(e: Expr, b: Batch) -> Column fails { Error } {
     match e.op {
-        .Col => b.cols[e.index].to_column()
+        .Col => pick(e, b, Column.new(.Null)).to_column()
         .Const => splat(e, b.len)
         .Param => {
             for p in b.params { if p.0 == e.index { return p.1.to_column() } }
@@ -38,7 +38,7 @@ pub fn eval(e: Expr, b: Batch) -> Column fails { Error } {
             let ro = eval_own(e.args[1], b)?
             let l = pick(e.args[0], b, lo)
             let r = pick(e.args[1], b, ro)
-            let c = Column { ty: .Str, len: b.len, valid: both_valid(l, r), offs: [0] }
+            let c = Column { ty: e.ty.clone(), len: b.len, valid: both_valid(l, r), offs: [0] }
             for i in 0..b.len {
                 c.bytes.push_bytes(l.text(i))
                 c.bytes.push_bytes(r.text(i))
@@ -64,7 +64,12 @@ pub fn eval_own(e: Expr, b: Batch) -> Column fails { Error } {
     eval(e, b)?
 }
 
-pub fn pick(e: Expr, b: Batch, own: Column) -> Arg { if e.op == .Col { b.cols[e.index] } else { own.arg() } }
+pub fn pick(e: Expr, b: Batch, own: Column) -> Arg {
+    let a = if e.op == .Col { b.cols[e.index] } else { own.arg() }
+    // Which time zone it is seen in is up to the query, and stored values know nothing of it.
+    if a.ty is .Zoned | .List | .Map | .Struct && a.ty == e.ty.kind() { a.of = e.ty.inside() }
+    a
+}
 
 /// Rows where `e` is true, as positions in `sel`. Null counts as false.
 pub fn eval_filter(e: Expr, b: Batch, mut sel: Vec<u32>) -> u64 fails { Error } {
@@ -84,7 +89,7 @@ pub fn splat(e: Expr, n: u64) -> Column {
         .Float => { c.floats = Vec.filled<f64>(n, e.float) }
         .Bool => { c.bools = Vec.filled<u8>(n, e.int.to_u8()) }
         .Str | .Json => { c.offs.push(0); for _ in 0..n { c.bytes.push_str(e.text); c.offs.push(c.bytes.len().to_u32()) } }
-        .List { .. } | .Struct { .. } => { c.offs.push(0); for _ in 0..n { c.bytes.push_bytes(e.raw); c.offs.push(c.bytes.len().to_u32()) } }
+        .List { .. } | .Map { .. } | .Struct { .. } | .Blob | .Span => { c.offs.push(0); for _ in 0..n { c.bytes.push_bytes(e.raw); c.offs.push(c.bytes.len().to_u32()) } }
         _ if e.is_long() => { let v = e.big(); c.bigs = Vec.from_fn(n, { _ => v }) }
         _ => { c.ints = Vec.filled<i64>(n, e.int) }
     }
@@ -168,7 +173,7 @@ priv fn compare(e: Expr, b: Batch) -> Column fails { Error } {
             .Lt | .Ge => lt_floats(l.floats, r.floats, flip, mut c.bools)
             _ => lt_floats(r.floats, l.floats, flip, mut c.bools)
         }
-        .Str | .Json | .List { .. } | .Struct { .. } => { for i in 0..b.len { c.bools[i] = order_byte(std.bytes.cmp(l.text(i), r.text(i)), e.op) ^ flip } }
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => { for i in 0..b.len { c.bools[i] = order_byte(std.bytes.cmp(l.text(i), r.text(i)), e.op) ^ flip } }
         .Bool => { for i in 0..b.len { c.bools[i] = order_byte(l.bools[i].cmp(r.bools[i]), e.op) ^ flip } }
         _ if l.has_bigs() || r.has_bigs() => { for i in 0..b.len { c.bools[i] = order_byte(l.big(i).cmp(r.big(i)), e.op) ^ flip } }
         _ => match e.op {
@@ -210,7 +215,7 @@ pub fn row_eq(l: Arg, i: u64, r: Arg, j: u64) -> bool {
     match l.ty {
         .Float => l.floats[i] == r.floats[j] || (l.floats[i].is_nan() && r.floats[j].is_nan())
         .Bool => l.bools[i] == r.bools[j]
-        .Str | .Json | .List { .. } | .Struct { .. } => std.bytes.eq(l.text(i), r.text(j))
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => std.bytes.eq(l.text(i), r.text(j))
         _ => if l.bigs.len() == 0 && r.bigs.len() == 0 { l.ints[i] == r.ints[j] } else { l.big(i) == r.big(j) }
     }
 }
@@ -225,7 +230,7 @@ pub fn row_cmp(l: Arg, i: u64, r: Arg, j: u64) -> Ordering {
             else if x.is_nan() { if y.is_nan() { .Equal } else { .Greater } } else { .Less }
         }
         .Bool => l.bools[i].cmp(r.bools[j])
-        .Str | .Json | .List { .. } | .Struct { .. } => std.bytes.cmp(l.text(i), r.text(j))
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => std.bytes.cmp(l.text(i), r.text(j))
         _ => if l.bigs.len() == 0 && r.bigs.len() == 0 { l.ints[i].cmp(r.ints[j]) } else { l.big(i).cmp(r.big(j)) }
     }
 }
@@ -346,7 +351,7 @@ priv fn arith(e: Expr, b: Batch) -> Column fails { Error } {
     c
 }
 
-priv fn zero_division() -> Error { Error.new("Invalid Input Error: division by zero") }
+pub fn zero_division() -> Error { Error.new("Invalid Input Error: division by zero") }
 
 /// The slow path: one checked operation per row, ignoring nulls.
 priv fn checked_rows(op: Op, l: Arg, r: Arg, mut c: Column) fails { Error } {
@@ -607,6 +612,11 @@ pub fn write_value(mut out: Vec<u8>, a: Arg, i: u64) {
         .Str | .Json => out.push_bytes(a.text(i))
         .Date => write_date(mut out, a.ints[i])
         .Time => write_time(mut out, a.ints[i])
+        .Clock => write_clock(mut out, a.ints[i])
+        .Zoned => write_zoned(mut out, a.of, a.ints[i])
+        .Span => write_span(mut out, read_span(a.text(i)))
+        .Blob => write_blob(mut out, a.text(i))
+        .Map => write_map(mut out, a.text(i), a.of)
         .Dec { w, s } => write_big(mut out, a.big(i), w, s)
         .List => write_list(mut out, a.text(i), a.of)
         .Struct => write_struct(mut out, a.text(i), a.of)
@@ -634,7 +644,9 @@ pub fn parse_int_like(s0: [u8], ty: Type) -> Option<i64> {
             if f is .Some(x) && x.is_finite() && x.abs() < 9.2e18 { .Some(x.round_ties_even().to_i64()) } else { .None }
         }
         .Date => parse_date(s)
-        .Time => parse_time(s)
+        .Time => parse_moment(s)
+        .Clock => parse_clock(s)
+        .Zoned { of } => parse_with_zone(s, of)
         .Dec { w, s: digits } => if parse_decimal(s, w, digits) is .Some(v) && v.is_small() { .Some(v.lo.to_i64()) } else { .None }
         _ => .None
     }
@@ -687,7 +699,8 @@ priv fn cast_decimal(a: Arg, w: u8, s: u8, soft: bool) -> Column fails { Error }
 
 /// Converts a column. With `soft` (TRY_CAST) bad values become null instead of an error.
 pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
-    if a.ty == to.kind() && a.of.len() == 0 || a.full() == to { return a.to_column() }
+    if a.ty == to.kind() && a.of.len() == 0 && !(to is .Zoned { .. }) { return a.to_column() }
+    if a.full() == to { let c = a.to_column(); c.ty = to.clone(); return c }
     if a.ty == .Null { return Column.nulls(to, a.len) }
     if to == .Json { return to_json(a, soft)? }
     // JSON is text already.
@@ -695,10 +708,29 @@ pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
     let n = a.len
     if to.is_list() { return cast_to_list(a, to, soft)? }
     if to.is_struct() { return cast_to_struct(a, to, soft)? }
+    if to.is_map() { return cast_to_map(a, to, soft)? }
     let c = Column { ty: to.clone(), len: n, valid: a.valid.to_vec() }
     if to == .Str {
         c.offs.push(0)
         for i in 0..n { write_value(mut c.bytes, a, i); c.offs.push(c.bytes.len().to_u32()) }
+        return c
+    }
+    if to is .Blob | .Span {
+        if a.ty != .Str { fail no_cast(a.full(), to) }
+        c.offs.push(0)
+        for i in 0..n {
+            if a.is_valid(i) {
+                let ok = true
+                if to == .Span { if parse_span(a.text(i)) is .Some(x) { put_span(mut c.bytes, x) } else { ok = false } }
+                else { ok = put_escaped_blob(mut c.bytes, a.text(i)) }
+                if !ok {
+                    if !soft { fail Error.new("Conversion Error: could not convert '${std.text.from_utf8_lossy(a.text(i))}' to ${to.name()}${if to == .Blob { "; bytes that are not ASCII are written as \\xAA" } else { "" }}") }
+                    clear_valid(mut c, i)
+                    c.bytes.truncate(c.offs[i].to_u64())
+                }
+            }
+            c.offs.push(c.bytes.len().to_u32())
+        }
         return c
     }
     match to {
@@ -770,6 +802,12 @@ pub fn cast(a: Arg, to: Type, soft: bool) -> Column fails { Error } {
     if a.ty == .Int && to == .Bool { for i in 0..n { c.bools[i] = if a.ints[i] != 0 { 1 } else { 0 } }; return c }
     if a.ty == .Date && to == .Time { for i in 0..n { c.ints[i] = a.ints[i].wrapping_mul(DAY_US) }; return c }
     if a.ty == .Time && to == .Date { for i in 0..n { c.ints[i] = a.ints[i].div_floor(DAY_US) }; return c }
+    if a.ty == .Time && to == .Clock { for i in 0..n { c.ints[i] = a.ints[i].rem_floor(DAY_US) }; return c }
+    if a.ty == .Zoned && to is .Time | .Date | .Clock {
+        for i in 0..n { let us = to_local(a.of, a.ints[i]); c.ints[i] = if to == .Date { us.div_floor(DAY_US) } else if to == .Clock { us.rem_floor(DAY_US) } else { us } }
+        return c
+    }
+    if a.ty is .Time | .Date && to is .Zoned { of } { for i in 0..n { c.ints[i] = from_local(of, if a.ty == .Date { a.ints[i].wrapping_mul(DAY_US) } else { a.ints[i] }) }; return c }
     fail no_cast(a.full(), to)
 }
 

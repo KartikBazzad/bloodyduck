@@ -28,7 +28,14 @@ def _array(a, s, np):
     if f == "b" and ok is None:
         bits = np.frombuffer(ctypes.string_at(a.buffers[1], (n + 7) // 8), dtype=np.uint8)
         return np.unpackbits(bits, count=n, bitorder="little").astype(bool)
-    if f in ("tdD", "tsu:"):
+    if f == "tin":
+        days, micros = _values.spans(a)
+        x = np.array(days, dtype=np.int64) * 86400000000 + np.array(micros, dtype=np.int64)
+        x = x.astype("timedelta64[us]")
+        if ok is not None:
+            x[~ok] = np.timedelta64("NaT")
+        return x
+    if f == "tdD" or f[:4] == "tsu:":
         x = copy(np.int32, 4).astype(np.int64) * 86400000000 if f == "tdD" else copy(np.int64, 8)
         x = x.astype("datetime64[us]")
         if ok is not None:
@@ -63,12 +70,14 @@ def frame(cursor):
     for a in cursor._batches():
         for i, k in enumerate(kids):
             parts[i].append(_array(a.children[i].contents, k, np))
-    kinds = {"l": np.int64, "g": np.float64, "b": bool, "tdD": "datetime64[us]", "tsu:": "datetime64[us]"}
+    kinds = {"l": np.int64, "g": np.float64, "b": bool, "tdD": "datetime64[us]", "tsu:": "datetime64[us]", "tin": "timedelta64[us]"}
     columns = {}
     for i, k in enumerate(kids):
         f = k.format.decode()
-        empty = np.empty(0, dtype=kinds.get(f, np.float64 if f[0] == "d" else object))
+        empty = np.empty(0, dtype=kinds.get(f[:4], np.float64 if f[0] == "d" else object))
         columns[i] = pd.Series(np.concatenate(parts[i]) if parts[i] else empty)
+        if f[:4] == "tsu:" and f[4:]:
+            columns[i] = columns[i].dt.tz_localize("UTC").dt.tz_convert(_values.zone(f))
     df = pd.DataFrame(columns)
     df.columns = names
     return df

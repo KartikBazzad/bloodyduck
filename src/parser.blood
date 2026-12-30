@@ -263,9 +263,11 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
     }
     if p.eat("commit") || p.eat("end") { p.txn_word(); return Stmt { kind: .Commit } }
     if p.eat("rollback") || p.eat("abort") { p.txn_word(); return Stmt { kind: .Rollback } }
+    if p.eat("reset") { return Stmt { kind: .Set, name: p.ident()?, value: "default", format: "reset" } }
     if p.eat("set") {
-        let s = Stmt { kind: .Set, name: p.ident()? }
-        if !p.eat("to") { p.need("=")? }
+        let zone = p.eat2("time", "zone")
+        let s = Stmt { kind: .Set, name: if zone { "timezone" } else { p.ident()? } }
+        if !zone && !p.eat("to") { p.need("=")? }
         let t = p.toks[p.i]
         if t.kind is .End || p.is(";") { fail p.unexpected("a value") }
         s.value = if p.eat("-") { "-${p.toks[p.i].text}" } else { t.text.clone() }
@@ -479,10 +481,25 @@ priv fn Parser.plain_type(mut p: Parser) -> Type fails { Error } {
         p.need(")")?
         return struct_of(ms)
     }
+    if w == "map" && p.eat("(") {
+        p.deep += 1
+        if p.deep > 50 { fail Error.new("Parser Error: a type cannot be more than 50 deep") }
+        let k = p.type_name()?
+        p.need(",")?
+        let v = p.type_name()?
+        p.deep -= 1
+        p.need(")")?
+        return map_type(k, v)
+    }
     let ty: Type = match_type(w) ?? .Null
     if ty == .Null { fail Error.new("Not implemented: type ${w.upper()} is not supported") }
     if w == "double" { let _ = p.eat("precision") }
-    if w == "timestamp" && p.eat("without") { p.need("time")?; p.need("zone")? }
+    if (w == "timestamp" || w == "time") && p.eat("without") { p.need("time")?; p.need("zone")? }
+    if (w == "timestamp" || w == "time") && p.is("with") && p.is_at(1, "time") && p.is_at(2, "zone") {
+        if w == "time" { fail Error.new("Not implemented: type TIME WITH TIME ZONE is not supported") }
+        p.i += 3
+        return .Zoned { of: [] }
+    }
     if ty == .Str && p.eat("(") { let _ = p.count()?; p.need(")")? }
     ty
 }
@@ -511,6 +528,10 @@ pub fn match_type(w: str) -> Option<Type> {
     if w == "json" { return .Some(.Json) }
     if w == "date" { return .Some(.Date) }
     if one_of(w, ["timestamp", "datetime"]) { return .Some(.Time) }
+    if w == "timestamptz" { return .Some(.Zoned { of: [] }) }
+    if w == "time" { return .Some(.Clock) }
+    if w == "interval" { return .Some(.Span) }
+    if one_of(w, ["blob", "bytea", "varbinary", "binary"]) { return .Some(.Blob) }
     .None
 }
 
@@ -1072,8 +1093,15 @@ pub fn Parser.term(mut p: Parser) -> Expr fails { Error } {
 
 /// `^` and `**` start from the left, and a sign binds tighter: `-2 ^ 2` is 4.
 pub fn Parser.power(mut p: Parser) -> Expr fails { Error } {
+    let a = p.in_zone()?
+    while p.eat("^") || p.eat("**") { a = Expr { op: .Call, text: "pow", args: [move a, p.in_zone()?] } }
+    a
+}
+
+/// `x AT TIME ZONE 'Asia/Tokyo'`
+priv fn Parser.in_zone(mut p: Parser) -> Expr fails { Error } {
     let a = p.unary()?
-    while p.eat("^") || p.eat("**") { a = Expr { op: .Call, text: "pow", args: [move a, p.unary()?] } }
+    while p.is("at") && p.is_at(1, "time") && p.is_at(2, "zone") { p.i += 3; a = Expr { op: .Call, text: "timezone", args: [p.unary()?, move a] } }
     a
 }
 
@@ -1140,6 +1168,23 @@ priv fn Parser.struct_items(mut p: Parser) -> Expr fails { Error } {
         if !p.eat(",") { break }
     }
     p.need("}")?
+    e
+}
+
+/// `MAP {'a': 1, 'b': 2}`, after the brace.
+priv fn Parser.map_items(mut p: Parser) -> Expr fails { Error } {
+    let e = Expr { op: .Call, text: "map" }
+    if p.eat("}") { return e }
+    let keys = Expr { op: .Call, text: "list_value" }
+    let vals = Expr { op: .Call, text: "list_value" }
+    loop {
+        keys.args.push(p.expr()?)
+        p.need(":")?
+        vals.args.push(p.expr()?)
+        if !p.eat(",") { break }
+    }
+    p.need("}")?
+    e.args = [move keys, move vals]
     e
 }
 
@@ -1268,11 +1313,20 @@ pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
             p.need(")")?
             return Expr { op: .Cast, ty, args: [move e], flag: soft }
         }
-        if (p.is("date") || p.is("timestamp")) && p.toks[p.i + 1].kind == .Text {
-            let ty: Type = if p.is("date") { .Date } else { .Time }
+        if p.is("x") && p.toks[p.i + 1].kind == .Text && p.toks[p.i].end == p.toks[p.i + 1].at {
             p.i += 1
-            return Expr { op: .Cast, ty, args: [Expr.str_const(p.text()?)] }
+            return Expr { op: .Call, text: "unhex", args: [Expr.str_const(p.text()?)] }
         }
+        // DATE '2024-01-01', and the same for the other types that are written as a text.
+        if p.toks[p.i + 1].kind == .Text && !p.is("interval") && match_type(p.toks[p.i].text.lower()) is .Some(ty) {
+            p.i += 1
+            return Expr { op: .Cast, ty: ty.clone(), args: [Expr.str_const(p.text()?)] }
+        }
+        if p.is("timestamp") && p.is_at(1, "with") && p.is_at(2, "time") && p.is_at(3, "zone") && p.toks[p.i + 4].kind == .Text {
+            p.i += 4
+            return Expr { op: .Cast, ty: .Zoned { of: [] }, args: [Expr.str_const(p.text()?)] }
+        }
+        if p.is("map") && p.is_at(1, "{") { p.i += 2; return p.map_items()? }
         if p.is("array") && p.is_at(1, "[") { p.i += 2; return p.list_items()? }
         if p.is("array") && p.is_at(1, "(") {
             p.i += 2
@@ -1354,7 +1408,7 @@ pub fn Parser.star(mut p: Parser, qual: str) -> Expr fails { Error } {
     e
 }
 
-/// `INTERVAL '3' DAY` and `INTERVAL '3 months'` become a call the binder folds into date math.
+/// `INTERVAL '3' DAY` and `INTERVAL (x) DAY` become a call with a count and a unit, and `INTERVAL '3 months'` a cast.
 pub fn Parser.interval(mut p: Parser) -> Expr fails { Error } {
     p.i += 1
     if p.eat("(") {
@@ -1362,13 +1416,10 @@ pub fn Parser.interval(mut p: Parser) -> Expr fails { Error } {
         p.need(")")?
         return Expr { op: .Call, text: "interval", args: [move n, Expr.str_const(p.ident()?.lower())] }
     }
-    let raw = p.toks[p.i].text.clone()
-    p.i += 1
-    let parts = [w.clone() for w in raw.trim().split(" ") if w.len() > 0]
-    let unit = if parts.len() > 1 { parts[1].clone() } else { p.ident()? }
-    if parts.len() == 0 { fail p.unexpected("an interval such as '3 days'") }
-    let n = std.num.parse_i64(parts[0]) catch { _ => fail Error.new("Parser Error: \"$raw\" is not an interval") }
-    Expr { op: .Call, text: "interval", args: [Expr.int_const(n), Expr.str_const(unit.lower())] }
+    let text = p.is_text()
+    let n = if text { Expr.str_const(p.text()?) } else { let x = number(p.toks[p.i].text)?; p.i += 1; x }
+    if text && !(p.toks[p.i].kind == .Word && is_unit(p.toks[p.i].text)) { return Expr { op: .Cast, ty: .Span, args: [move n] } }
+    Expr { op: .Call, text: "interval", args: [move n, Expr.str_const(p.ident()?.lower())] }
 }
 
 /// Fails if `e`, which gets worked out more than once, would be different each time.

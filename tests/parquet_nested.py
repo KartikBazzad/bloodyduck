@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Lists and structs in Parquet files: DuckDB's files read the same here, ours read the same there, files laid out
+"""Lists, structs, maps and rarer types in Parquet files: DuckDB's files read the same here, ours read the same there, files laid out
 as other programs do it give the values that went in, and damaged ones are refused.
 
 parquet_nested.py                            everything
-parquet_nested.py copies|made|trees [SEED]   one part of it
+parquet_nested.py copies|made|kinds|trees [SEED]   one part of it
 parquet_nested.py damage COUNT SEED          a longer round of damaged files
 """
-import csv, importlib.util, itertools, pathlib, random, subprocess, sys, tempfile
+import csv, importlib.util, itertools, pathlib, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 args, sys.argv = sys.argv[1:], [sys.argv[0]]
 spec = importlib.util.spec_from_file_location("parquet", pathlib.Path(__file__).with_name("parquet.py"))
@@ -99,8 +99,9 @@ def draw(R, name, deep, rep=None, always=False):
         key, value = draw(R, "key", 0, always=True), draw(R, "value", deep - 1)
         def both():
             got = [(key[1](), value[1]()) for _ in range(some())]
-            return [[[k[0], v and v[0]] for k, v in got]], "[" + ", ".join(f"{{'key': {k[1]}, 'value': {v[1] if v else 'NULL'}}}" for k, v in got) + "]"
-        return Part(name, rep, [Part(R.choice(["key_value", "map", "entries"]), 2, [key[0], value[0]])], note=R.choice([MAP, OLD_MAP, NEW_MAP])), may(both), True
+            return [[[k[0], v and v[0]] for k, v in got]], "{" + ", ".join(f"{k[1]}={v[1] if v else 'NULL'}" for k, v in got) + "}"
+        note = R.choice([MAP, OLD_MAP, NEW_MAP])
+        return Part(name, rep, [Part(R.choice(["key_value", "map", "entries"]), 2, [key[0], value[0]])], note=note), may(both), value[2] or note is NEW_MAP
     way = R.choice(["usual", "usual", "bag", "new", "bare leaf", "array", "tuple", "two fields", "alone"])
     if way in ("usual", "bag", "new"):
         item = draw(R, {"usual": "element", "bag": "array_element", "new": "item"}[way], deep - 1)
@@ -140,6 +141,11 @@ def inside(p, v, d, r):
 
 PHYS = {"flag": 0, "int": 1, "long": 2, "real": 5, "text": 6}
 def encode(R, kind, v, encoding):
+    if kind in KINDS:
+        phys, size, _ = KINDS[kind]
+        if phys < 3: kind = "int" if phys == 1 else "long"
+        elif phys == 7: return P.shared(v) if encoding == 7 else P.split(b"".join(v), size) if encoding == 9 else b"".join(v)
+        else: return {0: P.texts, 7: P.shared, 6: lambda t: P.deltas([len(x) for x in t], 4) + b"".join(t)}[encoding](v)
     if kind == "flag": return P.bits([int(x) for x in v], 1)
     if kind == "text":
         raw = [x.encode() for x in v]
@@ -151,7 +157,7 @@ def write(path, R, cols, n, groups=1):
     """The columns, whose leaves hold what was found in each group of rows."""
     out, blocks, schema = b"PAR1", [], [struct((4, "bytes", b"schema"), (5, "i32", len(cols)))]
     def tell(p):
-        schema.append(struct((1, "i32", PHYS[p.leaf] if p.leaf else None), (3, "i32", p.rep), (4, "bytes", p.name.encode()), (5, "i32", len(p.kids) or None), *p.note))
+        schema.append(struct((1, "i32", (KINDS[p.leaf][0] if p.leaf in KINDS else PHYS[p.leaf]) if p.leaf else None), (2, "i32", KINDS[p.leaf][1] if p.leaf in KINDS else None), (3, "i32", p.rep), (4, "bytes", p.name.encode()), (5, "i32", len(p.kids) or None), *p.note))
         for k in p.kids: tell(k)
     def paths(p, at): return [at + [p.name]] if p.leaf else [x for k in p.kids for x in paths(k, at + [p.name])]
     for c in cols: tell(c)
@@ -174,7 +180,7 @@ def write(path, R, cols, n, groups=1):
                 for a, b in zip(cuts, cuts[1:]):
                     part = found[a:b]; vals = [x[2] for x in part if x[1] == leaf.d]
                     if shared: enc = 8; body = bytes([width]) + P.runs([code[v] for v in vals], width)
-                    else: enc = R.choice({"flag": [0], "text": [0, 6, 7], "int": [0, 5, 9], "long": [0, 5, 9], "real": [0, 9]}[leaf.leaf]); body = encode(R, leaf.leaf, vals, enc)
+                    else: enc = R.choice({"flag": [0], "text": [0, 6, 7], "int": [0, 5, 9], "long": [0, 5, 9], "real": [0, 9]}.get(leaf.leaf) or {1: [0, 5, 9], 2: [0, 5, 9], 6: [0, 6, 7], 7: [0, 7]}[KINDS[leaf.leaf][0]]); body = encode(R, leaf.leaf, vals, enc)
                     used.add(enc)
                     reps = P.runs([x[0] for x in part], leaf.r.bit_length()) if leaf.r else b""
                     defs = P.runs([x[1] for x in part], leaf.d.bit_length()) if leaf.d else b""
@@ -185,12 +191,54 @@ def write(path, R, cols, n, groups=1):
                     body = reps + defs + body
                     pages.append(struct((1, "i32", 3 if v2 else 0), (2, "i32", len(body)), (3, "i32", len(body)), head) + body)
                 raw = b"".join(pages); out += raw
-                meta = struct((1, "i32", PHYS[leaf.leaf]), (2, "list", (5, [P.zig(e) for e in sorted(used)])), (3, "list", (8, [num(len(x)) + x.encode() for x in way])), (4, "i32", 0), (5, "i64", len(found)),
+                meta = struct((1, "i32", KINDS[leaf.leaf][0] if leaf.leaf in KINDS else PHYS[leaf.leaf]), (2, "list", (5, [P.zig(e) for e in sorted(used)])), (3, "list", (8, [num(len(x)) + x.encode() for x in way])), (4, "i32", 0), (5, "i64", len(found)),
                     (6, "i64", len(raw)), (7, "i64", len(raw)), (9, "i64", at + (len(pages[0]) if shared else 0)), (11, "i64", at if shared else None))
                 chunks.append(struct((2, "i64", 0), (3, "struct", meta)))
         blocks.append(struct((1, "list", (12, chunks)), (2, "i64", len(out)), (3, "i64", count)))
     foot = struct((1, "i32", 1), (2, "list", (12, schema)), (3, "i64", sum(n)), (4, "list", (12, blocks)))
     pathlib.Path(path).write_bytes(out + foot + P.S.pack("<I", len(foot)) + b"PAR1")
+
+# What is not a number or text by itself: how it is stored, its size, and what the schema says about it.
+KINDS = {"blob": (6, None, []), "bytes": (7, 5, []), "enum": (6, None, [(6, "i32", 4)]), "uuid": (7, 16, [(10, "struct", struct((14, "struct", struct())))]), "half": (7, 2, [(10, "struct", struct((15, "struct", struct())))]),
+         "gap": (7, 12, [(6, "i32", 21)]), "millis": (1, None, [(6, "i32", 7)]), "micros": (2, None, [(6, "i32", 8)]), "zoned ms": (2, None, [(6, "i32", 9)]), "zoned us": (2, None, [(6, "i32", 10)])}
+for n, unit in ((1, "ms"), (2, "us"), (3, "ns")):
+    which = struct((n, "struct", struct()))
+    KINDS[f"clock {unit}"] = (1 if n == 1 else 2, None, [(10, "struct", struct((7, "struct", struct((1, "bool", False), (2, "struct", which)))))])
+    for zoned in (True, False): KINDS[f"{'zoned' if zoned else 'plain'} {unit}, new"] = (2, None, [(10, "struct", struct((8, "struct", struct((1, "bool", zoned), (2, "struct", which)))))])
+
+def kinds(x):
+    tmp, seed = x
+    R = random.Random(seed)
+    path, back = f"{tmp}/kinds{seed}.parquet", f"{tmp}/kinds{seed}-back.parquet"
+    def make(kind):
+        phys, size, _ = KINDS[kind]
+        if kind == "enum": return R.choice([b"a", b"bc"])
+        if kind == "half": return R.randrange(0x7c00).to_bytes(2, "little")
+        if kind == "gap": return P.S.pack("<III", *R.choice([(1, 2, 3), (R.randrange(99), R.randrange(99), R.randrange(86400000)), (0, 0, 0)]))
+        if phys == 6: return R.randbytes(R.randrange(20))
+        if phys == 7: return R.randbytes(size) if R.random() < 0.8 else b"\xff" * size
+        clock = {"ms": 1000, "us": 1000000, "ns": 1000000000}["ms" if "ms" in kind or kind == "millis" else "ns" if "ns" in kind else "us"]
+        by = 1000 if "ns" in kind else 1
+        if kind in ("millis", "micros") or "clock" in kind: return R.choice([0, 86400 * clock - by, R.randrange(86400 * clock) // by * by])
+        return R.choice([0, -by, R.randrange(-4 * 10**9 * clock, 4 * 10**9 * clock) // by * by])
+    n, cols = [1, 40, 3000][seed % 3], []
+    for i, (kind, (phys, size, note)) in enumerate(KINDS.items()):
+        c = Part(f"c{i}", R.choice([0, 1]), leaf=kind, note=note)
+        levels(c, 0, 0)
+        few = [make(kind) for _ in range(5)] if R.random() < 0.4 else None
+        c.found = [[(0, c.d, R.choice(few) if few else make(kind)) if c.rep == 0 or R.random() < 0.8 else (0, 0, None) for _ in range(n)]]
+        cols.append(c)
+    write(path, R, cols, [n])
+    must([cmp.DUCK, "-c", f"copy (from '{path}') to '{back}'"])
+    ask = lambda f: f"select {', '.join(c.name + ('::double' if c.leaf == 'half' else '') for c in cols)}, {', '.join(f'typeof({c.name})' for c in cols)} from '{f}'"
+    # DuckDB has a type for a UUID, and others for times with nanoseconds.
+    alike = lambda text: re.sub(r"\bUUID\b", "VARCHAR", re.sub(r"\b(TIME|TIMESTAMP)_(NS|MS|S)\b", r"\1", re.sub(r"\bFLOAT\b", "DOUBLE", text.replace("TIMESTAMPTZ_NS", "TIMESTAMP WITH TIME ZONE"))))
+    want, got = cmp.rows(alike(must(DUCK + [ask(path)]))), []
+    for cmd, f in (([cmp.DUCK, "-csv", "-c"], path), (DUCK, back), ([cmp.DUCK, "-csv", "-c"], back)):
+        d = cmp.differ(cmp.rows(alike(must(cmd + [ask(f)]))), want, True)
+        if d: print(f"FAIL kinds {seed}, {cmd[0]} on {f}: {d}", flush=True)
+        got.append(not d)
+    return got
 
 def tree(path, seed, rows):
     """Writes a file and returns, for each column, its values as they print and whether DuckDB shows them otherwise."""
@@ -218,12 +266,12 @@ def trees(x):
     got = []
     cols = tree(path, seed, [0, 1, 3, 20, 200, 2500][seed % 6])
     must([cmp.DUCK, "-c", f"copy (from '{path}') to '{back}'"])
-    refused = any(c[2] for c in cols) and subprocess.run(DUCK + [f"select 1 from '{path}'"], capture_output=True).returncode != 0
+    refused = subprocess.run(DUCK + [f"select 1 from '{path}'"], capture_output=True).returncode != 0
     for name, want, unlike in cols:
         want = [[t] for t in want]
         for cmd, f in ((DUCK, path), ([cmp.DUCK, "-csv", "-c"], path), (DUCK, back), ([cmp.DUCK, "-csv", "-c"], back)):
-            # DuckDB prints a MAP in another way and refuses some, only knows the older mark for a list, and takes a
-            # struct with one field out of a list even where the format wants it kept. Our copy has plain lists.
+            # DuckDB refuses some maps, only knows the older mark for a list or a map, and takes a struct with one field out of a
+            # list even where the format wants it kept. Our copy has plain lists.
             if cmd is DUCK and f == path and (unlike or refused): continue
             have = cmp.rows(must(cmd + [f"select {name} from '{f}'"]))
             d = cmp.differ(have, [[name]] + want if len(have) > len(want) else want, True)
@@ -234,7 +282,7 @@ def trees(x):
 if __name__ == "__main__":
     part = args[0] if args else ""
     count, seed = [int(x) for x in args[1:3]] if part == "damage" and len(args) > 2 else (900, 1)
-    start = int(args[1]) if part == "trees" and len(args) > 1 else 0
+    start = int(args[1]) if part in ("trees", "kinds") and len(args) > 1 else 0
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(4) as pool:
         def tell(got, what): print(f"{sum(got)} of {len(got)} {what}", flush=True); return sum(got) == len(got)
         ok = True
@@ -243,6 +291,7 @@ if __name__ == "__main__":
             ok &= tell([x for r in both for x in r[0]], "queries on DuckDB's nested files match")
             ok &= tell([x for r in both for x in r[1]], "queries on our copies match, read here and by DuckDB")
         if part in ("", "made"): ok &= tell([x for r in pool.map(made, [(k, tmp) for k in range(len(MADE))]) for x in r], "written results match")
+        if part in ("", "kinds"): ok &= tell([x for r in pool.map(kinds, [(tmp, start + k) for k in range(24)]) for x in r], "files with every kind of value match")
         if part in ("", "trees"): ok &= tell([x for r in pool.map(trees, [(tmp, start + k) for k in range(90)]) for x in r], "columns laid out as others do it match")
         if part not in ("", "damage"): sys.exit(not ok)
         small = [f"{tmp}/small{k}.parquet" for k in range(24)]

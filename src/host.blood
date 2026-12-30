@@ -32,11 +32,16 @@ pub fn save_or_end(mut db: Db, s: Stmt) -> bool needs { std.sys.Fs, std.tasks.Ta
     true
 }
 
-/// Microseconds since 1970 by the clock on the wall.
-pub fn local_time() -> i64 needs { std.sys.Clock } {
-    let t = std.sys.Clock.wall()
-    let zone = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => 0 }
-    t.ns.div_floor(1000) + zone * 1000000
+/// Microseconds since 1970 in UTC.
+pub fn time_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.div_floor(1000) }
+
+/// A database that knows the time zone of this computer.
+pub fn new_db() -> Db needs { std.sys.Fs, std.sys.Env, Files } {
+    let db = Db.new()
+    let link = std.sys.Fs.read_link("/etc/localtime") catch { std.sys.IoError { .. } => "" }
+    db.home = system_zone(std.sys.Env.var("TZ") ?? "", link)
+    db.zone = db.home.clone()
+    db
 }
 
 extern service Machine {

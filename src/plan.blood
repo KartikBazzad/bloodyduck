@@ -75,6 +75,9 @@ pub struct Plan {
     pub tag: u64 = NONE
 }
 
+/// The time zone that what comes out of a file or from a program is shown in.
+pub fn Plan.see_from(mut p: Plan, zone: Vec<u8>) { for f in mut p.fields { f.ty = f.ty.in_zone(zone) } }
+
 pub fn Field.col(f: Field) -> Expr { Expr { op: .Col, ty: f.ty.clone(), index: f.id, text: f.name.clone() } }
 
 pub fn has_id(fields: [Field], id: u64) -> bool {
@@ -107,7 +110,7 @@ pub fn reads_any(e: Expr, fields: [Field]) -> bool {
 pub fn expr_eq(a: Expr, b: Expr) -> bool {
     // Two calls of random() give two values.
     if a.op == .Func && a.func == .Random { return false }
-    if a.op != b.op || a.ty != b.ty || a.flag != b.flag || a.args.len() != b.args.len() { return false }
+    if a.op != b.op || a.ty != b.ty || !std.bytes.eq(a.ty.inside(), b.ty.inside()) || a.flag != b.flag || a.args.len() != b.args.len() { return false }
     match a.op {
         .Col | .Param => { return a.index == b.index }
         .Const => { return a.int == b.int && a.float == b.float && a.text == b.text && std.bytes.eq(a.raw, b.raw) }

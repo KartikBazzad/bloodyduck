@@ -210,15 +210,13 @@ pub fn join_lists(name: str, args: Vec<Expr>, strict: bool) -> Expr fails { Erro
     list_call(name, .ListCat, ty, if strict { 1 } else { 0 }, [coerce(a.clone(), ty)? for a in ls])
 }
 
-/// range() and generate_series() as lists. Moments go in steps of an INTERVAL, which the caller has turned
-/// into a call of `interval`: months if `int` is set, else microseconds.
+/// range() and generate_series() as lists. Moments go in steps of an INTERVAL.
 priv fn bind_range(name: str, args: Vec<Expr>) -> Expr fails { Error } {
     let n = args.len()
     let int: i64 = if name == "range" { 0 } else { 1 }
-    if n == 3 && args[2].op == .Call {
-        let step = args[2]
-        for i in 0..2u64 { if !(args[i].ty is .Date | .Time | .Null || (args[i].ty == .Str && args[i].op == .Const)) { fail bad("$name() with an INTERVAL needs dates or timestamps, not ${args[i].ty.name()}") } }
-        return list_call(name, .ListRange, Type.Time.listed(), int | 2 | (if step.flag { 4 } else { 0 }), [coerce(args[0].clone(), .Time)?, coerce(args[1].clone(), .Time)?, step.args[0].clone()])
+    if n == 3 && args[2].ty == .Span {
+        let (a, b) = two_moments(args[0], args[1], name)?
+        return list_call(name, .ListRange, a.ty.listed(), int | 2, [move a, move b, args[2].clone()])
     }
     let own: Vec<Expr> = if n == 1 { [Expr.int_const(0)] } else { [] }
     for i in 0..n { own.push(need_int(args[i], name, i + 1)?) }
@@ -317,7 +315,7 @@ pub fn list_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
     for i in 0..n {
         let ok = c.valid.len() == 0 || c.valid[i] != 0
         if !ok {
-            match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.offs.push(c.bytes.len().to_u32()), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.push_big(Big.of(0)) }
+            match c.ty { .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => c.offs.push(c.bytes.len().to_u32()), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.push_big(Big.of(0)) }
             continue
         }
         if f == .ListRange { push_range(e, v, i, mut c.bytes)?; check_size(c, e.text)?; c.offs.push(c.bytes.len().to_u32()); continue }
@@ -492,7 +490,7 @@ priv fn push_at(mut c: Column, i: u64, s: [u8]) {
     let none = is_null_elem(s)
     let one = Column.new(c.ty)
     one.push_elem(s)
-    match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.push_text(one.arg().text(0)), .Float => c.floats.push(one.floats[0]), .Bool => c.bools.push(one.bools[0]), _ => c.push_big(one.arg().big(0)) }
+    match c.ty { .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => c.push_text(one.arg().text(0)), .Float => c.floats.push(one.floats[0]), .Bool => c.bools.push(one.bools[0]), _ => c.push_big(one.arg().big(0)) }
     if none { late_null(mut c, i) }
 }
 
@@ -509,20 +507,25 @@ priv fn put_int_elem(mut out: Vec<u8>, x: i64) { out.push(TAG_VALUE); out.push_u
 priv fn push_range(e: Expr, v: Vec<Arg>, i: u64, mut out: Vec<u8>) fails { Error } {
     let from = v[0].ints[i]
     let to = v[1].ints[i]
-    let step = v[2].ints[i]
     let closed = e.int & 1 != 0
-    if e.int & 4 == 0 {
+    let by = if v[2].ty == .Span { read_span(v[2].text(i)) } else { Interval { us: v[2].ints[i] } }
+    if by.months == 0 && (by.days == 0 || v[0].of.len() == 0) {
+        let step: i64 = by.days.checked_mul(DAY_US)?.checked_add(by.us) catch { _ => fail Error.new("Out of Range Error: the step of ${e.text}() is too long") }
         if step == 0 { return }
         let n = count_steps(from, to, step, closed)
         count_out(n, e.text)?
         for k in 0..n { put_int_elem(mut out, from.wrapping_add(step.wrapping_mul(k.to_i64()))) }
         return
     }
-    if step == 0 { return }
+    let up = by.months > 0 || by.days > 0 || by.us > 0
+    if up && (by.months < 0 || by.days < 0 || by.us < 0) { fail Error.new("Invalid Input Error: the step of ${e.text}() cannot go forwards and backwards at once") }
     let at = from
-    while if step > 0 { at < to } else { at > to } || (closed && at == to) {
+    let many: u64 = 0
+    while if up { at < to } else { at > to } || (closed && at == to) {
         put_int_elem(mut out, at)
-        let next = add_months(at.div_floor(DAY_US), step) * DAY_US + at.rem_floor(DAY_US)
+        many += 1
+        count_out(many, e.text)?
+        let next = moment_plus(at, by, v[0].ty == .Zoned, v[0].of)?
         if next == at { return }
         at = next
     }

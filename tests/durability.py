@@ -25,8 +25,9 @@ def blocks(raw):
             cols.append(name())
             kind = take("<B")[0]
             if kind == 8: _, kind = take("<BB")
+            if kind == 15: kind = take("<B")[0]
             if kind == 7: take("<BB")
-            if kind == 9:
+            if kind in (9, 13):
                 size, = take("<I")
                 at += size
             take("<B")
@@ -101,7 +102,7 @@ with tempfile.TemporaryDirectory() as t:
     # Files from a later version are refused with a reason.
     later = bytearray(pathlib.Path(new).read_bytes())
     for slot in (0, 4096):
-        if later[slot]: later[slot : slot + 8] = b"BDUCK008"
+        if later[slot]: later[slot : slot + 8] = b"BDUCK009"
     pathlib.Path(f"{t}/later.bdb").write_bytes(later)
     p = subprocess.run([DUCK, f"{t}/later.bdb", "-c", "select 1"], capture_output=True, text=True)
     assert p.returncode == 1 and "newer version" in p.stderr, p
@@ -174,10 +175,28 @@ with tempfile.TemporaryDirectory() as t:
     assert formats(pathlib.Path(long).read_bytes()) == {b"BDUCK002"}
     sql(long, "create table c as select range id, range::decimal(38,0) * 1234567890123456789012 m, [range::decimal(30,2)] l from range(5000)")
 
+    # And binary data, times, intervals, maps and time zones, also inside of others.
+    kinds = f"{t}/kinds.bdb"
+    sql(kinds, "create table p as select range a from range(10)", "create temp table x as select time '10:00' c")
+    assert formats(pathlib.Path(kinds).read_bytes()) == {b"BDUCK002"}
+    sql(kinds, "create table t as select range id, case when range % 7 = 0 then null else encode('é' || range % 1000) end b, time '00:00:01' + to_seconds(range % 80000) c, to_months((range % 5)::int) + to_microseconds(-range) x, map([range, range % 3 - 5], ['v' || range % 50, null]) m, timestamptz '2024-01-01 00:00:00+00' + to_seconds(range * 400) z, [{'k': time '12:00', 'v': ['\\xFF'::blob]}] n from range(130000)")
+    check = "select count(*), sum(octet_length(b)), max(c), max(x)::varchar, max(epoch(z))::int, sum(cardinality(m)), count(distinct m[id]), min(hex(n[1].v[1])), count(distinct b) from t"
+    want = [["130000", "544885", "22:13:20", "4 months -00:00:00.000004", "1756066800", "260000", "50", "FF", "1000"]]
+    expect(sql(kinds, check), want)
+    assert b"BDUCK008" in formats(pathlib.Path(kinds).read_bytes())
+    sql(kinds, "update t set m = map([1], [id]), x = x * 2 where id between 1 and 2", "delete from t where id >= 3", "insert into t values (9, '\\x00', '24:00', interval '-1 day', map([], []), '1970-01-01 00:00:00+00', null)", "checkpoint")
+    expect(sql(kinds, "select id, hex(b), c, x, m, epoch(z), len(n) from t order by id"), [["0", "", "00:00:01", "00:00:00", '"{0=v0', ' -5=NULL}"', "1704067200.0", "1"], ["1", "C3A931", "00:00:02", "2 months -00:00:00.000002", "{1=1}", "1704067600.0", "1"],
+        ["2", "C3A932", "00:00:03", "4 months -00:00:00.000004", "{1=2}", "1704068000.0", "1"], ["9", "00", "24:00:00", "-1 day", "{}", "0.0", ""]])
+    sql(kinds, "alter table p add column z interval default '2 days'")
+    expect(sql(kinds, "select count(*), max(z) from p"), [["10", "2 days"]])
+    sql(kinds, "drop table t", "alter table p drop column z", "checkpoint", "checkpoint")
+    assert formats(pathlib.Path(kinds).read_bytes()) == {b"BDUCK002"}
+    sql(kinds, "create table c as select range id, encode('b' || range % 300) b, time '00:00' + to_seconds(range) c, to_days(range::int) x, map([range], ['x']) m, to_timestamp(range) z from range(5000)")
+
     # A damaged block is reported, never returned as data.
     rnd, flips = random.Random(5), 0
     sql(new, "insert into t select t.* from t, range(20)")
-    for file, table in ((new, "t"), (new, "c"), (lists, "c"), (structs, "c"), (docs, "c"), (long, "c"), (f"{t}/before.bdb", "t")):
+    for file, table in ((new, "t"), (new, "c"), (lists, "c"), (structs, "c"), (docs, "c"), (long, "c"), (kinds, "c"), (f"{t}/before.bdb", "t")):
         if not pathlib.Path(file).exists(): shutil.copy(pathlib.Path(__file__).with_name("before-packing.bdb"), file)
         raw = pathlib.Path(file).read_bytes()
         for name, col, at, size in blocks(raw):

@@ -2,6 +2,7 @@
 
 import array
 import ctypes
+import struct
 from ctypes import POINTER, c_void_p
 
 from . import _values
@@ -110,6 +111,14 @@ def _part(xs, kind):
                 ends.append(ends[-1] + (0 if x is None else len(x)))
             flat = [_plain(y) for x in xs if x is not None for y in x]
             return Part("+L", n, [ok, array.array("q", ends)], nulls, [("item", _part(flat, kind[1]))])
+        if kind[0] == "map":
+            ends = [0]
+            for x in xs:
+                ends.append(ends[-1] + (0 if x is None else len(x)))
+            keys = [_plain(k) for x in xs if x is not None for k in x]
+            items = [_plain(y) for x in xs if x is not None for y in x.values()]
+            pairs = Part("+s", len(keys), [None], 0, [("key", _part(keys, kind[1])), ("value", _part(items, kind[2]))])
+            return Part("+m", n, [ok, array.array("i", ends)], nulls, [("entries", pairs)])
         kids = [(name, _part([None if x is None else _plain(x.get(name)) for x in xs], t)) for name, t in kind[1]]
         return Part("+s", n, [ok], nulls, kids)
     if kind == "BOOLEAN":
@@ -120,13 +129,20 @@ def _part(xs, kind):
         return Part("g", n, [ok, array.array("d", [0.0 if x is None else float(x) for x in xs])], nulls)
     if kind == "DATE":
         return Part("tdD", n, [ok, array.array("i", [0 if x is None else x.toordinal() - _values._DAY for x in xs])], nulls)
-    if kind == "TIMESTAMP":
-        return Part("tsu:", n, [ok, array.array("q", [0 if x is None else _values.micros(x) for x in xs])], nulls)
-    raw = [b"" if x is None else str(x).encode() for x in xs]
+    if kind == "TIME":
+        return Part("ttu", n, [ok, array.array("q", [0 if x is None else ((x.hour * 60 + x.minute) * 60 + x.second) * 1000000 + x.microsecond for x in xs])], nulls)
+    if kind == "INTERVAL":
+        parts = [(0, 0) if x is None else _values.days_of(x) for x in xs]
+        data = b"".join([struct.pack("=iiq", 0, days, micros * 1000) for days, micros in parts])
+        return Part("tin", n, [ok, data or bytes(16)], nulls)
+    if kind in ("TIMESTAMP", "TIMESTAMP WITH TIME ZONE"):
+        return Part("tsu:" if kind == "TIMESTAMP" else "tsu:UTC", n, [ok, array.array("q", [0 if x is None else _values.micros(x) for x in xs])], nulls)
+    blobs = kind == "BLOB"
+    raw = [b"" if x is None else bytes(x) if blobs else str(x).encode() for x in xs]
     ends = [0]
     for b in raw:
         ends.append(ends[-1] + len(b))
-    return Part("U", n, [ok, array.array("q", ends), b"".join(raw)], nulls)
+    return Part("Z" if blobs else "U", n, [ok, array.array("q", ends), b"".join(raw)], nulls)
 
 
 def _units(x, scale):
@@ -171,18 +187,21 @@ def _from_numpy(x, missing=None):
     if x.ndim != 1:
         raise Unfit(f"a column has one dimension, and this has {x.ndim}")
     kind, rows = x.dtype.kind, len(x)
-    if kind not in "biufM":
+    if kind not in "biufMm":
         return _from_values(x.tolist())
     if kind != "b":
         x = np.require(x.astype(x.dtype.newbyteorder("=")) if not x.dtype.isnative else x, requirements=["C", "A"])
     if missing is None and kind == "f":
         missing = np.isnan(x)
-    if kind == "M":
+    if kind in "Mm":
         missing = np.isnat(x)
         unit = np.datetime_data(x.dtype)
+        if kind == "m" and unit[0] in "YM":
+            raise Unfit("numpy's months and years cannot become an INTERVAL; write them in SQL")
         if unit not in (("s", 1), ("ms", 1), ("us", 1), ("ns", 1)):
-            x = x.astype("datetime64[us]")
-        format = "ts" + np.datetime_data(x.dtype)[0][0] + ":"
+            x = x.astype("datetime64[us]" if kind == "M" else "timedelta64[us]")
+        unit = np.datetime_data(x.dtype)[0][0]
+        format = f"ts{unit}:" if kind == "M" else f"tD{unit}"
     elif kind == "b":
         format, x = "b", np.packbits(x, bitorder="little")
     else:
@@ -205,10 +224,11 @@ def _from_pandas(s):
         part.words = _from_pandas(s.cat.categories.to_series())
         return part
     if isinstance(t, pd.DatetimeTZDtype):
-        s = s.dt.tz_convert("UTC").dt.tz_localize(None)
+        part = _from_numpy(s.dt.tz_convert("UTC").dt.tz_localize(None).to_numpy())
+        part.format += "UTC"
+        return part
     elif isinstance(t, np.dtype):
-        if t.kind == "m":
-            raise Unfit("there is no type for intervals; divide by pd.Timedelta(seconds=1), for example")
+        pass
     elif t.kind in "biuf":
         missing = s.isna().to_numpy()
         return _from_numpy(s.to_numpy(dtype=t.numpy_dtype, na_value=t.numpy_dtype.type(0)), missing)

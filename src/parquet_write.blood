@@ -6,7 +6,7 @@ namespace bloodyduck
 /// A finished column of a row group: an optional dictionary page, then one data page.
 /// In a file, it is at `at` and takes `size` bytes. A leaf of a nested column has more or fewer than one of its
 /// `n` entries for each row.
-struct PqPart { bytes: Vec<u8>, dict: u64 = 0, full: u64 = 0, n: u64 = 0, nulls: u64 = 0, stat: Stat = Stat {}, at: u64 = 0, size: u64 = 0 }
+struct PqPart { bytes: Vec<u8>, dict: u64 = 0, full: u64 = 0, n: u64 = 0, nulls: u64 = 0, bad: bool = false, stat: Stat = Stat {}, at: u64 = 0, size: u64 = 0 }
 
 /// What a Parquet file that is being written has in it so far, after the four bytes it begins with.
 pub struct PqFile { pub cols: Vec<ColDef>, rows: Vec<u64> = [], parts: Vec<PqPart> = [], end: u64 = 4 }
@@ -31,7 +31,8 @@ priv fn physical(ty: Type) -> (i64, u64) {
     match ty {
         .Bool => (P_BOOL, 0)
         .Float => (P_F64, 0)
-        .Str | .Json => (P_BYTES, 0)
+        .Str | .Json | .Blob => (P_BYTES, 0)
+        .Span => (P_FIXED, 12)
         .Date => (P_I32, 0)
         .Dec { w, .. } => if w <= 9 { (P_I32, 0) } else if w <= 18 { (P_I64, 0) } else { (P_FIXED, 16) }
         _ => (P_I64, 0)
@@ -113,7 +114,7 @@ priv fn distinct(a: Arg) -> Option<Distinct> {
     let out = Distinct { rows: [], codes: Vec.with_capacity<u32>(a.len) }
     for i in 0..a.len {
         if !a.is_valid(i) { continue }
-        let h = match a.ty { .Str | .Json => hash_bytes(a.text(i)), .Float => mix(std.f64.to_bits(a.floats[i])), .Dec { w, .. } if w > 18 => hash_big(a.big(i)), _ => mix(a.ints[i].to_u64()) } & 131071
+        let h = match a.ty { .Str | .Json | .Blob | .Span => hash_bytes(a.text(i)), .Float => mix(std.f64.to_bits(a.floats[i])), .Dec { w, .. } if w > 18 => hash_big(a.big(i)), _ => mix(a.ints[i].to_u64()) } & 131071
         loop {
             let at = slots[h]
             if at == 0 {
@@ -125,7 +126,7 @@ priv fn distinct(a: Arg) -> Option<Distinct> {
             }
             let k = out.rows[at.to_u64() - 1]
             // Doubles are compared as bits, so that -0.0 and NaN survive.
-            let hit = match a.ty { .Str | .Json => std.bytes.eq(a.text(k), a.text(i)), .Float => std.f64.to_bits(a.floats[k]) == std.f64.to_bits(a.floats[i]), _ => if a.has_bigs() { a.bigs[k] == a.bigs[i] } else { a.ints[k] == a.ints[i] } }
+            let hit = match a.ty { .Str | .Json | .Blob | .Span => std.bytes.eq(a.text(k), a.text(i)), .Float => std.f64.to_bits(a.floats[k]) == std.f64.to_bits(a.floats[i]), _ => if a.has_bigs() { a.bigs[k] == a.bigs[i] } else { a.ints[k] == a.ints[i] } }
             if hit { out.codes.push(at - 1); break }
             h = (h + 1) & 131071
         }
@@ -136,9 +137,10 @@ priv fn distinct(a: Arg) -> Option<Distinct> {
 
 priv fn put_value(mut out: Vec<u8>, a: Arg, i: u64, phys: i64) {
     match a.ty {
-        .Str | .Json => { let s = a.text(i); out.push_u32_le(s.len().to_u32()); out.push_bytes(s) }
+        .Str | .Json | .Blob => { let s = a.text(i); out.push_u32_le(s.len().to_u32()); out.push_bytes(s) }
         .Float => out.push_u64_le(std.f64.to_bits(a.floats[i]))
         .Dec { w, .. } if w > 18 => put_big(mut out, a.big(i))
+        .Span => { let x = read_span(a.text(i)); for v in [x.months, x.days, x.us / 1000] { out.push_u32_le((v & 0xffffffff).to_u32()) } }
         _ => put_int(mut out, a.ints[i], phys)
     }
 }
@@ -182,6 +184,7 @@ priv fn put_levels(mut body: Vec<u8>, levels: [u8], max: u8) {
 priv fn put_values(mut p: PqPart, move levels: Vec<u8>, a: Arg, ty: Type) {
     let phys = physical(ty).0
     let body = move levels
+    if a.ty == .Span { for i in 0..a.len { if a.is_valid(i) { let x = read_span(a.text(i)); if x.months < 0 || x.days < 0 || x.us < 0 || x.us / 1000 > 4294967295 { p.bad = true } } } }
     if a.ty == .Bool {
         let hold: u8 = 0
         let have: u8 = 0
@@ -211,20 +214,34 @@ priv fn put_values(mut p: PqPart, move levels: Vec<u8>, a: Arg, ty: Type) {
 }
 
 /// Describes a column with all of its parts, any of which may be null. Returns how many that are.
-priv fn put_schema(mut out: Vec<u8>, name: str, ty: Type) -> u64 {
+priv fn put_schema(mut out: Vec<u8>, name: str, ty: Type, may_miss: i64) -> u64 {
     let last: i64 = 0
+    if ty.is_map() {
+        i32_field(mut out, mut last, 3, may_miss)
+        bytes_field(mut out, mut last, 4, std.bytes.of_str(name))
+        i32_field(mut out, mut last, 5, 1)
+        i32_field(mut out, mut last, 6, 1)
+        // MAP, the second of the newer kinds.
+        out.push_bytes([76, 44, 0, 0, 0])
+        let inner: i64 = 0
+        i32_field(mut out, mut inner, 3, 2)
+        bytes_field(mut out, mut inner, 4, b"key_value")
+        i32_field(mut out, mut inner, 5, 2)
+        out.push(0)
+        return 2 + put_schema(mut out, "key", ty.key(), 0) + put_schema(mut out, "value", ty.value(), 1)
+    }
     if ty.is_struct() {
         let ms = ty.members()
-        i32_field(mut out, mut last, 3, 1)
+        i32_field(mut out, mut last, 3, may_miss)
         bytes_field(mut out, mut last, 4, std.bytes.of_str(name))
         i32_field(mut out, mut last, 5, ms.len().to_i64())
         out.push(0)
         let n: u64 = 1
-        for i in 0..ms.len() { n += put_schema(mut out, field_label(ms, i), ms[i].ty) }
+        for i in 0..ms.len() { n += put_schema(mut out, field_label(ms, i), ms[i].ty, 1) }
         return n
     }
     if ty.is_list() {
-        i32_field(mut out, mut last, 3, 1)
+        i32_field(mut out, mut last, 3, may_miss)
         bytes_field(mut out, mut last, 4, std.bytes.of_str(name))
         i32_field(mut out, mut last, 5, 1)
         i32_field(mut out, mut last, 6, 3)
@@ -235,12 +252,12 @@ priv fn put_schema(mut out: Vec<u8>, name: str, ty: Type) -> u64 {
         bytes_field(mut out, mut inner, 4, b"list")
         i32_field(mut out, mut inner, 5, 1)
         out.push(0)
-        return 2 + put_schema(mut out, "element", ty.item())
+        return 2 + put_schema(mut out, "element", ty.item(), 1)
     }
     let (phys, size) = physical(ty)
     i32_field(mut out, mut last, 1, phys)
     if size > 0 { i32_field(mut out, mut last, 2, size.to_i64()) }
-    i32_field(mut out, mut last, 3, 1)
+    i32_field(mut out, mut last, 3, may_miss)
     bytes_field(mut out, mut last, 4, std.bytes.of_str(name))
     match ty {
         .Str => { i32_field(mut out, mut last, 6, 0); out.push_bytes([76, 28, 0, 0]) }
@@ -251,6 +268,9 @@ priv fn put_schema(mut out: Vec<u8>, name: str, ty: Type) -> u64 {
             field(mut out, mut last, 10, T_STRUCT)
             out.push_bytes([140, 18, 28, 44, 0, 0, 0, 0])
         }
+        .Clock => { i32_field(mut out, mut last, 6, 8); field(mut out, mut last, 10, T_STRUCT); out.push_bytes([124, 18, 28, 44, 0, 0, 0, 0]) }
+        .Zoned { .. } => { i32_field(mut out, mut last, 6, 10); field(mut out, mut last, 10, T_STRUCT); out.push_bytes([140, 17, 28, 44, 0, 0, 0, 0]) }
+        .Span => i32_field(mut out, mut last, 6, 21)
         .Dec { w, s } => {
             i32_field(mut out, mut last, 6, 5)
             i32_field(mut out, mut last, 7, s.to_i64())
@@ -288,7 +308,7 @@ pub fn PqFile.add(mut f: PqFile, groups: [Chunk]) -> Vec<Vec<u8>> needs { std.ta
         let g = groups[j.0]
         let made: Vec<PqPart> = []
         if is_stopping() { return made }
-        if cols[j.1].ty is .List { .. } | .Struct { .. } { return write_nested(g.cols[j.1].arg(), cols[j.1].ty) }
+        if cols[j.1].ty is .List { .. } | .Struct { .. } | .Map { .. } { return write_nested(g.cols[j.1].arg(), cols[j.1].ty) }
         made.push(write_part(g.cols[j.1].arg(), cols[j.1].ty, if g.stats.len() > 0 { g.stats[j.1] } else { Stat {} }))
         made
     })
@@ -298,6 +318,7 @@ pub fn PqFile.add(mut f: PqFile, groups: [Chunk]) -> Vec<Vec<u8>> needs { std.ta
     for ps in move parts { for p in move ps {
         // Sizes in a page are 32 bits with a sign.
         if p.full > 2147483647 { fail Error.new("Out of Range Error: a column has more than 2 GB in one row group, which is too much for Parquet") }
+        if p.bad { fail Error.new("IO Error: Parquet cannot hold an INTERVAL that is negative or has more than 49 days of hours") }
         p.at = f.end
         p.size = p.bytes.len()
         f.end += p.size
@@ -317,7 +338,7 @@ pub fn PqFile.footer(f: PqFile) -> Vec<u8> {
     let leaves = pq_leaves(f.cols)
     let nodes: Vec<u8> = []
     let count: u64 = 1
-    for c in f.cols { count += put_schema(mut nodes, c.name, c.ty) }
+    for c in f.cols { count += put_schema(mut nodes, c.name, c.ty, 1) }
     list_field(mut foot, mut last, 2, T_STRUCT, count)
     let root: i64 = 0
     bytes_field(mut foot, mut root, 4, b"schema")

@@ -14,7 +14,7 @@ shareable extern service Client {
     /// value: its name, the type to cast it to, and the value.
     fn parts(at: u64) -> u32 = "bduck_client_parts"
     fn size(at: u64, part: u32) -> u64 = "bduck_client_size"
-    /// What a value is: 0 NULL, 1 BOOLEAN, 2 BIGINT, 3 DOUBLE, 4 VARCHAR, 5 text to cast.
+    /// What a value is: 0 NULL, 1 BOOLEAN, 2 BIGINT, 3 DOUBLE, 4 VARCHAR, 5 text to cast, 6 BLOB.
     fn kind(at: u64, part: u32) -> i32 = "bduck_client_kind"
     fn take(at: u64, part: u32, mut into: [u8]) = "bduck_client_take"
     fn number(at: u64, part: u32) -> i64 = "bduck_client_number"
@@ -53,11 +53,13 @@ layer Taker.Client(at: u64): Taker needs { Client } {
     fn reals(b: [f64]) { Client.reals(at, b) }
 }
 
-priv fn part(at: u64, i: u32) -> str needs { Client } {
+priv fn part_bytes(at: u64, i: u32) -> Vec<u8> needs { Client } {
     let b = Vec.filled<u8>(Client.size(at, i), 0)
     if b.len() > 0 { Client.take(at, i, mut b) }
-    std.text.from_utf8_lossy(b)
+    b
 }
+
+priv fn part(at: u64, i: u32) -> str needs { Client } { std.text.from_utf8_lossy(part_bytes(at, i)) }
 
 priv fn table_name(at: u64, i: u64) -> str needs { Client } {
     let b = Vec.filled<u8>(Client.table_name_size(at, i), 0)
@@ -85,6 +87,7 @@ priv fn values(at: u64) -> Vec<Given> needs { Client } fails { Error } {
             3 => Expr { op: .Const, ty: .Float, float: Client.real(at, i + 2) }
             4 => Expr.str_const(part(at, i + 2))
             5 => Expr { op: .Cast, ty: read_type(part(at, i + 1))?, args: [Expr.str_const(part(at, i + 2))] }
+            6 => Expr { op: .Const, ty: .Blob, raw: part_bytes(at, i + 2) }
             _ => Expr.leaf(.Const)
         }
         out.push(Given { name: part(at, i), value })
@@ -121,7 +124,7 @@ priv fn serve(mut db: Db, at: u64) -> i64 needs { Client, Taker, std.sys.Clock, 
         Spill.check()?
         changed = -1
         if save_or_end(mut db, all[i])? { continue }
-        db.set_clock(local_time())
+        db.set_clock(time_now())
         let last = i + 1 == all.len()
         let first = true
         let o = run_showing(mut db, all[i], { fields, move chunks, _ => try {
@@ -150,7 +153,7 @@ pub fn bduck_serve(at: u64) -> i32 {
                 let most = memory_size()
                 if most != NONE { Spill.set_limit(most / 10 * 6) }
                 Spill.set_folder(std.sys.temp_dir())
-                let db = Db.new()
+                let db = new_db()
                 let path = part(at, 0)
                 let readonly = Client.flags(at) & 1 != 0
                 let problem = ""

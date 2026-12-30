@@ -1,0 +1,48 @@
+create table m (i int, x map(varchar, bigint), k varchar);
+insert into m values (1, map {'a': 1, 'b': 2}, 'a'), (2, map {'b': 5}, 'a'), (3, map {}, 'z'), (4, null, 'a'), (5, map {'c': null, 'a b': 7}, null), (6, map {'a': 1, 'b': 2}, 'b'), (7, map {'it''s': 3, '{x': 4}, '{x');
+-- end setup
+-- check
+select * from m order by i;
+select i, typeof(x), x::varchar from m where i < 3 order by i;
+select x['a'], x['b'], x[k], x.a from m order by i;
+select map {'a': 1, 'b': 2}, map(['a', 'b'], [1, 2]), map(), map {}, typeof(map {'a': 2.5}), typeof(map());
+select map {1: 'x', 2: null}, map {date '2024-01-01': [1, 2]}, map {'k': {'a': 1}}, map {[1, 2]: 3}, map {{'a': 1}: map {'b': 2}};
+select map {'a, b': 'c, d', 'e=f': ' g ', '': '', 'null': 'NULL', '"q"': 'it''s'};
+select map_keys(x), map_values(x), cardinality(x) from m order by i;
+select map_entries(x) from m order by i;
+select map_contains(x, 'a'), map_contains(x, k), map_contains_value(x, 2), map_contains_entry(x, 'a', 1) from m order by i;
+select map_extract(x, 'a'), element_at(x, 'a'), map_extract_value(x, 'a') from m order by i;
+select map_concat(x, map {'b': 9::bigint, 'new': 0::bigint}) from m order by i;
+select map_concat(map {'a': 1}, map {'a': 2, 'c': 3}, map {'c': 4});
+select map_from_entries([{'k': 'a', 'v': 1}, {'k': 'b', 'v': 2}]), map_from_entries([('x', 1), ('y', 2)]);
+select x = map {'a': 1, 'b': 2}, x = map {'b': 2, 'a': 1}, x is distinct from map {'b': 5} from m order by i;
+select x, count(*), min(i) from m group by x order by min(i);
+select count(distinct x) from m;
+select distinct x from m order by x;
+select i from m order by x, i;
+select min(x), max(x), first(x order by i), arg_max(x, i), mode(x) from m;
+select list(x order by i) from m where i < 4;
+select a.i, b.i from m a join m b on a.x = b.x order by 1, 2;
+select i, lag(x) over (order by i) from m order by i;
+select [map {'a': 1}, null, map {'b': 2}], {'m': map {'a': 1}};
+select [map {'a': 1}][1]['a'], {'m': map {'a': 1}}.m['a'];
+select to_json(x), to_json(map {1: [2, 3]}), to_json({'m': x}) from m order by i;
+select map {'a': 1, 'b': 2}::map(varchar, double), map {1: '5'}::map(varchar, int), map {'a': 1}::varchar;
+select '{a=1, b=2}'::map(varchar, int), '{}'::map(varchar, int), '{1=[1, 2], 2=NULL}'::map(int, int[]), '{"a b"=1, ''c,d''=2}'::map(varchar, int);
+select try_cast('{a=x}' as map(varchar, int)), try_cast('a' as map(varchar, int)), null::map(varchar, int);
+select coalesce(x, map {'none': 0}), x is null, case when i = 1 then x end from m order by i;
+select x from m union select map {'b': 5} order by x;
+select x from m union all select map {'z': i} from m where i = 1 order by 1;
+select i, x[k] + 1 from m where x[k] is not null order by i;
+select unnest(map_entries(x)) from m where i = 1;
+select i, unnest(map_keys(x)) from m order by 1, 2;
+select list_transform(map_entries(x), lambda e: e.key || e.value) from m where i < 4 order by i;
+select map([1, 2], ['a', 'b'])[1], map([1, 2], ['a', 'b'])[3], map {'a': null}['a'];
+select map(list(k order by i), list(i order by i)) from m where i in (1, 7);
+select map(null, null), map([], []), cardinality(map());
+select map {'a': interval '1 day'}, map {timestamp '2024-01-01': time '10:00'}, map {'b': 'x'::blob};
+select map {1: 1, 2: 2} < map {1: 1, 3: 0}, map {'a': 1} > map {};
+select map_extract(map {'a': 1}, null), map_contains_value(map {'a': null}, null), map_contains_entry(map {'a': null}, 'a', null), map_concat(null::map(int, int), map {1: 2}), map_contains(null::map(int, int), 1);
+-- check
+create table n (x map(int, varchar[]) default map {0: ['z']}, i int); insert into n (i) values (1); insert into n values (map {1: ['a', 'b'], 2: []}, 2), (null, 3); update n set x = map {5: null} where i = 3; select *, x[1], x[1][2] from n order by i;
+create table n as select x, i from m where i < 4; insert into n values (map {'q': 1}, 9); select * from n order by i;

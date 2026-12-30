@@ -18,7 +18,7 @@ pub fn order_bits(a: Arg, i: u64) -> u64 {
             float_order(a.floats[i])
         }
         .Bool => a.bools[i].to_u64()
-        .Str | .Json | .List { .. } | .Struct { .. } => text_bits(a.text(i), 0)
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => text_bits(a.text(i), 0)
         _ => a.ints[i].to_u64() ^ 0x8000000000000000
     }
 }

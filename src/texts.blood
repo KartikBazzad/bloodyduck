@@ -50,8 +50,8 @@ pub fn Db.open_texts(mut db: Db, u: FileUse, key: FileArgs, want: Vec<ColDef>, a
         }
         db.texts.push_linear(TextFile { path: paths[i].clone(), map })
     }
-    let s = if json { json_set(db.texts.view_linear()[first..], first, keep, folders, key, want, db.named)? }
-        else { text_set(db.texts.view_linear()[first..], first, keep, folders, key, want, db.named)? }
+    let s = if json { json_set(db.texts.view_linear()[first..], first, keep, folders, key, want, db.named, db.zone.clone())? }
+        else { text_set(db.texts.view_linear()[first..], first, keep, folders, key, want, db.named, db.zone.clone())? }
     s.at = at
     db.csvs.push(move s)
 }
@@ -73,7 +73,7 @@ priv fn text_start(path: str, key: FileArgs, json: bool) -> Vec<u8> needs { File
 fn in_file(m: str, files: [TextFile], at: u64) -> Error { Error.new(if files.len() == 1 { m.clone() } else { "$m (\"${files[at].path}\")" }) }
 
 /// Finds out about the columns of files, which are in `Db.texts` from `first` on, and cuts them.
-priv fn text_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folders, key: FileArgs, want: Vec<ColDef>, virt: bool) -> TextSet needs { std.tasks.Tasks, Spill } fails { Error } {
+priv fn text_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folders, key: FileArgs, want: Vec<ColDef>, virt: bool, zone: Vec<u8>) -> TextSet needs { std.tasks.Tasks, Spill } fails { Error } {
     let looks: Vec<Look> = []
     let ids: Vec<u64> = Vec.from_fn(files.len(), { i => i })
     let found = std.tasks.par_map_dynamic(ids, 1, { i => let r: Result<Look, Error> = try look(files[i].map.view_of(), key.header, key.delim, want); r })
@@ -90,7 +90,7 @@ priv fn text_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folder
     let set = if want.len() > 0 {
         FileSet { key: key.clone(), cols: [SetCol { name: c.name.clone(), ty: c.ty.clone() } for c in want], parts: [SetPart { cols: Vec.from_fn(want.len(), { i => i }) } for _ in from] }
     } else { unite(key, [Head { path: files[k].path.clone(), cols: looks[k].cols.clone(), at: k } for k in from], folders, true, virt)? }
-    for c in mut set.cols { if c.ty == .Null { c.ty = .Str } }
+    for c in mut set.cols { c.ty = if c.ty == .Null { .Str } else { c.ty.in_zone(zone) } }
     let out = TextSet { at: NONE, set, guessed: want.len() == 0 }
     out.set.total = files.len()
     let total: u64 = 0
@@ -241,7 +241,7 @@ priv fn files_with(all: Vec<str>) -> Vec<TextFile> {
 test "CSV guesses names and types and handles quotes" {
     let files = files_with(["id,name,when,score\n1,\"Ann, \"\"A\"\"\",2024-01-02,1.5\n2,,2024-01-03,2\n"])
     let got: Result<Chunk, Error> = provide { std.tasks.Tasks.Deterministic, Spill.None } { try {
-        let s = text_set(files.view_linear(), 0, [true], Folders {}, FileArgs { hive: .Some(false) }, [], false)?
+        let s = text_set(files.view_linear(), 0, [true], Folders {}, FileArgs { hive: .Some(false) }, [], false, [])?
         assert s.set.cols.len() == 4 && s.set.cols[1].name == "name"
         assert s.set.cols[0].ty == .Int && s.set.cols[2].ty == .Date && s.set.cols[3].ty == .Float
         s.read(files.view_linear(), 0, [1, 3])?

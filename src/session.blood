@@ -74,13 +74,27 @@ pub fn run_showing(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
 priv fn changes_rows(k: StmtKind) -> bool { k is .CreateTable | .Alter | .Insert | .CopyFrom | .Delete | .Update }
 
 /// Changes a setting, as in DuckDB.
-priv fn change_setting(name: str, value: str) -> str needs { Spill } fails { Error } {
+priv fn change_setting(mut db: Db, name: str, value: str) -> str needs { Files, Spill } fails { Error } {
     if same(name, "memory_limit") || same(name, "max_memory") {
         Spill.set_limit(parse_size(value)?)
         return "memory_limit is ${if Spill.limit() == NONE { "off" } else { show_size(Spill.limit()) }}"
     }
     if same(name, "temp_directory") { Spill.set_folder(value); return "temp_directory is \"$value\"" }
-    fail Error.new("Catalog Error: there is no setting \"$name\"; memory_limit and temp_directory can be set")
+    if same(name, "timezone") {
+        db.zone = if same(value, "default") { db.home.clone() } else { find_zone(value, db.home)? }
+        return "TimeZone is ${zone_name(db.zone)}"
+    }
+    fail no_setting(name)
+}
+
+priv fn no_setting(name: str) -> Error { Error.new("Catalog Error: there is no setting \"$name\"; the settings are memory_limit, temp_directory and TimeZone") }
+
+/// What current_setting() says.
+pub fn setting(db: Db, name: str) -> str needs { Spill } fails { Error } {
+    if same(name, "timezone") { return zone_name(db.zone) }
+    if same(name, "memory_limit") || same(name, "max_memory") { return if Spill.limit() == NONE { "none" } else { show_size(Spill.limit()) } }
+    if same(name, "temp_directory") { return Spill.folder() }
+    fail no_setting(name)
 }
 
 /// A number of bytes such as 500MB or 1.5 GiB. "none" is no limit.
@@ -135,7 +149,7 @@ priv fn run_linking(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, boo
             if !reads_parquet(f.from.name) { db.open_texts(f, key, [], f.from.at, reads_json(f.from.name))?; continue }
             let paths = all_files(key.paths)?
             let folders = folders_of(key, paths)?
-            let first = db.open_files([paths[0].clone()], paths.len() > 1)?
+            let first = db.open_files([paths[0].clone()], paths.len() > 1, key.as_text)?
             let keep = wanted_files(db, f, key, paths, folders, [c.name.clone() for c in db.links.view_linear()[first[0]].pq.cols])
             db.link(key, f.from.at, paths, folders, keep)?
         }
@@ -307,7 +321,7 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             Outcome { rel: .Some(table_of(["name", "rows"], [text_column(names), move rows])) }
         }
         .Checkpoint => Outcome { note: "checkpoint", dirty: true }
-        .Set => Outcome { note: change_setting(s.name, s.value)? }
+        .Set => Outcome { note: change_setting(mut db, s.name, s.value)? }
         .Begin | .Commit | .Rollback => Outcome {}
     }
 }

@@ -1,0 +1,345 @@
+namespace bloodyduck
+
+// Time zones. A TIMESTAMP WITH TIME ZONE is microseconds in UTC, and only what it looks like, and which day and
+// hour it is, depend on the zone of the session. The rules of that zone are part of the type, as the few
+// bytes below, so that whoever has a value to write or to read has them too. They come from the files that
+// macOS and Linux keep about time zones.
+//
+//   1 byte    how long the name is, and then the name
+//   1 byte    1 if the clocks change every year after the last entry, and then
+//             4 bytes each: seconds east of UTC in winter and in summer, and for the change to summer time and
+//             the one back: month, week and day of the week in 1 byte each and 0, and the second of the day
+//   the rest  12 bytes each: from which second on, and how many seconds east of UTC it is then
+//
+// No bytes at all are UTC.
+
+const RULE_BYTES: u64 = 24
+const ENTRY: u64 = 12
+
+/// Where the entries of a zone start.
+priv fn entries_at(z: [u8]) -> u64 { let i = 1 + z[0].to_u64(); if z[i] == 1 { i + 1 + RULE_BYTES } else { i + 1 } }
+
+pub fn zone_name(z: [u8]) -> str { if z.len() == 0 { "UTC" } else { std.text.from_utf8_lossy(z[1..1 + z[0].to_u64()]) } }
+
+/// Seconds east of UTC at a second in UTC.
+priv fn offset_at(z: [u8], t: i64) -> i64 {
+    if z.len() == 0 { return 0 }
+    let from = entries_at(z)
+    let n = (z.len() - from) / ENTRY
+    // The last entry that is not after `t`. The first one is for all times before the second.
+    let lo: u64 = 0
+    let hi = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if std.bytes.load_i64_be(z, from + mid * ENTRY) <= t { lo = mid } else { hi = mid }
+    }
+    let i = 1 + z[0].to_u64()
+    if lo == n - 1 && z[i] == 1 && (n == 1 || t >= std.bytes.load_i64_be(z, from + lo * ENTRY)) { return rule_offset(z[i + 1..i + 1 + RULE_BYTES], t) }
+    std.bytes.load_i32_be(z, from + lo * ENTRY + 8).to_i64()
+}
+
+/// The second, by the clock before it, at which the clocks change in year `y`.
+priv fn change_at(r: [u8], y: i64) -> i64 {
+    let (m, w, d) = (r[0].to_i64(), r[1].to_i64(), r[2].to_i64())
+    let first = days_from_civil(y, m, 1)
+    let day = first + (d - (first + 4).rem_floor(7)).rem_floor(7) + (w - 1) * 7
+    while day >= first + days_in_month(y, m) { day -= 7 }
+    day * 86400 + std.bytes.load_i32_be(r, 4).to_i64()
+}
+
+priv fn rule_offset(r: [u8], t: i64) -> i64 {
+    let winter = std.bytes.load_i32_be(r, 0).to_i64()
+    let summer = std.bytes.load_i32_be(r, 4).to_i64()
+    let y = civil_from_days((t + winter).div_floor(86400)).y
+    let on = change_at(r[8..16], y) - winter
+    let off = change_at(r[16..24], y) - summer
+    // South of the equator summer is around the new year.
+    let is_summer = if on < off { t >= on && t < off } else { t >= on || t < off }
+    if is_summer { summer } else { winter }
+}
+
+/// Microseconds in UTC as the clocks in the zone show them.
+pub fn to_local(z: [u8], us: i64) -> i64 { if z.len() == 0 { us } else { us.wrapping_add(offset_at(z, us.div_floor(1000000)) * 1000000) } }
+
+/// The other way. A time that the clocks show twice is the later one, and one they skip is as long after the
+/// change as it seems to be, as in DuckDB.
+pub fn from_local(z: [u8], us: i64) -> i64 {
+    if z.len() == 0 { return us }
+    let t = us.div_floor(1000000)
+    let before = offset_at(z, t.wrapping_sub(86400 + 50400))
+    let after = offset_at(z, t.wrapping_add(86400 + 43200))
+    // The offset that is farther west gives the later time.
+    let late = std.num.min(before, after)
+    let early = std.num.max(before, after)
+    let off = if offset_at(z, t.wrapping_sub(late)) == late { late } else if offset_at(z, t.wrapping_sub(early)) == early { early } else { before }
+    us.wrapping_sub(off * 1000000)
+}
+
+/// The moment `days` days after another, when the clocks show the same. If they do so twice on that day, it is the one with the
+/// same distance to UTC as at the start, and if they never do, it is as much later as the clocks have skipped.
+pub fn days_later(z: [u8], us: i64, days: i64) -> i64 {
+    let t = us + days * 86400000000
+    if z.len() == 0 || to_local(z, t) == to_local(z, us) + days * 86400000000 { t } else { from_local(z, to_local(z, us) + days * 86400000000) }
+}
+
+/// `+05:30`, or `-04`.
+pub fn write_offset(mut out: Vec<u8>, z: [u8], us: i64) {
+    let off = if z.len() == 0 { 0 } else { offset_at(z, us.div_floor(1000000)) }
+    out.push(if off < 0 { '-' } else { '+' })
+    let m = off.abs() / 60
+    push_two(mut out, m / 60)
+    if m % 60 != 0 { out.push(':'); push_two(mut out, m % 60) }
+}
+
+priv fn push_two(mut out: Vec<u8>, n: i64) { out.push('0' + (n / 10 % 10).to_u8()); out.push('0' + (n % 10).to_u8()) }
+
+/// Seconds east of UTC in microseconds, for extract(timezone ...).
+pub fn zone_offset(z: [u8], us: i64) -> i64 { if z.len() == 0 { 0 } else { offset_at(z, us.div_floor(1000000)) } }
+
+pub fn write_zoned(mut out: Vec<u8>, z: [u8], us: i64) {
+    write_time(mut out, to_local(z, us))
+    write_offset(mut out, z, us)
+}
+
+/// Reads `+02`, `-0330`, `+05:30:10` or `Z` at the end of a time, as seconds.
+pub fn read_offset(s: [u8]) -> Option<i64> {
+    if s.len() == 1 && s[0] | 32 == 'z' { return .Some(0) }
+    if s.len() < 2 || !(s[0] is '+' | '-') { return .None }
+    let n: i64 = 0
+    let k: u64 = 1
+    let part: u64 = 0
+    while k < s.len() {
+        if k > 1 && s[k] == ':' { k += 1 }
+        if part == 3 || k >= s.len() || !is_digit(s[k]) { return .None }
+        let x = (s[k] - '0').to_i64()
+        k += 1
+        if k < s.len() && is_digit(s[k]) { x = x * 10 + (s[k] - '0').to_i64(); k += 1 } else if part > 0 { return .None }
+        if part > 0 && x > 59 { return .None }
+        n = n * 60 + x
+        part += 1
+    }
+    for _ in part..3 { n *= 60 }
+    if n > 18 * 3600 { return .None }
+    .Some(if s[0] == '-' { -n } else { n })
+}
+
+/// Whether a text about a time says in which zone it is.
+pub fn ends_in_zone(s: [u8]) -> bool { zone_start(s) < s.len() }
+
+/// Where a text about a time has its zone: `+02`, `Z`, `UTC` or a name. Its length if there is none.
+pub fn zone_start(s: [u8]) -> u64 {
+    // What comes before is a date, and after the first `:` only digits, colons and a point are part of the time.
+    let i: u64 = 0
+    while i < s.len() && s[i] != ':' { i += 1 }
+    while i < s.len() && (is_digit(s[i]) || s[i] == ':' || s[i] == '.') { i += 1 }
+    i
+}
+
+/// A text as microseconds in UTC. Without a zone of its own it is a time in `z`.
+pub fn parse_with_zone(s: [u8], z: [u8]) -> Option<i64> {
+    let i = zone_start(s)
+    let .Some(local) = parse_time(s[..i]) else { return .None }
+    let rest = trim_bytes(s[i..])
+    if rest.len() == 0 { return .Some(from_local(z, local)) }
+    if read_offset(rest) is .Some(off) { return .Some(local - off * 1000000) }
+    let name = std.text.from_utf8_lossy(rest).lower()
+    if one_of(name, ["utc", "gmt", "zulu", "etc/utc", "etc/gmt"]) { return .Some(local) }
+    .None
+}
+
+// ---------------------------------------------------------------- the files
+
+/// Reads one of the files that systems have about time zones: https://www.rfc-editor.org/rfc/rfc9636
+pub fn read_zone(name: str, d: [u8]) -> Option<Vec<u8>> {
+    if name.len() > 255 || d.len() < 44 || !std.bytes.eq(d[0..4], b"TZif") || d[4] < '2' { return .None }
+    // The first part has the same with 32 bits.
+    let old: [i64; 6] = head_of_part(d, 0)
+    let at = 44 + old[3] * 5 + old[4] * 6 + old[5] + old[2] * 8 + old[1] + old[0]
+    if at < 0 || at + 44 > d.len().to_i64() { return .None }
+    let h = head_of_part(d, at.to_u64())
+    let (times, kinds) = (h[3].to_u64(), h[4].to_u64())
+    let i = at.to_u64() + 44
+    let end = i + times * 9 + kinds * 6 + h[5].to_u64() + h[2].to_u64() * 12 + h[1].to_u64() + h[0].to_u64()
+    if kinds == 0 || end > d.len() { return .None }
+    let which = i + times * 8
+    let types = which + times
+    let out: Vec<u8> = [name.len().to_u8()]
+    out.push_str(name)
+    let rule: Option<Vec<u8>> = if end < d.len() && d[end] == '\n' { read_rule(d[end + 1..std.bytes.find_byte(d, end + 1, d.len(), '\n')]) } else { .None }
+    match rule { .Some(r) => { out.push(1); out.push_bytes(r) }, .None => out.push(0) }
+    out.push_u64_be(std.i64.MIN.to_u64())
+    out.push_bytes(d[types..types + 4])
+    for k in 0..times {
+        let ty = d[which + k].to_u64()
+        if ty >= kinds { return .None }
+        out.push_bytes(d[i + k * 8..i + k * 8 + 8])
+        out.push_bytes(d[types + ty * 6..types + ty * 6 + 4])
+    }
+    .Some(out)
+}
+
+/// How many there are of what, in the order of the file.
+priv fn head_of_part(d: [u8], at: u64) -> [i64; 6] {
+    let out: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    for k in 0..6 { out[k] = std.bytes.load_u32_be(d, at + 20 + k * 4).to_i64() }
+    out
+}
+
+/// `EST5EDT,M3.2.0,M11.1.0`: how it goes on after the last change in the file. None if the clocks stay.
+priv fn read_rule(s: [u8]) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    skip_zone_name(s, mut i)
+    let winter = read_hours(s, mut i) ?? return .None
+    if i >= s.len() || s[i] == ',' { return .None }
+    skip_zone_name(s, mut i)
+    let summer = if i < s.len() && s[i] != ',' { read_hours(s, mut i) ?? return .None } else { winter - 3600 }
+    let out: Vec<u8> = []
+    // Here the hours are those west of UTC.
+    out.push_u32_be((-winter).to_i32().to_u32())
+    out.push_u32_be((-summer).to_i32().to_u32())
+    for _ in 0..2 {
+        if i + 1 >= s.len() || s[i] != ',' || s[i + 1] != 'M' { return .None }
+        i += 2
+        for k in 0..3 {
+            if k > 0 { if i >= s.len() || s[i] != '.' { return .None }; i += 1 }
+            let n: u8 = 0
+            while i < s.len() && is_digit(s[i]) && n < 13 { n = n * 10 + (s[i] - '0'); i += 1 }
+            if n > 12 || (k < 2 && n == 0) || (k == 1 && n > 5) || (k == 2 && n > 6) { return .None }
+            out.push(n)
+        }
+        out.push(0)
+        let time: i64 = 7200
+        if i < s.len() && s[i] == '/' { i += 1; time = read_hours(s, mut i) ?? return .None }
+        out.push_u32_be(time.to_i32().to_u32())
+    }
+    .Some(out)
+}
+
+/// `EST`, or `<+0330>`.
+priv fn skip_zone_name(s: [u8], mut i: u64) {
+    if i < s.len() && s[i] == '<' { while i < s.len() && s[i] != '>' { i += 1 }; i = std.num.min(i + 1, s.len()); return }
+    while i < s.len() && ((s[i] | 32) >= 'a' && (s[i] | 32) <= 'z') { i += 1 }
+}
+
+/// `5`, `-3:30` or `+1:00:10` as seconds.
+priv fn read_hours(s: [u8], mut i: u64) -> Option<i64> {
+    let minus = i < s.len() && s[i] == '-'
+    if i < s.len() && s[i] is '-' | '+' { i += 1 }
+    let n: i64 = 0
+    let unit: i64 = 3600
+    loop {
+        if i >= s.len() || !is_digit(s[i]) { return .None }
+        let x: i64 = 0
+        while i < s.len() && is_digit(s[i]) && x < 1000 { x = x * 10 + (s[i] - '0').to_i64(); i += 1 }
+        n += x * unit
+        if unit == 1 || i >= s.len() || s[i] != ':' { break }
+        i += 1
+        unit = unit / 60
+    }
+    .Some(if minus { -n } else { n })
+}
+
+const ZONE_FOLDERS: [str; 3] = ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo"]
+
+/// The zone with this name, whatever its case. `known` is one that needs no files.
+pub fn find_zone(name: str, known: Vec<u8>) -> Vec<u8> needs { Files } fails { Error } {
+    if one_of(name.lower(), ["utc", "gmt", "etc/utc", "zulu"]) { return [] }
+    if same(name, zone_name(known)) { return known.clone() }
+    let unknown = Error.new("Not implemented Error: Unknown TimeZone '$name'")
+    // It becomes part of a path.
+    let parts: Vec<str> = [p.clone() for p in name.split("/")]
+    let fine = parts.len() <= 3 && parts.all({ p => p.len() > 0 && !p.starts_with(".") }) && std.bytes.of_str(name).all({ c => is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'z') || c is '/' | '_' | '-' | '+' })
+    if !fine { fail unknown }
+    let any = false
+    for folder in ZONE_FOLDERS {
+        let path = folder.clone()
+        let real: Vec<str> = []
+        for p in parts {
+            let all = Files.names(path) catch { Error { .. } => break }
+            any = any || all.len() > 0
+            // Two names can differ only in their case, so the exact one goes first.
+            let k = all.find_index({ x => x == p }) ?? (all.find_index({ x => same(x, p) }) ?? break)
+            real.push(all[k].clone())
+            path = "$path/${all[k]}"
+        }
+        if real.len() < parts.len() { continue }
+        let d = Files.read(path) catch { Error { .. } => continue }
+        if read_zone(std.text.join(real, "/"), d) is .Some(z) { return z.clone() }
+    }
+    if !any { fail Error.new("Not implemented Error: '$name' is not known here, only UTC${if known.len() == 0 { "" } else { " and ${zone_name(known)}" }}") }
+    fail unknown
+}
+
+/// The zone this computer is in: what TZ says, or else where /etc/localtime leads. `path` is that place.
+pub fn system_zone(told: str, path: str) -> Vec<u8> needs { Files } {
+    let name = if told.starts_with(":") { told[1..].clone() } else { told.clone() }
+    if name.len() == 0 || name.starts_with("/") {
+        let from = if name.len() > 0 { name.clone() } else { path.clone() }
+        let at: Option<u64> = try from.find("zoneinfo/")
+        name = from[(at ?? return []) + 9..].clone()
+        if name.starts_with("posix/") || name.starts_with("right/") { name = name[6..].clone() }
+    }
+    find_zone(name, []) catch { Error { .. } => [] }
+}
+
+/// A zone in which the clocks never change, for tests and for the browser.
+pub fn fixed_zone(name: str, seconds: i64) -> Vec<u8> {
+    if seconds == 0 { return [] }
+    let out: Vec<u8> = [name.len().to_u8()]
+    out.push_str(name)
+    out.push(0)
+    out.push_u64_be(std.i64.MIN.to_u64())
+    out.push_u32_be(seconds.to_i32().to_u32())
+    out
+}
+
+/// A zone with the rule of New York since 2007 and nothing before.
+priv fn test_zone(rule: str) -> Vec<u8> {
+    let out: Vec<u8> = [1, 'T', 1]
+    out.push_bytes(read_rule(std.bytes.of_str(rule)) ?? [])
+    out.push_u64_be(std.i64.MIN.to_u64())
+    out.push_u32_be(0)
+    out
+}
+
+priv fn zoned(z: Vec<u8>, s: str) -> str {
+    let us = parse_with_zone(std.bytes.of_str(s), z) ?? return "nothing"
+    let out: Vec<u8> = []
+    write_zoned(mut out, z, us)
+    std.text.from_utf8_lossy(out)
+}
+
+test "clocks change twice a year" {
+    let ny = test_zone("EST5EDT,M3.2.0,M11.1.0")
+    for x in [("2024-07-01 12:00", "2024-07-01 12:00:00-04"), ("2024-01-01 12:00", "2024-01-01 12:00:00-05"), ("2024-03-10 02:30", "2024-03-10 03:30:00-04"), ("2024-11-03 01:30", "2024-11-03 01:30:00-05"), ("2024-11-03 05:30+00", "2024-11-03 01:30:00-04"), ("2024-11-03 06:30Z", "2024-11-03 01:30:00-05"), ("2500-07-01 00:00 UTC", "2500-06-30 20:00:00-04"), ("2024-03-10 07:00+00:00", "2024-03-10 03:00:00-04"), ("2024-03-10 06:59:59.5+00", "2024-03-10 01:59:59.5-05")] { assert zoned(ny, x.0) == x.1 }
+    // South of the equator, and east of Greenwich.
+    let sydney = test_zone("AEST-10AEDT,M10.1.0,M4.1.0/3")
+    for x in [("2024-01-01 12:00", "2024-01-01 12:00:00+11"), ("2024-07-01 12:00", "2024-07-01 12:00:00+10"), ("2024-04-07 02:30", "2024-04-07 02:30:00+10"), ("2024-10-06 02:30", "2024-10-06 03:30:00+11")] { assert zoned(sydney, x.0) == x.1 }
+    let india = fixed_zone("Asia/Kolkata", 19800)
+    assert zoned(india, "2024-01-01 00:00") == "2024-01-01 00:00:00+05:30" && zoned(india, "2024-01-01 00:00-01:15") == "2024-01-01 06:45:00+05:30"
+    assert zoned([], "2024-01-01 00:00+02") == "2023-12-31 22:00:00+00" && zone_name([]) == "UTC" && zone_name(india) == "Asia/Kolkata"
+    for s in ["2024-01-01 00:00+", "2024-01-01 00:00+1:2", "2024-01-01 00:00 Mars", "2024-01-01 00:00+99", "+02", ""] { assert zoned([], s) == "nothing" }
+}
+
+test "every beginning of a zone file is refused or read" {
+    // One part with nothing in it, and one with one change.
+    let d: Vec<u8> = []
+    d.push_str("TZif2")
+    for _ in 0..39 { d.push(0) }
+    d.push_str("TZif2")
+    for _ in 0..15 { d.push(0) }
+    for n in [0u32, 0, 0, 1, 2, 4] { d.push_u32_be(n) }
+    d.push_u64_be(1000)
+    d.push(1)
+    d.push_u32_be(3600)
+    d.push_u16_le(0)
+    d.push_u32_be(7200)
+    d.push_u16_le(0)
+    d.push_str("LMT\0")
+    let whole = d.len()
+    d.push_str("\nCET-1CEST,M3.5.0,M10.5.0/3\n")
+    let z = read_zone("X/Y", d) ?? []
+    assert zone_name(z) == "X/Y" && to_local(z, 0) == 3600000000 && to_local(z, 1000000000) == 1000000000 + 3600000000
+    for n in 0..whole { assert read_zone("X", d[..n]).is_none() }
+    for n in whole..d.len() { let _ = read_zone("X", d[..n]) }
+}

@@ -10,14 +10,23 @@ pub struct Error { pub msg: str }
 
 pub fn Error.new(move msg: str) -> Error { Error { msg } }
 
-/// What a column holds. Lists and structs are bytes, see `nested.blood`.
-@derive(Eq)
+/// What a column holds. Lists, maps and structs are bytes, see `nested.blood`. `Time` is a TIMESTAMP and
+/// `Clock` a TIME, in microseconds.
 pub enum Type {
-    Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 }
+    Null, Bool, Int, Float, Str, Date, Time, Clock, Dec { w: u8, s: u8 }
+    /// Bytes, a BLOB.
+    Blob
+    /// An INTERVAL, see `spans.blood`.
+    Span
+    /// A TIMESTAMP WITH TIME ZONE: microseconds in UTC. `of` is the zone it is shown in, see `zones.blood`,
+    /// which is of the session and not of the value. So it makes no difference to what is equal.
+    Zoned { of: Vec<u8> }
     /// Text that is a JSON value.
     Json
     /// `of` is the type of the elements, written as `Type.shape` does.
     List { of: Vec<u8> }
+    /// The same as a list of structs with a `key` and a `value`, and `of` is what it is there.
+    Map { of: Vec<u8> }
     /// `of` are its fields, each with the length of its name in 2 bytes, the name, and the type. The
     /// fields of `row(1, 2)` have empty names.
     Struct { of: Vec<u8> }
@@ -28,11 +37,29 @@ pub struct Member { pub name: str, pub ty: Type }
 
 /// A type without what is inside it, which is all that most loops over values need.
 @derive(Copy, Eq)
-pub enum Kind { Null, Bool, Int, Float, Str, Date, Time, Dec { w: u8, s: u8 }, Json, List, Struct }
+pub enum Kind { Null, Bool, Int, Float, Str, Date, Time, Clock, Zoned, Span, Blob, Dec { w: u8, s: u8 }, Json, List, Map, Struct }
+
+impl std.Eq for Type {
+    fn eq(a: Type, b: Type) -> bool {
+        match a {
+            .List { of } => match b { .List { of: x } => same_shape(of, x), _ => false }
+            .Map { of } => match b { .Map { of: x } => same_shape(of, x), _ => false }
+            .Struct { of } => match b { .Struct { of: x } => same_shape(of, x), _ => false }
+            _ => a.kind() == b.kind()
+        }
+    }
+}
+
+/// Whether two types are the same but for time zones.
+priv fn same_shape(a: [u8], b: [u8]) -> bool {
+    if std.bytes.eq(a, b) { return true }
+    if std.bytes.find_byte_opt(a, S_ZONED).is_none() || std.bytes.find_byte_opt(b, S_ZONED).is_none() { return false }
+    Type.Struct { of: a.to_vec() }.bare().shape() == Type.Struct { of: b.to_vec() }.bare().shape()
+}
 
 @inline
 pub fn Type.kind(t: Type) -> Kind {
-    match t { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s }, .Json => .Json, .List { .. } => .List, .Struct { .. } => .Struct }
+    match t { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Clock => .Clock, .Zoned { .. } => .Zoned, .Span => .Span, .Blob => .Blob, .Dec { w, s } => .Dec { w, s }, .Json => .Json, .List { .. } => .List, .Map { .. } => .Map, .Struct { .. } => .Struct }
 }
 
 pub fn Type.name(t: Type) -> str {
@@ -44,6 +71,11 @@ pub fn Type.name(t: Type) -> str {
         .Str => "VARCHAR"
         .Date => "DATE"
         .Time => "TIMESTAMP"
+        .Clock => "TIME"
+        .Zoned { .. } => "TIMESTAMP WITH TIME ZONE"
+        .Span => "INTERVAL"
+        .Blob => "BLOB"
+        .Map { .. } => { let ms = t.item().members(); "MAP(${inner_name(ms[0].ty)}, ${inner_name(ms[1].ty)})" }
         .Dec { w, s } => "DECIMAL($w,$s)"
         .Json => "JSON"
         .List { .. } => "${inner_name(t.item())}[]"
@@ -70,7 +102,12 @@ pub fn Type.shape(t: Type) -> Vec<u8> {
         .Time => [6]
         .Dec { w, s } => [7, w, s]
         .Json => [S_JSON]
+        .Blob => [S_BLOB]
+        .Clock => [S_CLOCK]
+        .Span => [S_SPAN]
+        .Zoned { of } => { let out: Vec<u8> = [S_ZONED]; out.push_u32_le(of.len().to_u32()); out.push_bytes(of); out }
         .List { of } => { let out: Vec<u8> = [S_LIST]; out.push_bytes(of); out }
+        .Map { of } => { let out: Vec<u8> = [S_MAP]; out.push_bytes(of); out }
         // The size comes first, to get past it in one step.
         .Struct { of } => { let out: Vec<u8> = [S_STRUCT]; out.push_u32_le(of.len().to_u32()); out.push_bytes(of); out }
     }
@@ -84,12 +121,17 @@ pub const S_DECIMAL: u8 = 7
 pub const S_LIST: u8 = 8
 pub const S_STRUCT: u8 = 9
 pub const S_JSON: u8 = 10
+pub const S_BLOB: u8 = 11
+pub const S_CLOCK: u8 = 12
+pub const S_ZONED: u8 = 13
+pub const S_SPAN: u8 = 14
+pub const S_MAP: u8 = 15
 
 /// Where the type that starts at `at` ends.
 pub fn shape_end(s: [u8], at: u64) -> u64 {
     let i = at
-    while s[i] == S_LIST { i += 1 }
-    if s[i] == S_STRUCT { i + 5 + std.bytes.load_u32_le(s, i + 1).to_u64() } else if s[i] == S_DECIMAL { i + 3 } else { i + 1 }
+    while s[i] == S_LIST || s[i] == S_MAP { i += 1 }
+    if s[i] == S_STRUCT || s[i] == S_ZONED { i + 5 + std.bytes.load_u32_le(s, i + 1).to_u64() } else if s[i] == S_DECIMAL { i + 3 } else { i + 1 }
 }
 
 /// The fields of a struct.
@@ -121,6 +163,9 @@ pub fn shape_ok(s: [u8], deep: u64) -> bool {
     match s[0] {
         S_DECIMAL => s.len() == 3 && s[1] >= 1 && s[1] <= 38 && s[2] <= s[1]
         S_LIST => shape_ok(s[1..], deep + 1)
+        S_MAP => s.len() > 1 && s[1] == S_STRUCT && shape_ok(s[1..], deep + 1) && type_of_shape(s[1..]).members().len() == 2
+        // Files know nothing of the zone of a session.
+        S_ZONED => s.len() == 5 && std.bytes.load_u32_le(s, 1) == 0
         S_STRUCT => {
             if s.len() < 5 || s.len() != 5 + std.bytes.load_u32_le(s, 1).to_u64() { return false }
             let i: u64 = 5
@@ -129,15 +174,15 @@ pub fn shape_ok(s: [u8], deep: u64) -> bool {
                 i += 2 + std.bytes.load_u16_le(s, i).to_u64()
                 // The end of a type can only be asked for if it is inside.
                 let k = i
-                while k < s.len() && s[k] == S_LIST { k += 1 }
-                if k >= s.len() || (s[k] == S_STRUCT && k + 5 > s.len()) { return false }
+                while k < s.len() && (s[k] == S_LIST || s[k] == S_MAP) { k += 1 }
+                if k >= s.len() || ((s[k] == S_STRUCT || s[k] == S_ZONED) && k + 5 > s.len()) { return false }
                 let end = shape_end(s, i)
                 if end > s.len() || !shape_ok(s[i..end], deep + 1) { return false }
                 i = end
             }
             true
         }
-        _ => s.len() == 1 && (s[0] < S_DECIMAL || s[0] == S_JSON)
+        _ => s.len() == 1 && (s[0] < S_DECIMAL || s[0] is S_JSON | S_BLOB | S_CLOCK | S_SPAN)
     }
 }
 
@@ -152,7 +197,12 @@ pub fn type_of_shape(s: [u8]) -> Type {
         6 => .Time
         7 => .Dec { w: s[1], s: s[2] }
         S_JSON => .Json
+        S_BLOB => .Blob
+        S_CLOCK => .Clock
+        S_SPAN => .Span
+        S_ZONED => .Zoned { of: s[5..shape_end(s, 0)].to_vec() }
         S_LIST => .List { of: s[1..shape_end(s, 0)].to_vec() }
+        S_MAP => .Map { of: s[1..shape_end(s, 0)].to_vec() }
         S_STRUCT => .Struct { of: s[5..shape_end(s, 0)].to_vec() }
         _ => .Null
     }
@@ -160,39 +210,68 @@ pub fn type_of_shape(s: [u8]) -> Type {
 
 /// Types stored as bytes that sort and compare as they are.
 @inline
-pub fn Kind.is_bytes(k: Kind) -> bool { k is .Str | .Json | .List | .Struct }
+pub fn Kind.is_bytes(k: Kind) -> bool { k is .Str | .Json | .Blob | .Span | .List | .Map | .Struct }
 
 @inline
-pub fn Type.is_bytes(t: Type) -> bool { t is .Str | .Json | .List { .. } | .Struct { .. } }
+pub fn Type.is_bytes(t: Type) -> bool { t is .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } }
 
 @inline
 pub fn Type.is_list(t: Type) -> bool { t is .List { .. } }
 
 @inline
-pub fn Kind.is_int_like(k: Kind) -> bool { k is .Int | .Date | .Time | .Null | .Dec { .. } }
+pub fn Kind.is_int_like(k: Kind) -> bool { k is .Int | .Date | .Time | .Clock | .Zoned | .Null | .Dec { .. } }
 
 @inline
 pub fn Type.is_struct(t: Type) -> bool { t is .Struct { .. } }
 
-/// Whether it is a struct, or a list of them.
-pub fn Type.has_struct(t: Type) -> bool { t.is_struct() || (t.is_list() && t.item().has_struct()) }
+@inline
+pub fn Type.is_map(t: Type) -> bool { t is .Map { .. } }
 
-/// Whether there is JSON anywhere in it.
-/// Whether it is or holds a DECIMAL whose values may need 128 bits.
-pub fn Type.has_big(t: Type) -> bool { t.is_big() || (t.is_list() && t.item().has_big()) || (t.is_struct() && t.members().any({ m => m.ty.has_big() })) }
-pub fn Type.has_json(t: Type) -> bool { t == .Json || (t.is_list() && t.item().has_json()) || (t.is_struct() && t.members().any({ m => m.ty.has_json() })) }
+/// Whether it or something inside it is what `f` looks for.
+pub fn Type.holds(t: Type, f: Type -> bool) -> bool { f(t) || ((t.is_list() || t.is_map()) && t.item().holds(f)) || (t.is_struct() && t.members().any({ m => m.ty.holds(f) })) }
 
-/// The type of what is in a list.
-pub fn Type.item(t: Type) -> Type { match t { .List { of } => type_of_shape(of), _ => .Null } }
+/// The type of what is in a list, or of the entries of a map.
+pub fn Type.item(t: Type) -> Type { match t { .List { of } => type_of_shape(of), .Map { of } => type_of_shape(of), _ => .Null } }
+
+/// The type of a map from `k` to `v`.
+pub fn map_type(k: Type, v: Type) -> Type { .Map { of: struct_of([Member { name: "key", ty: k.clone() }, Member { name: "value", ty: v.clone() }]).shape() } }
+
+/// The types of the keys and of the values of a map.
+pub fn Type.key(t: Type) -> Type { let ms = t.item().members(); if ms.len() == 2 { ms[0].ty.clone() } else { .Null } }
+pub fn Type.value(t: Type) -> Type { let ms = t.item().members(); if ms.len() == 2 { ms[1].ty.clone() } else { .Null } }
+
+/// The same type with `f` in place of the types that have nothing inside them.
+pub fn Type.with_leaves(t: Type, f: Type -> Type) -> Type {
+    match t {
+        .List { .. } => t.item().with_leaves(f).listed()
+        .Map { .. } => .Map { of: t.item().with_leaves(f).shape() }
+        .Struct { .. } => struct_of([Member { name: m.name.clone(), ty: m.ty.with_leaves(f) } for m in t.members()])
+        _ => f(t)
+    }
+}
+
+/// The type with this time zone, for all that depends on one.
+pub fn Type.in_zone(t: Type, zone: Vec<u8>) -> Type {
+    if !t.has_zone() { return t.clone() }
+    t.with_leaves({ x => if x is .Zoned { .. } { Type.Zoned { of: zone.clone() } } else { x.clone() } })
+}
+
+/// Whether what it looks like depends on the time zone.
+pub fn Type.has_zone(t: Type) -> bool {
+    match t { .Zoned { .. } => true, .List { of } | .Map { of } | .Struct { of } => std.bytes.find_byte_opt(of, S_ZONED).is_some() && t.holds({ x => x is .Zoned { .. } }), _ => false }
+}
+
+/// As it is written to a file.
+pub fn Type.bare(t: Type) -> Type { t.in_zone([]) }
 
 /// The type of a list of `t`.
 pub fn Type.listed(t: Type) -> Type { .List { of: t.shape() } }
 
 /// The type of a column in a table for values of type `t`. Nothing but NULL says nothing about it.
-pub fn Type.stored(t: Type) -> Type { match t { .Null => .Int, .List { .. } => t.item().stored().listed(), .Struct { .. } => struct_of([Member { name: m.name.clone(), ty: m.ty.stored() } for m in t.members()]), _ => t.clone() } }
+pub fn Type.stored(t: Type) -> Type { match t { .Null => .Int, .List { .. } => t.item().stored().listed(), .Struct { .. } => struct_of([Member { name: m.name.clone(), ty: m.ty.stored() } for m in t.members()]), .Map { .. } => map_type(t.key().stored(), t.value().stored()), _ => t.clone() } }
 
 /// Types stored in the integer vector.
-pub fn Type.is_int_like(t: Type) -> bool { t is .Int | .Date | .Time | .Null | .Dec { .. } }
+pub fn Type.is_int_like(t: Type) -> bool { t is .Int | .Date | .Time | .Clock | .Zoned { .. } | .Null | .Dec { .. } }
 
 /// One column of values. Only the vector for `ty` is used. An empty `valid` means no nulls.
 /// A DECIMAL with more than 18 digits has its values in `ints` or in `bigs`, and the other is empty.
@@ -218,7 +297,7 @@ pub fn Column.new(ty: Type) -> Column { Column { ty: ty.clone() } }
 @derive(Copy)
 pub struct Arg {
     pub ty: Kind
-    /// What is inside a list or a struct, as in `Type`.
+    /// What is inside a list, a map or a struct, or a time zone, as in `Type`.
     pub of: [u8]
     pub len: u64
     pub ints: [i64]
@@ -232,15 +311,19 @@ pub struct Arg {
     pub top: i64
 }
 
+/// What `Type` has for `of`, or nothing.
+@inline
+pub fn Type.inside(t: Type) -> [u8] { match t { .List { of } => of, .Struct { of } => of, .Map { of } => of, .Zoned { of } => of, _ => b"" } }
+
 pub fn Column.arg(c: Column) -> Arg {
-    Arg { ty: c.ty.kind(), of: if c.ty is .List { of } { of } else if c.ty is .Struct { of } { of } else { c.bools[0..0] }, len: c.len, ints: c.ints, bigs: c.bigs, floats: c.floats, bools: c.bools, offs: c.offs, bytes: c.bytes, valid: c.valid, codes: c.codes, top: c.top }
+    Arg { ty: c.ty.kind(), of: c.ty.inside(), len: c.len, ints: c.ints, bigs: c.bigs, floats: c.floats, bools: c.bools, offs: c.offs, bytes: c.bytes, valid: c.valid, codes: c.codes, top: c.top }
 }
 
 /// Rows `from..to` without copying.
 pub fn Column.window(c: Column, from: u64, to: u64) -> Arg from { c } {
     Arg {
         ty: c.ty.kind()
-        of: if c.ty is .List { of } { of } else if c.ty is .Struct { of } { of } else { c.bools[0..0] }
+        of: c.ty.inside()
         len: to - from
         ints: some_of(c.ints, from, to)
         bigs: some_of(c.bigs, from, to)
@@ -272,7 +355,7 @@ pub fn Arg.slice(a: Arg, from: u64, to: u64) -> Arg from { a } {
 }
 
 /// The type of what is in lists.
-pub fn Arg.item(a: Arg) -> Type { if a.ty == .List { type_of_shape(a.of) } else { .Null } }
+pub fn Arg.item(a: Arg) -> Type { if a.ty is .List | .Map { type_of_shape(a.of) } else { .Null } }
 
 /// An empty column of the same type.
 pub fn Arg.blank(a: Arg) -> Column { Column { ty: a.full() } }
@@ -281,7 +364,7 @@ pub fn Arg.blank(a: Arg) -> Column { Column { ty: a.full() } }
 pub fn Arg.full(a: Arg) -> Type { a.ty.whole(a.of) }
 
 pub fn Kind.whole(k: Kind, of: [u8]) -> Type {
-    match k { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Dec { w, s } => .Dec { w, s }, .Json => .Json, .List => .List { of: of.to_vec() }, .Struct => .Struct { of: of.to_vec() } }
+    match k { .Null => .Null, .Bool => .Bool, .Int => .Int, .Float => .Float, .Str => .Str, .Date => .Date, .Time => .Time, .Clock => .Clock, .Zoned => .Zoned { of: of.to_vec() }, .Span => .Span, .Blob => .Blob, .Dec { w, s } => .Dec { w, s }, .Json => .Json, .List => .List { of: of.to_vec() }, .Map => .Map { of: of.to_vec() }, .Struct => .Struct { of: of.to_vec() } }
 }
 
 /// The part of a vector that is not used stays empty.
@@ -319,7 +402,7 @@ pub fn Column.push_from(mut c: Column, a: Arg, i: u64) {
     match c.ty {
         .Float => { c.floats.push(if ok { a.floats[i] } else { 0.0 }) }
         .Bool => { c.bools.push(if ok { a.bools[i] } else { 0 }) }
-        .Str | .Json | .List { .. } | .Struct { .. } => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => { if ok { c.push_text(a.text(i)) } else { c.push_text(b"") } }
         _ => if c.bigs.len() == 0 && a.bigs.len() == 0 { c.ints.push(if ok { a.ints[i] } else { 0 }) } else { c.push_big(if ok { a.big(i) } else { Big.of(0) }) }
     }
     c.len += 1

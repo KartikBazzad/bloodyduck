@@ -102,6 +102,8 @@ pub fn put_json(mut out: Vec<u8>, a: Arg, i: u64, numbers: bool) {
         .Struct => write_json_struct(mut out, a.text(i), a.of, numbers)
         // DuckDB turns what a DOUBLE can hold into one, and writes all digits of the rest.
         .Dec { w, s } if numbers => if w <= 15 { json_float(mut out, dec_to_f64(a.ints[i], s)) } else { write_big(mut out, a.big(i), if w == s { w + 1 } else { w }, s) }
+        .Blob => { let t: Vec<u8> = []; write_value(mut t, a, i); json_text(mut out, t) }
+        .Map => put_json_map(mut out, a.text(i), a.of, numbers)
         // These have nothing in them that needs a backslash.
         _ => { out.push('"'); write_value(mut out, a, i); out.push('"') }
     }
@@ -179,6 +181,14 @@ priv fn put_json_elem(mut out: Vec<u8>, s: [u8], mut at: u64, of: [u8], f: u64, 
             at += 1
         }
         S_STRUCT => { at += 1; put_json_fields(mut out, s, mut at, of, f + 5, shape_end(of, f), numbers) }
+        S_MAP => {
+            at += 1
+            out.push('{')
+            let first = true
+            while s[at] != 0 { put_json_entry(mut out, s, mut at, of, f + 1, first, numbers); first = false }
+            out.push('}')
+            at += 1
+        }
         S_BOOL => { out.push_str(if s[at + 1] != 0 { "true" } else { "false" }); at += 2 }
         _ => {
             let from = at
@@ -193,6 +203,30 @@ priv fn put_json_elem(mut out: Vec<u8>, s: [u8], mut at: u64, of: [u8], f: u64, 
             put_json(mut out, c.arg(), 0, numbers)
         }
     }
+}
+
+/// A map becomes an object, with its keys as text.
+priv fn put_json_map(mut out: Vec<u8>, s: [u8], of: [u8], numbers: bool) {
+    out.push('{')
+    let at: u64 = 0
+    while at < s.len() { put_json_entry(mut out, s, mut at, of, 0, at == 0, numbers) }
+    out.push('}')
+}
+
+/// The entry at `at`, which is a struct with the shape at `f`.
+priv fn put_json_entry(mut out: Vec<u8>, s: [u8], mut at: u64, of: [u8], f: u64, first: bool, numbers: bool) {
+    if !first { out.push(',') }
+    let key = f + KEY_SHAPE
+    let from = at + 1
+    at = elem_end(s, from, of[key..])
+    let c = Column.new(type_of_shape(of[key..]))
+    c.push_elem(s[from..at])
+    let t: Vec<u8> = []
+    write_value(mut t, c.arg(), 0)
+    json_text(mut out, t)
+    out.push(':')
+    // Past the name of the other field, "value".
+    put_json_elem(mut out, s, mut at, of, shape_end(of, key) + 7, numbers)
 }
 
 /// Rows as JSON arrays of text, with null for NULL.

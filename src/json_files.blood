@@ -119,7 +119,7 @@ pub fn json_names(d: [u8], a: JsonArgs) -> Vec<str> fails { Error } {
 
 /// Finds out about JSON files, which are in `Db.texts` from `first` on, and cuts them. With `want`, the
 /// columns get those names and types.
-fn json_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folders, key: FileArgs, want: Vec<ColDef>, virt: bool) -> TextSet needs { std.tasks.Tasks, Spill } fails { Error } {
+fn json_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folders, key: FileArgs, want: Vec<ColDef>, virt: bool, zone: Vec<u8>) -> TextSet needs { std.tasks.Tasks, Spill } fails { Error } {
     let a = key.json
     let told = want.len() > 0 || a.cols.len() > 0
     let ids: Vec<u64> = Vec.from_fn(files.len(), { i => i })
@@ -158,6 +158,7 @@ fn json_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folders, ke
         }
     }
     if a.numbers && !told { for i in 0..cols.len() { let x = if single { g } else { g.kids[i] }; if cols[i].ty == .Str && x.whole { cols[i].ty = .Int } } }
+    for c in mut cols { c.ty = c.ty.in_zone(zone) }
     let set = unite(key, [Head { path: files[k].path.clone(), cols: cols.clone(), at: k } for k in ids], folders, false, virt)?
     set.total = files.len()
     let at: Map<str, u64> = Map.new()
@@ -200,7 +201,7 @@ priv fn drop_row(mut c: Column, n: u64) {
     c.len = n
     if c.valid.len() > 0 { let _ = c.valid.try_pop() }
     match c.ty {
-        .Str | .Json | .List { .. } | .Struct { .. } => { let _ = c.offs.try_pop(); c.bytes.truncate(c.offs[c.offs.len() - 1].to_u64()) }
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => { let _ = c.offs.try_pop(); c.bytes.truncate(c.offs[c.offs.len() - 1].to_u64()) }
         .Float => { let _ = c.floats.try_pop() }
         .Bool => { let _ = c.bools.try_pop() }
         _ => { let _ = c.ints.try_pop(); let _ = c.bigs.try_pop() }

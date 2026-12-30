@@ -337,7 +337,7 @@ pub fn AggCol.row_values(mut a: AggCol, want: AggCol, n: u64) -> Column needs { 
     if a.listed.len() == 0 { return Column.nulls(want.ty, n) }
     let l = a.listed[0]
     if want.kind == .StrAgg { return joined_text(l, a.order, want.sep, want.ty, n)? }
-    if a.input.is_bytes() { return text_quantiles(l, want.q, n) }
+    if a.input.is_bytes() { return if want.kind == .QuantCont { span_medians(l, want.q, n)? } else { text_quantiles(l, want.q, n) } }
     quantiles(l, a.input, want, n)
 }
 
@@ -434,6 +434,23 @@ priv fn text_quantiles(l: Listed, q: f64, n: u64) -> Column needs { std.tasks.Ta
     let rows = l.sorted([l.vals.arg()], [SortBy { ty: l.vals.ty.clone() }], starts)
     let sel: Vec<u32> = Vec.from_fn(n, { g => if starts[g] == starts[g + 1] { NO_ROW } else { rows[starts[g] + disc_place(q, starts[g + 1] - starts[g])] } })
     gather_or_null(l.vals.arg(), sel)
+}
+
+/// Those of intervals, which a value between two others can be made of.
+priv fn span_medians(l: Listed, q: f64, n: u64) -> Column needs { std.tasks.Tasks } fails { Error } {
+    let starts = l.starts(n)
+    let vals = l.vals.arg()
+    let rows = l.sorted([l.vals.arg()], [SortBy { ty: l.vals.ty.clone() }], starts)
+    let out = Column.new(l.vals.ty)
+    for g in 0..n {
+        let m = starts[g + 1] - starts[g]
+        if m == 0 { out.push_from(Column.nulls(.Span, 1).arg(), 0); continue }
+        let (a, b, along) = cont_place(q, m)
+        let lo = rows[starts[g] + a].to_u64()
+        let hi = rows[starts[g] + b].to_u64()
+        if a == b { out.push_from(vals, lo) } else { push_span_between(mut out, vals, lo, hi, along)? }
+    }
+    out
 }
 
 priv fn quantiles(l: Listed, ty: Type, want: AggCol, n: u64) -> Column {

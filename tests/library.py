@@ -24,7 +24,8 @@ try: import numpy
 except ImportError: numpy = None
 try: import polars
 except ImportError: polars = None
-D, T, Dec = datetime.date, datetime.datetime, decimal.Decimal
+D, T, Clock, Span, Dec = datetime.date, datetime.datetime, datetime.time, datetime.timedelta, decimal.Decimal
+UTC = datetime.timezone.utc
 done, bad = 0, 0
 
 def check(ok, what):
@@ -116,7 +117,10 @@ def package():
     refused(E.ProgrammingError, "view", con.execute, "create view v as select ?", [1])
     refused(E.DataError, "38", con.execute, "select ?", [10**38])
     check(con.execute("select ?, typeof(?), ?", [1 << 63, -(1 << 63) - 1, [5, 2**100]]).fetchone() == (Dec(1 << 63), "DECIMAL(19,0)", [Dec(5), Dec(2**100)]), "whole numbers beyond a BIGINT")
-    refused(E.DataError, "bytes", con.execute, "select ?", [b"x"])
+    refused(E.DataError, "complex", con.execute, "select ?", [1j])
+    refused(E.DataError, "both", con.execute, "select ?", [[1, b"x"]])
+    refused(E.DataError, "time zone and without a date", con.execute, "select ?", [datetime.time(1, tzinfo=datetime.timezone.utc)])
+    refused(E.DataError, "NULL", con.execute, "select ?", [{None: 1, 2: 3}])
     refused(E.DataError, "38", con.execute, "select ?", [Dec("12345678901234567890.1234567890123456789")])
     refused(E.DataError, "both", con.execute, "select ?", [[1, "a"]])
     refused(E.DataError, "", con.execute, "select cast(? as int)", ["x"])
@@ -127,7 +131,12 @@ def package():
     check(con.execute("select x from (values (1), (2), (3)) t(x) where x in (?, ?) order by 1", [3, 1]).fetchall() == [(1,), (3,)], "IN")
     check(con.execute("select list_contains(?, 2)", [[1, 2]]).fetchone() == (True,), "a list")
     utc = datetime.timezone(datetime.timedelta(hours=2))
-    check(con.execute("select ?", [T(2026, 1, 1, 12, tzinfo=utc)]).fetchone() == (T(2026, 1, 1, 10),), "a time zone")
+    for zone, hour in (("UTC", 10), ("America/New_York", 5), ("Asia/Kolkata", 15)):
+        con.execute(f"set timezone = '{zone}'")
+        got = con.execute("select $1, typeof($1), [$1]", [T(2026, 1, 1, 12, tzinfo=utc)]).fetchone()
+        check(got[0] == T(2026, 1, 1, 12, tzinfo=utc) and got[0].hour == hour and str(got[0].tzinfo) == zone and got[1:] == ("TIMESTAMP WITH TIME ZONE", [got[0]]), f"a time zone: {got}")
+    check(con.execute("select interval '1 month 2 days', map([1], ['a']), map([[1]], ['a']), '\\x00a'::blob, time '01:02:03'").fetchone() == (Span(32), {1: "a"}, [([1], "a")], b"\0a", datetime.time(1, 2, 3)), "types that only Python has other names for")
+    refused(OverflowError, "24:00:00", lambda: con.execute("select time '24:00:00'").fetchall())
     check(con.execute("select 1; select 2 as b").columns == ["b"], "the last statement")
     check(con.execute("select {'a': 1, 'a b': [date '2026-01-01', null]}, row(1, 'x')").fetchone() == ({"a": 1, "a b": [D(2026, 1, 1), None]}, {"1": 1, "2": "x"}), "structs")
 
@@ -223,9 +232,10 @@ def text(r):
     return "".join(r.choice("ab'\"\\{}[],: \n\t\r$?é鸭🦆\x01\x7fNULL") for _ in range(r.randrange(8)))
 
 def shape(r, deep=0):
-    k = r.randrange(9 if deep < 3 else 7)
-    if k < 7: return ("bool", "int", "real", "text", "date", "time", ("dec", r.randrange(1, r.choice((19, 39)))))[k]
-    if k == 7: return ("list", shape(r, deep + 1))
+    k = r.randrange(14 if deep < 3 else 11)
+    if k < 11: return ("bool", "int", "real", "text", "date", "time", "blob", "clock", "zoned", "span", ("dec", r.randrange(1, r.choice((19, 39)))))[k]
+    if k == 11: return ("list", shape(r, deep + 1))
+    if k == 12: return ("map", r.choice(("int", "date", "blob", "zoned", "clock")), shape(r, deep + 1))
     names = list(dict.fromkeys(text(r) or "x" for _ in range(r.randrange(1, 4))))
     # Names that differ only in case are the same.
     if len({n.lower() for n in names}) < len(names): names = names[:1]
@@ -239,6 +249,11 @@ def value(r, s, deep=0):
     if s == "text": return text(r)
     if s == "date": return D.fromordinal(r.randrange(1, D.max.toordinal() + 1))
     if s == "time": return T.min + datetime.timedelta(days=r.randrange(3652058), microseconds=r.choice((0, 86399999999, r.randrange(86400000000))))
+    if s == "zoned": return value(r, "time").replace(year=r.randrange(2, 9999), day=1, tzinfo=r.choice((UTC, datetime.timezone(Span(hours=-7)))))
+    if s == "clock": return (T.min + Span(microseconds=r.choice((0, 86399999999, r.randrange(86400000000))))).time()
+    if s == "blob": return r.randbytes(r.randrange(9))
+    if s == "span": return Span(r.randrange(-9999, 9999), 0, r.choice((0, 1, -1, r.randrange(-86400000000, 86400000000))))
+    if s[0] == "map": return {value(r, s[1]): value(r, s[2], deep + 1) for _ in range(r.randrange(4))}
     if s[0] == "dec":
         scale = r.randrange(s[1] + 1)
         return Dec(r.randrange(-10**s[1] + 1, 10**s[1])).scaleb(-scale, decimal.Context(prec=40))
@@ -249,15 +264,28 @@ def alike(a, b, off=0):
     if isinstance(a, float) and isinstance(b, float): return a == b or (math.isnan(a) and math.isnan(b)) or math.isclose(a, b, rel_tol=off)
     if isinstance(a, list): return isinstance(b, list) and len(a) == len(b) and all(alike(x, y, off) for x, y in zip(a, b))
     if isinstance(a, dict): return isinstance(b, dict) and list(a) == list(b) and all(alike(a[k], b[k], off) for k in a)
+    # Times in the hour that the clocks show twice are never the same as those of another zone in Python.
+    if isinstance(a, T) and isinstance(b, T) and a.tzinfo and b.tzinfo: return a.astimezone(UTC) == b.astimezone(UTC)
     return a == b and (type(a) is type(b) or isinstance(a, Dec))
+
+def from_arrow(v, t):
+    """What pyarrow makes of a value as this package does it. `t` is its type in Arrow."""
+    if v is None: return None
+    if pyarrow.types.is_interval(t): return Span(v.months * 30 + v.days, 0, v.nanoseconds // 1000)
+    if pyarrow.types.is_map(t):
+        pairs = [(from_arrow(k, t.key_type), from_arrow(x, t.item_type)) for k, x in v]
+        return pairs if pyarrow.types.is_nested(t.key_type) else dict(pairs)
+    if pyarrow.types.is_list(t) or pyarrow.types.is_large_list(t): return [from_arrow(x, t.value_type) for x in v]
+    if pyarrow.types.is_struct(t): return {f.name: from_arrow(v[f.name], f.type) for f in t}
+    return v
 
 def fits(v):
     """Whether the numbers of a list have room for one type of DECIMAL."""
-    if isinstance(v, dict): return all(map(fits, v.values()))
-    if not isinstance(v, list): return True
+    if isinstance(v, dict) and bloodyduck._values.is_struct(v): return all(map(fits, v.values()))
+    if not isinstance(v, (list, dict)): return True
     try: t = bloodyduck._values._written(v)[0]
     except bloodyduck._values.Unfit: return False
-    def wide(t): return isinstance(t, tuple) and (t[1] > 38 if t[0] == "dec" else wide(t[1]) if t[0] == "list" else any(wide(x) for _, x in t[1]))
+    def wide(t): return isinstance(t, tuple) and (t[1] > 38 if t[0] == "dec" else any(map(wide, t[1:])) if t[0] in ("list", "map") else any(wide(x) for _, x in t[1]))
     return not wide(t)
 
 def values(n, seed):
@@ -279,15 +307,24 @@ def printed(v, j):
     if v is None or isinstance(v, bool): return v is j
     if isinstance(v, float): return isinstance(j, (int, float)) and (v == j or (v != v and j != j) or math.isclose(v, j, rel_tol=1e-12))
     if isinstance(v, int): return v == j
-    if isinstance(v, T):
-        s = v.isoformat(" ").rstrip("0") if v.microsecond else v.isoformat(" ")
-        return s == j
+    if isinstance(v, bytes): return isinstance(j, str) and re.sub(r"\\x(..)", lambda m: chr(int(m[1], 16)), j).encode("latin-1") == v
+    if isinstance(v, Span): return isinstance(j, str) and v == span(j)
+    if isinstance(v, T) and v.tzinfo:
+        # What the clocks show, and how far they are from UTC, without the seconds that this had long ago.
+        s, sign, hours, minutes = re.fullmatch(r"(.*)([+-])(\d\d):?(\d\d)?", j).groups()
+        off = Span(hours=int(hours), minutes=int(minutes or 0)) * (1 if sign == "+" else -1)
+        return printed(v.replace(tzinfo=None), s) and abs(v.utcoffset() - off) < Span(minutes=1)
+    if isinstance(v, (T, Clock)):
+        s = v.isoformat(*[" "][:isinstance(v, T)])
+        return (s.rstrip("0") if v.microsecond else s) == j
     if isinstance(v, D): return v.isoformat() == j
     if isinstance(v, Dec): return isinstance(j, (str, int, float)) and Dec(str(j)) == v
     if isinstance(v, str):
         if v == j: return True
         try: return plain(json.loads(v, object_pairs_hook=Pairs)) == j
         except ValueError: return False
+    # A map of which Python cannot use the keys.
+    if isinstance(v, list) and isinstance(j, dict): return len(v) == len(j) and all(printed(x[1], y) for x, y in zip(v, j.values()))
     if isinstance(v, list): return isinstance(j, list) and len(v) == len(j) and all(map(printed, v, j))
     # The fields of a row() have no names in JSON.
     if isinstance(j, list): return len(v) == len(j) and all(map(printed, v.values(), j))
@@ -337,7 +374,7 @@ def query(job):
             t.validate(full=True)
             if t.num_rows != len(rows): return f"{name}: arrow has {t.num_rows} rows", 0
             for i in range(t.num_columns):
-                got = t.column(i).to_pylist()
+                got = [from_arrow(v, t.column(i).type) for v in t.column(i).to_pylist()]
                 # The query ran again, and the last digit of a sum of DOUBLE depends on which core was done first.
                 if not re.search(r"random", q) and not all(alike(x[i], y, 1e-12) or x[i] == y for x, y in zip(rows, got)) and not alike(order([x[i] for x in rows]), order(got), 1e-12): return f"{name}: arrow has another column {i}", 0
         if pandas:
@@ -352,6 +389,14 @@ def query(job):
         return None, 0
     except Exception as e: return f"{name}: {type(e).__name__} {e}", 0
     finally: con.close()
+
+def span(s):
+    """An INTERVAL as SQL writes it."""
+    days = sum(int(n) * {"y": 360, "m": 30, "d": 1}[unit] for n, unit in re.findall(r"(-?\d+) ([ymd])", s))
+    t = re.search(r"(-?)(\d+):(\d\d):(\d\d)(?:\.(\d+))?$", s)
+    if not t: return Span(days)
+    us = (int(t[2]) * 3600 + int(t[3]) * 60 + int(t[4])) * 1000000 + int((t[5] or "0").ljust(6, "0"))
+    return Span(days, 0, -us if t[1] else us)
 
 class Pairs:
     def __init__(self, pairs): self.pairs = pairs
@@ -395,8 +440,13 @@ def other_layout(x, r):
             except pyarrow.ArrowInvalid: pass
     if pyarrow.types.is_timestamp(t):
         for unit in r.sample("s ms us ns".split(), 4):
-            try: return x.cast(pyarrow.timestamp(unit, r.choice([None, "Asia/Kolkata"])))
+            try: return x.cast(pyarrow.timestamp(unit, t.tz and r.choice(["UTC", "Asia/Kolkata"])))
             except pyarrow.ArrowInvalid: pass
+    if pyarrow.types.is_time64(t):
+        for small in r.sample([pyarrow.time32("s"), pyarrow.time32("ms"), pyarrow.time64("us"), pyarrow.time64("ns")], 4):
+            try: return x.cast(small)
+            except pyarrow.ArrowInvalid: pass
+    if pyarrow.types.is_binary(t): return r.choice([lambda: x, x.dictionary_encode, lambda: x.cast(pyarrow.large_binary()), lambda: x.cast(pyarrow.binary_view())])()
     if pyarrow.types.is_date32(t) and r.random() < .5: return x.cast(pyarrow.date64())
     if pyarrow.types.is_decimal(t): return x.cast(r.choice([pyarrow.decimal256, pyarrow.decimal128])(t.precision, t.scale))
     if pyarrow.types.is_large_list(t) and r.random() < .5: return x.cast(pyarrow.list_(t.value_type))
@@ -418,6 +468,7 @@ def query_outside(job):
         r = random.Random(name)
         try:
             a.execute(setup)
+            for s in re.findall(r"^set [^;]*;", setup, re.I | re.M): b.execute(s)
             for (t, *_,) in a.execute("show tables").fetchall():
                 cur = a.execute(f'from "{t}"')
                 # Arrow has no JSON, and no name for what a query without a type gives.
@@ -441,6 +492,15 @@ def tables():
     E, con = bloodyduck, bloodyduck.connect()
     def rows(x, sql="from x"):
         cur = con.execute(sql); return cur.types, cur.fetchall()
+    more = {"raw": [b"\0x", None, bytearray(b"y")], "at": [Clock(1, 2, 3, 4), None, Clock()], "when": [T(2026, 7, 1, tzinfo=UTC), None, T(1, 2, 3, tzinfo=datetime.timezone(Span(hours=2)))],
+            "lasts": [Span(1, 2, 3), None, -Span(0, 0, 1)], "map": [{1: ["a"], 2: None}, None, {}], "keys": [{(1, 2): 3}, None, {}], "in": [{"a": [{b"k": Span(1)}]}, None, {"a": [None, {}]}]}
+    con.register("more", more)
+    cur = con.execute("from more"); types, got = cur.types, cur.fetchall()
+    check(types == ["BLOB", "TIME", "TIMESTAMP WITH TIME ZONE", "INTERVAL", "MAP(BIGINT, VARCHAR[])", "MAP(BIGINT[], BIGINT)", "STRUCT(a MAP(BLOB, INTERVAL)[])"], f"more types of a dict: {types}")
+    want = [*zip(*more.values())]
+    want[0], want[2] = (*want[0][:5], [([1, 2], 3)], want[0][6]), (*want[2][:5], [], want[2][6])
+    con.unregister("more")
+    check(alike([list(x) for x in got], [[bytes(v) if isinstance(v, bytearray) else v for v in x] for x in want]), f"more of a dict: {[(a, b) for x, y in zip(got, want) for a, b in zip(x, y) if not alike(a, b)]}")
     d = {"a": [1, 2, None], "b": ["x", None, "é"], "c": [[1, 2], None, []], "d": [{"x": D(2026, 1, 1)}, None, {"x": None}], "e": [0.5, 1, None],
          "f": [Dec("1.5"), None, 2], "g": [T(2026, 1, 1, 12), None, D(1969, 12, 31)], "h": [True, None, False], "i": [None] * 3}
     con.register("d", d)
@@ -480,6 +540,7 @@ def tables():
     check(first + cur.fetchall() == [(i,) for i in range(200000)], "a table that went while it was read")
     # Variables, from the nearest place that has them
     one = {"n": [1]}
+    layouts()
     refused(E.Error, '"one" does not exist', con.execute, "from one")  # A dict is too common a thing.
     if pandas:
         global everywhere
@@ -524,6 +585,66 @@ def tables():
     with ThreadPoolExecutor(6) as pool: check(all(pool.map(busy, range(1, 13))), "threads")
     gc.collect(); check(not bloodyduck._tables._alive, "arrays stay behind after the threads")
 
+def layouts():
+    """What Arrow has several layouts for, as no other package is needed to write them."""
+    from array import array
+    Part, con = bloodyduck._tables.Part, bloodyduck.connect()
+    def ints(*xs, code="q"): return array(code, xs)
+    views = b"".join([(2).to_bytes(4, "little") + b"\0\xff" + bytes(10), (14).to_bytes(4, "little") + b"long" + bytes(4) + (1).to_bytes(4, "little"), bytes(16)])
+    words = Part("z", 3, [None, ints(0, 1, 1, 3, code="i"), b"a\xffb"])
+    pairs = lambda keys, values: Part("+s", 3, [None], 0, [("k", keys), ("v", values)])
+    def rows(*parts):
+        n = parts[0].length
+        x = Table([(f"c{i}", p) for i, p in enumerate(parts)], n)
+        con.register("x", x)
+        cur = con.execute("from x"); return cur.types, cur.fetchall()
+    class Table:
+        def __init__(self, parts, n): self.parts, self.n = parts, n
+        def __arrow_c_stream__(self, _=None):
+            # What the stream calls lives as long as the stream itself.
+            self.stream = bloodyduck._tables._of_parts(self.parts, self.n)
+            return bloodyduck._library.capsule(self.stream)
+    def same(part, kind, want):
+        got = rows(part)
+        check(got == ([kind], [(v,) for v in want]), f"{part.format}: {got} instead of {kind} {want}")
+    some = b"\x05"  # The second of three is null.
+    same(words, "BLOB", [b"a", b"", b"\xffb"])
+    same(Part("Z", 3, [some, ints(0, 2, 2, 3), b"\0\1\2"], 1), "BLOB", [b"\0\1", None, b"\2"])
+    same(Part("vz", 3, [None, views, b"-long text here"]), "BLOB", [b"\0\xff", b"long text here", b""])
+    same(Part("w:2", 3, [some, b"abcd\xff\0"], 1), "BLOB", [b"ab", None, b"\xff\0"])
+    same(Part("c", 3, [some, bytes([2, 9, 0])], 1, words=words), "BLOB", [b"\xffb", None, b"a"])
+    same(Part("tts", 3, [some, ints(1, 99999, 86399, code="i")], 1), "TIME", [Clock(0, 0, 1), None, Clock(23, 59, 59)])
+    same(Part("ttm", 3, [None, ints(1, 0, 86399999, code="i")]), "TIME", [Clock(0, 0, 0, 1000), Clock(), Clock(23, 59, 59, 999000)])
+    same(Part("ttu", 3, [None, ints(1, 0, 3600000000)]), "TIME", [Clock(0, 0, 0, 1), Clock(), Clock(1)])
+    same(Part("ttn", 3, [some, ints(1000, 1, 3600000000000)], 1), "TIME", [Clock(0, 0, 0, 1), None, Clock(1)])
+    con.execute("set timezone = 'UTC'")
+    for unit, k in (("s", 1), ("m", 1000), ("u", 1000000), ("n", 1000000000)):
+        same(Part(f"ts{unit}:Europe/Paris", 3, [some, ints(k, 7, -k * 86400)], 1), "TIMESTAMP WITH TIME ZONE", [T(1970, 1, 1, 0, 0, 1, tzinfo=UTC), None, T(1969, 12, 31, tzinfo=UTC)])
+        same(Part(f"tD{unit}", 3, [some, ints(k, 7, -k * 90000)], 1), "INTERVAL", [Span(seconds=1), None, Span(hours=-25)])
+    same(Part("tiM", 3, [some, ints(1, 5, -14, code="i")], 1), "INTERVAL", [Span(30), None, Span(-14 * 30)])
+    same(Part("tiD", 3, [None, ints(1, 2, 0, 0, -3, -4, code="i")]), "INTERVAL", [Span(1, 0, 2000), Span(), Span(-3, 0, -4000)])
+    months = b"".join([m.to_bytes(4, "little", signed=True) + d.to_bytes(4, "little", signed=True) + n.to_bytes(8, "little", signed=True) for m, d, n in ((1, -2, 3000), (0, 0, 7), (-1, 0, -1000))])
+    same(Part("tin", 3, [some, months], 1), "INTERVAL", [Span(28, 0, 3), None, Span(-30, 0, -1)])
+    check(con.execute("select list(c0::varchar) from x").fetchone() == (["1 month -2 days 00:00:00.000003", None, "-1 month -00:00:00.000001"],), "months stay months")
+    same(Part("s", 3, [None, ints(1, 0, 1, code="h")], words=Part("tDs", 2, [None, ints(5, 60)])), "INTERVAL", [Span(0, 60), Span(0, 5), Span(0, 60)])
+    same(Part("+m", 2, [None, ints(0, 2, 3, code="i")], 0, [("e", pairs(Part("l", 3, [None, ints(1, 2, 1)]), Part("tDs", 3, [some, ints(1, 2, 3)], 1)))]), "MAP(BIGINT, INTERVAL)", [{1: Span(0, 1), 2: None}, {1: Span(0, 3)}])
+    def no(kind, words, part):
+        try: got = rows(part)
+        except bloodyduck.Error as e: check(type(e) is kind and words in str(e) and "c0" in str(e), f"{part.format}: {type(e).__name__} {e}")
+        else: check(False, f"{part.format} gives {got}")
+    E = bloodyduck
+    for f, words_ in (("ttn", "times finer"), ("tDn", "intervals finer"), ("tsn:UTC", "timestamps finer")): no(E.NotSupportedError, words_, Part(f, 1, [None, ints(1)]))
+    no(E.DataError, "24:00", Part("ttu", 1, [None, ints(86400000001)]))
+    no(E.DataError, "64 bits", Part("tsm:UTC", 1, [None, ints(1 << 62)]))
+    no(E.DataError, "that long", Part("tDs", 1, [None, ints(1 << 62)]))
+    no(E.DataError, "must be unique", Part("+m", 1, [None, ints(0, 3, code="i")], 0, [("e", pairs(Part("l", 3, [None, ints(1, 2, 1)]), Part("n", 3, [], 3)))]))
+    no(E.DataError, "NULL", Part("+m", 1, [None, ints(0, 3, code="i")], 0, [("e", pairs(Part("l", 3, [some, ints(1, 2, 3)], 1), Part("n", 3, [], 3)))]))
+    no(E.DataError, "keys and values", Part("+m", 1, [None, ints(0, 3, code="i")], 0, [("e", Part("l", 3, [None, ints(1, 2, 3)]))]))
+    # Whatever it is made of, a UUID is text.
+    uuid = Part("w:16", 2, [None, bytes(range(16)) + b"\xff" * 16])
+    same(uuid, "BLOB", [bytes(range(16)), b"\xff" * 16])
+    con.close()
+
 def frames():
     E, con, pd = bloodyduck, bloodyduck.connect(), pandas
     np = numpy
@@ -537,10 +658,13 @@ def frames():
         "cn": pd.Categorical(r.integers(0, 5, n)), "t": gaps(np.datetime64("2026-01-01T00:00:00") + r.integers(-10**9, 10**9, n).astype("m8[s]")),
         "us": np.datetime64("1960-01-01T00:00:00.000001") + r.integers(0, 10**15, n).astype("m8[us]"), "ns": pd.Series(np.datetime64("2026-01-01", "ns") + r.integers(0, 10**9, n) * np.timedelta64(1000, "ns")),
         "tz": gaps(pd.Series(np.datetime64("2026-06-01T12:00:00") + r.integers(0, 10**6, n).astype("m8[s]")).dt.tz_localize("Asia/Kolkata")),
-        "l": pd.Series([None if i % 7 == 0 else list(range(i % 4)) for i in range(n)]), "d": pd.Series([D(2026, 1, 1 + i % 28) for i in range(n)]), "none": [None] * n, "one": 1}, index=r.permutation(n))
+        "l": pd.Series([None if i % 7 == 0 else list(range(i % 4)) for i in range(n)]), "d": pd.Series([D(2026, 1, 1 + i % 28) for i in range(n)]), "none": [None] * n, "one": 1,
+        "lasts": gaps(pd.Series(r.integers(-10**14, 10**14, n) * np.timedelta64(1000, "ns"))), "sec": pd.Series(r.integers(-10**9, 10**9, n).astype("m8[s]")), "raw": pd.Series([None if i % 5 == 0 else bytes([i % 256, 0]) for i in range(n)]),
+        "clock": pd.Series([None if i % 6 == 0 else Clock(i % 24, i % 60, 5, i) for i in range(n)])}, index=r.permutation(n))
     def want(v, kind):
         if v is None or v is pd.NaT or v is pd.NA or (isinstance(v, float) and v != v): return None
-        if isinstance(v, pd.Timestamp): return (v.tz_convert("UTC").tz_localize(None) if v.tz else v).to_pydatetime()
+        if isinstance(v, pd.Timestamp): return v.to_pydatetime()
+        if isinstance(v, pd.Timedelta): return v.to_pytimedelta()
         return v.item() if isinstance(v, np.generic) else v
     for name, x in (("whole", df), ("every third", df[::3]), ("backwards", df[::-1]), ("sorted", df.sort_values("i")), ("part", df[1001:4000]), ("no rows", df[:0]), ("one row", df[7:8])):
         con.register("x", x)
@@ -550,7 +674,7 @@ def frames():
             check([g[i] for g in got] == w, f"pandas, {name}, column {c}: {[g[i] for g in got][:5]} instead of {w[:5]}")
     con.register("x", df)
     types = dict(zip(df.columns, con.execute("from x").types))
-    check(types == dict(i8="BIGINT", u4="BIGINT", i="BIGINT", f4="DOUBLE", f="DOUBLE", b="BOOLEAN", bo="BOOLEAN", Int="BIGINT", Fl="DOUBLE", s="VARCHAR", o="VARCHAR", cat="VARCHAR", cn="BIGINT", t="TIMESTAMP", us="TIMESTAMP", ns="TIMESTAMP", tz="TIMESTAMP", l="BIGINT[]", d="DATE", none="BIGINT", one="BIGINT"), f"pandas: {types}")
+    check(types == dict(i8="BIGINT", u4="BIGINT", i="BIGINT", f4="DOUBLE", f="DOUBLE", b="BOOLEAN", bo="BOOLEAN", Int="BIGINT", Fl="DOUBLE", s="VARCHAR", o="VARCHAR", cat="VARCHAR", cn="BIGINT", t="TIMESTAMP", us="TIMESTAMP", ns="TIMESTAMP", tz="TIMESTAMP WITH TIME ZONE", lasts="INTERVAL", sec="INTERVAL", raw="BLOB", clock="TIME", l="BIGINT[]", d="DATE", none="BIGINT", one="BIGINT"), f"pandas: {types}")
     a = con.execute("select cat, count(*), sum(i8), sum(f) from x where t > timestamp '2026-01-01' or bo group by cat order by cat nulls last").fetchall()
     b = df[(df.t > pd.Timestamp("2026-01-01")) | df.bo.fillna(False)].groupby("cat", observed=True, dropna=False).agg({"one": "sum", "i8": lambda x: int(x.astype(int).sum()), "f": "sum"})
     check([x[:3] for x in a] == [(None if k != k else k, *v[:2]) for k, v in zip(b.index, b.itertuples(index=False, name=None))] and all(math.isclose(x[3], y) for x, y in zip(a, b.f)), f"a group by of pandas: {a} {b}")
@@ -561,11 +685,11 @@ def frames():
     check(con.execute("from x").columns == ["('a', 'b')", "('a', 'c')"], "names with levels")
     refused(E.DataError, "at least one column", con.register, "x", pd.DataFrame())
     refused(E.DataError, 'column "a"', con.register, "x", pd.DataFrame({"a": [1, "x"]}))
-    refused(E.Error, 'column "a"', con.register, "x", pd.DataFrame({"a": pd.to_timedelta([1], "s")}))
     refused(E.Error, 'column "a"', con.register, "x", pd.DataFrame({"a": [1j]}))
     def read(x): con.register("x", x); return con.execute("from x").fetchall()
     refused(E.DataError, "more than the 64 bits", read, pd.DataFrame({"a": np.array([2**64 - 1], "u8")}))
-    refused(E.NotSupportedError, "finer than a microsecond", read, pd.DataFrame({"a": np.array(["2026-01-01T00:00:00.000000001"], "M8[ns]")}))
+    refused(E.NotSupportedError, "timestamps finer than a microsecond", read, pd.DataFrame({"a": np.array(["2026-01-01T00:00:00.000000001"], "M8[ns]")}))
+    refused(E.NotSupportedError, "intervals finer than a microsecond", read, pd.DataFrame({"a": np.array([1], "m8[ns]")}))
     con.close()
 
 def arrows():
@@ -579,13 +703,13 @@ def arrows():
         t = con.execute("select unnest(?) as v", [vs]).arrow() if vs else None
         con.register("x", shuffled(t, r))
         got = [v for v, in con.execute("from x").fetchall()]
-        check(alike(got, t.column(0).to_pylist()), f"there and back: {got} instead of {vs}")
+        check(alike(got, [from_arrow(v, t.column(0).type) for v in t.column(0).to_pylist()]), f"there and back: {got} instead of {vs}")
     big = pa.table({"m": pa.array([[("k", 1), ("l", None)], None, []], pa.map_(pa.string(), pa.int64())), "f": pa.array([[1, 2], None, [3, None]], pa.list_(pa.int32(), 2)), "h": pa.array([0.5, None, -math.inf], pa.float16()),
                     "n": pa.nulls(3), "nan": pa.array([math.nan, 1, None]), "d": pa.array(["b", "a", None]).dictionary_encode(), "di": pa.array([5, None, 5]).dictionary_encode(), "w": pa.array([Dec("1.25"), None, Dec("-0.01")], pa.decimal128(38, 2)),
                     "x": pa.array([Dec("123456789012345678901234567890.25"), None, Dec("-99999999999999999999999999999999999.99")], pa.decimal256(38, 2))})
     con.register("x", pa.concat_tables([big, big])[1:5])
     got = con.execute("from x").fetchall()
-    check(str(got[2]) == str(([{"key": "k", "value": 1}, {"key": "l", "value": None}], [1, 2], 0.5, None, math.nan, "b", 5, Dec("1.25"), Dec("123456789012345678901234567890.25"))) and got[0] == (None, None, None, None, 1.0, "a", None, None, None) and got[3] == got[0], f"rare types: {got}")
+    check(str(got[2]) == str(({"k": 1, "l": None}, [1, 2], 0.5, None, math.nan, "b", 5, Dec("1.25"), Dec("123456789012345678901234567890.25"))) and got[0] == (None, None, None, None, 1.0, "a", None, None, None) and got[3] == got[0], f"rare types: {got}")
     # Everything that hands out Arrow data
     t = pa.table({"a": list(range(100000)), "s": [str(i % 10) for i in range(100000)]})
     for x in (t, t.to_batches(1000)[3], pa.RecordBatchReader.from_batches(t.schema, t.to_batches(777)), con.execute("select 5 as a")):
@@ -607,8 +731,6 @@ def arrows():
         check(back.rows() == [(1, "x", [1]), (None, "a text of more than 12 bytes", None), (3, None, [])], f"pl(): {back}")
         big = polars.concat([x] * 50000, rechunk=False)[1:]
         check(con.execute("select count(*), sum(a), count(distinct s) from big").fetchone() == (149999, 199999, 2), "polars in many pieces")
-    refused(E.NotSupportedError, "binary data", con.register, "x", pa.table({"a": [b"x"]}))
-    refused(E.NotSupportedError, "times without a date", con.register, "x", pa.table({"a": [datetime.time(1)]}))
     def broken():
         yield t.to_batches(1000)[0]
         raise ValueError("the source is broken")

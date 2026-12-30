@@ -11,6 +11,8 @@ const STRUCT_MAGIC: u64 = 3832616382702634050
 const JSON_MAGIC: u64 = 3904673976740561986
 /// And DECIMALs beyond 64 bits, of which older programs would read one half.
 const LONG_MAGIC: u64 = 3976731570778489922
+/// "BDUCK008", which files get with a column that has a BLOB, a TIME, an INTERVAL, a MAP or a time zone in it.
+const MORE_MAGIC: u64 = 4048789164816417858
 const OLD_MAGIC: u64 = 3544386006550922306
 const SLOT: u64 = 4096
 /// Where the blocks begin, after the two header slots.
@@ -112,13 +114,13 @@ pub fn Db.read_image(mut db: Db, move map: std.ReadMap, name: str) -> Found fail
         let h = file[k * SLOT..k * SLOT + 48]
         let magic = std.bytes.load_u64_le(h, 0)
         // The last character counts up with the format.
-        if magic > LONG_MAGIC && magic & 0xffffffffffffff == MAGIC & 0xffffffffffffff { newer = true }
-        if (magic != MAGIC && magic != NEW_MAGIC && magic != LIST_MAGIC && magic != STRUCT_MAGIC && magic != JSON_MAGIC && magic != LONG_MAGIC && magic != OLD_MAGIC) || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
+        if magic > MORE_MAGIC && magic & 0xffffffffffffff == MAGIC & 0xffffffffffffff { newer = true }
+        if (magic != MAGIC && magic != NEW_MAGIC && magic != LIST_MAGIC && magic != STRUCT_MAGIC && magic != JSON_MAGIC && magic != LONG_MAGIC && magic != MORE_MAGIC && magic != OLD_MAGIC) || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
         let v = std.bytes.load_u64_le(h, 8)
         if v <= version { continue }
         version = v
         old = magic == OLD_MAGIC
-        more = magic == NEW_MAGIC || magic == LIST_MAGIC || magic == STRUCT_MAGIC || magic == JSON_MAGIC || magic == LONG_MAGIC
+        more = magic == NEW_MAGIC || magic == LIST_MAGIC || magic == STRUCT_MAGIC || magic == JSON_MAGIC || magic == LONG_MAGIC || magic == MORE_MAGIC
         at = std.bytes.load_u64_le(h, 16)
         len = std.bytes.load_u64_le(h, 24)
         crc = std.bytes.load_u64_le(h, 32)
@@ -433,9 +435,11 @@ pub fn Disk.compact(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
 priv fn put_str(mut out: Vec<u8>, s: str) { out.push_u64_le(s.len()); out.push_str(s) }
 
 priv fn put_type(mut out: Vec<u8>, t: Type) {
-    out.push(match t { .Bool => 1, .Int => 2, .Float => 3, .Str => 4, .Date => 5, .Time => 6, .Dec { .. } => 7, .List { .. } => 8, .Null => 0, .Struct { .. } => 9, .Json => 10 })
+    out.push(match t { .Bool => 1, .Int => 2, .Float => 3, .Str => 4, .Date => 5, .Time => 6, .Dec { .. } => 7, .List { .. } => 8, .Null => 0, .Struct { .. } => 9, .Json => 10, .Blob => S_BLOB, .Clock => S_CLOCK, .Zoned { .. } => S_ZONED, .Span => S_SPAN, .Map { .. } => S_MAP })
+    if t is .Map { .. } { put_type(mut out, t.item()) }
     if t is .Dec { w, s } { out.push(w); out.push(s) }
-    if t is .Struct { of } { out.push_u32_le(of.len().to_u32()); out.push_bytes(of) }
+    // The zone is of the session, not of the table.
+    if t.bare() is .Struct { of } { out.push_u32_le(of.len().to_u32()); out.push_bytes(of) }
     if t is .List { .. } {
         let base = t.item()
         let deep: u8 = 1
@@ -475,15 +479,30 @@ priv fn next_type(d: [u8], mut at: u64) -> Type fails { Error } {
             t
         }
         10 => .Json
+        S_BLOB => .Blob
+        S_CLOCK => .Clock
+        S_ZONED => .Zoned { of: [] }
+        S_SPAN => .Span
+        S_MAP => {
+            let of = next_type(d, mut at)?.shape()
+            let whole: Vec<u8> = [S_MAP]
+            whole.push_bytes(of)
+            if !shape_ok(whole, 0) { fail broken() }
+            .Map { of }
+        }
         _ => fail broken()
     }
 }
 
+/// Whether a column to save has something in its type that `f` looks for.
+priv fn Db.saves(db: Db, f: Type -> bool) -> bool { db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.holds(f) }) }) }
+
 /// The oldest format that can hold what is in the file, so that older versions can still open the rest.
 priv fn Db.magic(db: Db) -> u64 {
-    if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.has_big() }) }) { return LONG_MAGIC }
-    if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.has_json() }) }) { return JSON_MAGIC }
-    if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.has_struct() }) }) { return STRUCT_MAGIC }
+    if db.saves({ x => x is .Blob | .Clock | .Zoned { .. } | .Span | .Map { .. } }) { return MORE_MAGIC }
+    if db.saves({ x => x.is_big() }) { return LONG_MAGIC }
+    if db.saves({ x => x == .Json }) { return JSON_MAGIC }
+    if db.saves({ x => x.is_struct() }) { return STRUCT_MAGIC }
     if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.is_list() }) }) { return LIST_MAGIC }
     if db.has_extras() { NEW_MAGIC } else { MAGIC }
 }

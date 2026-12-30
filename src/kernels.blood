@@ -276,7 +276,7 @@ pub fn hash_column(a: Arg, first: bool, mut out: [u64]) {
     let n = out.len()
     let old: Vec<u64> = if !first && a.valid.len() == n { out.to_vec() } else { [] }
     match a.ty {
-        .Str | .Json | .List { .. } | .Struct { .. } => if a.has_small_dict() {
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => if a.has_small_dict() {
             let d = a.dict()
             let h: Vec<u64> = Vec.from_fn(d.len, { i => hash_bytes(d.text(i)) })
             for i in 0..n { out[i] = join_hash(out[i], h[a.codes[i]], first) }
@@ -323,7 +323,7 @@ pub fn gather(a: Arg, sel: [u32]) -> Column {
             let src: [u8] = a.bools
             c.bools = Vec.from_fn(n, { i => src[sel[i]] })
         }
-        .Str | .Json | .List { .. } | .Struct { .. } => if a.codes.len() > 0 && a.offs.len() <= 256 && a.offs.len() * 4 <= n && a.bytes.len() <= n * 8 {
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => if a.codes.len() > 0 && a.offs.len() <= 256 && a.offs.len() * 4 <= n && a.bytes.len() <= n * 8 {
             let src: [u32] = a.codes
             c.codes = Vec.from_fn(n, { i => src[sel[i]] })
             c.offs = a.offs.to_vec()
@@ -359,7 +359,7 @@ pub fn drop_rows(a: Arg, gone: [u32]) -> Option<Column> {
     match a.ty {
         .Float => c.floats = close_gaps(a.floats, gone)
         .Bool => c.bools = close_gaps(a.bools, gone)
-        .Str | .Json | .List { .. } | .Struct { .. } => {
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => {
             if a.codes.len() == 0 || a.offs.len() > 256 || a.offs.len() * 4 > c.len || a.bytes.len() > c.len * 8 { return .None }
             c.codes = close_gaps(a.codes, gone)
             c.offs = a.offs.to_vec()
@@ -411,7 +411,7 @@ pub fn Column.nulls(ty: Type, n: u64) -> Column {
     match ty {
         .Float => { c.floats = Vec.filled<f64>(n, 0.0) }
         .Bool => { c.bools = Vec.filled<u8>(n, 0) }
-        .Str | .Json | .List { .. } | .Struct { .. } => { c.offs = Vec.filled<u32>(n + 1, 0) }
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => { c.offs = Vec.filled<u32>(n + 1, 0) }
         _ => { c.ints = Vec.filled<i64>(n, 0) }
     }
     c
@@ -428,7 +428,7 @@ pub fn Column.append(mut c: Column, a: Arg) {
     match c.ty {
         .Float => { c.floats.reserve(a.len); for x in a.floats { c.floats.push(x) } }
         .Bool => { c.bools.push_bytes(a.bools) }
-        .Str | .Json | .List { .. } | .Struct { .. } => {
+        .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => {
             if c.offs.len() == 0 { c.offs.push(0) }
             if a.codes.len() > 0 {
                 c.offs.reserve(a.len)

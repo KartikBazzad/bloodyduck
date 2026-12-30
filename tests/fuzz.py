@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider|lists|structs|json|long]
+"""Random queries over random tables, compared with DuckDB. Usage: fuzz.py [COUNT] [SEED] [windows|sorts|wider|lists|structs|json|types|long]
 `long` gives the DECIMALs up to 38 digits, also after another part, as in windows+long."""
 import csv, pathlib, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -219,6 +219,45 @@ def from_list(a):
     if KINDS[k] in ("int", "float", "dec"): some += [lambda: f"list_sum({x()})", lambda: f"list_avg({x()})", lambda: f"list_median({x()})", lambda: f"list_reduce({a}.{k}, lambda p, q: p + q, {elem(a, k).replace('null', '1')})", lambda: f"list_transform({x()}, lambda e: e * 2 + {a}.id)"]
     if KINDS[k] == "text": some += [lambda: f"string_split({a}.s, '{R.choice(['1', 'k', ''])}')", lambda: f"list_transform({x()}, lambda e: upper(e) || {a}.id)", lambda: f"regexp_extract_all({a}.s, '[0-9]')", lambda: f"list_string_agg({x()})"]
     return R.choice(some)()
+# Binary data, times, intervals, maps and time zones, in a zone where the clocks change.
+if PART == "types":
+    import os
+    os.environ["TZ"] = "America/New_York"
+    SETUP += """create table kinds as select id, i, j, f, s, d, b, m, r, case when id % 11 = 4 then null else encode(s || chr((id % 9 + 1)::int)) end bl, case when id % 7 = 1 then null else time '00:00:00' + to_microseconds((id * 7919 % 86400) * 1000000 + id % 3 * 250000) end c,
+  case when id % 13 = 6 then null when id % 5 = 0 then timestamptz '2024-11-03 04:00:00+00' + to_minutes(id % 300) when id % 5 = 1 then timestamptz '2024-03-10 05:00:00+00' + to_minutes(id % 300) else timestamptz '2024-01-01 00:00:00+00' + to_seconds(id * 65537 % 31536000) end z,
+  case when id % 9 = 2 then null else (to_months((id % 5)::int) + to_days((id % 29)::int) + to_microseconds((id * 7919 % 86400) * 1000000)) * (id % 2 * 2 - 1) end x, case when id % 10 = 3 then null else map_from_entries([{'k': k, 'v': case when k % 3 = 0 then null else s || k end} for k in range(id % 4)]) end mp,
+  map([d, d + 1], [j, null]) md, timestamp '2024-03-09 12:00:00' + to_minutes((id * 37 % 3000)::int) t from mid;"""
+UNITS = ["year", "month", "day", "hour", "minute", "second", "week", "quarter", "millisecond"]
+def span(a): return R.choice([f"{a}.x", f"{a}.x", "interval '1 month'", "interval '-1 day 2 hours'", "interval '90 minutes'", f"to_days({a}.i::int)", f"to_hours({a}.j)", f"to_months({a}.i::int % 7)", f"({a}.t - {a}.d)", f"({a}.z - timestamptz '2024-06-01')", f"{a}.x * 2", f"-{a}.x"])
+def zoned(a, depth=0):
+    if depth > 1 or R.random() < .4: return f"{a}.z"
+    x = lambda: zoned(a, depth + 1)
+    return R.choice([lambda: f"({x()} {R.choice('+-')} {span(a)})", lambda: f"{a}.t::timestamptz", lambda: f"date_trunc('{R.choice(['year', 'month', 'day', 'week', 'minute'])}', {x()})", lambda: f"({a}.t at time zone '{R.choice(['Europe/Paris', 'Asia/Kolkata', 'UTC'])}')", lambda: f"coalesce({x()}, {x()})", lambda: f"to_timestamp({a}.id * 86400.5)", lambda: f"{a}.d::timestamptz", lambda: f"greatest({x()}, {x()})"])()
+def clock(a): return R.choice([f"{a}.c", f"{a}.c", f"({a}.c + {span(a)})", f"{a}.t::time", f"({a}.c - interval '1 hour')", f"make_time({a}.id % 24, {a}.id % 60, {a}.id % 50 + 0.5)", f"least({a}.c, time '12:00')"])
+def blob(a): return R.choice([f"{a}.bl", f"{a}.bl", f"({a}.bl || '\\xFF'::blob)", f"encode({a}.s)", f"unhex(hex({a}.bl))", f"from_base64(to_base64({a}.bl))", f"{a}.bl[1:2]", f"repeat({a}.bl, 2)"])
+def amap(a): return R.choice([f"{a}.mp", f"{a}.mp", f"map([{a}.id % 5], [{a}.s])", f"map_concat({a}.mp, map([1::bigint, 9], [{a}.s, 'z']))", f"map_from_entries(map_entries({a}.mp))", "map([], [])::map(bigint, varchar)"])
+def kind(a): return R.choice([span, zoned, clock, blob, amap])(a)
+def from_kind(a):
+    of = R.choice([span, zoned, clock, blob, amap]); x = lambda: of(a); op = R.choice(["=", "<", ">", "<=", ">=", "<>", "is distinct from", "is not distinct from"])
+    own = {span: [lambda: f"extract({R.choice(UNITS + ['epoch'])} from {x()})", lambda: f"{x()} + {x()}", lambda: f"{a}.t + {x()}", lambda: f"{a}.d - {x()}", lambda: f"date_trunc('{R.choice(UNITS)}', {x()})", lambda: f"age({a}.t, {a}.d::timestamp)"],
+        zoned: [lambda: f"extract({R.choice(UNITS + ['epoch', 'timezone', 'timezone_hour', 'dow', 'doy'])} from {x()})", lambda: f"{x()} - {x()}", lambda: f"{x()}::{R.choice(['timestamp', 'date', 'varchar'])}", lambda: f"{x()} at time zone '{R.choice(['Asia/Tokyo', 'Europe/London'])}'", lambda: f"strftime({x()}, '%Y-%m-%d %H:%M:%S %z')", lambda: f"date_diff('{R.choice(['day', 'month', 'second', 'week'])}', {a}.z, {x()})", lambda: f"{x()} {op} {a}.t", lambda: f"epoch_ms({x()})", lambda: f"age({x()}, {a}.z)"],
+        clock: [lambda: f"extract({R.choice(['hour', 'minute', 'second', 'epoch', 'millisecond'])} from {x()})", lambda: f"{a}.d + {x()}", lambda: f"strftime({a}.d + {x()}, '%H-%M')", lambda: f"date_diff('minute', {a}.c, {x()})"],
+        blob: [lambda: f"hex({x()})", lambda: f"octet_length({x()})", lambda: f"md5({x()})", lambda: f"to_base64({x()})", lambda: f"decode({a}.bl)"],
+        amap: [lambda: f"{x()}[{R.choice(['0', '1', '2', a + '.i'])}]", lambda: f"map_keys({x()})", lambda: f"map_values({x()})", lambda: f"cardinality({x()})", lambda: f"map_extract({x()}, 1)", lambda: f"map_contains({x()}, {R.randint(0, 3)})", lambda: f"{a}.md[{a}.d]", lambda: f"map_entries({x()})", lambda: f"to_json({x()})"]}[of]
+    return R.choice(own * 2 + [x, lambda: f"{x()}::varchar", lambda: f"{x()} {op} {x()}", lambda: f"case when {cond(a, 3)} then {x()} else {x()} end", lambda: f"[{x()}, {x()}]", lambda: f"{{'k': {x()}, 'l': {a}.i}}", lambda: f"{x()} in ({x()}, {x()})"])()
+def types():
+    t, k = "kinds a", R.random()
+    c = lambda: "a." + R.choice(["bl", "c", "z", "x", "mp", "md"])
+    where = R.choice(["", f" where {cond('a', 2)}", f" where a.z {R.choice(['<', '>='])} timestamptz '2024-0{R.randint(1, 9)}-10'", " where a.id < 400", f" where a.x {R.choice(['<', '>'])} {R.choice(['a.t - a.d', 'interval 3 days'])}", f" where {zoned('a')} {R.choice(['<', '>'])} {zoned('a')}"])
+    if k < .55: return f"select a.id, {from_kind('a')} x, {from_kind('a')} y from {t}{where}"
+    if k < .67: return f"select {R.choice([c(), c(), 'date_trunc(chr(100) || chr(97) || chr(121), a.z)', 'a.z::date', 'a.b'])} g, count(*), min({c()}), max({c()}), count(distinct {c()}), first(a.bl order by a.id) from {t}{where} group by 1"
+    if k < .73: return f"select a.b, min({R.choice(['a.x', 'a.t - a.d', '-a.x'])}), median(a.{R.choice('zc')}), avg(a.{R.choice('zc')}), arg_max(a.mp, a.id), max(a.x) from {t}{where} group by 1"
+    if k < .82: return f"select a.id from {t}{where} order by {c()}{R.choice(['', ' desc'])}{R.choice(['', ' nulls first'])}, {c()}, a.id -- ordered"
+    if k < .88: x = R.choice(["bl", "c", "z", "x", "mp"]); return f"select count(*), sum(a.id) from {t} {R.choice(['join', 'left join', 'semi join', 'full join'])} (select * from kinds where id < 900) c on a.{x} = c.{x}"
+    if k < .93: return f"select a.id, lag({c()}) over (order by a.id) v, max({c()}) over (partition by a.b order by a.id rows between {R.randint(0, 5)} preceding and current row) w, count(*) over (order by a.t range between interval {R.randint(1, 9)} hours preceding and current row) n from {t} where a.id < 700"
+    if k < .96: return f"select a.b g, list({c()} order by a.id) from {t}{where} group by 1"
+    x = R.choice(["bl", "c", "z", "x", "mp"])
+    return f"select {R.choice(['distinct ', ''])}a.{x} from {t}{where} {R.choice(['union', 'except', 'intersect', 'union all'])} select a.{x} from kinds a where a.id % 3 = 0"
 def lists():
     t, k, c = "deep a", R.random(), lambda: "a." + R.choice(list(KINDS))
     where = R.choice(["", f" where {cond('a', 2)}", f" where len({c()}) > {R.randint(0, 3)}", " where a.id < 400"])
@@ -292,6 +331,7 @@ def docs():
     return f"select {R.choice(['distinct ', ''])}a.{x} from {t}{where} {R.choice(['union', 'except', 'intersect', 'union all'])} select a.{x} from docs a where a.id % 3 = 0"
 def query():
     if PART == "json": return docs()
+    if PART == "types": return types()
     if PART == "structs": return structs()
     if PART == "lists": return lists()
     if PART == "sorts": return sort()

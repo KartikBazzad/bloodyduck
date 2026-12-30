@@ -231,6 +231,11 @@ priv fn list_values(k: Call, c: Chunk, pl: Places, r: Ready, los: Vec<u32>, his:
             if same { out.push_from(out.window(i - 1, i).to_column().arg(), 0); continue }
             if s.n == 0 { out.push_from(blank.arg(), 0); continue }
             let (a, b, along) = cont_place(q, s.n)
+            if x.ty == .Span {
+                let lo = r.sorted[s.nth(a)].to_u64()
+                if a == b { out.push_from(x, lo) } else { push_span_between(mut out, x, lo, r.sorted[s.nth(b)].to_u64(), along)? }
+                continue
+            }
             if x.has_bigs() {
                 if out.valid.len() > 0 { out.valid.push(1) }
                 out.len += 1

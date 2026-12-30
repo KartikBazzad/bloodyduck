@@ -1,0 +1,148 @@
+namespace bloodyduck
+
+// Binary data. As text it is ASCII, and a byte that is not is written as \xAA.
+
+const HEX: str = "0123456789ABCDEF"
+
+pub fn write_blob(mut out: Vec<u8>, s: [u8]) {
+    for c in s {
+        if c >= 32 && c < 127 && !(c is '\\' | '\'' | '"') { out.push(c) }
+        else { out.push_str("\\x"); out.push(HEX.byte((c >> 4).to_u64())); out.push(HEX.byte((c & 15).to_u64())) }
+    }
+}
+
+/// Appends the bytes that a text stands for. False if it has something else than ASCII or a wrong escape.
+pub fn put_escaped_blob(mut out: Vec<u8>, s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c >= 128 { return false }
+        i += 1
+        if c != '\\' { out.push(c); continue }
+        if i + 3 > s.len() || s[i] != 'x' { return false }
+        let hi = hex_value(s[i + 1]) ?? return false
+        let lo = hex_value(s[i + 2]) ?? return false
+        out.push((hi * 16 + lo).to_u8())
+        i += 3
+    }
+    true
+}
+
+/// Two digits for each byte. An odd one at the start is a byte of its own.
+priv fn from_hex(mut out: Vec<u8>, s: [u8]) -> bool {
+    let i: u64 = 0
+    if s.len() % 2 == 1 { out.push((hex_value(s[0]) ?? return false).to_u8()); i = 1 }
+    while i < s.len() {
+        let hi = hex_value(s[i]) ?? return false
+        let lo = hex_value(s[i + 1]) ?? return false
+        out.push((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    true
+}
+
+pub fn is_blob_func(name: str) -> bool { one_of(name, ["encode", "decode", "base64", "to_base64", "from_base64", "unhex", "from_hex", "octet_length", "repeat", "array_slice", "list_slice"]) }
+
+/// Binds a function about binary data, if `name` is one for these arguments.
+pub fn bind_blob(name: str, args: Vec<Expr>) -> Option<Expr> fails { Error } {
+    let of_blob = args.len() > 0 && args[0].ty == .Blob
+    if one_of(name, ["repeat", "array_slice", "list_slice"]) {
+        if !of_blob { return .None }
+        let most: u64 = if name == "repeat" { 2 } else { 3 }
+        if args.len() != most { fail bad("$name() takes $most arguments for a BLOB") }
+        let own: Vec<Expr> = [args[0].clone()]
+        for a in args[1..] { own.push(coerce(a.clone(), .Int)?) }
+        return .Some(fold(Expr { op: .Func, func: if most == 2 { .Repeat } else { .BlobSlice }, ty: .Blob, args: own, text: name.clone() }))
+    }
+    if args.len() != 1 { fail bad("$name() takes 1 argument, not ${args.len()}") }
+    let x = args[0].clone()
+    let (f, want, ty): (Func, Type, Type) = match name {
+        "encode" => (.AsBlob, .Str, .Blob)
+        "decode" => (.Decode, .Blob, .Str)
+        "base64" | "to_base64" => (.ToBase64, .Blob, .Str)
+        "octet_length" => (.ByteLen, .Blob, .Int)
+        "from_base64" => (.FromBase64, .Str, .Blob)
+        _ => (.Unhex, .Str, .Blob)
+    }
+    // The length of a text is that of its bytes.
+    if name == "octet_length" && x.ty == .Str { want = .Str }
+    if !(x.ty == want || x.ty == .Null || (x.ty == .Str && x.op == .Const)) { fail bad("$name() needs a ${want.name()}, not ${x.ty.name()}") }
+    .Some(fold(Expr { op: .Func, func: f, ty, args: [coerce(move x, want)?], text: name.clone() }))
+}
+
+const DIGITS_64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn to_base64(mut out: Vec<u8>, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len() {
+        let some = std.num.min(s.len() - i, 3)
+        let n: u32 = 0
+        for k in 0..3 { n = n << 8 | (if k < some { s[i + k].to_u32() } else { 0 }) }
+        for k in 0..4 { if k <= some { out.push(DIGITS_64.byte((n >> (18 - k.to_u32() * 6) & 63).to_u64())) } else { out.push('=') } }
+        i += 3
+    }
+}
+
+priv fn from_base64(mut out: Vec<u8>, s: [u8]) -> bool {
+    if s.len() % 4 != 0 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let n: u32 = 0
+        let pad: u64 = 0
+        for k in 0..4 {
+            let c = s[i + k]
+            let v: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if is_digit(c) { c - '0' + 52 } else if c == '+' { 62 } else if c == '/' { 63 } else { 64 }
+            if v == 64 { if c != '=' || k < 2 || i + 4 < s.len() { return false }; pad += 1; v = 0 } else if pad > 0 { return false }
+            n = n << 6 | v.to_u32()
+        }
+        for k in 0..3 - pad { out.push((n >> (16 - k.to_u32() * 8) & 255).to_u8()) }
+        i += 4
+    }
+    true
+}
+
+/// Runs a function about binary data over `n` rows.
+pub fn blob_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
+    let a = v[0]
+    let c = Column { ty: e.ty.clone(), len: n, valid: all_valid(v), offs: [0] }
+    for i in 0..n {
+        if c.valid.len() == 0 || c.valid[i] != 0 {
+            let s = a.text(i)
+            match e.func {
+                .Decode => {
+                    if !std.bytes.is_valid_utf8(s) { fail Error.new("Conversion Error: decode() needs text in UTF-8, and this is not") }
+                    c.bytes.push_bytes(s)
+                }
+                .ToBase64 => to_base64(mut c.bytes, s)
+                .FromBase64 => if !from_base64(mut c.bytes, trim_bytes(s)) { fail Error.new("Conversion Error: \"${std.text.from_utf8_lossy(s)}\" is not Base64") }
+                .Unhex => if !from_hex(mut c.bytes, s) { fail Error.new("Invalid Input Error: \"${std.text.from_utf8_lossy(s)}\" has something else than hexadecimal digits") }
+                .BlobSlice => { let (from, to) = slice_ends(v[1].ints[i], v[2].ints[i], s.len()); if from <= to { c.bytes.push_bytes(s[from.to_u64() - 1..to.to_u64()]) } }
+                _ => c.bytes.push_bytes(s)
+            }
+            if c.bytes.len() > 4000000000 { fail Error.new("Out of Range Error: ${e.text}() makes too much at once") }
+        }
+        c.offs.push(c.bytes.len().to_u32())
+    }
+    c
+}
+
+test "bytes go to Base64 and back" {
+    for n in 0..20u64 {
+        let s: Vec<u8> = Vec.from_fn(n, { i => (i * 77 + 200 & 255).to_u8() })
+        let there: Vec<u8> = []
+        let back: Vec<u8> = []
+        to_base64(mut there, s)
+        assert from_base64(mut back, there) && back == s
+        let shown: Vec<u8> = []
+        let read: Vec<u8> = []
+        write_blob(mut shown, s)
+        assert put_escaped_blob(mut read, shown) && read == s
+    }
+    for w in ["Y", "YW=J", "=WJj", "YW==YWJj", "Y!==", "Y==="] { let out: Vec<u8> = []; assert !from_base64(mut out, std.bytes.of_str(w)) }
+    for w in ["\\", "\\x", "\\x1", "\\y11", "\\xg1", "\u{e9}"] { let out: Vec<u8> = []; assert !put_escaped_blob(mut out, std.bytes.of_str(w)) }
+}
+
+/// The 16 bytes of a UUID as everyone writes them.
+pub fn put_uuid(mut out: Vec<u8>, s: [u8]) {
+    for k in 0..s.len() { if k is 4 | 6 | 8 | 10 { out.push('-') }; for d in [s[k] >> 4, s[k] & 15] { out.push(if d < 10 { '0' + d } else { 'a' + d - 10 }) } }
+}

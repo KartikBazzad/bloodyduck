@@ -3,12 +3,14 @@ namespace bloodyduck
 // A list is kept as bytes, in the same columns as text, and written so that comparing the bytes
 // compares the lists: element by element, NULL last, and a list before the longer ones it starts.
 // Storing, sorting, grouping, joining and DISTINCT therefore need nothing of their own for lists. A
-// struct is written as a list of its fields, which have types of their own, see `structs.blood`.
+// struct is written as a list of its fields, which have types of their own, see `structs.blood`. A map is a
+// list of structs, see `maps.blood`.
 //
 // Each element is a tag, 1 for a value and 2 for NULL, and then the value:
 //   numbers, dates  8 bytes, the most significant first and the sign flipped; DOUBLE as the bits
 //                   that sort; a DECIMAL of more than 18 digits as 16 bytes; BOOLEAN as 1 byte
-//   text, JSON      its bytes, with 0 written as 1 1 and 1 as 1 2, and a 0 after them
+//   text, JSON, BLOB  its bytes, with 0 written as 1 1 and 1 as 1 2, and a 0 after them
+//   an INTERVAL     its 18 bytes, see `spans.blood`
 //   a list          its elements, and a 0 after them
 //   a struct        its fields, each like an element
 // NULL is padded with zeros where values have a fixed size, so element `i` can be found directly.
@@ -21,7 +23,8 @@ pub const TAG_NULL: u8 = 2
 pub fn stride(of: [u8]) -> u64 {
     if of.len() == 0 { return 1 }
     match of[0] {
-        S_TEXT | S_JSON | S_LIST | S_STRUCT => 0
+        S_TEXT | S_JSON | S_BLOB | S_LIST | S_MAP | S_STRUCT => 0
+        S_SPAN => 1 + SPAN_BYTES
         S_BOOL => 2
         S_NULL => 1
         S_DECIMAL => if of[1] > 18 { 17 } else { 9 }
@@ -34,14 +37,15 @@ pub fn put_elem(mut out: Vec<u8>, a: Arg, i: u64) {
     let wide = a.ty is .Dec { w, .. } && w > 18
     if !a.is_valid(i) || a.ty == .Null {
         out.push(TAG_NULL)
-        let pad: u64 = match a.ty { .Str | .Json | .List | .Struct | .Null => 0, .Bool => 1, _ => if wide { 16 } else { 8 } }
+        let pad: u64 = match a.ty { .Str | .Json | .Blob | .List | .Map | .Struct | .Null => 0, .Span => SPAN_BYTES, .Bool => 1, _ => if wide { 16 } else { 8 } }
         for _ in 0..pad { out.push(0) }
         return
     }
     out.push(TAG_VALUE)
     match a.ty {
-        .Str | .Json => put_escaped(mut out, a.text(i))
-        .List => { out.push_bytes(a.text(i)); out.push(0) }
+        .Str | .Json | .Blob => put_escaped(mut out, a.text(i))
+        .Span => out.push_bytes(a.text(i))
+        .List | .Map => { out.push_bytes(a.text(i)); out.push(0) }
         .Struct => out.push_bytes(a.text(i))
         .Bool => out.push(a.bools[i])
         .Float => out.push_u64_be(order_bits(a, i))
@@ -55,7 +59,7 @@ pub fn put_elem(mut out: Vec<u8>, a: Arg, i: u64) {
 /// Adds a null of type `ty`.
 pub fn put_no_elem(mut out: Vec<u8>, ty: Type) {
     out.push(TAG_NULL)
-    let pad: u64 = match ty { .Str | .Json | .List { .. } | .Struct { .. } | .Null => 0, .Bool => 1, .Dec { w, .. } => if w > 18 { 16 } else { 8 }, _ => 8 }
+    let pad: u64 = match ty { .Str | .Json | .Blob | .List { .. } | .Map { .. } | .Struct { .. } | .Null => 0, .Span => SPAN_BYTES, .Bool => 1, .Dec { w, .. } => if w > 18 { 16 } else { 8 }, _ => 8 }
     for _ in 0..pad { out.push(0) }
 }
 
@@ -71,7 +75,7 @@ pub fn elem_end(s: [u8], at: u64, of: [u8]) -> u64 {
     if n > 0 { return at + n }
     if s[at] == TAG_NULL { return at + 1 }
     let i = at + 1
-    if of[0] == S_TEXT || of[0] == S_JSON { while s[i] != 0 { i += 1 }; return i + 1 }
+    if of[0] is S_TEXT | S_JSON | S_BLOB { while s[i] != 0 { i += 1 }; return i + 1 }
     if of[0] == S_STRUCT { return fields_end(s, i, of[5..shape_end(of, 0)]) }
     while s[i] != 0 { i = elem_end(s, i, of[1..]) }
     i + 1
@@ -102,13 +106,13 @@ pub fn Column.push_elem(mut c: Column, s: [u8]) {
     if s[0] == TAG_NULL {
         if c.valid.len() == 0 { c.valid = Vec.filled<u8>(c.len, 1) }
         c.valid.push(0)
-        match c.ty { .Str | .Json | .List { .. } | .Struct { .. } => c.push_text(b""), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.push_big(Big.of(0)) }
+        match c.ty { .Str | .Json | .Blob | .Span | .List { .. } | .Map { .. } | .Struct { .. } => c.push_text(b""), .Float => c.floats.push(0.0), .Bool => c.bools.push(0), _ => c.push_big(Big.of(0)) }
         c.len += 1
         return
     }
     if c.valid.len() > 0 { c.valid.push(1) }
     match c.ty {
-        .Str | .Json => {
+        .Str | .Json | .Blob => {
             let body = s[1..s.len() - 1]
             let plain = for x in body { if x < 2 { break false } } else { true }
             if plain { c.push_text(body) }
@@ -119,8 +123,8 @@ pub fn Column.push_elem(mut c: Column, s: [u8]) {
                 c.offs.push(c.bytes.len().to_u32())
             }
         }
-        .List { .. } => c.push_text(s[1..s.len() - 1])
-        .Struct { .. } => c.push_text(s[1..])
+        .List { .. } | .Map { .. } => c.push_text(s[1..s.len() - 1])
+        .Struct { .. } | .Span => c.push_text(s[1..])
         .Bool => c.bools.push(s[1])
         .Float => c.floats.push(from_order_bits(std.bytes.load_u64_be(s, 1)))
         _ => if s.len() == 17 { c.push_big(Big { hi: (std.bytes.load_u64_be(s, 1) ^ 0x8000000000000000).to_i64(), lo: std.bytes.load_u64_be(s, 9) }) } else { c.ints.push((std.bytes.load_u64_be(s, 1) ^ 0x8000000000000000).to_i64()) }
@@ -204,7 +208,7 @@ pub fn write_elem(mut out: Vec<u8>, s: [u8], ty: Type, mut cell: Vec<u8>) {
     if s[0] == TAG_NULL { out.push_str("NULL"); return }
     let c = Column.new(ty)
     c.push_elem(s)
-    if ty is .Str | .Json | .Time { cell.clear(); write_value(mut cell, c.arg(), 0); put_quoted(mut out, cell) } else { write_value(mut out, c.arg(), 0) }
+    if ty is .Str | .Json | .Time | .Clock | .Zoned { .. } | .Span | .Blob { cell.clear(); write_value(mut cell, c.arg(), 0); put_quoted(mut out, cell) } else { write_value(mut out, c.arg(), 0) }
 }
 
 /// One value of the text of a list or struct, from `i` on, which ends up at what follows it: one of `ends`

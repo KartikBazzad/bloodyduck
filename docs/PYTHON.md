@@ -76,12 +76,17 @@ print(rows.fetchone())
 | `DOUBLE` | `float` | `float64` |
 | `DECIMAL` | `decimal.Decimal`, exact | `float64` |
 | `VARCHAR` | `str` | text |
+| `BLOB` | `bytes` | `object` |
 | `DATE`, `TIMESTAMP` | `datetime.date`, `datetime.datetime` | `datetime64[us]` |
+| `TIMESTAMPTZ` | `datetime.datetime` with a time zone | `datetime64[us, zone]` |
+| `TIME` | `datetime.time` | `object` |
+| `INTERVAL` | `datetime.timedelta`, where a month is 30 days | `timedelta64[us]` |
 | Lists, structs | `list`, `dict` | `object` |
+| Maps | `dict`, or a list of pairs if the keys are lists, structs or maps | `object` |
 | `JSON` | `str`, for `json.loads()` | text |
 | `NULL` | `None` | `NaN`, `NaT` or `None` |
 
-A `datetime` with a time zone goes in as UTC. A number of numpy goes in like one of Python, and `NaT` and `NA` of
+A `dict` whose keys are all text goes in as a struct, and any other as a map. `arrow()` keeps the months of an interval apart. A number of numpy goes in like one of Python, and `NaT` and `NA` of
 pandas go in as `NULL`.
 
 ## Results
@@ -112,7 +117,7 @@ print(df)
 1    smew      1 2026-01-02
 ```
 
-`arrow()` keeps every type exactly, also DECIMAL, lists and structs. Any other package that knows Arrow can take a result as it is, as in
+`arrow()` keeps every type exactly, also DECIMAL, intervals, lists, structs and maps. Any other package that knows Arrow can take a result as it is, as in
 `pyarrow.RecordBatchReader.from_stream(result)`, which reads it piece by piece.
 
 `con.execute()` makes a cursor for each query. To use one again, make it with `con.cursor()`. It has the result of the last query it ran.
@@ -152,9 +157,9 @@ con.unregister("weights")
 - **SQL cannot change it.** `create table birds as from df` makes a table that it can, and that is saved.
 - **The index of a pandas DataFrame** is not part of the table. `df.reset_index()` makes it a column.
 - **NaN in a pandas DataFrame** is `NULL`, as pandas means it. In an Arrow or polars table NaN stays NaN.
-- **Whole numbers** of all sizes become `BIGINT`, or `DECIMAL` where a Python number is too large for that, and categories become `VARCHAR`. Timestamps with a time zone become `TIMESTAMP` in UTC.
-- **Refused, with the name of the column:** binary data, times without a date, intervals, columns with values of different kinds, numbers with more than 38 digits, and
-  timestamps finer than a microsecond, which `df.t.astype("datetime64[us]")` cuts off.
+- **Whole numbers** of all sizes become `BIGINT`, or `DECIMAL` where a Python number is too large for that, and categories become `VARCHAR`. Timestamps with a time zone stay the same moments, and SQL shows them in the time zone of the connection.
+- **Refused, with the name of the column:** columns with values of different kinds, numbers with more than 38 digits, and
+  timestamps, times and intervals finer than a microsecond, which `df.t.astype("datetime64[us]")` cuts off.
 - **A `RecordBatchReader` can only be read once.** `register()` takes all of it out, so then many queries can read it.
 
 ## Many rows into a table

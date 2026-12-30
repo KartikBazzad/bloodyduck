@@ -154,7 +154,7 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Clock, std.sys
                 if q.kind == .Commit { s.time(t0) }
                 continue
             }
-            s.db.set_clock(local_time())
+            s.db.set_clock(time_now())
             let out = Printer { mode: s.mode, rows: s.rows }
             let got = try {
                 let o = run_showing(mut s.db, q, { fields, move chunks, more => try out.show(fields, move chunks, more) })?
@@ -278,7 +278,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
         let most = memory_size()
         if most != NONE { Spill.set_limit(most / 10 * 6) }
         Spill.set_folder(std.sys.temp_dir())
-        let s = Shell { db: Db.new() }
+        let s = Shell { db: new_db() }
         let sql: Vec<str> = []
         let path = ""
         let readonly = false

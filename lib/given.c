@@ -1,6 +1,7 @@
 // Tables that a program hands in as Arrow arrays. They stay where they are, in the memory of whoever made
 // them. The engine asks for the rows of one column at a time, and gets them in the one form it has for each type:
-// 64 bits for whole numbers, dates, timestamps and DECIMAL, doubles, a byte for each boolean, and text with 32-bit offsets.
+// 64 bits for whole numbers, dates, times, timestamps and DECIMAL, doubles, a byte for each boolean, text with 32-bit offsets,
+// and three numbers for an interval.
 #include "given.h"
 
 #include <stdarg.h>
@@ -10,11 +11,12 @@
 
 // The layouts, in the order of what the engine makes of them.
 enum {
-    NOTHING, BOOL, I8, U8, I16, U16, I32, U32, I64, U64, F16, F32, F64, TEXT32, TEXT64, TEXTS_APART, DATE32, DATE64, SECONDS, MILLIS, MICROS, NANOS,
-    DEC32, DEC64, DEC128, DEC256, LIST32, LIST64, LISTS_OF, STRUCT
+    NOTHING, BOOL, I8, U8, I16, U16, I32, U32, I64, U64, F16, F32, F64, TEXT32, TEXT64, TEXTS_APART, TEXTS_OF, DATE32, DATE64,
+    CLOCK_SECONDS, CLOCK_MILLIS, CLOCK_MICROS, CLOCK_NANOS, SECONDS, MILLIS, MICROS, NANOS, DEC32, DEC64, DEC128, DEC256,
+    LASTS_SECONDS, LASTS_MILLIS, LASTS_MICROS, LASTS_NANOS, MONTHS, DAYS_MILLIS, MONTHS_DAYS_NANOS, LIST32, LIST64, LISTS_OF, STRUCT
 };
 // As `Type.shape` in src/types.blood starts.
-enum { S_NULL, S_BOOL, S_INT, S_FLOAT, S_TEXT, S_DATE, S_TIME, S_DECIMAL, S_LIST, S_STRUCT };
+enum { S_NULL, S_BOOL, S_INT, S_FLOAT, S_TEXT, S_DATE, S_TIME, S_DECIMAL, S_LIST, S_STRUCT, S_JSON, S_BLOB, S_CLOCK, S_ZONED, S_SPAN, S_MAP };
 
 // One array of one batch, or only its type if `a` is NULL.
 typedef struct View {
@@ -23,7 +25,8 @@ typedef struct View {
     int layout, digits, scale;
     // Where row 0 is in the buffers.
     int64_t at;
-    int64_t each; // LISTS_OF: elements in each list.
+    int64_t each; // LISTS_OF: elements in each list. TEXTS_OF: bytes in each value.
+    int blob, uuid, zoned, map; // What else there is to say about texts, about timestamps, and about lists.
     int count;
     struct View *kids, *dict;
 } View;
@@ -51,11 +54,18 @@ static int fail(char **why, const char *text, ...) {
 static int layout_of(const char *f, View *v) {
     static const struct { const char *format; int layout; } known[] = {
         {"n", NOTHING}, {"b", BOOL}, {"c", I8}, {"C", U8}, {"s", I16}, {"S", U16}, {"i", I32}, {"I", U32}, {"l", I64}, {"L", U64}, {"e", F16}, {"f", F32}, {"g", F64},
-        {"u", TEXT32}, {"U", TEXT64}, {"vu", TEXTS_APART}, {"tdD", DATE32}, {"tdm", DATE64}, {"+l", LIST32}, {"+L", LIST64}, {"+m", LIST32}, {"+s", STRUCT},
+        {"u", TEXT32}, {"U", TEXT64}, {"vu", TEXTS_APART}, {"z", TEXT32}, {"Z", TEXT64}, {"vz", TEXTS_APART},
+        {"tdD", DATE32}, {"tdm", DATE64}, {"tts", CLOCK_SECONDS}, {"ttm", CLOCK_MILLIS}, {"ttu", CLOCK_MICROS}, {"ttn", CLOCK_NANOS},
+        {"tDs", LASTS_SECONDS}, {"tDm", LASTS_MILLIS}, {"tDu", LASTS_MICROS}, {"tDn", LASTS_NANOS}, {"tiM", MONTHS}, {"tiD", DAYS_MILLIS}, {"tin", MONTHS_DAYS_NANOS},
+        {"+l", LIST32}, {"+L", LIST64}, {"+m", LIST32}, {"+s", STRUCT},
     };
+    v->blob = !strcmp(f, "z") || !strcmp(f, "Z") || !strcmp(f, "vz") || !strncmp(f, "w:", 2);
+    v->map = !strcmp(f, "+m");
     for (size_t i = 0; i < sizeof known / sizeof *known; i++) if (!strcmp(f, known[i].format)) return known[i].layout;
-    // A time zone only says how to show a timestamp. It is always kept in UTC.
+    // Which time zone it is only says how to show the timestamps, which count in UTC then. We show them in our own.
+    v->zoned = !strncmp(f, "ts", 2) && f[2] && f[3] == ':' && f[4];
     if (!strncmp(f, "ts", 2) && f[2] && f[3] == ':') return f[2] == 's' ? SECONDS : f[2] == 'm' ? MILLIS : f[2] == 'u' ? MICROS : f[2] == 'n' ? NANOS : -1;
+    if (!strncmp(f, "w:", 2)) { v->each = atoll(f + 2); return v->each >= 0 ? TEXTS_OF : -1; }
     if (!strncmp(f, "+w:", 3)) { v->each = atoll(f + 3); return v->each >= 0 ? LISTS_OF : -1; }
     int bits = 128;
     if (sscanf(f, "d:%d,%d,%d", &v->digits, &v->scale, &bits) >= 2) {
@@ -66,11 +76,24 @@ static int layout_of(const char *f, View *v) {
 }
 
 static const char *in_words(const char *f) {
-    if (*f == 'z' || *f == 'Z' || *f == 'w' || !strcmp(f, "vz")) return "binary data";
-    if (!strncmp(f, "tt", 2)) return "times without a date";
-    if (!strncmp(f, "tD", 2) || !strncmp(f, "ti", 2)) return "intervals";
     if (*f == 'd') return "decimals of more than 38 digits";
     return "a type that BloodyDuck does not have";
+}
+
+// Whether the metadata of a column says that it is of an extension type. They are pairs of sizes and texts.
+static int extends(const struct ArrowSchema *s, const char *type) {
+    static const char key[] = "ARROW:extension:name";
+    const char *m = s->metadata;
+    int32_t pairs, a, b;
+    if (!m) return 0;
+    memcpy(&pairs, m, 4);
+    m += 4;
+    for (int i = 0; i < pairs; i++, m += a + b + 8) {
+        memcpy(&a, m, 4);
+        memcpy(&b, m + 4 + a, 4);
+        if ((size_t)a == sizeof key - 1 && !memcmp(m + 4, key, (size_t)a)) return (size_t)b == strlen(type) && !memcmp(m + 8 + a, type, (size_t)b);
+    }
+    return 0;
 }
 
 static void drop_view(View *v) {
@@ -90,6 +113,7 @@ static int look(View *v, const struct ArrowSchema *s, const struct ArrowArray *a
     v->at = at + (a ? a->offset : 0);
     v->layout = s->format ? layout_of(s->format, v) : -1;
     if (v->layout < 0) return fail(why, "Not implemented: column \"%s\" holds %s (Arrow's \"%s\")", column, in_words(s->format ? s->format : ""), s->format ? s->format : "");
+    v->uuid = v->layout == TEXTS_OF && v->each == 16 && extends(s, "arrow.uuid");
     if (s->dictionary) {
         if (v->layout < I8 || v->layout > U64) return fail(why, "Invalid Input Error: column \"%s\" has a dictionary without numbers", column);
         if (!(v->dict = calloc(1, sizeof *v->dict))) return fail(why, "Out of Memory Error: there is no memory for a table");
@@ -105,6 +129,7 @@ static int look(View *v, const struct ArrowSchema *s, const struct ArrowArray *a
         v->count = i + 1;
         if (look(&v->kids[i], s->children[i], a ? a->children[i] : NULL, v->layout == STRUCT ? v->at : 0, column, why)) return -1;
     }
+    if (v->map && (v->kids[0].layout != STRUCT || v->kids[0].count != 2)) return fail(why, "Invalid Input Error: column \"%s\" has a map without keys and values", column);
     return 0;
 }
 
@@ -183,11 +208,13 @@ uint32_t bduck_given_digits(uint64_t v) { const View *x = of(v)->dict ? of(v)->d
 uint64_t bduck_given_name_size(uint64_t v) { return strlen(of(v)->name); }
 void bduck_given_name(uint64_t v, uint8_t *into, size_t n) { memcpy(into, of(v)->name, n); }
 
+// With 256 added for text that has to be made from the 16 bytes of a UUID.
 uint32_t bduck_given_type(uint64_t v) {
     const View *x = of(v)->dict ? of(v)->dict : of(v);
     int l = x->layout;
-    return l == NOTHING ? S_NULL : l == BOOL ? S_BOOL : l <= U64 ? S_INT : l <= F64 ? S_FLOAT : l <= TEXTS_APART ? S_TEXT : l <= DATE64 ? S_DATE
-         : l <= NANOS ? S_TIME : l <= DEC256 ? S_DECIMAL : l <= LISTS_OF ? S_LIST : S_STRUCT;
+    return l == NOTHING ? S_NULL : l == BOOL ? S_BOOL : l <= U64 ? S_INT : l <= F64 ? S_FLOAT : l <= TEXTS_OF ? (x->uuid ? S_TEXT | 256 : x->blob ? S_BLOB : S_TEXT)
+         : l <= DATE64 ? S_DATE : l <= CLOCK_NANOS ? S_CLOCK : l <= NANOS ? (x->zoned ? S_ZONED : S_TIME) : l <= DEC256 ? S_DECIMAL
+         : l <= MONTHS_DAYS_NANOS ? S_SPAN : l <= LISTS_OF ? (x->map ? S_MAP : S_LIST) : S_STRUCT;
 }
 
 static int bit(const void *bits, int64_t i) { return ((const uint8_t *)bits)[i >> 3] >> (i & 7) & 1; }
@@ -225,7 +252,7 @@ uint64_t bduck_given_valid(uint64_t at, uint64_t from, uint8_t *ok, size_t n) {
 }
 
 // Whole numbers and all that is kept as one. `ok` is empty if nothing is null. Returns 0, or what is wrong:
-// 1 a number is too large, 2 a timestamp is finer than a microsecond.
+// 1 a number is too large, 2 a time is finer than a microsecond.
 uint32_t bduck_given_ints(uint64_t at, uint64_t from, const uint8_t *ok, size_t oks, int64_t *out, size_t n) {
     const View *v = of(at);
     int64_t row = v->at + (int64_t)from;
@@ -243,8 +270,8 @@ uint32_t bduck_given_ints(uint64_t at, uint64_t from, const uint8_t *ok, size_t 
     #define HAS (!oks || ok[i])
     #define ALL(type, expr) { const type *x = (const type *)b + row; \
         if (!oks) for (size_t i = 0; i < n; i++) out[i] = (expr); else for (size_t i = 0; i < n; i++) out[i] = ok[i] ? (expr) : 0; break; }
-    #define SCALED(by) { const int64_t *x = (const int64_t *)b + row; \
-        for (size_t i = 0; i < n; i++) { out[i] = 0; if (HAS && __builtin_mul_overflow(x[i], (int64_t)(by), &out[i])) bad = 1; } break; }
+    #define SCALED(type, by) { const type *x = (const type *)b + row; \
+        for (size_t i = 0; i < n; i++) { out[i] = 0; if (HAS && __builtin_mul_overflow((int64_t)x[i], (int64_t)(by), &out[i])) bad = 1; } break; }
     switch (v->layout) {
         case I8: ALL(int8_t, x[i])
         case U8: ALL(uint8_t, x[i])
@@ -252,23 +279,25 @@ uint32_t bduck_given_ints(uint64_t at, uint64_t from, const uint8_t *ok, size_t 
         case U16: ALL(uint16_t, x[i])
         case I32: case DATE32: case DEC32: ALL(int32_t, x[i])
         case U32: ALL(uint32_t, x[i])
-        case I64: case MICROS: case DEC64: ALL(int64_t, x[i])
+        case I64: case MICROS: case CLOCK_MICROS: case LASTS_MICROS: case DEC64: ALL(int64_t, x[i])
         case U64: {
             const int64_t *x = (const int64_t *)b + row;
             for (size_t i = 0; i < n; i++) { out[i] = HAS ? x[i] : 0; bad |= out[i] < 0; }
             break;
         }
-        case DATE64: case NANOS: {
-            const int64_t *x = (const int64_t *)b + row, by = v->layout == NANOS ? 1000 : 86400000;
+        case DATE64: case NANOS: case CLOCK_NANOS: case LASTS_NANOS: {
+            const int64_t *x = (const int64_t *)b + row, by = v->layout == DATE64 ? 86400000 : 1000;
             for (size_t i = 0; i < n; i++) {
                 int64_t y = HAS ? x[i] : 0;
                 out[i] = y / by;
-                if (y % by) { if (v->layout == NANOS) bad = 2; else if (y < 0) out[i]--; }
+                if (y % by) { if (v->layout != DATE64) bad = 2; else if (y < 0) out[i]--; }
             }
             break;
         }
-        case SECONDS: SCALED(1000000)
-        case MILLIS: SCALED(1000)
+        case SECONDS: case LASTS_SECONDS: SCALED(int64_t, 1000000)
+        case MILLIS: case LASTS_MILLIS: SCALED(int64_t, 1000)
+        case CLOCK_SECONDS: SCALED(int32_t, 1000000)
+        case CLOCK_MILLIS: SCALED(int32_t, 1000)
         case DEC128: case DEC256: {
             int words = v->layout == DEC128 ? 2 : 4;
             const int64_t *x = (const int64_t *)b + row * words;
@@ -305,6 +334,30 @@ uint32_t bduck_given_longs(uint64_t at, uint64_t from, const uint8_t *ok, size_t
             bad |= bduck_given_ints((uint64_t)(uintptr_t)x, (uint64_t)(k - x->at), NULL, 0, &out[i * 2], 1);
             out[i * 2 + 1] = out[i * 2] >> 63;
         }
+    }
+    return bad;
+}
+
+// Intervals: the months, the days and the microseconds of each. `thrice` is three times the number of rows. What it
+// returns is as in `bduck_given_ints`.
+uint32_t bduck_given_spans(uint64_t at, uint64_t from, const uint8_t *ok, size_t oks, int64_t *out, size_t thrice) {
+    const View *v = of(at), *x = v->dict ? v->dict : v;
+    int64_t row = v->at + (int64_t)from;
+    uint32_t bad = 0;
+    memset(out, 0, thrice * sizeof *out);
+    for (size_t i = 0; i < thrice / 3; i++, out += 3) {
+        if (!HAS) continue;
+        int64_t k = v->dict ? x->at + index_of(v, row + (int64_t)i) : row + (int64_t)i;
+        const int32_t *b = x->a->buffers[1];
+        if (x->layout == MONTHS) out[0] = b[k];
+        else if (x->layout == DAYS_MILLIS) { out[1] = b[k * 2]; out[2] = (int64_t)b[k * 2 + 1] * 1000; }
+        else if (x->layout == MONTHS_DAYS_NANOS) {
+            int64_t nanos = ((const int64_t *)b)[k * 2 + 1];
+            out[0] = b[k * 4];
+            out[1] = b[k * 4 + 1];
+            out[2] = nanos / 1000;
+            if (nanos % 1000) bad = 2;
+        } else bad |= bduck_given_ints((uint64_t)(uintptr_t)x, (uint64_t)(k - x->at), NULL, 0, &out[2], 1);
     }
     return bad;
 }
@@ -351,6 +404,7 @@ static const char *text_at(const View *v, int64_t row, int64_t *n) {
     const void *const *b = v->a->buffers;
     if (v->layout == TEXT32) { const int32_t *o = (const int32_t *)b[1] + row; *n = o[1] - o[0]; return (const char *)b[2] + o[0]; }
     if (v->layout == TEXT64) { const int64_t *o = (const int64_t *)b[1] + row; *n = o[1] - o[0]; return (const char *)b[2] + o[0]; }
+    if (v->layout == TEXTS_OF) { *n = v->each; return (const char *)b[1] + row * v->each; }
     // Up to 12 bytes are in their place, and longer ones in buffer `x[2]` from `x[3]` on.
     const int32_t *x = (const int32_t *)b[1] + row * 4;
     *n = x[0];
@@ -424,12 +478,13 @@ uint64_t bduck_given_spread(uint64_t given, uint64_t column) {
         uint8_t ok;
         if (bduck_given_valid(at, row - before, &ok, 1)) continue;
         if (x->layout == BOOL) { uint8_t b; bduck_given_bools(at, row - before, NULL, 0, &b, 1); h = b; }
-        else if (x->layout >= TEXT32 && x->layout <= TEXTS_APART) {
+        else if (x->layout >= TEXT32 && x->layout <= TEXTS_OF) {
             int64_t size;
             const uint8_t *s = (const uint8_t *)text_at(v, v->at + (int64_t)(row - before), &size);
             h = (uint64_t)size;
             for (int64_t k = 0; k < size; k++) h = (h ^ s[k]) * 0x100000001b3u;
         } else if (x->layout >= F16 && x->layout <= F64) { double d; bduck_given_reals(at, row - before, NULL, 0, &d, 1); memcpy(&h, &d, 8); }
+        else if (x->layout >= LASTS_SECONDS) { int64_t y[3]; bduck_given_spans(at, row - before, NULL, 0, y, 3); h = mix(mix((uint64_t)y[0]) ^ (uint64_t)y[1]) ^ (uint64_t)y[2]; }
         else { int64_t y; bduck_given_ints(at, row - before, NULL, 0, &y, 1); h = (uint64_t)y; }
         seen[n++] = mix(h);
     }

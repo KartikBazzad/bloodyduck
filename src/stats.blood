@@ -50,9 +50,14 @@ pub fn as_formula(e: Expr) -> Option<Expr> fails { Error } {
     let y = as_float[0].clone()
     let x = as_float[own.len() - 1].clone()
     let names: Vec<(str, Expr)> = [("x", x.clone()), ("y", y.clone()), ("xx", where_not_null(x, y)), ("yy", where_not_null(y, x))]
+    .Some(formula_of(text, e, own.len(), names)?)
+}
+
+/// The formula `text` in place of the call `e`, which has `many` arguments.
+pub fn formula_of(text: str, e: Expr, many: u64, names: Vec<(str, Expr)>) -> Expr fails { Error } {
     let out = parse_formula(text)?
-    fill(mut out, e, own.len(), names)?
-    .Some(move out)
+    fill(mut out, e, many, names)?
+    out
 }
 
 priv fn where_not_null(a: Expr, b: Expr) -> Expr { Expr { op: .Case, args: [Expr.un(.IsNotNull, b.clone()), a.clone()] } }

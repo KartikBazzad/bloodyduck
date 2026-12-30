@@ -1,0 +1,369 @@
+namespace bloodyduck
+
+// An INTERVAL has months, days and microseconds, as a day is not always 24 hours and a month not always 30 days.
+// Only for comparing they are. So it is kept as 18 bytes that compare like that, in columns like those of text:
+//
+//   5 bytes   how many days it is in all, and 2^39 more so that it is never below zero
+//   5 bytes   and how many microseconds
+//   4 bytes   the months, with the sign flipped
+//   4 bytes   the days, the same
+//
+// The most significant byte comes first. One month and 30 days start with the same 10 bytes, so where they have to
+// be equal, both sides are brought to the same form first, see `even`.
+
+pub const SPAN_BYTES: u64 = 18
+
+@derive(Copy, Eq)
+pub struct Interval { pub months: i64 = 0, pub days: i64 = 0, pub us: i64 = 0 }
+
+pub fn put_span(mut out: Vec<u8>, x: Interval) {
+    let days = x.months * 30 + x.days + x.us.div_floor(DAY_US) + 549755813888
+    let us = x.us.rem_floor(DAY_US)
+    out.push((days >> 32).to_u8())
+    out.push_u32_be((days & 4294967295).to_u32())
+    out.push((us >> 32).to_u8())
+    out.push_u32_be((us & 4294967295).to_u32())
+    out.push_u32_be((x.months + 2147483648).to_u32())
+    out.push_u32_be((x.days + 2147483648).to_u32())
+}
+
+pub fn read_span(s: [u8]) -> Interval {
+    let all = (s[0].to_i64() << 32 | std.bytes.load_u32_be(s, 1).to_i64()) - 549755813888
+    let us = s[5].to_i64() << 32 | std.bytes.load_u32_be(s, 6).to_i64()
+    let months = std.bytes.load_u32_be(s, 10).to_i64() - 2147483648
+    let days = std.bytes.load_u32_be(s, 14).to_i64() - 2147483648
+    Interval { months, days, us: (all - months * 30 - days) * DAY_US + us }
+}
+
+/// The one of all intervals with this length that has as many months and then days as it can, all with the same sign.
+priv fn Interval.evened(x: Interval) -> Interval {
+    let days = x.months * 30 + x.days + x.us.div_floor(DAY_US)
+    let us = x.us.rem_floor(DAY_US)
+    if days < 0 && us > 0 { days += 1; us -= DAY_US }
+    Interval { months: days / 30, days: days % 30, us }
+}
+
+/// Months and days have 32 bits.
+pub fn Interval.fits(x: Interval) -> bool { x.months >= -2147483648 && x.months <= 2147483647 && x.days >= -2147483648 && x.days <= 2147483647 }
+
+priv fn too_long() -> Error { Error.new("Out of Range Error: an INTERVAL cannot be that long") }
+
+pub fn Column.push_span(mut c: Column, x: Interval) fails { Error } {
+    if !x.fits() { fail too_long() }
+    if c.offs.len() == 0 { c.offs.push(0) }
+    put_span(mut c.bytes, x)
+    c.offs.push(c.bytes.len().to_u32())
+}
+
+/// Microseconds as days and the rest of a day.
+pub fn span_of_us(us: i64) -> Interval { Interval { days: us / DAY_US, us: us % DAY_US } }
+
+/// All in microseconds, with 30 days in a month.
+priv fn Interval.whole(x: Interval) -> i64 fails { Error } {
+    let days = x.months * 30 + x.days
+    days.checked_mul(DAY_US)?.checked_add(x.us) catch { _ => fail too_long() }
+}
+
+/// Appends what lies `along` the way from row `a` to row `b`, which is not shorter, for a median.
+pub fn push_span_between(mut c: Column, vals: Arg, a: u64, b: u64, along: f64) fails { Error } {
+    let from = read_span(vals.text(a)).whole()?
+    let gap = read_span(vals.text(b)).whole()?.checked_sub(from) catch { _ => fail too_long() }
+    c.push_span(span_of_us(from + (gap.to_f64() * along).round().to_i64()))?
+    if c.valid.len() > 0 { c.valid.push(1) }
+    c.len += 1
+}
+
+/// `1 year 2 months -3 days 04:05:06.5`
+pub fn write_span(mut out: Vec<u8>, x: Interval) {
+    let from = out.len()
+    let units: [(i64, str); 3] = [(x.months / 12, "year"), (x.months % 12, "month"), (x.days, "day")]
+    for u in units {
+        if u.0 == 0 { continue }
+        if out.len() > from { out.push(' ') }
+        out.push_i64(u.0)
+        out.push(' ')
+        out.push_str(u.1)
+        if u.0 != 1 && u.0 != -1 { out.push('s') }
+    }
+    if x.us != 0 || out.len() == from {
+        if out.len() > from { out.push(' ') }
+        if x.us < 0 { out.push('-') }
+        write_clock(mut out, if x.us == std.i64.MIN { std.i64.MAX } else { x.us.abs() })
+    }
+}
+
+/// `n` and `part` / 1,000,000 of a unit. What is not whole goes to the smaller units.
+pub fn span_of(p: Part, n: i64, part: i64) -> Option<Interval> {
+    let months: i64 = match p { .Millennium => 12000, .Century => 1200, .Decade => 120, .Year => 12, .Quarter => 3, .Month => 1, _ => 0 }
+    if months > 0 {
+        let m = n.checked_mul(months) catch { _ => return .None }
+        // 30 days have 2,592,000 seconds, so the rest is whole microseconds.
+        let rest = part * months
+        let us = rest % 1000000 * 2592000
+        return .Some(Interval { months: m + rest / 1000000, days: us / DAY_US, us: us % DAY_US })
+    }
+    let days: i64 = match p { .Week => 7, .Day => 1, _ => 0 }
+    if days > 0 {
+        let d = n.checked_mul(days) catch { _ => return .None }
+        let us = part * days * 86400
+        return .Some(Interval { days: d + us / DAY_US, us: us % DAY_US })
+    }
+    let size: i64 = match p { .Hour => 3600000000, .Minute => 60000000, .Second => 1000000, .Milli => 1000, .Micro => 1, _ => return .None }
+    let us = n.checked_mul(size) catch { _ => return .None }
+    .Some(Interval { us: us.checked_add(part * (size / 1000) / 1000) catch { _ => return .None } })
+}
+
+priv fn Interval.negated(x: Interval) -> Interval fails { Error } {
+    let us = (0i64).checked_sub(x.us) catch { _ => fail too_long() }
+    let back = Interval { months: -x.months, days: -x.days, us }
+    if back.fits() { back } else { fail too_long() }
+}
+
+priv fn Interval.plus(a: Interval, b: Interval) -> Option<Interval> {
+    let us = a.us.checked_add(b.us) catch { _ => return .None }
+    let c = Interval { months: a.months + b.months, days: a.days + b.days, us }
+    if c.fits() { .Some(c) } else { .None }
+}
+
+/// `1 year 2 days`, `1.5h`, `04:05:06`, `3 weeks ago`. A number without a unit is seconds.
+pub fn parse_span(s0: [u8]) -> Option<Interval> {
+    let s = trim_bytes(s0)
+    let sum = Interval {}
+    let i: u64 = 0
+    let any = false
+    if s.len() > 0 && s[0] == '@' { i = 1 }
+    loop {
+        while i < s.len() && s[i] <= ' ' { i += 1 }
+        if i >= s.len() { return if any { .Some(sum) } else { .None } }
+        if any && s.len() - i == 3 && std.text.from_utf8_lossy(s[i..]).lower() == "ago" {
+            let back: Result<Interval, Error> = try sum.negated()
+            return match back { .Ok(b) => .Some(b), .Err(_) => .None }
+        }
+        let minus = s[i] == '-'
+        if minus { i += 1 }
+        let from = i
+        let n: i64 = 0
+        while i < s.len() && is_digit(s[i]) { if n > 922337203685477580 { return .None }; n = n * 10 + (s[i] - '0').to_i64(); i += 1 }
+        if n < 0 { return .None }
+        let x = Interval {}
+        if i > from && i < s.len() && s[i] == ':' {
+            // Hours and minutes.
+            let (m, k) = (two_digits(s, mut i), i)
+            if m < 0 || n > 2562047787 { return .None }
+            x.us = (n * 3600 + m * 60) * 1000000
+            if k < s.len() && s[k] == ':' {
+                let sec = two_digits(s, mut i)
+                if sec < 0 { return .None }
+                x.us += sec * 1000000 + read_part(s, mut i)
+            }
+            if minus { x.us = -x.us }
+        } else {
+            let part = read_part(s, mut i)
+            if i == from { return .None }
+            while i < s.len() && s[i] <= ' ' { i += 1 }
+            let word = i
+            while i < s.len() && ((s[i] | 32) >= 'a' && (s[i] | 32) <= 'z') { i += 1 }
+            let unit = std.text.from_utf8_lossy(s[word..i])
+            let p: Option<Part> = if unit.len() == 0 { if i < s.len() { .None } else { .Some(.Second) } } else { match_part(unit) }
+            x = span_of(p ?? return .None, if minus { -n } else { n }, if minus { -part } else { part }) ?? return .None
+        }
+        sum = sum.plus(x) ?? return .None
+        any = true
+    }
+}
+
+/// The number after the `:` at `i`, or -1.
+priv fn two_digits(s: [u8], mut i: u64) -> i64 {
+    i += 1
+    let from = i
+    let n: i64 = 0
+    while i < s.len() && i < from + 2 && is_digit(s[i]) { n = n * 10 + (s[i] - '0').to_i64(); i += 1 }
+    if i == from || n > 59 { -1 } else { n }
+}
+
+/// What is after the point, in millionths.
+priv fn read_part(s: [u8], mut i: u64) -> i64 {
+    if i >= s.len() || s[i] != '.' { return 0 }
+    i += 1
+    let n: i64 = 0
+    let k: u64 = 0
+    while i < s.len() && is_digit(s[i]) { if k < 6 { n = n * 10 + (s[i] - '0').to_i64(); k += 1 }; i += 1 }
+    for _ in k..6 { n *= 10 }
+    n
+}
+
+priv fn to_micros(v: f64) -> f64 { (v * 1000000.0).round_ties_even() / 1000000.0 }
+
+/// The interval times `by`, or divided by it. Days of a month and hours of a day that a fraction leaves over go to
+/// the smaller units, as in PostgreSQL.
+priv fn Interval.times(x: Interval, by: f64, divide: bool) -> Interval fails { Error } {
+    let months = if divide { x.months.to_f64() / by } else { x.months.to_f64() * by }
+    let days = if divide { x.days.to_f64() / by } else { x.days.to_f64() * by }
+    if !(months.abs() < 2147483648.0 && days.abs() < 2147483648.0) { fail too_long() }
+    let more = to_micros((months - months.trunc()) * 30.0)
+    let secs = to_micros((days - days.trunc() + more - more.trunc()) * 86400.0)
+    let d = days.trunc() + more.trunc()
+    if secs.abs() >= 86400.0 { d += (secs / 86400.0).trunc(); secs -= (secs / 86400.0).trunc() * 86400.0 }
+    let us = ((if divide { x.us.to_f64() / by } else { x.us.to_f64() * by }) + secs * 1000000.0).round_ties_even()
+    if us.abs() >= 9.2e18 { fail too_long() }
+    let out = Interval { months: months.to_i64(), days: d.to_i64(), us: us.to_i64() }
+    if !out.fits() { fail too_long() }
+    out
+}
+
+/// The years, months and days between two days, and the rest.
+priv fn age_of(a: i64, b: i64) -> Interval {
+    if a < b { let x = age_of(b, a); return Interval { months: -x.months, days: -x.days, us: -x.us } }
+    let (x, y) = (civil_from_days(a.div_floor(DAY_US)), civil_from_days(b.div_floor(DAY_US)))
+    let us = a.rem_floor(DAY_US) - b.rem_floor(DAY_US)
+    let days = x.d - y.d
+    let months = (x.y - y.y) * 12 + x.m - y.m
+    if us < 0 { us += DAY_US; days -= 1 }
+    // The month that is not whole is the one in which `b` is.
+    if days < 0 { days += days_in_month(y.y, y.m); months -= 1 }
+    Interval { months, days, us }
+}
+
+/// Microseconds from `b` to `a` as an INTERVAL without months.
+priv fn time_between(a: i64, b: i64) -> Interval fails { Error } { span_of_us(a.checked_sub(b) catch { _ => fail too_long() }) }
+
+/// The same between two moments in the time zone `z`: whole days by the clocks there, and then real hours.
+pub fn zoned_between(a: i64, b: i64, z: [u8]) -> Interval fails { Error } {
+    if a < b { return zoned_between(b, a, z)?.negated()? }
+    let days = to_local(z, a).div_floor(DAY_US) - to_local(z, b).div_floor(DAY_US)
+    if days == 0 { return Interval { us: a - b } }
+    let from = days_later(z, b, days)
+    if from > a { days -= 1; from = days_later(z, b, days) }
+    Interval { days, us: a - from }
+}
+
+/// A moment and an INTERVAL: first the months, then the days, then the rest. In a time zone the rest comes
+/// first if some of them are negative, as in DuckDB.
+pub fn moment_plus(us: i64, x: Interval, zoned: bool, z: [u8]) -> i64 fails { Error } {
+    let far = Error.new("Out of Range Error: overflow in the addition of an INTERVAL")
+    if zoned && (x.months < 0 || x.days < 0 || x.us < 0) {
+        let t = moment_plus(us.checked_add(x.us) catch { _ => fail far }, Interval { months: x.months }, false, z)?
+        return moment_plus(t, Interval { days: x.days }, false, z)?
+    }
+    let t = us
+    if x.months != 0 {
+        let local = to_local(z, t)
+        let day = add_months(local.div_floor(DAY_US), x.months)
+        if day.abs() > 106751990 { fail far }
+        t = from_local(z, day * DAY_US + local.rem_floor(DAY_US))
+    }
+    if x.days != 0 {
+        if (t.div_floor(DAY_US) + x.days).abs() > 106751990 { fail far }
+        t = days_later(z, t, x.days)
+    }
+    t.checked_add(x.us) catch { _ => fail far }
+}
+
+pub fn part_of_span(p: Part, x: Interval) -> Option<i64> {
+    .Some(match p {
+        .Year => x.months / 12
+        .Month => x.months % 12
+        .Quarter => x.months % 12 / 3 + 1
+        .Decade => x.months / 120
+        .Century => x.months / 1200
+        .Millennium => x.months / 12000
+        .Day => x.days
+        .Hour => x.us / 3600000000
+        .Minute => x.us / 60000000 % 60
+        .Second => x.us / 1000000 % 60
+        .Milli => x.us / 1000 % 60000
+        .Micro => x.us % 60000000
+        .Nano => x.us % 60000000 * 1000
+        _ => return .None
+    })
+}
+
+/// Seconds, with 365.25 days in a year.
+priv fn Interval.epoch(x: Interval) -> f64 { (x.months / 12).to_f64() * 31557600.0 + ((x.months % 12) * 30 + x.days).to_f64() * 86400.0 + x.us.to_f64() / 1000000.0 }
+
+priv fn Interval.cut(x: Interval, p: Part) -> Interval {
+    let months: i64 = match p { .Millennium => 12000, .Century => 1200, .Decade => 120, .Year | .IsoYear => 12, .Quarter => 3, .Month => 1, _ => 0 }
+    if months > 0 { return Interval { months: x.months / months * months } }
+    let us: i64 = match p { .Hour => 3600000000, .Minute => 60000000, .Second | .Epoch => 1000000, .Milli => 1000, .Micro | .Nano => 1, _ => 0 }
+    if us > 0 { return Interval { months: x.months, days: x.days, us: x.us / us * us } }
+    Interval { months: x.months, days: if p is .Week | .YearWeek { x.days / 7 * 7 } else { x.days } }
+}
+
+/// Runs a function about intervals over `n` rows. `int` says which one of its kind.
+pub fn span_func(e: Expr, v: Vec<Arg>, n: u64) -> Column fails { Error } {
+    let c = Column { ty: e.ty.clone(), len: n, valid: all_valid(v) }
+    let bytes = e.ty == .Span
+    if bytes { c.offs.push(0) }
+    let a = v[0]
+    let zone = e.args[0].ty.inside()
+    for i in 0..n {
+        if c.valid.len() > 0 && c.valid[i] == 0 {
+            if bytes { c.offs.push(c.bytes.len().to_u32()) } else if e.ty == .Float { c.floats.push(0.0) } else { c.ints.push(0) }
+            continue
+        }
+        let x: Interval = match e.func {
+            // to_days(3) and its kin.
+            .SpanOf => {
+                let p = PARTS[e.int.to_u64()]
+                if a.ty == .Float {
+                    let whole = a.floats[i].trunc()
+                    if !(whole.abs() < 9.2e12) { fail too_long() }
+                    span_of(p, whole.to_i64(), ((a.floats[i] - whole) * 1000000.0).round_ties_even().to_i64()) ?? fail too_long()
+                } else { span_of(p, a.ints[i], 0) ?? fail too_long() }
+            }
+            .SpanSum => { let (p, q) = (read_span(a.text(i)), read_span(v[1].text(i))); p.plus(if e.int < 0 { q.negated()? } else { q }) ?? fail too_long() }
+            .SpanTimes => {
+                let p = read_span(a.text(i))
+                if v[1].ty == .Int {
+                    let k = v[1].ints[i]
+                    let us = p.us.checked_mul(k) catch { _ => fail too_long() }
+                    if k.abs() > 2147483648 && (p.months != 0 || p.days != 0) { fail too_long() }
+                    Interval { months: p.months * k, days: p.days * k, us }
+                } else {
+                    let by = v[1].floats[i]
+                    if e.int == 1 && by == 0.0 { fail zero_division() }
+                    p.times(by, e.int == 1)?
+                }
+            }
+            .SpanEven if e.int == 1 => read_span(a.text(i)).evened()
+            // The function of DuckDB with this name, for which -1 hour is a month less 29 days and 23 hours.
+            .SpanEven => { let p = read_span(a.text(i)); let days = p.months * 30 + p.days + p.us.div_floor(DAY_US); Interval { months: days.div_floor(30), days: days.rem_floor(30), us: p.us.rem_floor(DAY_US) } }
+            .SpanCut => read_span(a.text(i)).cut(PARTS[e.int.to_u64()])
+            // Weeks and months of days, and so on, add up on their own.
+            .SpanMean => {
+                let k = v[3].ints[i]
+                let m = v[0].ints[i]
+                let d = v[1].ints[i]
+                let days = m % k * 30
+                let left: Option<Big> = Big.of(days % k + d % k).mul(Big.of(DAY_US))
+                let (us, rest) = ((left ?? Big.of(0)).add(v[2].big(i)) ?? fail too_long()).div_rem(Big.of(k))
+                let part = rest.lo.to_i64()
+                Interval { months: m / k, days: days / k + d / k, us: us.lo.to_i64() + if part.abs() * 2 >= k { if part < 0 { -1 } else { 1 } } else { 0 } }
+            }
+            .SpanGap => span_of_us(a.ints[i])
+            .MomentLess => if a.ty == .Zoned { zoned_between(a.ints[i], v[1].ints[i], zone)? } else { time_between(a.ints[i], v[1].ints[i])? }
+            .Age => age_of(to_local(zone, a.ints[i]), to_local(zone, v[1].ints[i]))
+            _ => {
+                match e.func {
+                    .MomentPlus => {
+                        let q = read_span(v[1].text(i))
+                        let x = if e.int < 0 { q.negated()? } else { q }
+                        // The clock goes round.
+                        c.ints.push(if a.ty == .Clock { (a.ints[i] + x.us % DAY_US).rem_floor(DAY_US) } else { moment_plus(a.ints[i], x, a.ty == .Zoned, zone)? })
+                    }
+                    .SpanPart => {
+                        let x = read_span(a.text(i))
+                        if e.int < 0 { c.ints.push(if e.int == -1 { x.months } else if e.int == -2 { x.days } else { x.us }); continue }
+                        let p = PARTS[e.int.to_u64()]
+                        if e.ty == .Float { c.floats.push(x.epoch()) } else { c.ints.push(part_of_span(p, x) ?? 0) }
+                    }
+                    // Microseconds in all, or `int` of them, or `-int` in each.
+                    _ => { let us = read_span(a.text(i)).whole()?; c.ints.push(if e.int < 0 { us.checked_mul(-e.int) catch { _ => fail too_long() } } else { us / e.int }) }
+                }
+                continue
+            }
+        }
+        c.push_span(x)?
+    }
+    c
+}
