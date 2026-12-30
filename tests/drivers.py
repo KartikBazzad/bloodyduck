@@ -79,6 +79,14 @@ def with_psycopg(port):
                 with con.transaction(): con.execute("delete from birds"); con.execute("select 1 from nothing")
             except psycopg.errors.UndefinedTable: pass
             with con.transaction(): con.execute("update birds set name = 'robin' where name = 'swan'")
+        con.execute("create table keyed(id int primary key, name text not null)")
+        with con.cursor() as cur: cur.executemany("insert into keyed values (%s, %s) on conflict (id) do update set name = excluded.name", [(1, "a"), (2, "b"), (1, "c")])
+        assert con.execute("select * from keyed order by id").fetchall() == [(1, "c"), (2, "b")]
+        for v, kind in (((1, "x"), psycopg.errors.UniqueViolation), ((3, None), psycopg.errors.NotNullViolation)):
+            try: con.execute("insert into keyed values (%s, %s)", v)
+            except kind: pass
+            else: raise AssertionError(v)
+        con.execute("drop table keyed")
         # The same statement many times is prepared after a while.
         for i in range(20): assert con.execute("select name, %s::int from birds where id = %s", (i, 1)).fetchone() == ("robin", i)
         con.execute("create table many(a int, b varchar)")
@@ -162,7 +170,39 @@ def with_sqlalchemy(port):
     assert look.get_pk_constraint("ducks")["constrained_columns"] == [] and look.get_indexes("ducks") == [] and look.get_foreign_keys("ducks") == []
     back = sa.Table("ducks", sa.MetaData(), autoload_with=e)
     assert list(back.c.keys()) == ["id", "name", "weight", "seen"]
-    m.drop_all(e)
+    # Keys and indexes
+    from sqlalchemy.dialects.postgresql import insert
+    from sqlalchemy.orm import Session, declarative_base
+    n = sa.MetaData()
+    k = sa.Table("nests", n, sa.Column("tree", sa.BigInteger, primary_key=True, autoincrement=False), sa.Column("place", sa.Text, primary_key=True), sa.Column("eggs", sa.Integer, index=True), sa.Column("code", sa.Text), sa.UniqueConstraint("code", name="one_code"))
+    n.create_all(e); n.create_all(e)
+    look = sa.inspect(e)
+    assert look.get_pk_constraint("nests")["constrained_columns"] == ["tree", "place"], look.get_pk_constraint("nests")
+    assert [(u["name"], u["column_names"]) for u in look.get_unique_constraints("nests")] == [("one_code", ["code"])], look.get_unique_constraints("nests")
+    assert sorted((i["name"], i["column_names"], bool(i["unique"])) for i in look.get_indexes("nests")) == [("ix_nests_eggs", ["eggs"], False), ("one_code", ["code"], True)], look.get_indexes("nests")
+    assert [c.name for c in sa.Table("nests", sa.MetaData(), autoload_with=e).primary_key] == ["tree", "place"]
+    with e.begin() as con:
+        put = insert(k)
+        put = put.on_conflict_do_update(index_elements=[k.c.tree, k.c.place], set_={"eggs": put.excluded.eggs})
+        con.execute(put, [{"tree": 1, "place": "top", "eggs": 3, "code": "a"}, {"tree": 1, "place": "low", "eggs": 4, "code": "b"}])
+        con.execute(put, [{"tree": 1, "place": "top", "eggs": 5, "code": "z"}])
+        assert con.execute(sa.select(k.c.eggs).order_by(k.c.place)).scalars().all() == [4, 5]
+    try:
+        with e.begin() as con: con.execute(k.insert(), {"tree": 2, "place": "top", "code": "a"})
+    except sa.exc.IntegrityError: pass
+    else: raise AssertionError
+    Base = declarative_base()
+    class Bird(Base):
+        __tablename__ = "ringed"
+        ring = sa.Column(sa.Text, primary_key=True)
+        weight = sa.Column(sa.Integer)
+    Base.metadata.create_all(e)
+    with Session(e) as s:
+        s.add_all([Bird(ring="A1", weight=5), Bird(ring="A2", weight=6)]); s.commit()
+        s.get(Bird, "A1").weight = 7; s.delete(s.get(Bird, "A2")); s.commit()
+        s.merge(Bird(ring="A1", weight=8)); s.merge(Bird(ring="A3", weight=9)); s.commit()
+        assert [(b.ring, b.weight) for b in s.query(Bird).order_by(Bird.ring)] == [("A1", 8), ("A3", 9)]
+    Base.metadata.drop_all(e); n.drop_all(e); m.drop_all(e)
     return f"SQLAlchemy {sa.__version__}"
 
 must, done, missing = sys.argv[1:] == ["must"], [], []

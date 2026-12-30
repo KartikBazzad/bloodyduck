@@ -70,6 +70,13 @@ def package():
             check(cur.fetchone() == (0, "b0", D(2026, 1, 1)) and cur.fetchmany(2) == [(1, "b1", D(2026, 1, 2)), (2, "b2", D(2026, 1, 3))] and len(cur.fetchmany()) == 1, "fetching")
             check([r[0] for r in cur] == [4, 9] and cur.fetchone() is None and cur.fetchall() == [], "the rest")
             check(con.execute("delete from birds where id > ?", [3]).rowcount == 2, "rowcount")
+            # Keys
+            con.execute("create table keyed (id int primary key, n int)")
+            con.executemany("insert into keyed values (?, ?) on conflict (id) do update set n = keyed.n + excluded.n", [(1, 1), (2, 1), (1, 5)])
+            check(con.execute("from keyed order by id").fetchall() == [(1, 6), (2, 1)], "ON CONFLICT with values")
+            refused(E.IntegrityError, "uplicate key", con.execute, "insert into keyed values (?, 0)", [2])
+            refused(E.IntegrityError, "", con.execute, "insert into keyed values (?, 0)", [None])
+            check(con.execute("merge into keyed using (select ? as id) x on keyed.id = x.id when matched then delete when not matched then insert values (x.id, ?) returning merge_action, keyed.id", [2, 0]).fetchall() == [("DELETE", 2)], "MERGE with values")
             check(con.execute("create table e (a int)").description is None and con.execute("from e").fetchall() == [], "no rows")
             # Transactions
             try:

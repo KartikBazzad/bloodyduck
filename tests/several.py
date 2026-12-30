@@ -137,6 +137,24 @@ def small_checks(db):
     fails(a, "insert into t values (2)", "was moved or removed")
     os.rename(db + ".moved", db)
     a.execute("insert into t values (2)"); assert rows(b) == [1, 2]
+    # Keys. What another program adds or removes counts at once, and what it has not committed does not.
+    a.execute("create table k (id int primary key, n int)"); a.execute("insert into k select range, range from range(100000)")
+    mistakes = lambda c: c.execute("select sum(mistakes) from check_indexes()").fetchone() == (0,)
+    def twice(c, q):
+        try: c.execute(q)
+        except bloodyduck.IntegrityError as e: assert "uplicate key" in str(e), e
+        else: raise AssertionError(f"{q} worked")
+    twice(b, "insert into k values (77777, 0)")
+    b.execute("insert into k values (100000, 1)"); twice(a, "insert into k values (100000, 2)")
+    a.execute("delete from k where id = 5"); b.execute("insert into k values (5, 55)"); twice(a, "insert into k values (5, 0)")
+    assert a.execute("select n from k where id = 5").fetchall() == [(55,)]
+    a.execute("begin"); a.execute("update k set id = -1 where id = 7")
+    assert b.execute("select id, n from k where id in (-1, 7)").fetchall() == [(7, 7)]
+    a.execute("rollback"); a.execute("insert into k values (-1, 0)"); twice(b, "insert into k values (7, 0)")
+    b.execute("insert into k values (7, 70), (200000, 1) on conflict do update set n = excluded.n")
+    assert a.execute("select n from k where id = 7").fetchall() == [(70,)] and mistakes(a) and mistakes(b)
+    b.execute("create index by_n on k(n)"); a.execute("insert into k values (300000, 123456)"); assert b.execute("select id from k where n = 123456").fetchall() == [(300000,)]
+    a.execute("drop index by_n"); b.execute("checkpoint"); a.execute("insert into k values (300001, 123456)"); twice(b, "insert into k values (300001, 0)"); assert mistakes(b)
     a.close(); b.close()
 
 def new_file_race(tmp):
@@ -155,7 +173,7 @@ def main():
         small_checks(f"{tmp}/small.bdb")
         for _ in range(3): new_file_race(tempfile.mkdtemp(dir=tmp))
         db, logs, all_, nr, killed = f"{tmp}/a.bdb", {}, {}, 0, 0
-        shell(db, f"create table accounts as select range id, {MONEY} money from range({ACCOUNTS})", "create table moves (who int, n int, money int, note varchar)")
+        shell(db, f"create table accounts as select range id, {MONEY} money from range({ACCOUNTS})", "create unique index by_id on accounts (id)", "create table moves (who int, n int, money int, note varchar, primary key (who, n))", "create index by_money on moves (money)")
         def start(kind):
             nonlocal nr
             nr += 1
@@ -172,6 +190,7 @@ def main():
             start(all_[k][0])
         for _, p in all_.values(): p.kill(); p.wait()
         told = {k: [int(x) for x in pathlib.Path(logs[k]).read_text().splitlines()[-1].split()] for k in all_ if pathlib.Path(logs[k]).read_text().endswith("\n")}
+        assert shell(db, "select count(*), sum(mistakes) from check_indexes()") == [["3", "0"]]
         there = {int(w): int(n) for w, n in shell(db, "select who, count(*) from moves group by who")}
         for k, (n, _) in told.items():
             # The last one may be committed although nobody was told.

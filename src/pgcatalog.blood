@@ -29,7 +29,7 @@ const CATALOG: [(str, str); 47] = [
     ("pg_collation", "oid:i collname:s collnamespace:i=11 collowner:i=10 collprovider:s=c collisdeterministic:b=true collencoding:i=-1 collcollate:s collctype:s colliculocale:s collicurules:s collversion:s")
     ("pg_tablespace", "oid:i spcname:s spcowner:i=10 spcacl:S spcoptions:S")
     ("pg_matviews", "schemaname:s matviewname:s matviewowner:s tablespace:s hasindexes:b ispopulated:b definition:s")
-    ("pg_index", "indexrelid:i indrelid:i indnatts:i indnkeyatts:i indisunique:b indnullsnotdistinct:b=false indisprimary:b indisexclusion:b=false indimmediate:b=true indisclustered:b=false indisvalid:b=true indcheckxmin:b=false indisready:b=true indislive:b=true indisreplident:b=false indkey:I indcollation:I indclass:I indoption:I indexprs:s indpred:s")
+    ("pg_index", "indexrelid:i indrelid:i indnatts:i indnkeyatts:i indisunique:b indnullsnotdistinct:b=false indisprimary:b indisexclusion:b=false indimmediate:b=true indisclustered:b=false indisvalid:b=true indcheckxmin:b=false indisready:b=true indislive:b=true indisreplident:b=false indkey:I indcollation:I indclass:I indoption:s indexprs:s indpred:s")
     ("pg_indexes", "schemaname:s=main tablename:s indexname:s tablespace:s indexdef:s")
     ("pg_constraint", "oid:i conname:s connamespace:i=2200 contype:s condeferrable:b=false condeferred:b=false convalidated:b=true conrelid:i contypid:i=0 conindid:i conparentid:i=0 confrelid:i=0 confupdtype:s confdeltype:s confmatchtype:s conislocal:b=true coninhcount:i=0 connoinherit:b=true conkey:I confkey:I conpfeqop:I conppeqop:I conffeqop:I confdelsetcols:I conexclop:I conbin:s")
     ("pg_description", "objoid:i classoid:i objsubid:i description:s")
@@ -143,7 +143,7 @@ priv fn catalog_rows(db: Db, name: str) -> Vec<Vec<(str, str)>> needs { Spill } 
         "pg_index" => for k in db.keys(.None) {
             out.push([
                 ("indexrelid", "${index_oid(k)}"), ("indrelid", "${table_oid(k.of)}"), ("indnatts", "${k.cols.len()}"), ("indnkeyatts", "${k.cols.len()}"), ("indisunique", "${k.unique}"), ("indisprimary", "${k.primary}")
-                ("indkey", numbers_of(k)), ("indcollation", zeros(k)), ("indclass", zeros(k)), ("indoption", zeros(k))
+                ("indkey", numbers_of(k)), ("indcollation", list_literal(["0" for _ in k.cols])), ("indclass", list_literal(["1978" for _ in k.cols])), ("indoption", std.text.join(["0" for _ in k.cols], " "))
             ])
         }
         "pg_indexes" => for k in db.keys(.None) { out.push([("tablename", k.of.clone()), ("indexname", k.name.clone()), ("indexdef", index_text(k))]) }
@@ -163,6 +163,7 @@ priv fn catalog_rows(db: Db, name: str) -> Vec<Vec<(str, str)>> needs { Spill } 
         "pg_roles" => out.push([("rolname", owner(db))])
         "pg_user" => out.push([("usename", owner(db))])
         "pg_am" => { out.push([("oid", "2"), ("amname", "heap"), ("amhandler", "heap_tableam_handler"), ("amtype", "t")]); out.push([("oid", "403"), ("amname", "btree"), ("amhandler", "bthandler"), ("amtype", "i")]) }
+        "pg_opclass" => out.push([("oid", "1978"), ("opcmethod", "403"), ("opcname", "int4_ops"), ("opcnamespace", "$IN_CATALOG"), ("opcintype", "20"), ("opcdefault", "true")])
         "pg_tables" => for t in all_seen(db) { if t.kind != "VIEW" { out.push([("tablename", t.name.clone()), ("hasindexes", "${db.keys(.Some(t.name.clone())).len() > 0}")]) } }
         "pg_views" => for t in all_seen(db) { if t.kind == "VIEW" { out.push([("viewname", t.name.clone()), ("definition", if db.find(t.name) is .Some(i) { db.tables[i].view.clone() } else { "" })]) } }
         "pg_settings" => {
@@ -180,9 +181,9 @@ priv fn index_oid(k: KeyInfo) -> i64 { table_oid("index ${k.name} on ${k.of}") }
 
 priv fn key_oid(k: KeyInfo) -> i64 { table_oid("key ${k.name} on ${k.of}") }
 
-priv fn numbers_of(k: KeyInfo) -> str { "[${std.text.join(["${c + 1}" for c in k.cols], ", ")}]" }
+priv fn numbers_of(k: KeyInfo) -> str { list_literal(["${c + 1}" for c in k.cols]) }
 
-priv fn zeros(k: KeyInfo) -> str { "[${std.text.join(["0" for _ in k.cols], ", ")}]" }
+priv fn list_literal(of: Vec<str>) -> str { "[${std.text.join(of, ", ")}]" }
 
 /// The statement for an index as PostgreSQL would say it.
 priv fn index_text(k: KeyInfo) -> str { "CREATE ${if k.unique { "UNIQUE " } else { "" }}INDEX ${quoted(k.name)} ON main.${quoted(k.of)} USING btree (${k.columns()})" }

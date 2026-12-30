@@ -145,6 +145,14 @@ def statements():
         for q, code, place in (("select 'ü', 1 +", "42601", None), ("selec 1", "42601", "1"), ("select 'ü' x y z", "42601", None), ("select * from nope", "42P01", None), ("select nope()", "42883", None), ("select 1/0 + 'a'::int", "22P02", None), ("create table t(a int)", "42P07", None), ("select 'x", "42601", None)):
             e = refused(code, c.all, q)
             assert place is None or e.place == place, (q, e.place)
+        # Keys
+        tags = [x.tag for x in c.all("""create table k(id int primary key, n int not null); create index by_n on k(n); insert into k values (1, 1), (2, 2);
+            insert into k values (2, 5), (3, 3) on conflict do nothing; insert into k values (2, 5), (4, 4) on conflict (id) do update set n = excluded.n;
+            merge into k using (values (1, 7), (9, 9)) v(id, n) on k.id = v.id when matched then update set n = v.n when not matched then insert values (v.id, v.n); with x as (select 1 as id) delete from k where id in (from x); with recursive x(id) as (select 8 union all select id + 1 from x where id < 9), y as materialized (from x) insert into k select id, 0 from y on conflict do nothing; with x as (select 8 as id) select * from x; drop index by_n""")]
+        assert tags == ["CREATE TABLE", "CREATE INDEX", "INSERT 0 2", "INSERT 0 1", "INSERT 0 2", "MERGE 2", "DELETE 1", "INSERT 0 1", "SELECT 1", "DROP INDEX"], tags
+        assert c.ask("select * from k order by id") == [("2", "5"), ("3", "3"), ("4", "4"), ("8", "0"), ("9", "9")]
+        for q, code in (("insert into k values (2, 1)", "23505"), ("update k set id = 3", "23505"), ("create unique index u on (select 1)", "42601"), ("insert into k values (null, 1)", "23502"), ("insert into k values (7, null)", "23502"), ("insert into k values (1, 1), (1, 2)", "23505"), ("insert into k values (1, 1) on conflict (n) do nothing", "42P10")):
+            refused(code, c.all, q)
         # Another connection sees what is committed, and only that.
         d = s.open()
         c.all("begin; insert into t values (11, 'eleven')")
@@ -249,6 +257,14 @@ def extended():
         # An OID is sent as one.
         c.parse("select $1::oid[], $2::oid, $3::int, $4::oid", oids=(0, 0, 0, 25)); c.describe("S"); c.sync()
         assert c.params == [1028, 26, 20, 25], c.params
+        # Open values take the type of what they are compared with or written to.
+        c.all("create table k(id bigint primary key, name text, seen date)")
+        for q, types in (("insert into k values ($1, $2, $3) on conflict (id) do update set name = $4, seen = excluded.seen where k.id > $5 returning *", [20, 25, 1082, 25, 20]), ("update k set name = $1 from (select $2::int a) x where k.id = x.a and seen = $3", [25, 23, 1082]),
+                         ("merge into k using (select $1::int a) x on k.id = x.a when matched and seen < $2 then delete when matched then update set name = $3 when not matched then insert values (x.a, $4, $5) returning merge_action, k.id", [23, 1082, 25, 25, 1082])):
+            c.parse(q); c.describe("S"); c.sync()
+            assert c.params == types, (q, c.params)
+        upsert = "insert into k values ($1, $2, $3) on conflict (id) do update set name = excluded.name returning id, name"
+        assert [c.run(upsert, 5, n, "2024-01-01") for n in ("a", "b")] == [[("5", "a")], [("5", "b")]] and c.ask("select * from k") == [("5", "b", "2024-01-01")]
         # How asyncpg asks about types: an array and what is in it.
         c.parse("with recursive typeinfo_tree(oid) as (select 1) select * from typeinfo_tree"); c.describe("S"); c.bind([b"{1016,20}"]); c.execute()
         r = c.sync()
@@ -434,6 +450,15 @@ def tools():
         assert len(names) > 40
         for n in names:
             if n[:14] != "pg_publication": c.ask(f"select * from pg_catalog.{n}")
+        # Keys and indexes, as SQLAlchemy and psql look for them
+        c.all("create table keyed(id bigint primary key, name text, a int, b int, unique(a, b)); create index by_name on keyed(name); create unique index by_b on keyed(b)")
+        oid = c.ask("select 'keyed'::regclass::oid")[0][0]
+        text = (ROOT / "tests/server/keys.sql").read_text().replace("'OID'", f"'{oid}'")
+        primary, unique, indexes, below = (c.ask(q) for q in text.split(";\n")[:-1])
+        assert primary == [(oid, "{id}", "keyed_id_pkey", None)] and unique == [(oid, "{a,b}", "keyed_a_b_key", None)], (primary, unique)
+        assert [(r[1], r[2], r[3], r[4], r[6], r[-4], r[-1]) for r in indexes] == [("by_b", "t", "f", "0", "btree", "{b}", "{t}"), ("by_name", "f", "f", "0", "btree", "{name}", "{t}"), ("keyed_a_b_key", "t", "t", "0 0", "btree", "{a,b}", "{t,t}")], indexes
+        assert [(r[0], r[1], r[2], r[6], r[7]) for r in below] == [("keyed_id_pkey", "t", "t", "PRIMARY KEY (id)", "p"), ("by_b", "f", "t", None, None), ("by_name", "f", "f", None, None), ("keyed_a_b_key", "f", "t", "UNIQUE (a, b)", "u")], below
+        assert below[1][5] == "CREATE UNIQUE INDEX by_b ON main.keyed USING btree (b)", below
         # But a table of one's own with such a name goes first.
         c.all("create table pg_class(x int)")
         assert c.ask("select * from pg_class") == []
@@ -622,7 +647,7 @@ def untuple(v):
 def crowd(seconds):
     with Server("-connections", "100", quiet=True) as s:
         a = s.open()
-        a.all("create table accounts as select range as id, 1000 as money from range(50); create table moves(who int, n int)")
+        a.all("create table accounts as select range as id, 1000 as money from range(50); create unique index by_id on accounts(id); create table moves(who int, n int, unique(who, n))")
         others = [s.open() for _ in range(99)]
         # The next one is told why it cannot come in, and can when somebody has left.
         refused("53300", s.open)
@@ -659,7 +684,7 @@ def crowd(seconds):
                 except Refused: time.sleep(.05); continue
                 pid = int(c.ask("select pg_backend_pid()")[0][0])
                 c.all("set lock_timeout = '60s'")
-                c.send(b"Q", b"begin; update accounts set money = money + 1; insert into moves select -1, range from range(200000)\0" if r.random() < .5 else SLOW.encode() + b"\0")
+                c.send(b"Q", b"begin; update accounts set money = money + 1; update accounts set id = id + 1; insert into moves select -1, range from range(200000)\0" if r.random() < .5 else SLOW.encode() + b"\0")
                 time.sleep(r.random() * .3)
                 # Killed or left by its client. It never says COMMIT, so nothing of it may be there.
                 if r.random() < .7: os.kill(pid, 9); killed[0] += 1
@@ -674,6 +699,8 @@ def crowd(seconds):
             killer.result()
         moves = sum(done[i] for i in range(98) if i % 3 == 0)
         assert a.ask("select count(*) from moves") == [(str(moves),)] and a.ask("select sum(money) from accounts") == [("50000",)]
+        assert a.ask("select sum(mistakes), count(*) from check_indexes()") == [("0", "2")]
+        refused("23505", a.all, f"insert into moves select who, n from moves limit 1")
         # Some die in the middle of a transaction. What they had not committed is gone, and nobody else notices.
         end = time.time() + 2
         n = 0
@@ -684,7 +711,7 @@ def crowd(seconds):
             closed(c.ask, "select 1")
             n += 1
             assert a.ask("select sum(money), (select count(*) from moves) from accounts") == [("50000", str(moves))]
-            a.all("insert into moves values (0, 0)"); moves += 1
+            a.all("insert into moves select -2, count(*) from moves"); moves += 1
         time.sleep(.1)
         # The end of the server is the end of what runs, and it does not take long.
         for c in others[:4]: c.send(b"Q", SLOW.encode() + b"\0")

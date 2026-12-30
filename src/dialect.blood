@@ -244,6 +244,18 @@ priv fn tag_of(toks: Vec<Tok>) -> str {
         "ABORT" => "ROLLBACK"
         "TRUNCATE" => "TRUNCATE TABLE"
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "EXPLAIN" | "COMMIT" | "ROLLBACK" | "CHECKPOINT" | "VACUUM" | "SAVEPOINT" | "RELEASE" => w
+        "WITH" => {
+            // What follows the queries with names.
+            let deep = 0i64
+            for k in i + 1..toks.len() {
+                if sym(toks, k, "(") { deep += 1 } else if sym(toks, k, ")") { deep -= 1 } else if deep == 0 && sym(toks, k - 1, ")") && toks[k].kind == .Word {
+                    let next = toks[k].text.upper()
+                    if one_of(next, ["INSERT", "UPDATE", "DELETE", "MERGE"]) { return next }
+                    if next != "AS" { return "SELECT" }
+                }
+            }
+            "SELECT"
+        }
         _ => "SELECT"
     }
 }
