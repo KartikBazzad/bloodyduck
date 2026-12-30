@@ -1,0 +1,161 @@
+namespace bloodyduck
+
+// Several programs on one database file. A save only adds to the file and then points a header at the new catalog, so
+// a program can go on reading the version it has while another one writes. Before each statement it looks
+// whether there is a newer one. Whoever wants to change something takes the lock first, looks again,
+// and keeps the lock until the change is saved or taken back.
+//
+// A transaction reads one version from its first statement to its end. If another program has saved a newer one when it
+// wants to change something, it fails, because what it has read may not be true any more.
+//
+// Compacting puts another file in the place of the old one. Those who still have the old one can read it to the
+// end, and see that it was replaced when they look at the name again.
+
+/// Whether the open file is still the one with that name. `NONE` if there is none.
+priv fn Disk.is_current(d: Disk) -> Option<bool> needs { std.sys.Fs } {
+    let named = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(d.path)) catch { std.sys.IoError { .. } => return .None }
+    let own = std.sys.Fs.stat_fd(d.fd) catch { std.sys.IoError { .. } => return .None }
+    .Some(named.inode == own.inode && named.inode_hi == own.inode_hi && named.dev == own.dev)
+}
+
+/// Goes on with the file that has the name now.
+priv fn Disk.reopen(mut d: Disk, mut db: Db) needs { std.sys.Fs } fails { Error } {
+    let next = open_disk_file(d.path, d.readonly)?
+    let old = std.mem.replace(mut d.fd, move next)
+    close_fd(move old)
+    d.version = 0
+    d.end = START
+    d.fixed = START
+    d.sure = START
+    d.held = false
+    if !d.look(mut db)? { db.forget_saved() }
+}
+
+/// Leaves only the temporary tables, for a file that is empty.
+priv fn Db.forget_saved(mut db: Db) {
+    let kept: Vec<Table> = []
+    for t in std.mem.take(mut db.tables) { if t.temp { kept.push(t.clone()) } }
+    db.tables = move kept
+}
+
+/// Loads what others have saved. Without the lock, and not while there are changes of our own.
+pub fn Disk.refresh(mut d: Disk, mut db: Db) needs { std.sys.Fs } fails { Error } {
+    if d.held { return }
+    match d.is_current() {
+        .Some(true) => { let _ = d.look(mut db)? }
+        .Some(false) => d.reopen(mut db)?
+        // Somebody has moved or removed it. What was read from it is still there.
+        .None => {}
+    }
+}
+
+priv fn changed_error() -> Error { Error.new("Conflict Error: another program has changed the database since this transaction read from it; run the transaction again") }
+
+/// Takes the lock, waiting for whoever has it, and then loads what they have saved. If `seen`, there must be nothing new.
+pub fn Disk.hold(mut d: Disk, mut db: Db, seen: bool) needs { std.sys.Fs, std.sys.Clock, Spill } fails { Error } {
+    if d.held || d.readonly { return }
+    let until = std.sys.Clock.now().wrapping_add(db.patience.to_u64() * 1000000)
+    let pause: i64 = 1
+    loop {
+        let got = try { std.sys.Fs.lock(d.fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if got {
+            d.held = true
+            let now = d.is_current()
+            if now == .Some(true) { break }
+            d.let_go(db)
+            if now.is_none() { fail Error.new("IO Error: \"${d.path}\" was moved or removed, so the change cannot be saved") }
+            if seen { fail changed_error() }
+            d.reopen(mut db)?
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { fail Error.new("IO Error: \"${d.path}\" is being written by another program, for longer than the ${db.patience.to_f64() / 1000.0} seconds that lock_timeout allows") }
+        Spill.check()?
+        std.time.sleep(std.time.millis(std.num.min(pause, ((until - now) / 1000000).to_i64() + 1)))
+        // Not all at the same time.
+        pause = std.num.min(pause * 2, 20 + (now / 1000 % 30).to_i64())
+    }
+    let before = d.version
+    let r: Result<(), Error> = try {
+        if seen {
+            if d.newest()? is .Some(h) && h.version > before { fail changed_error() }
+        } else { let _ = d.look(mut db)? }
+    }
+    if r.is_err() { d.let_go(db) }
+    passed(move r)?
+    d.tidy()
+}
+
+/// Gives the lock back, unless a failed save has left something to repair.
+pub fn Disk.let_go(mut d: Disk, db: Db) needs { std.sys.Fs } {
+    if !d.held { return }
+    if db.tables.any({ t => t.groups.any({ g => g.places.any({ p => p.at >= d.doubt }) }) }) { return }
+    d.doubt = NONE
+    std.sys.Fs.lock(d.fd, .Unlock) catch { std.sys.IoError { .. } => return }
+    d.held = false
+}
+
+/// Whether the statement can change what is in the file.
+priv fn changes_file(db: Db, s: Stmt) -> bool {
+    if s.kind == .Checkpoint { return true }
+    if s.temp || !(s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Drop) { return false }
+    !(db.find(s.name) is .Some(i) && db.tables[i].temp)
+}
+
+/// Has to come before each statement: gets what other programs have saved, and the lock if it is needed. With `each`, the statement
+/// is saved by itself, and so taken back if that fails.
+pub fn enter(mut db: Db, s: Stmt, each: bool) needs { std.sys.Fs, std.sys.Clock, Spill } fails { Error } {
+    if s.kind is .Begin | .Commit | .Rollback | .Set { return }
+    let seen = db.has_seen()
+    let writes = false
+    match move std.mem.replace(mut db.disk, .None) {
+        .None => return
+        .Some(d) => {
+            let r: Result<(), Error> = try {
+                if !seen { d.refresh(mut db)? }
+                writes = changes_file(db, s)
+                if writes { d.hold(mut db, seen)? }
+            }
+            match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+            if r.is_err() { db.break_txn() }
+            passed(move r)?
+        }
+    }
+    if each && writes && s.kind != .Checkpoint && db.txn.is_none() { db.begin(false)?; db.brief = true }
+    db.mark_seen()
+}
+
+/// Has to come after each statement, whether it worked or not. Saves it if it stands by itself, and gives the lock back if
+/// nothing is left to be saved. `dirty` says that something is.
+pub fn leave(mut db: Db, failed: bool, dirty: bool) needs { std.sys.Fs, std.tasks.Tasks, Files } fails { Error } {
+    let r: Result<(), Error> = Result.Ok(())
+    if db.brief {
+        db.brief = false
+        if failed || !db.can_commit() { db.take_back(); db.trim() } else if db.has_changes() { r = try { write_db(mut db, .Commit) catch { Error { msg } => fail Error.new(msg.replace("the transaction was rolled back", "nothing was changed").replace("the transaction is committed", "the change is saved")) } } } else { let _ = db.keep() }
+    }
+    // A transaction in which something failed can only be ended, so others need not wait for that.
+    if db.txn is .Some(t) && t.broken { db.take_back(); db.trim(); db.txn = .Some(Txn { broken: true }) }
+    if !db.has_changes() && !dirty && (db.txn.is_none() || !db.can_commit()) {
+        match move std.mem.replace(mut db.disk, .None) {
+            .None => {}
+            .Some(d) => {
+                d.let_go(db)
+                match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+            }
+        }
+    }
+    passed(move r)?
+}
+
+/// Gets what others have saved, for whoever looks at the tables without running a statement.
+pub fn catch_up(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    if db.has_seen() { return }
+    match move std.mem.replace(mut db.disk, .None) {
+        .None => {}
+        .Some(d) => {
+            let r = try d.refresh(mut db)
+            match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+            passed(move r)?
+        }
+    }
+}

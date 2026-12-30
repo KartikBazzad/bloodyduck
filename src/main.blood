@@ -148,8 +148,11 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Clock, std.sys
         for q in all {
             Spill.check()?
             let t0 = std.perf.now_ns()
+            // Changes in a script are saved together, at its end.
+            enter(mut s.db, q, s.interactive)?
             if save_or_end(mut s.db, q)? {
                 s.dirty = false
+                leave(mut s.db, false, false)?
                 if s.interactive && q.kind == .Commit { s.print("committed\n") }
                 if q.kind == .Commit { s.time(t0) }
                 continue
@@ -158,12 +161,13 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Clock, std.sys
             let out = Printer { mode: s.mode, rows: s.rows }
             let got = try {
                 let o = run_showing(mut s.db, q, { fields, move chunks, more => try out.show(fields, move chunks, more) })?
+                if o.dirty { s.dirty = true }
+                leave(mut s.db, false, s.dirty)?
                 if o.rel is .Some(r) { out.show(r.fields, r.chunks.clone(), false)? }
                 o
             }
             if out.closed { s.done = true; s.db.break_txn(); break }
             let o = match move got { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
-            if o.dirty { s.dirty = true }
             if s.interactive && o.rel.is_none() {
                 if o.changed is .Some(n) { s.print("$n ${if n == 1 { "row" } else { "rows" }}\n") }
                 else if o.note.len() > 0 { s.print("${o.note}\n") }
@@ -172,7 +176,13 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Clock, std.sys
             s.time(t0)
             if s.done { break }
         }
-    } catch { Error { msg } => { problem = msg; if parsed { s.db.break_txn() } } }
+    } catch { Error { msg } => { 
+        problem = msg
+        if parsed {
+            s.db.break_txn()
+            leave(mut s.db, true, s.dirty) catch { Error { .. } => {} }
+        }
+    } }
     if problem.len() > 0 { s.fail_with(problem); return false }
     true
 }
@@ -195,6 +205,7 @@ priv fn Shell.command(mut s: Shell, line: str) needs { std.sys.Clock, std.sys.Fs
         ".rows" => { let n: Option<u64> = try std.num.parse_u64(arg); if n is .Some(v) { s.rows = v } else { s.fail_with(".rows takes a number") } }
         ".schema" => {
             let out = ""
+            catch_up(mut s.db) catch { Error { msg } => s.fail_with(msg) }
             for t in s.db.tables {
                 if arg.len() > 0 && !same(arg, t.name) { continue }
                 out.push("${create_text(t)}\n")

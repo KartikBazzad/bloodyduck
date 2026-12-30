@@ -96,7 +96,7 @@ def package():
             refused(E.OperationalError, "not read yet", cur.fetchall)
             cur = con.cursor()
             for i in range(3): check(cur.execute("select ? + 1", [i]).fetchone() == (i + 1,), "the same SQL again")
-            refused(E.OperationalError, "", E.connect, path)
+            with E.connect(path) as two: check(two.execute("select count(*) from birds").fetchone() == con.execute("select count(*) from birds").fetchone(), "open twice")
         refused(E.InterfaceError, "closed", con.execute, "select 1")
         with E.connect(path, read_only=True) as con, E.connect(str(path), read_only=True) as two:
             check(con.execute("select count(*) from birds").fetchone() == two.execute("select count(*) from birds").fetchone() == (5,), "two readers")

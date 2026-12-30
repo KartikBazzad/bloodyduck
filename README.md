@@ -26,6 +26,7 @@ Later versions will read the database files of this one.
   anywhere, recursion, `PIVOT`, `ASOF` joins, regular expressions, lists, structs, maps, JSON, time zones, views, exact DECIMAL with 38 digits, and some 350 functions. See the [SQL reference](docs/SQL.md).
 - **Works past the end of memory.** Files of any size go in and out, and sorts, joins, groups and
   windows move to a temporary file when they have to.
+- **Shares a file.** Several programs can work on one database at the same time. Reading never waits, and writers take turns.
 - **Keeps data safe.** Transactions, checksums on every block, and saves that survive a crash or a
   power cut.
 - **Runs inside your program,** from [Python](docs/PYTHON.md), with pandas, Arrow and polars tables as results and in queries, and from [C](docs/C.md).
@@ -90,7 +91,7 @@ On average, by geometric mean, a query takes 0.76 times as long as in DuckDB. It
 
 ## Not there yet
 
-Indexes, constraints other than `NOT NULL`, and several programs that write to one file. [The whole list](docs/SQL.md#not-supported) has the details, and the [roadmap](docs/ROADMAP.md) what comes next.
+Indexes, constraints other than `NOT NULL`, and a server. [The whole list](docs/SQL.md#not-supported) has the details, and the [roadmap](docs/ROADMAP.md) what comes next.
 BloodyDuck refuses what it cannot do, and never rounds behind your back.
 
 ## Work on it

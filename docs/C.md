@@ -67,7 +67,7 @@ teal 6
   before all is read, the rest is kept, up to 1 GB. Beyond that this result fails.
 - **Threads:** a database can be used from any thread. Its statements run one after the other, each on all cores.
   A query is for one thread at a time. `bduck_interrupt()` stops what is running, from any thread.
-- **Files:** one file can be open for writing once, or any number of times with `BDUCK_READONLY`.
+- **Files:** any number of programs can have the same file open. Those that write [take turns](PYTHON.md#threads-and-other-programs). With `BDUCK_READONLY` a program never writes.
 - **After `fork()`** a child must not use a database that was open before.
 
 The header can still change until version 1.0.

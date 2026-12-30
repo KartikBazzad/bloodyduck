@@ -342,8 +342,14 @@ static void files(const char *folder) {
     snprintf(path, sizeof path, "%s/a.db", folder);
     FINE(db, bduck_open(path, 0, &db));
     FINE(db, bduck_exec(db, "create table t as select 1 as a; insert into t values (2)"));
-    CHECK(bduck_open(path, 0, &other) == -1 && *bduck_error(other));
-    CHECK(bduck_exec(other, "select 1") == -1);
+    FINE(other, bduck_open(path, 0, &other));
+    FINE(other, bduck_exec(other, "insert into t values (5)"));
+    CHECK(one(db, "select sum(a) from t") == 8);
+    FINE(db, bduck_exec(db, "delete from t where a = 5"));
+    CHECK(one(other, "select sum(a) from t") == 3);
+    FINE(db, bduck_exec(db, "begin; insert into t values (5)"));
+    CHECK(one(other, "select sum(a) from t") == 3 && bduck_exec(other, "set lock_timeout = '10ms'; insert into t values (6)") == -1);
+    FINE(db, bduck_exec(db, "rollback"));
     bduck_close(other);
     FINE(db, bduck_exec(db, "begin; insert into t values (3)"));
     bduck_close(db);

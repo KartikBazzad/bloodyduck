@@ -75,7 +75,7 @@ class NotSupportedError(DatabaseError):
 _KINDS = {
     "Parser": ProgrammingError, "Binder": ProgrammingError, "Catalog": ProgrammingError, "TransactionContext": ProgrammingError,
     "Conversion": DataError, "Out of Range": DataError, "Invalid Input": DataError, "Constraint": IntegrityError,
-    "IO": OperationalError, "Connection": OperationalError, "Out of Memory": OperationalError, "Internal": InternalError,
+    "IO": OperationalError, "Conflict": OperationalError, "Connection": OperationalError, "Out of Memory": OperationalError, "Internal": InternalError,
 }
 
 

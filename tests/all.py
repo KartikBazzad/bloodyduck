@@ -12,6 +12,7 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "low memory": [PY, "tests/limits.py"],
     "unit": ["env", "BLOOD_TEST_TIMEOUT_MS=300000", "blood", "test"],  # the longest takes 10 s here, and once took over 120 s on GitHub
     "transactions": [PY, "tests/transactions.py"],
+    "several programs": [PY, "tests/several.py", "20", "1"],
     "random": [PY, "tests/fuzz.py", "250", "44"],
     "random, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "250", "41"],
     "random windows": [PY, "tests/fuzz.py", "150", "43", "windows"],
@@ -56,7 +57,7 @@ def run(name):
 args = sys.argv[1:]
 jobs = int(args.pop(0)) if args and args[0].isdigit() else 4
 built = list((ROOT / "bin").glob("libbloodyduck.*"))
-names = args or [n for n in SUITES if (n != "tpch" or (ROOT / "data/tpch/tpch.bdb").exists()) and (n[:7] != "library" or built)]
+names = args or [n for n in SUITES if (n != "tpch" or (ROOT / "data/tpch/tpch.bdb").exists()) and (n[:7] not in ("library", "several") or built)]
 if "tpch" not in names and not args: print("skipped: tpch, because bench/tpch_data.sh has not made the data")
 if "library" not in names and not args: print("skipped: library, because tools/build-lib.sh has not built it")
 with concurrent.futures.ThreadPoolExecutor(jobs) as pool: done = list(pool.map(run, names))

@@ -123,22 +123,28 @@ priv fn serve(mut db: Db, at: u64) -> i64 needs { Client, Taker, std.sys.Clock, 
     for i in 0..all.len() {
         Spill.check()?
         changed = -1
-        if save_or_end(mut db, all[i])? { continue }
+        enter(mut db, all[i], true)?
+        let ended = try save_or_end(mut db, all[i])
+        if ended is .Err(_) { leave(mut db, true, false) catch { Error { .. } => {} } }
+        if (match move ended { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }) { leave(mut db, false, false)?; continue }
         db.set_clock(time_now())
         let last = i + 1 == all.len()
         let first = true
-        let o = run_showing(mut db, all[i], { fields, move chunks, _ => try {
+        let got = try run_showing(mut db, all[i], { fields, move chunks, _ => try {
             if !last { return Result.Ok(()) }
             if first { for f in fields { put_field(at, f.name, f.ty) } }
             first = false
             put_rows(at, chunks)?
-        } })?
+        } })
+        // Rows only go out once the changes they are about are safe.
+        let kept = try leave(mut db, got.is_err(), false)
+        let o = match move got { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
+        passed(move kept)?
         if last && o.rel is .Some(r) {
             for f in r.fields { put_field(at, f.name, f.ty) }
             put_rows(at, r.chunks)?
         }
         if o.changed is .Some(n) { changed = n.to_i64() }
-        if o.dirty { write_db(mut db, .Changes)? }
     }
     changed
 }
@@ -170,6 +176,7 @@ pub fn bduck_serve(at: u64) -> i32 {
                     problem = ""
                     try {
                         if what == 1 {
+                            catch_up(mut db)?
                             for name in open_values(part(at, 0))? { Client.parameter(at, name) }
                             // Anything can stand for a value here, as only the grammar is looked at.
                             let reads = tables_read(part(at, 0), [Given { name: n.clone(), value: Expr.str_const("csv") } for n in open_values(part(at, 0))?])?

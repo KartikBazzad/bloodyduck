@@ -84,16 +84,24 @@ priv fn change_setting(mut db: Db, name: str, value: str) -> str needs { Files, 
         db.zone = if same(value, "default") { db.home.clone() } else { find_zone(value, db.home)? }
         return "TimeZone is ${zone_name(db.zone)}"
     }
+    if same(name, "lock_timeout") {
+        let t: Option<Interval> = if same(value, "default") { .Some(Interval { us: 10000000 }) } else { parse_span(value) }
+        let .Some(x) = t else { fail Error.new("Invalid Input Error: \"$value\" is not a time to wait; write one like 500ms or 1 minute") }
+        if x.months != 0 || x.days != 0 || x.us < 0 { fail Error.new("Invalid Input Error: \"$value\" is not a time to wait; write one like 500ms or 1 minute") }
+        db.patience = x.us / 1000
+        return "lock_timeout is ${db.patience.to_f64() / 1000.0} s"
+    }
     fail no_setting(name)
 }
 
-priv fn no_setting(name: str) -> Error { Error.new("Catalog Error: there is no setting \"$name\"; the settings are memory_limit, temp_directory and TimeZone") }
+priv fn no_setting(name: str) -> Error { Error.new("Catalog Error: there is no setting \"$name\"; the settings are lock_timeout, memory_limit, temp_directory and TimeZone") }
 
 /// What current_setting() says.
 pub fn setting(db: Db, name: str) -> str needs { Spill } fails { Error } {
     if same(name, "timezone") { return zone_name(db.zone) }
     if same(name, "memory_limit") || same(name, "max_memory") { return if Spill.limit() == NONE { "none" } else { show_size(Spill.limit()) } }
     if same(name, "temp_directory") { return Spill.folder() }
+    if same(name, "lock_timeout") { return "${db.patience.to_f64() / 1000.0} s" }
     fail no_setting(name)
 }
 

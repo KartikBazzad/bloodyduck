@@ -58,6 +58,10 @@ pub linear struct Db {
     /// The time zone that TIMESTAMP WITH TIME ZONE is shown in, and that of the computer. See `zones.blood`.
     pub zone: Vec<u8> = []
     pub home: Vec<u8> = []
+    /// How many milliseconds to wait for another program that writes to the same file.
+    pub patience: i64 = 10000
+    /// The open transaction is only for one statement. See `enter`.
+    pub brief: bool = false
     /// For EXPLAIN ANALYZE.
     pub trace: Trace = Trace {}
 }

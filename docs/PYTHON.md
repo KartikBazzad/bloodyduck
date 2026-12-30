@@ -219,8 +219,10 @@ Ctrl-C stops a query, and the database is as good as before. From another thread
 - **Threads** can share a connection. It runs one statement at a time, on all cores, and the others wait.
 - **Several results at once** are fine. When another query comes before a result is read to its end, the rest is kept
   in memory. If that would be more than 1 GB, reading on fails with an `OperationalError`.
-- **One file can be open for writing once**, in this program or any other, and any number of times with
-  `read_only=True` when nobody writes. Share the connection inside of a program.
+- **Several programs** can open the same file, and so can several connections of one program. Each statement sees what was saved before it. Those that write take turns, and after
+  10 seconds of waiting there is an `OperationalError`. `set lock_timeout = '1 minute'` changes that.
+- **A transaction that has read something** and then wants to write fails with an `OperationalError`, if another program has saved something in between. Run
+  it again, from its first query. One that starts with a change only has to wait for its turn.
 - **After `os.fork()`** the child has to open the database again. `multiprocessing` with `spawn` does so anyway.
 
 ## What is missing

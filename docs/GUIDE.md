@@ -36,7 +36,8 @@ echo "select 40 + 2 as answer" | bin/bloodyduck birds.bdb
 or `bin/bloodyduck birds.bdb` for the shell. The file is created when there is something to save. Without a
 file name the database lives in memory and is gone afterwards.
 
-One process can write to a database file. With `-readonly`, several can read it at the same time.
+Any number of programs can have the same file open. Each statement sees everything that was saved before it, and nobody waits to read.
+Programs that write take turns. With `-readonly` a program never writes.
 
 ## The shell
 

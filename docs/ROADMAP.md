@@ -6,26 +6,24 @@ BloodyDuck answers most of the 22 TPC-H queries faster than DuckDB, there are pr
 Linux, and most of the SQL people type every day works. Files larger than memory can be imported, changed and
 exported. Regular expressions work too, and so do lists, structs, maps and JSON, also in files, and DECIMAL has all
 its 38 digits. Binary data, times, intervals and time zones come out of Parquet files and DataFrames as they went in. Grouping is about as fast as in DuckDB. Programs in [Python](PYTHON.md) and [C](C.md) can use all of it, and query their own DataFrames and
-Arrow tables.
+Arrow tables. Several programs can work on the same database file at the same time.
 
 | | Step | Size | What you can do after it |
 |---|---|---|---|
-| 1 | [Several programs, one file](#1-several-programs-one-file) | Large | Write to a database from several programs at once, or reach it over the network |
+| 1 | [A server](#1-a-server) | Medium | Reach a database from other computers, and with the tools that know PostgreSQL |
 | 2 | [Indexes and primary keys](#2-indexes-and-primary-keys) | Large | Find one row in millions at once, and have the database refuse duplicates |
 | 3 | [Files from the web, and extensions](#3-files-from-the-web-and-extensions) | Large | Query a Parquet file on S3 without downloading it, and add functions of your own |
 
 Medium is about as much as transactions or reading many files. Large is more than that.
 
-## 1. Several programs, one file
+## 1. A server
 
-Today one program has the file while it writes, and all others are turned away. That is in the way as soon as a script imports data
-while somebody looks at it in the shell. There are two ways to this, and the first is the base of the second:
+Several programs on one computer can share a database file. Programs on other computers cannot, and many small queries
+each wait for all cores. `bloodyduck serve birds.bdb` answers both. It speaks the protocol of PostgreSQL, so that `psql`, drivers for most languages and
+tools that draw charts can connect without anything new to install. It only listens to its own computer until it is told otherwise, and
+then it wants a password.
 
-- **Several programs open the same file.** Each reads the last version that was saved, and they take turns to save. A transaction whose
-  rows somebody else has changed in the meantime fails, and can be run again.
-- **A server,** `bloodyduck serve birds.bdb`, for programs on other computers and for many small queries.
-
-**Done when** several programs that write the same table at the same time, and are killed at random, lose no transaction that was committed.
+**Done when** `psql` and a driver for Python can query and change a database, a hundred connections at a time, with the same answers as the shell.
 
 ## 2. Indexes and primary keys
 

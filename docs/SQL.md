@@ -36,12 +36,24 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | `CHECKPOINT` or `VACUUM` | Rewrites the file without its gaps |
 | `SUMMARIZE`, `DESCRIBE`, `SHOW TABLES`, `EXPLAIN [ANALYZE]` | See [Looking around](#looking-around) |
 | `SET memory_limit = '2GB'`, `SET temp_directory = '...'` | `'none'` turns the limit off |
+| `SET lock_timeout = '1 minute'` | How long to wait for [another program](#several-programs) that writes to the same file. 10 seconds otherwise |
 | `SET timezone = 'Europe/Paris'`, `RESET timezone` | See [Times and time zones](#times-and-time-zones) |
 
 Programs that use the [Python package](PYTHON.md#values-from-your-program) or the [C library](C.md) can leave values open, as `?`, `$1` or `$name`. They
 can stand wherever an expression can, and in a `LIMIT`, but not in a view or a `DEFAULT`.
 
 A failed statement inside a transaction leaves only one way on: ending the transaction.
+
+### Several programs
+
+Programs that have the same database file open see each other's changes as soon as they are committed. Reading never waits. A statement
+that changes something waits for its turn, and so does a transaction with its first change, which then keeps the others waiting until its end.
+
+A transaction sees one version of the database from its first query on. If another program saves something after that,
+the transaction can still read, but its first change fails with `run the transaction again`. Then `ROLLBACK`, and start from its `BEGIN`.
+This cannot happen to a transaction that starts with a change.
+
+A script, as with `-c` or from a file, saves all its changes at its end, and others wait from the first of them until then.
 
 ## Changing tables
 
@@ -721,5 +733,5 @@ most, and so can `list`.
 Brackets, calls and subqueries can be 100 deep, and a chain like `1 + 1 + ...` can have 200 steps without brackets.
 `AND` and `OR` can join thousands of conditions.
 
-**Running.** One process writes, one statement at a time. Saving to the database file cannot be stopped with
+**Running.** Each program runs one statement at a time, and only one program can write at a time. Saving to the database file cannot be stopped with
 Ctrl-C. On the web page a transaction has to begin and end in one run, and there are no files.

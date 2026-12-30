@@ -113,6 +113,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
 | `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
 | `library` `arrow` `given` | [The library](#the-library), results as Arrow arrays, and tables that come in as such |
+| `share` | Several programs on one file: the lock, and finding what others have saved |
 | `host` | What the program and the library need from the machine: memory, the clock, saving |
 
 `lib/` has the C side of the library, and `python/` the package on top of it.
@@ -164,7 +165,7 @@ header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | 
   so version 0.1 can open all others, and `BDUCK004` while a table has a list, which versions up to 0.3 refuse,
   `BDUCK005` while one has a struct, which 0.4 refuses as well, and `BDUCK006` while one has a column of JSON, which 0.5 refuses.
   `BDUCK007` is for a table with a DECIMAL of more than 18 digits, of which 0.6 would read half, and `BDUCK008` for the types that 0.6 does not know.
-- **Locking:** one process can write, or several can read with `-readonly`.
+- **Locking:** whoever writes holds a lock on the file until the change is saved. Reading needs none. See [Several programs](#several-programs).
 
 The browser build uses the same format in memory, so a database made there opens in the shell.
 
@@ -287,13 +288,33 @@ every statement stands alone. The code is in `src/txn.blood`.
   an insert, or the old table for an `UPDATE`, `DELETE`, `DROP` or `CREATE OR REPLACE`. `ROLLBACK`
   goes through the notes from the last to the first. At most two old versions of a table are kept,
   however many statements change it, unless a `DROP` comes between them.
-- **Isolation** needs no work, as only one process can have the file open for writing.
+- **Isolation:** a transaction reads one version of the file from its first statement on, see below.
 - **`COMMIT`** is one save, so a crash leaves all of the transaction or none of it. If the save
   fails, the transaction is rolled back in memory too. The exception is a disk error in the very
   last step, the sync of the header: then nobody can know which version the next start will find.
 - **Errors** work as in DuckDB. A statement that fails leaves nothing to do but to end the
   transaction, and then `COMMIT` rolls back as well. A syntax error does no harm. `CHECKPOINT` is
   refused after a change. A transaction still open when the program ends is rolled back.
+- **A statement by itself** is a small transaction in the interactive shell and in the library, so a failed save takes it back. A script saves once, at its end.
+
+## Several programs
+
+Any number of programs can have a database file open, and the file itself is all they share. The code is in `src/share.blood`.
+
+- **Reading** takes no lock. A save only adds to the file, and then points a header at the new catalog, so what an earlier version
+  points at stays where it is. Before each statement a program reads the two headers, which takes some microseconds, and loads the
+  catalog if there is a newer one. What it knew about blocks that are still there, it keeps. While one header is being written its checksum is wrong,
+  and the other one has the version before.
+- **Writing** takes a lock (`flock`) before the statement starts, then looks for a newer version once more, and gives the lock back when the change is saved
+  or taken back. So nobody changes a version that is not the last. Others wait, up to `lock_timeout`. The operating system releases the lock of a program that dies, and the next one cuts off
+  the rows that nothing points at.
+- **Transactions** take the lock with their first change and keep it. A transaction that has read before may have read something that is not
+  true any more. If there is a newer version, it fails instead of writing. This makes all transactions behave as if they had run one after the other. It also refuses some that would have been fine, because it
+  does not look at which tables were read.
+- **Compacting** puts a new file in the place of the old one. Those who still have the old one can read it to the end. Before each statement a program compares the
+  file it has with the one of that name, and changes over. Whoever got the lock of a file that was replaced meanwhile does the same.
+- **Earlier versions** of BloodyDuck, up to 0.6, keep the lock as long as they are open. The file can be read then, but not changed.
+- **Network drives** often do not lock files as they should. There, only one program should write.
 
 ## Parquet
 
@@ -454,6 +475,7 @@ kinds of processor.
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. `stored` reads the tables from a database file instead of memory. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, `lists` list columns, their functions, lambdas and `unnest`, `structs` and `json` the same for those, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
+| `tests/several.py` | Writers that move money between accounts, readers, and programs that compact the file, all on one file at the same time. Every now and then one is killed. Nothing that was committed may be lost, the money must add up, and nobody may see half a change or go back to an earlier version. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
 | `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, that a file several times the size of it can be read, imported, changed and exported, and what is left when any of that cannot be written. And that deep nesting and long chains never run out of stack. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/regex.py` | Random patterns, options and texts, with patterns as constants and out of a column, compared with DuckDB. Also that what DuckDB refuses is refused. |

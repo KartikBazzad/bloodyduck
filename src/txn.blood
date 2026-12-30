@@ -1,7 +1,7 @@
 namespace bloodyduck
 
 // Transactions. Statements change the tables in place, and each change notes how to take it back.
-// Only one process can write, so nobody else ever sees what is not committed.
+// Other programs only see what is committed, as nothing points at the rest of the file.
 
 /// How to take back one change. Positions are into `Db.tables` as it was right after the change,
 /// so a list of these must be undone from its end.
@@ -21,6 +21,8 @@ pub struct Txn {
     readonly: bool = false
     /// A statement failed, so all that is left to do is end the transaction.
     broken: bool = false
+    /// A statement has read the tables, so they have to stay the version they are. See `share.blood`.
+    seen: bool = false
 }
 
 priv fn txn_error(what: str) -> Error { Error.new("TransactionContext Error: $what") }
@@ -99,6 +101,15 @@ priv fn Db.note(mut db: Db, move u: Undo, temp: bool) {
     let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
     t.undo.push(move u)
     if !temp { t.saves = true }
+    db.txn = .Some(move t)
+}
+
+/// Whether the open transaction has read or changed anything.
+pub fn Db.has_seen(db: Db) -> bool { db.txn is .Some(t) && t.seen }
+
+pub fn Db.mark_seen(mut db: Db) {
+    let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
+    t.seen = true
     db.txn = .Some(move t)
 }
 

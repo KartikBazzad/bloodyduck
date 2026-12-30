@@ -20,7 +20,9 @@ const START: u64 = 8192
 /// The `id` of a `Place` that has no flag in `Db.checked` yet. See `Db.know_blocks`.
 const FRESH: u64 = NONE - 2
 
-/// An open database file. The lock is held until it is closed.
+/// An open database file. Other programs can have it open too: all of them read without a lock, as what a
+/// header has pointed at stays where it is, and whoever writes holds the lock until the change is saved.
+/// See `share.blood`.
 pub linear struct Disk {
     path: str
     fd: std.os.Fd
@@ -38,24 +40,28 @@ pub linear struct Disk {
     old: bool = false
     /// Counts the saves that took effect, even if something failed after that.
     saves: u64 = 0
+    /// Whether this program has the lock.
+    held: bool = false
 }
 
 priv fn io_error(path: str, what: str) -> Error { Error.new("IO Error: cannot $what \"$path\"") }
 
 /// Opens or creates a database file and reads its catalog.
-/// Read-only files must exist already, and can be shared with other readers.
+/// Read-only files must exist already.
 pub fn open_disk(path: str, readonly: bool, mut db: Db) -> Disk needs { std.sys.Fs } fails { Error } {
-    let fd = std.sys.Fs.open(path, if readonly { .Read } else { .ReadWriteCreate }) catch { std.sys.IoError { .. } => fail io_error(path, "open") }
+    let fd = open_disk_file(path, readonly)?
     let disk = Disk { path: path.clone(), fd, version: 0, end: START, readonly }
-    try {
-        disk.lock()?
-        disk.read_catalog(mut db)?
-    } catch { Error { msg } => { disk.close(); fail Error { msg } } }
+    try { let _ = disk.look(mut db)? } catch { Error { msg } => { disk.close(); fail Error { msg } } }
     disk
 }
 
+pub fn open_disk_file(path: str, readonly: bool) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.open(path, if readonly { .Read } else { .ReadWriteCreate }) catch { std.sys.IoError { .. } => fail io_error(path, "open") }
+}
+
+/// Takes the lock of a new file that nobody else knows yet.
 priv fn Disk.lock(d: Disk) needs { std.sys.Fs } fails { Error } {
-    std.sys.Fs.lock(d.fd, if d.readonly { .SharedNonBlocking } else { .ExclusiveNonBlocking }) catch { std.sys.IoError { .. } => fail Error.new("IO Error: \"${d.path}\" is open in another process") }
+    std.sys.Fs.lock(d.fd, .ExclusiveNonBlocking) catch { std.sys.IoError { .. } => fail io_error(d.path, "lock") }
 }
 
 pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
@@ -70,17 +76,35 @@ pub fn Disk.map(d: Disk) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.mmap_ro_fd(d.fd) catch { std.sys.IoError { .. } => fail io_error(d.path, "read") }
 }
 
-priv fn Disk.read_catalog(mut d: Disk, mut db: Db) needs { std.sys.Fs } fails { Error } {
+/// Loads the newest version in the file, unless that is the one that is loaded. True if it was not.
+pub fn Disk.look(mut d: Disk, mut db: Db) -> bool needs { std.sys.Fs } fails { Error } {
+    // The header comes first, and then the map, as the file can grow at any time.
+    let .Some(h) = d.newest()? else { return false }
+    // While one slot is being written, the other one still has the version before.
+    if d.version > 0 && h.version <= d.version { return false }
+    db.set_file(d.map()?)
+    db.read_catalog(h, d.version > 0, d.path)?
+    d.version = h.version
+    d.end = h.at + h.len
+    d.fixed = d.end
+    d.sure = d.end
+    d.old = h.old
+    true
+}
+
+/// The newest version in the file, if it is not empty.
+pub fn Disk.newest(d: Disk) -> Option<Newest> needs { std.sys.Fs } fails { Error } {
     let size = std.sys.Fs.size(d.fd) catch { std.sys.IoError { .. } => fail io_error(d.path, "read") }
-    if size == 0 { return }
-    let got = db.read_image(d.map()?, d.path)?
-    d.version = got.version
-    d.end = got.end
-    d.fixed = got.end
-    d.sure = got.end
-    d.old = got.old
-    // Rows of a statement that never ended.
-    if size > d.end && !d.readonly { d.cut() }
+    if size == 0 { return .None }
+    let tops: Vec<Vec<u8>> = []
+    if size >= START { for k in 0..2u64 { tops.push(std.sys.Fs.read_exact_at(d.fd, k * SLOT, 48) catch { std.sys.IoError { .. } => fail io_error(d.path, "read") }) } }
+    .Some(newest_head(tops, d.path)?)
+}
+
+/// Gives back rows of a statement that never ended. Only whoever holds the lock may do that.
+pub fn Disk.tidy(d: Disk) needs { std.sys.Fs } {
+    let size = std.sys.Fs.size(d.fd) catch { std.sys.IoError { .. } => return }
+    if d.version > 0 && size > d.end { d.cut() }
 }
 
 /// Gives back what is in the file after `end`. If that fails, it is overwritten some time.
@@ -94,14 +118,19 @@ pub fn Disk.trim(mut d: Disk, tables: Vec<Table>) needs { std.sys.Fs } {
     if end < d.end { d.end = end; d.cut() }
 }
 
-/// The newest version in a file, where its catalog ends, and whether it has the old format.
+/// What a header slot says: where the catalog of a version is, and in which format.
 @derive(Copy)
-pub struct Found { version: u64, end: u64, old: bool }
+pub struct Newest { pub version: u64, at: u64, len: u64, crc: u64, old: bool, more: bool }
 
-/// Takes over a database file's bytes: the newest valid header slot, then the catalog it points to.
-pub fn Db.read_image(mut db: Db, move map: std.ReadMap, name: str) -> Found fails { Error } {
+/// Takes over a database file's bytes.
+pub fn Db.read_image(mut db: Db, move map: std.ReadMap, name: str) fails { Error } {
     db.set_file(move map)
-    let file = db.file.view_of()
+    let tops: Vec<Vec<u8>> = if db.file.view_of().len() < START { [] } else { [db.file.view_of()[k * SLOT..k * SLOT + 48].to_vec() for k in 0..2u64] }
+    db.read_catalog(newest_head(tops, name)?, false, name)?
+}
+
+/// The newest of the header slots, given the first 48 bytes of each.
+priv fn newest_head(tops: Vec<Vec<u8>>, name: str) -> Newest fails { Error } {
     let version: u64 = 0
     let at: u64 = 0
     let len: u64 = 0
@@ -109,9 +138,7 @@ pub fn Db.read_image(mut db: Db, move map: std.ReadMap, name: str) -> Found fail
     let old = false
     let more = false
     let newer = false
-    for k in 0..2u64 {
-        if file.len() < (k + 1) * SLOT { break }
-        let h = file[k * SLOT..k * SLOT + 48]
+    for h in tops {
         let magic = std.bytes.load_u64_le(h, 0)
         // The last character counts up with the format.
         if magic > MORE_MAGIC && magic & 0xffffffffffffff == MAGIC & 0xffffffffffffff { newer = true }
@@ -127,20 +154,38 @@ pub fn Db.read_image(mut db: Db, move map: std.ReadMap, name: str) -> Found fail
     }
     if newer { fail Error.new("IO Error: \"$name\" was written by a newer version of BloodyDuck") }
     if version == 0 { fail Error.new("IO Error: \"$name\" is not a BloodyDuck database") }
+    Newest { version, at, len, crc, old, more }
+}
+
+/// Loads the catalog that `h` points at. Temporary tables stay. If the tables come from an earlier version of the
+/// `same` file, blocks that were checked and rows that were decoded are not looked at again.
+priv fn Db.read_catalog(mut db: Db, h: Newest, same: bool, name: str) fails { Error } {
+    let file = db.file.view_of()
+    let Newest { at, len, crc, more, .. } = h
     if at > file.len() || len > file.len() - at || std.hash.crc32c(file[at..at + len]).to_u64() != crc { fail broken() }
     let blocks: u64 = 0
     let tables = parse_catalog(file[at..at + len], more, mut blocks)?
+    let was: Map<u64, (u32, u32)> = Map.new()
+    let loose: Map<u64, (Vec<Place>, Vec<Column>)> = Map.new()
+    if same { for t in db.tables { if !t.temp { for g in t.groups {
+        for p in g.places { if p.id < db.checked.len() && db.checked[p.id].load(.Relaxed) == 1 { let _ = was.insert(p.at, (p.size.to_u32(), p.crc)) } }
+        if g.places.len() > 0 && g.cols.len() == g.places.len() { let _ = loose.insert(g.places[0].at, (g.places.clone(), g.cols.clone())) }
+    } } } }
     db.checked = Vec.zeroed_atomic_u32(blocks)
+    if was.len() > 0 { for t in tables { for g in t.groups { for p in g.places { if was.get_cloned(p.at) is .Some(x) && x.0 == p.size.to_u32() && x.1 == p.crc { db.checked[p.id].store(1, .Relaxed) } } } } }
     // A part-filled last group is kept in memory, so that inserts can top it up.
     for t in mut tables {
         let n = t.groups.len()
         if n == 0 || t.groups[n - 1].len >= GROUP_ROWS { continue }
+        let places = t.groups[n - 1].places.clone()
+        if places.len() == 0 { continue }
+        if loose.get_cloned(places[0].at) is .Some(own) && own.0.len() == places.len() && for i in 0..places.len() { if own.0[i].at != places[i].at || own.0[i].size != places[i].size || own.1[i].ty != t.cols[i].ty { break false } } else { true } { t.groups[n - 1].cols = own.1.clone(); continue }
         let cols: Vec<Column> = []
         for i in 0..t.cols.len() { cols.push(t.groups[n - 1].load(file, db.checked, i, t.cols[i].ty)?.arg().to_column()) }
         t.groups[n - 1].cols = move cols
     }
+    for t in std.mem.take(mut db.tables) { if t.temp { tables.push(t.clone()) } }
     db.tables = move tables
-    Found { version, end: at + len, old }
 }
 
 /// The whole database as the bytes of a fresh file.
