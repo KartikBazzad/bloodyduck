@@ -210,7 +210,7 @@ Binder Error: column "wingspan" not found
 ```
 
 Every error is a `bloodyduck.Error`, and more exactly one of the kinds of [PEP 249](https://peps.python.org/pep-0249/), such as `ProgrammingError`,
-`DataError` or `OperationalError`. An error can also come while you read, since that is when the work is done.
+`DataError`, `IntegrityError` for a key that is there already, or `OperationalError`. An error can also come while you read, since that is when the work is done.
 
 Ctrl-C stops a query, and the database is as good as before. From another thread, `con.interrupt()` does the same.
 

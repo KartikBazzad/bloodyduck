@@ -1,7 +1,7 @@
 # BloodyDuck
 
 An analytical SQL database in the style of DuckDB, written in
-[Blood](https://github.com/anomalyco/blood). It is one 4.5 MB program with nothing to install beside
+[Blood](https://github.com/anomalyco/blood). It is one 4.9 MB program with nothing to install beside
 it, and a database is one file.
 
 [Try it in your browser](https://kartikbazzad.github.io/bloodyduck/) ·
