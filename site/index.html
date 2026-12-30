@@ -66,7 +66,7 @@
         <strong>TPC-H at scale 1, milliseconds per query</strong>
         <span>Shorter is faster. Best of 15 warm runs in one process, on an Apple M4.</span>
       </figcaption>
-      <div class="legend"><span class="key ours">BloodyDuck 0.5</span><span class="key theirs">DuckDB 2.0</span><button type="button" class="plain" id="race">Race again, 60 times slower</button></div>
+      <div class="legend"><span class="key ours">BloodyDuck 0.7</span><span class="key theirs">DuckDB 2.0</span><button type="button" class="plain" id="race">Race again, 60 times slower</button></div>
       <div id="chart"></div>
       <details><summary>Show the numbers as a table</summary><div class="scroll"><table id="numbers"></table></div></details>
     </figure>
@@ -95,7 +95,7 @@
     </figure>
     <div class="notes">
       <p>Money columns are DECIMAL(15,2) in both databases. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
-      <p>All 22 answers match DuckDB’s to the last digit. So do 2,743 edge-case queries, and more than 10,000 random ones.</p>
+      <p>All 22 answers match DuckDB’s to the last digit. So do 2,877 edge-case queries, and more than 10,000 random ones.</p>
     </div>
   </section>
 
@@ -197,13 +197,13 @@ group by all</code></pre>
         <li class="done"><span>0.4</span><div><h3>Lists</h3><p>With unnest, lambdas and list functions.</p></div></li>
         <li class="done"><span>0.5</span><div><h3>Structs</h3><p>Named fields in one value, also inside lists.</p></div></li>
         <li class="done"><span>0.6</span><div><h3>JSON and nested Parquet</h3><p>JSON files as tables, JSON in a column, and lists and structs in Parquet files.</p></div></li>
-        <li class="done"><span>In 0.7</span><div><h3>C and Python</h3><p>Open a database from your own program, and get results as Arrow or pandas tables. Built and tested, and part of the next release.</p></div></li>
-        <li class="done"><span>In 0.7</span><div><h3>DataFrames as tables</h3><p>Query a pandas, Arrow or polars table from Python without a file in between.</p></div></li>
-        <li class="done"><span>In 0.7</span><div><h3>DECIMAL with 38 digits</h3><p>Exact sums and products of large numbers, in tables, files, C and Python.</p></div></li>
-        <li class="done"><span>In 0.7</span><div><h3>Faster grouping</h3><p>GROUP BY is about as fast as in DuckDB, for a handful of groups and for millions.</p></div></li>
-        <li class="done"><span>In 0.7</span><div><h3>The missing types</h3><p>Maps, binary data, times, intervals and time zones, in tables, files, C and Python.</p></div></li>
-        <li class="done"><span>In 0.7</span><div><h3>Several programs, one file</h3><p>Import in one program while others query. Nobody waits to read, and no change gets lost.</p></div></li>
-        <li class="done"><span>In 0.7</span><div><h3>A server</h3><p>Reach a database from other computers, with the tools and drivers of PostgreSQL.</p></div></li>
+        <li class="done"><span>0.7</span><div><h3>C and Python</h3><p>Open a database from your own program, and get results as Arrow or pandas tables.</p></div></li>
+        <li class="done"><span>0.7</span><div><h3>DataFrames as tables</h3><p>Query a pandas, Arrow or polars table from Python without a file in between.</p></div></li>
+        <li class="done"><span>0.7</span><div><h3>DECIMAL with 38 digits</h3><p>Exact sums and products of large numbers, in tables, files, C and Python.</p></div></li>
+        <li class="done"><span>0.7</span><div><h3>Faster grouping</h3><p>GROUP BY is about as fast as in DuckDB, for a handful of groups and for millions.</p></div></li>
+        <li class="done"><span>0.7</span><div><h3>The missing types</h3><p>Maps, binary data, times, intervals and time zones, in tables, files, C and Python.</p></div></li>
+        <li class="done"><span>0.7</span><div><h3>Several programs, one file</h3><p>Import in one program while others query. Nobody waits to read, and no change gets lost.</p></div></li>
+        <li class="done"><span>0.7</span><div><h3>A server</h3><p>Reach a database from other computers, with the tools and drivers of PostgreSQL.</p></div></li>
         <li><span>Next</span><div><h3>Indexes and primary keys</h3><p>Find one row among millions at once, and refuse duplicates.</p></div></li>
         <li><span>Then</span><div><h3>Files from the web, and extensions</h3><p>Query a Parquet file on S3 without downloading it, and add functions of your own.</p></div></li>
       </ol>
@@ -219,14 +219,14 @@ group by all</code></pre>
 
   <section class="page" id="install">
     <h2>Install it</h2>
-    <p class="lead">One 3.5 MB program with nothing to install beside it, for macOS 15 or newer on Apple silicon, and for Linux on x86-64 and arm64.</p>
+    <p class="lead">One 4.5 MB program with nothing to install beside it, for macOS 15 or newer on Apple silicon, and for Linux on x86-64 and arm64.</p>
     <pre><code>curl -fsSL https://kartikbazzad.github.io/bloodyduck/install.sh | sh</code></pre>
     <p>The <a href="install.sh">script</a> checks the download and puts it in <code>~/.local/bin</code>. You can also get the <a href="https://github.com/KartikBazzad/bloodyduck/releases">files</a> or the <a href="https://github.com/KartikBazzad/bloodyduck#work-on-it">source</a>. Then:</p>
     <pre><code>bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
 bloodyduck birds.bdb -c "select species, count(*) from t group by species"</code></pre>
     <p>The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
-    <p>There is also a package for <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/PYTHON.md">Python</a> and a library for <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/C.md">C</a>. They come with version 0.7, and until then you can build them from the source.</p>
-    <p class="caution">This is version 0.6, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
+    <p>There is also a package for <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/PYTHON.md">Python</a> and a library for <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/C.md">C</a>. They are among the files of each <a href="https://github.com/KartikBazzad/bloodyduck/releases">release</a>.</p>
+    <p class="caution">This is version 0.7, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
   </section>
 </main>
 <noscript><p class="page">The console and the duck need JavaScript and WebAssembly.</p></noscript>

@@ -11,9 +11,8 @@ The header describes every function. Everything that can call C can use it, and 
 
 ## Get it
 
-From version 0.7 on, each [release](https://github.com/KartikBazzad/bloodyduck/releases) has a `libbloodyduck-....tar.gz` for macOS 15 or newer on
-Apple silicon, and for Linux with glibc 2.28 or newer, on x86-64 (with AVX2) and arm64. Until then, or for the newest source,
-build it with `tools/build-lib.sh`, as the [README](../README.md#work-on-it) shows.
+Each [release](https://github.com/KartikBazzad/bloodyduck/releases) has a `libbloodyduck-....tar.gz` for macOS 15 or newer on
+Apple silicon, and for Linux with glibc 2.28 or newer, on x86-64 (with AVX2) and arm64. For the newest source, build it with `tools/build-lib.sh`, as the [README](../README.md#work-on-it) shows.
 
 ```text
 cc birds.c -I libbloodyduck -L libbloodyduck -lbloodyduck -Wl,-rpath,libbloodyduck -o birds

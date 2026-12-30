@@ -8,7 +8,7 @@ bloodyduck serve birds.bdb
 ```
 
 ```text
-BloodyDuck 0.6.0 serves "birds.bdb" at 127.0.0.1:5432
+BloodyDuck 0.7.0 serves "birds.bdb" at 127.0.0.1:5432
 ```
 
 It runs until Ctrl-C. Then, from another terminal:

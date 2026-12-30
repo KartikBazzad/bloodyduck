@@ -1,7 +1,7 @@
 # BloodyDuck
 
 An analytical SQL database in the style of DuckDB, written in
-[Blood](https://github.com/anomalyco/blood). It is one 3.5 MB program with nothing to install beside
+[Blood](https://github.com/anomalyco/blood). It is one 4.5 MB program with nothing to install beside
 it, and a database is one file.
 
 [Try it in your browser](https://kartikbazzad.github.io/bloodyduck/) ·
@@ -15,7 +15,7 @@ group by all
 order by sightings desc;
 ```
 
-**This is version 0.6, and Blood is pre-alpha.** Use it to explore data, and keep the originals.
+**This is version 0.7, and Blood is pre-alpha.** Use it to explore data, and keep the originals.
 Later versions will read the database files of this one.
 
 ## What it does
@@ -61,7 +61,7 @@ bloodyduck -c "select species, count(*) from 'sightings.parquet' group by specie
 
 The [guide](docs/GUIDE.md) goes on from here, with made-up data you can create yourself.
 
-In Python it looks like this. The package comes with the releases from version 0.7 on, and until then you can [build it](#work-on-it):
+In Python it looks like this. The package comes with each [release](https://github.com/KartikBazzad/bloodyduck/releases):
 
 ```python
 import bloodyduck
@@ -93,7 +93,7 @@ On average, by geometric mean, a query takes 0.76 times as long as in DuckDB. It
 
 ## Not there yet
 
-Indexes, constraints other than `NOT NULL`, and a server. [The whole list](docs/SQL.md#not-supported) has the details, and the [roadmap](docs/ROADMAP.md) what comes next.
+Indexes, primary keys, other constraints than `NOT NULL`, and files from the web. [The whole list](docs/SQL.md#not-supported) has the details, and the [roadmap](docs/ROADMAP.md) what comes next.
 BloodyDuck refuses what it cannot do, and never rounds behind your back.
 
 ## Work on it
@@ -121,7 +121,7 @@ Linux, name the `.so` and `linux-x64` or `linux-arm64`.
 |---|---|
 | `python3 tests/all.py` | All of these |
 | `blood test` | Units, storage formats and simulated power cuts |
-| `python3 tests/compare.py sql` | 2,743 edge cases of SQL against DuckDB |
+| `python3 tests/compare.py sql` | 2,877 edge cases of SQL against DuckDB |
 | `python3 tests/compare.py stored` | Those that change nothing, on tables in a database file |
 | `python3 tests/compare.py tpch` | The 22 TPC-H answers |
 | `python3 tests/fuzz.py 1500 1` | Random queries; add `windows`, `sorts`, `wider`, `lists`, `structs` or `json` for more of those |

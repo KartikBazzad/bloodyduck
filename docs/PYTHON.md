@@ -17,14 +17,14 @@ own kind.
 
 ## Install it
 
-The package is not on PyPI yet. From version 0.7 on, each [release](https://github.com/KartikBazzad/bloodyduck/releases)
+The package is not on PyPI yet. Each [release](https://github.com/KartikBazzad/bloodyduck/releases)
 has a file for each system that ends in `.whl`. Download yours and give it to `pip`:
 
 ```text
 pip install bloodyduck-0.7.0-py3-none-macosx_15_0_arm64.whl
 ```
 
-Until then, or for the newest source, build it as the [README](../README.md#work-on-it) shows.
+For the newest source, build it as the [README](../README.md#work-on-it) shows.
 
 ## First steps
 
