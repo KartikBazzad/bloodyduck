@@ -100,12 +100,13 @@ with tempfile.TemporaryDirectory() as t:
     assert formats(pathlib.Path(old).read_bytes()) == {b"BDUCK002"}
     for q in same: expect(sql(old, q), sql(new, q))
     # Files from a later version are refused with a reason.
-    later = bytearray(pathlib.Path(new).read_bytes())
-    for slot in (0, 4096):
-        if later[slot]: later[slot : slot + 8] = b"BDUCK009"
-    pathlib.Path(f"{t}/later.bdb").write_bytes(later)
-    p = subprocess.run([DUCK, f"{t}/later.bdb", "-c", "select 1"], capture_output=True, text=True)
-    assert p.returncode == 1 and "newer version" in p.stderr, p
+    for name in (b"BDUCK010", b"BDUCK00A", b"BDUCK123"):
+        later = bytearray(pathlib.Path(new).read_bytes())
+        for slot in (0, 4096):
+            if later[slot]: later[slot : slot + 8] = name
+        pathlib.Path(f"{t}/later.bdb").write_bytes(later)
+        p = subprocess.run([DUCK, f"{t}/later.bdb", "-c", "select 1"], capture_output=True, text=True)
+        assert p.returncode == 1 and "newer version" in p.stderr, p
 
     # Lists need a newer format, which a file only has while there is one in a table.
     lists = f"{t}/lists.bdb"

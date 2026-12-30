@@ -3,7 +3,7 @@
 BloodyDuck follows DuckDB's dialect. What works, works the same, unless
 [this list](#where-answers-differ) says otherwise. New here? Start with the [guide](GUIDE.md).
 
-- [Statements](#statements) · [Changing tables](#changing-tables) · [Looking around](#looking-around)
+- [Statements](#statements) · [Changing tables](#changing-tables) · [Keys and indexes](#keys-and-indexes) · [Looking around](#looking-around)
 - [Queries](#queries) · [Joins](#joins) · [Subqueries and recursion](#subqueries-and-recursion) · [Totals and pivots](#totals-and-pivots)
 - [Types](#types) · [Operators](#operators) · [Times and time zones](#times-and-time-zones) · [Lists](#lists) · [Structs](#structs) · [Maps](#maps) · [JSON](#json) · [Regular expressions](#regular-expressions)
 - [Reading files](#reading-files) · [Writing files](#writing-files)
@@ -23,14 +23,16 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | Statement | Notes |
 |---|---|
 | `SELECT`, `FROM ...`, `VALUES` | See [Queries](#queries) |
-| `CREATE [OR REPLACE] [TEMP] TABLE [IF NOT EXISTS] t (a INT NOT NULL DEFAULT 0, ...)` | `NOT NULL` is the only constraint |
+| `CREATE [OR REPLACE] [TEMP] TABLE [IF NOT EXISTS] t (a INT NOT NULL DEFAULT 0, ...)` | With `NOT NULL`, `PRIMARY KEY` and `UNIQUE`, see [Keys and indexes](#keys-and-indexes) |
 | `CREATE TABLE t AS SELECT ...` | `WITH NO DATA` takes only the columns |
 | `CREATE [OR REPLACE] [TEMP] VIEW [IF NOT EXISTS] v [(a, b)] AS SELECT ...` | |
 | `DROP TABLE [IF EXISTS] t`, `DROP VIEW [IF EXISTS] v` | |
+| `CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (a, b)`, `DROP INDEX [IF EXISTS] i` | See [Keys and indexes](#keys-and-indexes) |
 | `ALTER TABLE t ...`, `ALTER VIEW v RENAME TO w` | See [Changing tables](#changing-tables) |
-| `INSERT INTO t [(a, b)] VALUES ...` or `SELECT ...` | Also `BY NAME`, `DEFAULT VALUES` and `RETURNING` |
-| `UPDATE t SET a = ... [WHERE ...] [RETURNING ...]` | |
-| `DELETE FROM t [WHERE ...] [RETURNING ...]`, `TRUNCATE t` | |
+| `INSERT INTO t [(a, b)] VALUES ...` or `SELECT ...` | Also `BY NAME`, `DEFAULT VALUES`, [`ON CONFLICT`](#rows-that-are-there-already) and `RETURNING` |
+| `UPDATE t SET a = ... [FROM ...] [WHERE ...] [RETURNING ...]` | `FROM` brings in other tables |
+| `DELETE FROM t [USING ...] [WHERE ...] [RETURNING ...]`, `TRUNCATE t` | So does `USING` |
+| `MERGE INTO t USING ... ON ... WHEN ...` | See [Rows that are there already](#rows-that-are-there-already) |
 | `COPY t FROM 'file'`, `COPY t TO 'file'`, `COPY (SELECT ...) TO 'file'` | See [reading](#reading-files) and [writing](#writing-files) files |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Also around `CREATE` and `DROP` |
 | `SAVEPOINT a`, `ROLLBACK TO a`, `RELEASE a` | Takes back a part of a transaction. DuckDB does not have these |
@@ -42,6 +44,8 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 
 Programs that use the [Python package](PYTHON.md#values-from-your-program) or the [C library](C.md) can leave values open, as `?`, `$1` or `$name`. They
 can stand wherever an expression can, and in a `LIMIT`, but not in a view or a `DEFAULT`.
+
+`INSERT`, `UPDATE`, `DELETE` and `MERGE` can start with `WITH`, like a query.
 
 A failed statement inside a transaction leaves only one way on: ending the transaction, or going back to a savepoint.
 
@@ -75,6 +79,62 @@ create view named as select * from flock where species is not null;
 - **Temporary tables and views** are never in the file, and are gone when the program ends.
 - **`DEFAULT`** can be any expression without columns, such as `current_date` or `random()`.
 
+## Keys and indexes
+
+```sql
+create table spots (id int primary key, name varchar, hides int, area int);
+insert into spots values (1, 'north pond', 2, 12), (2, 'reed bed', 1, 3);
+create index by_area on spots (area);
+select * from spots where id = 2;
+```
+
+`PRIMARY KEY` refuses rows whose key is there already, and rows without one. `UNIQUE` refuses only the first, so any number of rows can
+have NULL. Both can also stand on their own, with a name if you like, and over several columns:
+
+```sql
+create table rung (country varchar, number int, bird varchar, primary key (country, number), constraint one_ring unique (bird));
+alter table birds add primary key (id);
+create unique index one_name on rung (bird, country);
+```
+
+An index finds rows by all of its columns at once, compared with `=` or `IN`, and joins with few rows on the other side use it too.
+A key has an index of its own. `EXPLAIN` shows `BY INDEX` where one is used.
+
+- **It pays for few rows.** For more than about 2% of a table, reading it from front to back is faster, and BloodyDuck does that by itself.
+  For ranges, as in `area > 5`, it skips whole blocks by their smallest and largest value instead.
+- **It costs something.** Importing 5 million rows takes 1.4 to 2.3 times as long with a key, and each entry takes up to 16 bytes in the file.
+- **Every index is checked and saved with its table,** in the same transaction, and seen by [other programs](#several-programs) at the same time.
+- **A column in a key** cannot be dropped, but it can be renamed or change its type.
+
+### Rows that are there already
+
+`ON CONFLICT` says what to do with a new row whose key is taken. `excluded` is the new row:
+
+```sql
+insert into spots values (2, 'reed bed', 4, 3), (3, 'jetty', 1, 1)
+on conflict (id) do update set hides = spots.hides + excluded.hides
+returning id, hides;
+insert into spots values (3, 'dock', 0, 0) on conflict do nothing;
+insert or replace into spots values (3, 'dock', 5, 2);
+```
+
+- **`(id)`** names the key. It can be left out if there is only one, and with `DO NOTHING`.
+- **`DO UPDATE SET ... WHERE ...`** leaves the row alone unless the condition is true.
+- **`INSERT OR REPLACE`** and **`INSERT OR IGNORE`** are short for updating all columns, and for doing nothing. Replacing needs a table with one key.
+
+`MERGE` compares a table with other rows, needs no key, and can do something else in each case:
+
+```sql
+merge into spots using (values (1, 0), (2, 9), (7, 5)) as news(id, hides) on spots.id = news.id
+when matched and news.hides = 0 then delete
+when matched then update set hides = news.hides
+when not matched then insert (id, hides) values (news.id, news.hides)
+returning merge_action, id, hides;
+```
+
+The first `WHEN` that fits a row decides. There are also `WHEN NOT MATCHED BY SOURCE`, for rows of the table that
+the others lack, `DO NOTHING` and `ERROR`, and `USING (id)` instead of `ON`. `UPDATE` and `INSERT` alone take all columns in their order, or by their names with `BY NAME`.
+
 ## Looking around
 
 ```sql
@@ -91,7 +151,7 @@ select table_name, data_type from information_schema.columns where column_name =
 | `SHOW TABLES`, `information_schema.tables`, `.columns`, `.views` and `.schemata` | What is in the database |
 | `pg_catalog`, as in `pg_class` and `pg_attribute`, `format_type(oid, n)`, `'birds'::regclass` | The same, for tools made for PostgreSQL. See [Server](SERVER.md) |
 | `version()`, `current_database()`, `current_schema()`, `current_user` | Where a query runs |
-| `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()` | The same, with the SQL that makes each one |
+| `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`, `duckdb_indexes()`, `duckdb_constraints()` | The same, with the SQL that makes each one |
 | `EXPLAIN SELECT ...` | The plan |
 | `EXPLAIN ANALYZE SELECT ...` | Runs the query, and shows the time and rows of each step |
 
@@ -711,8 +771,8 @@ a fixed size, as in `INT[3]`. No UUID, ENUM, UNION or BIT, and no TIME with a ti
 
 **Time zones.** `AT TIME ZONE` takes a constant, not a column. A timestamp as text can have an offset, `Z` or `UTC`, but no other name of a zone.
 
-**Statements.** No indexes, constraints other than `NOT NULL`, sequences, macros, schemas, `ATTACH`, `PREPARE` and `EXECUTE`,
-`MERGE`, `ON CONFLICT`, `UPDATE ... FROM` or `DELETE ... USING`.
+**Statements.** No `CHECK`, foreign keys, sequences, macros, schemas, `ATTACH`, `PREPARE` or `EXECUTE`. No index on an expression or on
+some of the rows, and no way to take a key away from a table again.
 
 **Queries.**
 - A subquery in the `ON` of a join cannot read the query around it. Neither can a recursive query, a `LIMIT` with a
@@ -730,7 +790,7 @@ no `dateformat` for JSON, and no files from the web.
 
 **Size.** These have to fit in memory, whatever the limit says: temporary tables, a database without a file, the
 rows a recursive query finds, the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg`, `list` or `mode`, and the hashed side of an outer,
-`SEMI` or `ANTI` join without an equality or with one key in most of its rows. `string_agg` can return 4 GB at
+`SEMI` or `ANTI` join without an equality or with one key in most of its rows, the new rows of an `INSERT` with `ON CONFLICT`, and the rows that a `MERGE` changes or adds. `string_agg` can return 4 GB at
 most, and so can `list`.
 
 Brackets, calls and subqueries can be 100 deep, and a chain like `1 + 1 + ...` can have 200 steps without brackets.

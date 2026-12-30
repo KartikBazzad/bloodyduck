@@ -144,8 +144,10 @@ priv fn newest_head(tops: Vec<Vec<u8>>, name: str) -> Newest fails { Error } {
     for h in tops {
         let magic = std.bytes.load_u64_le(h, 0)
         // The last character counts up with the format.
-        if magic > KEY_MAGIC && magic & 0xffffffffffffff == MAGIC & 0xffffffffffffff { newer = true }
-        if ![MAGIC, NEW_MAGIC, LIST_MAGIC, STRUCT_MAGIC, JSON_MAGIC, LONG_MAGIC, MORE_MAGIC, KEY_MAGIC, OLD_MAGIC].any({ m => m == magic }) || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
+        let known = [MAGIC, NEW_MAGIC, LIST_MAGIC, STRUCT_MAGIC, JSON_MAGIC, LONG_MAGIC, MORE_MAGIC, KEY_MAGIC, OLD_MAGIC].any({ m => m == magic })
+        // "BDUCK" and another number.
+        if !known && magic & 0xffffffffff == MAGIC & 0xffffffffff { newer = true }
+        if !known || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
         let v = std.bytes.load_u64_le(h, 8)
         if v <= version { continue }
         version = v

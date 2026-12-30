@@ -534,6 +534,40 @@ create temp table todo as from spots;
 
 A temporary table is gone when the program ends, and never gets into the file.
 
+## Finding and replacing single rows
+
+A table knows nothing about its rows unless you say so. With a primary key it refuses a row that is there already, and finds one row
+among many at once:
+
+```sql
+create table ringed (ring varchar primary key, species varchar, weight int);
+insert into ringed values ('NL-1', 'teal', 310), ('NL-2', 'mallard', 1100);
+select species from ringed where ring = 'NL-2';
+```
+
+When new data comes in, some of it is usually about rows you have. `ON CONFLICT` changes those and adds the others:
+
+```sql
+insert into ringed values ('NL-2', 'mallard', 1150), ('NL-3', 'pintail', 800)
+on conflict do update set weight = excluded.weight;
+from ringed order by ring;
+```
+
+```text
+┌─────────┬─────────┬────────┐
+│ ring    │ species │ weight │
+│ varchar │ varchar │ bigint │
+├─────────┼─────────┼────────┤
+│ NL-1    │ teal    │    310 │
+│ NL-2    │ mallard │   1150 │
+│ NL-3    │ pintail │    800 │
+└─────────┴─────────┴────────┘
+3 rows
+```
+
+`create index` helps to find rows by other columns. Totals over much of a table do not need one.
+The [reference](SQL.md#keys-and-indexes) has the rest, and `MERGE`.
+
 ## Changing data safely
 
 `INSERT`, `UPDATE` and `DELETE` are saved when the statement ends. To change several things together,
@@ -616,6 +650,7 @@ explain select species, sum(birds) from 'years/*/*.parquet' where year = 2024 gr
 - **"1 of 3 files"** means the others were ruled out by their folders.
 - **FILTER** right above a scan can skip whole groups of 122,880 rows by their smallest and largest value.
   That works best on columns the data is more or less sorted by, such as a date.
+- **An index** finds a few rows wherever they are. The line then ends with `BY INDEX` and its name.
 - **A table beats a file** that is read many times. From Parquet, TPC-H takes about twice as long as from
   a database.
 

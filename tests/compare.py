@@ -8,7 +8,7 @@ compare.py stored FILE...  the same, but our tables are read from a database fil
 With MEMORY=1KB in the environment, our side has that memory limit, so nearly everything goes
 through the temporary file.
 """
-import csv, io, math, os, pathlib, re, subprocess, sys, tempfile
+import csv, io, math, os, pathlib, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -68,9 +68,9 @@ def differ(a, b, ordered, exact=False):
 
 show_errors = False
 
-def check(name, sql, ours_db=None, theirs_db=None, may_fail=False, ours_sql=None):
+def check(name, sql, ours_db=None, theirs_db=None, may_fail=False, ours_sql=None, write=False):
     ordered = "order by" in sql.lower().rsplit(")", 1)[-1]
-    a, ea, ca = ours(ours_db, ours_sql or sql)
+    a, ea, ca = ours(ours_db, ours_sql or sql, write)
     b, eb, cb = theirs_ro(theirs_db, sql) if theirs_db else theirs(None, sql)
     if "blood trap" in ea: print(f"FAIL {name}: crashed: {ea[:300]}"); return False
     if ca and cb:
@@ -107,10 +107,17 @@ def main():
                 if code: sys.exit(f"{f}: {e}")
             for i, q in enumerate(x for part in queries for x in re.split(r";[^;\n]*(?:\n|$)", part.strip() + "\n") if x.strip()):
                 jobs.append((f"{pathlib.Path(f).stem}#{i + 1}", setup, q))
-        # Those that change something would find the file read-only.
-        if stored: jobs = [j for j in jobs if not re.search(r"^\s*(create|insert|update|delete|truncate|alter|drop|begin|start|copy|set)\b", j[2], re.I | re.M)]
+        def one(j):
+            name, setup, q = j
+            if not stored: return check(name, setup + q, may_fail="error" in name)
+            # Those that change something get a copy of the file to do it in.
+            db, change = files[setup], re.search(r"^\s*(create|insert|update|delete|merge|with|truncate|alter|drop|begin|start|copy|set)\b", q, re.I | re.M)
+            if change: db = shutil.copy(db, f"{db}.{name}")
+            try: return check(name, setup + q, db, may_fail="error" in name, ours_sql="".join(re.findall(r"^set .*\n", setup, re.M)) + q, write=bool(change))
+            finally:
+                if change: os.remove(db)
         total = len(jobs)
-        with ThreadPoolExecutor(4) as pool: ok = sum(pool.map(lambda j: check(j[0], j[1] + j[2], files.get(j[1]), may_fail='error' in j[0], ours_sql=''.join(re.findall(r'^set .*\n', j[1], re.M)) + j[2] if stored else None), jobs))
+        with ThreadPoolExecutor(4) as pool: ok = sum(pool.map(one, jobs))
     print(f"{ok} of {total} match DuckDB")
     sys.exit(ok != total or total == 0)
 

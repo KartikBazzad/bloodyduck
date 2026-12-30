@@ -189,9 +189,15 @@ def larger():
         diff = cmp.differ(theirs(f"{check} '{out}2.parquet'"), want, False) or cmp.differ(theirs(f"select count(*) from (select s, lag(s) over () p from '{out}2.parquet') where p > s"), [["0"]], False)
         ok &= not diff
         if diff: print(f"FAIL sorted rows: {diff}")
+        # Keys: one in order, and one in no order at all.
+        os.remove(f"{out}2.parquet")
+        step("import with a key", f"create table p (id bigint primary key, k int, n double, s varchar, q varchar, unique (s, id)); insert into p from t; {check} p", want, 450)
+        changed = f"update {{0}} set id = -id where id % 5 = 1; delete from {{0}} where id % 7 = 3; {check} {{0}}"
+        step("change a key", changed.format("p") + "; select sum(mistakes) from check_indexes()", theirs(f"create table p as from '{out}.parquet'; " + changed.format("p")) + [["sum(mistakes)"], ["0"]], 1500)
+        step("drop it", "drop table p", None)
         step("add a column", f"alter table t add column z int default 4; {check} t; select sum(z) from t", want + [["sum(z)"]] + theirs(f"select count(z) * 4 from (select 1 z from '{out}.parquet')"))
         left = sorted(os.listdir(d))
-        good = left == ["out.parquet", "out2.parquet", "x.bdb"]
+        good = left == ["out.parquet", "x.bdb"]
         ok &= good
         print(f"{'' if good else 'FAIL '}no other files are left{'' if good else ': ' + str(left)}")
     return ok

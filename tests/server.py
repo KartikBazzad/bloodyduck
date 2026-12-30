@@ -264,7 +264,7 @@ def extended():
             c.parse(q); c.describe("S"); c.sync()
             assert c.params == types, (q, c.params)
         upsert = "insert into k values ($1, $2, $3) on conflict (id) do update set name = excluded.name returning id, name"
-        assert [c.run(upsert, 5, n, "2024-01-01") for n in ("a", "b")] == [[("5", "a")], [("5", "b")]] and c.ask("select * from k") == [("5", "b", "2024-01-01")]
+        assert [c.run(upsert, 5, n, "2024-01-01").rows for n in ("a", "b")] == [[[b"5", b"a"]], [[b"5", b"b"]]] and c.ask("select * from k") == [("5", "b", "2024-01-01")]
         # How asyncpg asks about types: an array and what is in it.
         c.parse("with recursive typeinfo_tree(oid) as (select 1) select * from typeinfo_tree"); c.describe("S"); c.bind([b"{1016,20}"]); c.execute()
         r = c.sync()
@@ -589,7 +589,7 @@ def answers(part=0, of=1):
         qs = [x for part in queries for x in re.split(r";[^;\n]*(?:\n|$)", part.strip() + "\n") if x.strip()]
         # Those that change something or set something up would be in the way of the others.
         # And `[1,]` is taken for JSON, but Python cannot read it.
-        qs = [q for q in qs if "'[1,]'" not in q and not re.search(r"(^|;)\s*(create|insert|update|delete|truncate|alter|drop|begin|start|commit|end|abort|rollback|copy|set|pragma|reset|checkpoint|vacuum|\.)", q, re.I | re.M)]
+        qs = [q for q in qs if "'[1,]'" not in q and not re.search(r"(^|;)\s*(create|insert|update|delete|merge|with (?:(?!select).)*insert|truncate|alter|drop|begin|start|commit|end|abort|rollback|copy|set|pragma|reset|checkpoint|vacuum|\.)", q, re.I | re.M)]
         jobs.append((f.stem, db, qs))
     def one(job):
         name, db, qs = job

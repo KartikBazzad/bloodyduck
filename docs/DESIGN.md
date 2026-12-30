@@ -110,6 +110,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `json` `json_files` `json_funcs` | [JSON](#json): values, files and functions |
 | `export` `parquet_write` `partition` | Writing files, and folders of them |
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
+| `keys` `merge` | [Indexes and keys](#indexes-and-keys); ON CONFLICT and MERGE |
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
 | `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
 | `library` `arrow` `given` | [The library](#the-library), results as Arrow arrays, and tables that come in as such |
@@ -123,8 +124,8 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 ## Storage
 
 A database is one file, at format version `BDUCK002`, or `BDUCK003` if it has views or defaults, `BDUCK004` with
-lists, `BDUCK005` with structs, `BDUCK006` with JSON, `BDUCK007` with DECIMALs of more than 18 digits and `BDUCK008` with a BLOB, TIME,
-INTERVAL, MAP or TIMESTAMP WITH TIME ZONE:
+lists, `BDUCK005` with structs, `BDUCK006` with JSON, `BDUCK007` with DECIMALs of more than 18 digits, `BDUCK008` with a BLOB, TIME,
+INTERVAL, MAP or TIMESTAMP WITH TIME ZONE, and `BDUCK009` with an index:
 
 ```text
 header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | catalog
@@ -301,6 +302,24 @@ every statement stands alone. The code is in `src/txn.blood`.
   transaction or to go back to a savepoint. Without a savepoint `COMMIT` rolls back as well. A syntax error does no harm. `CHECKPOINT` is
   refused after a change. A transaction still open when the program ends is rolled back.
 - **A statement by itself** is a small transaction in the interactive shell and in the library, so a failed save takes it back. A script saves once, at its end.
+
+## Indexes and keys
+
+An index is a hidden table with two columns: a 64-bit code for the key, and the number of the row. The code is in `src/keys.blood`.
+
+- **Codes, not keys.** A single whole number or date is its own code. Everything else is hashed. Whoever finds a row by its code compares the key with the row itself.
+- **Runs.** What a statement adds is sorted by code and becomes a run of row groups. A lookup skips row groups by the smallest and largest code, as any scan does,
+  and searches the rest by halves. When the later runs together are as large as the one before them, they are merged, in parts that run side by side. So there are few runs, and each entry is
+  written a few times only. As the hidden table is a table like others, its blocks are packed, saved, checked and undone like theirs.
+- **Row numbers** stay true. Each row group has a number that is never given again, and the number of a row is that of its group and its place in there.
+  An `UPDATE` leaves both alone, and enters only the rows whose key it changes. A group that loses rows gets a new number, and its rows are entered again. Entries that are not true any more are passed over,
+  and dropped when their run is merged.
+- **Refusing duplicates.** The new codes are sorted and compared with each other and with the index before anything is changed.
+- **Finding rows.** A filter right above a scan that compares all columns of an index with constants uses it. So does the scan on the larger side of a join, once the
+  other side is known and has at most 10,000 keys. If too many rows match, the scan goes on as if there were no index.
+- **`ON CONFLICT` and `MERGE`** first find the row of the table for each new row, then work out all that changes, and only then change it.
+
+`check_indexes()` compares every index with its table and counts the mistakes. The tests call it after everything they do.
 
 ## Several programs
 
@@ -506,6 +525,7 @@ kinds of processor.
 | `tests/server.py` | A client written for it says all that a driver could, and much that none would: logins, values of every type as text and in binary, transactions, `COPY`, cursors, stopping, broken messages. 100 connections move money while some are killed. Every edge case of SQL, asked through the server, must give what the shell gives. And what `psql`, SQLAlchemy and others ask about the catalog must have an answer. |
 | `tests/drivers.py` | The server with `psql`, psycopg, asyncpg and SQLAlchemy, a hundred connections at a time. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. DuckDB has no savepoints, so it starts over and repeats what came before them. |
+| `tests/keys.py` | Random statements on tables with keys and indexes, compared with a model in Python: what is refused, what `ON CONFLICT` and `MERGE` make of each row, and what is found by a key, in transactions and after opening the file again. At the end every index must match its table. |
 | `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, that a file several times the size of it can be read, imported, changed and exported, and what is left when any of that cannot be written. And that deep nesting and long chains never run out of stack. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/regex.py` | Random patterns, options and texts, with patterns as constants and out of a column, compared with DuckDB. Also that what DuckDB refuses is refused. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
@@ -525,6 +545,7 @@ kinds of processor.
 - Queries on Parquet take 1.2 times as long, and writing it 1.3 times. With lists and structs it is 1.1 to 1.7 times.
 - Temporary tables and the hashed side of some joins have to fit in memory. The
   [reference](SQL.md#not-supported) lists the cases.
+- Importing into a table with a key takes 1.4 to 2.3 times as long as without. A key in no order is the slowest.
 - The first change to a file of an older version rewrites all of it, and needs the space for both.
 - The shell cannot search its history.
 - In a container with less than about 400 MB, a large sort can still use more memory than there is.
