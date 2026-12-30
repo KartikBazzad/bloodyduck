@@ -15,29 +15,38 @@ TABLE = "create table birds(id int not null, name varchar, weight decimal(10,2) 
 
 def with_psql(port):
     env = {**os.environ, "PGHOST": "127.0.0.1", "PGPORT": str(port), "PGUSER": "me", "PGDATABASE": "birds", "PGPASSWORD": SECRET, "PSQLRC": "/dev/null", "PAGER": "cat"}
+    bad = []  # all that goes wrong, as this mostly runs on GitHub
     def psql(*commands, ok=True, given=None):
         p = subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", *(x for c in commands for x in ("-c", c))], env=env, capture_output=True, text=True, timeout=60, input=given)
-        assert (p.returncode == 0) == ok, f"{commands}: {p.stdout}\n{p.stderr}"
+        if (p.returncode == 0) != ok: bad.append(f"{commands or given}: {p.stdout}\n{p.stderr}")
         return p.stdout if ok else p.stderr
+    def check(fine, what):
+        if not fine: bad.append(str(what))
     psql("create table p(a int not null, b varchar default 'x', c decimal(5,2)); create view pv as select a from p", "insert into p values (1, 'one', 1.5), (2, null, 2)")
     out = psql("select * from p order by a")
-    assert "one" in out and "1.50" in out and "(2 rows)" in out, out
-    assert "INSERT 0 2" in psql("insert into p values (3), (4)")
+    check("one" in out and "1.50" in out and "(2 rows)" in out, out)
+    out = psql("insert into p(a) values (3), (4)")
+    check("INSERT 0 2" in out, out)
     for c, words in (("\\d", ["p", "pv", "view", "table"]), ("\\dt", ["p"]), ("\\d p", ["bigint", "numeric(5,2)", "not null", "'x'"]), ("\\d+ p", ["bigint", "plain"]), ("\\d+ pv", ["select a from p"]), ("\\l", ["UTF8"]), ("\\dn", ["main"]), ("\\du", ["me"]), ("\\dv", ["pv"]), ("\\di", []), ("\\df", []), ("\\conninfo", ["birds"]), ("\\dt+", ["p"]), ("\\sv pv", None)):
         if words is None: continue
         out = psql(c)
-        assert all(w in out for w in words), f"{c}: {out}"
+        check(all(w in out for w in words), f"{c}: {out}")
     with tempfile.TemporaryDirectory() as tmp:
         f = f"{tmp}/p.csv"
         psql(f"\\copy (select a, b from p order by a) to '{f}' csv header")
-        assert open(f).read() == "a,b\n1,one\n2,\n3,x\n4,x\n", open(f).read()
-        assert "COPY 4" in psql(f"\\copy p(a, b) from '{f}' csv header")
-    assert "does not exist" in psql("select * from nope", ok=False) and "^" in psql("select 1 +* 2", ok=False)
-    assert "8" in psql(given="select count(*)\nfrom p;\n\\set n 2\nselect * from p where a = :n \\gx\n")
+        got = open(f).read() if os.path.exists(f) else "no file"
+        check(got == "a,b\n1,one\n2,\n3,x\n4,x\n", got)
+        out = psql(f"\\copy p(a, b) from '{f}' csv header")
+        check("COPY 4" in out, out)
+    for q, word in (("select * from nope", "does not exist"), ("select 1 +* 2", "^")): out = psql(q, ok=False); check(word in out, f"{q}: {out}")
+    out = psql(given="select count(*)\nfrom p;\n\\set n 2\nselect * from p where a = :n \\gx\n")
+    check("8" in out, out)
     # Ctrl-C
     p = subprocess.Popen(["psql", "-X", "-c", SLOW], env=env, stderr=subprocess.PIPE, text=True)
     time.sleep(1); p.send_signal(signal.SIGINT)
-    assert "Interrupted" in p.communicate(timeout=20)[1]
+    out = p.communicate(timeout=20)[1]
+    check("Interrupted" in out, out)
+    assert not bad, f"psql: {len(bad)} problems\n" + "\n".join(bad)
     return subprocess.run(["psql", "--version"], capture_output=True, text=True).stdout.strip()
 
 def with_psycopg(port):
