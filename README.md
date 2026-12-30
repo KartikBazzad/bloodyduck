@@ -1,5 +1,7 @@
 # BloodyDuck
 
+[![BloodPkg](https://bloodpkg.org/badge/kartikbazzad/bloodyduck.svg)](https://bloodpkg.org/pkg/kartikbazzad/bloodyduck/)
+
 An analytical SQL database in the style of DuckDB, written in
 [Blood](https://github.com/anomalyco/blood). It is one 4.9 MB program with nothing to install beside
 it, and a database is one file.
