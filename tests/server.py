@@ -253,6 +253,14 @@ def extended():
         c.parse("with recursive typeinfo_tree(oid) as (select 1) select * from typeinfo_tree"); c.describe("S"); c.bind([b"{1016,20}"]); c.execute()
         r = c.sync()
         assert c.params == [1028] and [(x[0], x[2], x[5], x[6], x[10], x[12]) for x in r[-1].rows] == [(b"1016", b"_int8", b"20", b",", b"0", b"bigint"), (b"20", b"int8", b"0", None, b"0", b"-")], r[-1].rows
+        # Rounds are not run to tell what comes out of them, neither for a statement nor for what is bound.
+        c.parse("with recursive t(n) as (select 1::bigint union all select (select max(n) from t) + $1 from t where n < (select 3)) select * from t"); c.describe("S"); c.sync()
+        assert c.params == [20], c.params
+        c.parse("with recursive t(n) as (select 1::bigint union all select (select max(n) from t) + 1 from t where n < (select 3)) select * from t")
+        c.bind(); c.describe(); c.send(b"H")
+        while c.next()[0] != b"T": pass
+        c.execute()
+        assert c.sync()[-1].rows == [[b"1"], [b"2"], [b"3"]]
         # The columns that were told stay, whatever the table does.
         c.parse("select * from t", name="all"); c.describe("S", "all"); assert c.sync()[0].names == ["a"]
         # Cursors

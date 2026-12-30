@@ -53,6 +53,14 @@ priv fn run_rounds(mut c: Ctx, db: Db, s: Cte) -> Plan needs { std.tasks.Tasks, 
     for f in mut fields { f.ty = f.ty.stored(); f.ndv = 1000.0 }
     let types: Vec<Type> = [f.ty.clone() for f in fields]
     p = retype(mut c, move p, types)?
+    if db.asking {
+        // Only what comes out matters, and which open values there are.
+        c.ctes.push(Cte { name: s.name.clone(), cols: s.cols.clone(), sel: Select {}, uses: 2, done: [Plan { kind: .Rows, fields: fields.clone() }] })
+        let q = plan_select(mut c, db, next)?
+        let _ = c.ctes.try_pop()
+        if q.fields.len() != types.len() { fail bad("both parts of the recursive query \"${s.name}\" need the same number of columns (${types.len()} and ${q.fields.len()})") }
+        return Plan { kind: .UnionAll, fields, kids: [move p, retype(mut c, move q, types)?] }
+    }
     let seen = Groups.new(types, [])
     let distinct = arm.op == .Union
     let all = Pile { cols: [Column.new(t) for t in types], room: if Spill.room() == NONE { NONE } else { share(Spill.room()) / 2 } }
