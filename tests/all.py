@@ -12,6 +12,13 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "low memory": [PY, "tests/limits.py"],
     "unit": ["env", "BLOOD_TEST_TIMEOUT_MS=300000", "blood", "test"],  # the longest takes 10 s here, and once took over 120 s on GitHub
     "transactions": [PY, "tests/transactions.py"],
+    "server, answers 1": [PY, "tests/server.py", "answers", "0", "2"],
+    "server, answers 2": [PY, "tests/server.py", "answers", "1", "2"],
+    "server": [PY, "tests/server.py", "talk"],
+    "server, crowd": [PY, "tests/server.py", "crowd", "8"],
+    "server, odd": [PY, "tests/server.py", "odd", "300", "5"],
+    "server, drivers": [PY, "tests/drivers.py"],
+    "server, tools": [PY, "tests/server.py", "tools"],
     "several programs": [PY, "tests/several.py", "20", "1"],
     "random": [PY, "tests/fuzz.py", "250", "44"],
     "random, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "250", "41"],

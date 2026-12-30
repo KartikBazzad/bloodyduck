@@ -1,0 +1,295 @@
+namespace bloodyduck
+
+// What tools made for PostgreSQL ask about a database: the tables of `pg_catalog`, and functions such as `format_type()`.
+// Only what exists here has rows. Tables about things we do not have, such as triggers and policies, are empty, so that a
+// tool that looks for them finds none instead of an error.
+
+/// Everything belongs to one user, as there are no others.
+const OWNER: str = "bloodyduck"
+
+const IN_CATALOG: i64 = 11
+const IN_MAIN: i64 = 2200
+const IN_INFORMATION: i64 = 13000
+
+/// The tables of `pg_catalog` with their columns. After the name of a column comes its type: `i` a number, `b` a boolean, `s`
+/// text, `I` and `S` lists of numbers and of texts. Then comes what is in it unless something else is said; otherwise null.
+const CATALOG: [(str, str); 47] = [
+    ("pg_namespace", "oid:i nspname:s nspowner:i=10 nspacl:S")
+    ("pg_class", "oid:i relname:s relnamespace:i reltype:i=0 reloftype:i=0 relowner:i=10 relam:i=0 relfilenode:i=0 reltablespace:i=0 relpages:i=0 reltuples:i=-1 relallvisible:i=0 reltoastrelid:i=0 relhasindex:b=false relisshared:b=false relpersistence:s=p relkind:s relnatts:i relchecks:i=0 relhasrules:b=false relhastriggers:b=false relhassubclass:b=false relrowsecurity:b=false relforcerowsecurity:b=false relispopulated:b=true relreplident:s=d relispartition:b=false relrewrite:i=0 relacl:S reloptions:S relpartbound:s")
+    ("pg_attribute", "attrelid:i attname:s atttypid:i attstattarget:i=-1 attlen:i attnum:i attndims:i=0 attcacheoff:i=-1 atttypmod:i=-1 attbyval:b=false attalign:s=d attstorage:s=p attcompression:s= attnotnull:b=false atthasdef:b=false atthasmissing:b=false attidentity:s= attgenerated:s= attisdropped:b=false attislocal:b=true attinhcount:i=0 attcollation:i=0 attacl:S attoptions:S attfdwoptions:S attmissingval:s")
+    ("pg_attrdef", "oid:i adrelid:i adnum:i adbin:s")
+    ("pg_type", "oid:i typname:s typnamespace:i=11 typowner:i=10 typlen:i typbyval:b=false typtype:s=b typcategory:s typispreferred:b=false typisdefined:b=true typdelim:s=, typrelid:i=0 typsubscript:i=0 typelem:i=0 typarray:i=0 typinput:i typoutput:i typreceive:i typsend:i typmodin:i=0 typmodout:i=0 typanalyze:i=0 typalign:s=d typstorage:s=p typnotnull:b=false typbasetype:i=0 typtypmod:i=-1 typndims:i=0 typcollation:i=0 typdefaultbin:s typdefault:s typacl:S")
+    ("pg_database", "oid:i datname:s datdba:i=10 encoding:i=6 datlocprovider:s=c datistemplate:b=false datallowconn:b=true datconnlimit:i=-1 datfrozenxid:i=0 datminmxid:i=1 dattablespace:i=1663 datcollate:s=C datctype:s=C daticulocale:s daticurules:s datcollversion:s datacl:S")
+    ("pg_roles", "rolname:s rolsuper:b=true rolinherit:b=true rolcreaterole:b=false rolcreatedb:b=false rolcanlogin:b=true rolreplication:b=false rolconnlimit:i=-1 rolpassword:s=******** rolvaliduntil:s rolbypassrls:b=true rolconfig:S oid:i=10")
+    ("pg_user", "usename:s usesysid:i=10 usecreatedb:b=false usesuper:b=true userepl:b=false usebypassrls:b=true passwd:s=******** valuntil:s useconfig:S")
+    ("pg_am", "oid:i amname:s amhandler:s amtype:s")
+    ("pg_tables", "schemaname:s=main tablename:s tableowner:s=bloodyduck tablespace:s hasindexes:b=false hasrules:b=false hastriggers:b=false rowsecurity:b=false")
+    ("pg_views", "schemaname:s=main viewname:s viewowner:s=bloodyduck definition:s")
+    ("pg_settings", "name:s setting:s unit:s category:s short_desc:s extra_desc:s context:s=user vartype:s=string source:s=default min_val:s max_val:s enumvals:S boot_val:s reset_val:s sourcefile:s sourceline:i pending_restart:b=false")
+    ("pg_collation", "oid:i collname:s collnamespace:i=11 collowner:i=10 collprovider:s=c collisdeterministic:b=true collencoding:i=-1 collcollate:s collctype:s colliculocale:s collicurules:s collversion:s")
+    ("pg_tablespace", "oid:i spcname:s spcowner:i=10 spcacl:S spcoptions:S")
+    ("pg_matviews", "schemaname:s matviewname:s matviewowner:s tablespace:s hasindexes:b ispopulated:b definition:s")
+    ("pg_index", "indexrelid:i indrelid:i indnatts:i indnkeyatts:i indisunique:b indnullsnotdistinct:b indisprimary:b indisexclusion:b indimmediate:b indisclustered:b indisvalid:b indcheckxmin:b indisready:b indislive:b indisreplident:b indkey:I indcollation:I indclass:I indoption:I indexprs:s indpred:s")
+    ("pg_indexes", "schemaname:s tablename:s indexname:s tablespace:s indexdef:s")
+    ("pg_constraint", "oid:i conname:s connamespace:i contype:s condeferrable:b condeferred:b convalidated:b conrelid:i contypid:i conindid:i conparentid:i confrelid:i confupdtype:s confdeltype:s confmatchtype:s conislocal:b coninhcount:i connoinherit:b conkey:I confkey:I conpfeqop:I conppeqop:I conffeqop:I confdelsetcols:I conexclop:I conbin:s")
+    ("pg_description", "objoid:i classoid:i objsubid:i description:s")
+    ("pg_shdescription", "objoid:i classoid:i description:s")
+    ("pg_proc", "oid:i proname:s pronamespace:i=11 proowner:i=10 prolang:i=12 procost:i=1 prorows:i=0 provariadic:i=0 prosupport:s=- prokind:s=f prosecdef:b=false proleakproof:b=false proisstrict:b=true proretset:b=false provolatile:s=i proparallel:s=s pronargs:i=1 pronargdefaults:i=0 prorettype:i proargtypes:I proallargtypes:I proargmodes:S proargnames:S proargdefaults:s protrftypes:I prosrc:s probin:s prosqlbody:s proconfig:S proacl:S")
+    ("pg_enum", "oid:i enumtypid:i enumsortorder:i enumlabel:s")
+    ("pg_range", "rngtypid:i rngsubtype:i rngmultitypid:i rngcollation:i rngsubopc:i rngcanonical:s rngsubdiff:s")
+    ("pg_inherits", "inhrelid:i inhparent:i inhseqno:i inhdetachpending:b")
+    ("pg_trigger", "oid:i tgrelid:i tgparentid:i tgname:s tgfoid:i tgtype:i tgenabled:s tgisinternal:b tgconstrrelid:i tgconstrindid:i tgconstraint:i tgdeferrable:b tginitdeferred:b tgnargs:i tgattr:I tgargs:s tgqual:s tgoldtable:s tgnewtable:s")
+    ("pg_event_trigger", "oid:i evtname:s evtevent:s evtowner:i evtfoid:i evtenabled:s evttags:S")
+    ("pg_extension", "oid:i extname:s extowner:i extnamespace:i extrelocatable:b extversion:s extconfig:I extcondition:S")
+    ("pg_available_extensions", "name:s default_version:s installed_version:s comment:s")
+    ("pg_foreign_table", "ftrelid:i ftserver:i ftoptions:S")
+    ("pg_foreign_server", "oid:i srvname:s srvowner:i srvfdw:i srvtype:s srvversion:s srvacl:S srvoptions:S")
+    ("pg_foreign_data_wrapper", "oid:i fdwname:s fdwowner:i fdwhandler:i fdwvalidator:i fdwacl:S fdwoptions:S")
+    ("pg_sequence", "seqrelid:i seqtypid:i seqstart:i seqincrement:i seqmax:i seqmin:i seqcache:i seqcycle:b")
+    ("pg_sequences", "schemaname:s sequencename:s sequenceowner:s data_type:s start_value:i min_value:i max_value:i increment_by:i cycle:b cache_size:i last_value:i")
+    ("pg_language", "oid:i lanname:s lanowner:i lanispl:b lanpltrusted:b lanplcallfoid:i laninline:i lanvalidator:i lanacl:S")
+    ("pg_rewrite", "oid:i rulename:s ev_class:i ev_type:s ev_enabled:s is_instead:b ev_qual:s ev_action:s")
+    ("pg_rules", "schemaname:s tablename:s rulename:s definition:s")
+    ("pg_depend", "classid:i objid:i objsubid:i refclassid:i refobjid:i refobjsubid:i deptype:s")
+    ("pg_policy", "oid:i polname:s polrelid:i polcmd:s polpermissive:b polroles:I polqual:s polwithcheck:s")
+    ("pg_policies", "schemaname:s tablename:s policyname:s permissive:s roles:S cmd:s qual:s with_check:s")
+    ("pg_partitioned_table", "partrelid:i partstrat:s partnatts:i partdefid:i partattrs:I partclass:I partcollation:I partexprs:s")
+    ("pg_statistic_ext", "oid:i stxrelid:i stxname:s stxnamespace:i stxowner:i stxstattarget:i stxkeys:I stxkind:S stxexprs:s")
+    ("pg_publication", "oid:i pubname:s pubowner:i puballtables:b pubinsert:b pubupdate:b pubdelete:b pubtruncate:b pubviaroot:b")
+    ("pg_publication_rel", "oid:i prpubid:i prrelid:i prqual:s prattrs:I")
+    ("pg_publication_namespace", "oid:i pnpubid:i pnnspid:i")
+    ("pg_auth_members", "oid:i roleid:i member:i grantor:i admin_option:b inherit_option:b set_option:b")
+    ("pg_opclass", "oid:i opcmethod:i opcname:s opcnamespace:i opcowner:i opcfamily:i opcintype:i opcdefault:b opckeytype:i")
+    ("pg_operator", "oid:i oprname:s oprnamespace:i oprowner:i oprkind:s oprcanmerge:b oprcanhash:b oprleft:i oprright:i oprresult:i oprcom:i oprnegate:i oprcode:s")
+]
+
+/// The types: OID, name, the name in SQL, bytes, category, the OID of its array, and what its functions begin with. Those
+/// that no column has are here too, as drivers look them up for the parameters they send.
+const PG_TYPES: [(i64, str, str, i64, str, i64, str); 27] = [
+    (16, "bool", "boolean", 1, "B", 1000, "bool"), (17, "bytea", "bytea", -1, "U", 1001, "bytea"), (18, "char", "\"char\"", 1, "Z", 1002, "char")
+    (19, "name", "name", 64, "S", 1003, "name"), (20, "int8", "bigint", 8, "N", 1016, "int8"), (21, "int2", "smallint", 2, "N", 1005, "int2")
+    (23, "int4", "integer", 4, "N", 1007, "int4"), (24, "regproc", "regproc", 4, "N", 1008, "regproc"), (25, "text", "text", -1, "S", 1009, "text")
+    (26, "oid", "oid", 4, "N", 1028, "oid"), (114, "json", "json", -1, "U", 199, "json_"), (700, "float4", "real", 4, "N", 1021, "float4")
+    (701, "float8", "double precision", 8, "N", 1022, "float8"), (705, "unknown", "unknown", -2, "X", 0, "unknown"), (1042, "bpchar", "character", -1, "S", 1014, "bpchar")
+    (1043, "varchar", "character varying", -1, "S", 1015, "varchar"), (1082, "date", "date", 4, "D", 1182, "date_"), (1083, "time", "time without time zone", 8, "D", 1183, "time_")
+    (1114, "timestamp", "timestamp without time zone", 8, "D", 1115, "timestamp_"), (1184, "timestamptz", "timestamp with time zone", 8, "D", 1185, "timestamptz_")
+    (1186, "interval", "interval", 16, "T", 1187, "interval_"), (1700, "numeric", "numeric", -1, "N", 1231, "numeric_"), (2205, "regclass", "regclass", 4, "N", 2210, "regclass")
+    (2206, "regtype", "regtype", 4, "N", 2211, "regtype"), (2249, "record", "record", -1, "P", 2287, "record_"), (2278, "void", "void", 4, "P", 0, "void_")
+    (3802, "jsonb", "jsonb", -1, "U", 3807, "jsonb_")
+]
+
+/// What PostgreSQL calls such a column.
+pub fn pg_name_of(ty: Type) -> str {
+    let oid = oid_of(ty).to_i64()
+    for t in PG_TYPES { if t.0 == oid { return t.1.clone() }; if t.5 == oid { return "_${t.1}" } }
+    "json"
+}
+
+/// The functions that read and write the types, which drivers tell arrays by.
+priv fn type_procs() -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = [(750, "array_in"), (751, "array_out"), (2400, "array_recv"), (2401, "array_send")]
+    for t in PG_TYPES { for k in 0..4u64 { out.push((t.0 * 4 + k.to_i64() + 3000, "${t.6}${["in", "out", "recv", "send"][k]}")) } }
+    out
+}
+
+/// The number of a table. It comes from its name, so that it is the same in every connection and after others are dropped.
+pub fn table_oid(name: str) -> i64 {
+    let h: u64 = 14695981039346656037
+    for b in std.bytes.of_str(name.lower()) { h = mix_bits(h ^ b.to_u64()) }
+    16384 + (h & 0x3fffffff).to_i64()
+}
+
+/// Whether a table that is not in the database is one of the catalog.
+pub fn is_catalog(name: str) -> bool { name.len() > 3 && same(name[0..3], "pg_") && CATALOG.any({ t => same(t.0, name) }) }
+
+/// The name of the database: that of its file.
+pub fn base_name(db: Db) -> str { if db.disk is .Some(d) { stem(d.path) } else { "memory" } }
+
+priv fn owner(db: Db) -> str { if db.user.len() > 0 { db.user.clone() } else { OWNER } }
+
+
+/// The rows of a table of the catalog, as far as they differ from what is always so.
+priv fn catalog_rows(db: Db, name: str) -> Vec<Vec<(str, str)>> needs { Spill } fails { Error } {
+    let out: Vec<Vec<(str, str)>> = []
+    let own: Vec<bool> = [t.temp for t in db.tables]
+    match name {
+        "pg_namespace" => for s in [(IN_CATALOG, "pg_catalog"), (IN_MAIN, "main"), (IN_INFORMATION, "information_schema")] { out.push([("oid", "${s.0}"), ("nspname", s.1.clone())]) }
+        "pg_class" => for t in all_seen(db) {
+            let i = db.find(t.name)
+            let row: Vec<(str, str)> = [("oid", "${table_oid(t.name)}"), ("relname", t.name.clone()), ("relnamespace", "$IN_MAIN"), ("relnatts", "${t.cols.len()}"), ("relkind", if t.kind == "VIEW" { "v" } else { "r" })]
+            if t.kind != "VIEW" { row.push(("relam", "2")); if i is .Some(k) { row.push(("reltuples", "${db.tables[k].rows()}")); if own[k] { row.push(("relpersistence", "t")) } } }
+            out.push(move row)
+        }
+        "pg_attribute" => for t in all_seen(db) {
+            for i in 0..t.cols.len() {
+                let d = t.cols[i]
+                let oid = oid_of(d.ty)
+                out.push([
+                    ("attrelid", "${table_oid(t.name)}"), ("attname", d.name.clone()), ("atttypid", "$oid"), ("attlen", "${size_of_oid(oid)}"), ("attnum", "${i + 1}"), ("atttypmod", "${typmod_of(d.ty)}")
+                    ("attndims", if d.ty.is_list() && oid != OID_JSON { "1" } else { "0" }), ("attnotnull", "${d.not_null}"), ("atthasdef", "${d.default.len() > 0}")
+                ])
+            }
+        }
+        "pg_attrdef" => for t in all_seen(db) {
+            for i in 0..t.cols.len() { if t.cols[i].default.len() > 0 { out.push([("oid", "${table_oid(t.name) + i.to_i64() + 1}"), ("adrelid", "${table_oid(t.name)}"), ("adnum", "${i + 1}"), ("adbin", t.cols[i].default.clone())]) } }
+        }
+        "pg_type" => for t in PG_TYPES {
+            let kind = if t.4 == "P" || t.4 == "X" { "p" } else { "b" }
+            out.push([("oid", "${t.0}"), ("typname", t.1.clone()), ("typlen", "${t.3}"), ("typcategory", t.4.clone()), ("typtype", kind), ("typarray", "${t.5}"), ("typinput", "${t.0 * 4 + 3000}"), ("typoutput", "${t.0 * 4 + 3001}"), ("typreceive", "${t.0 * 4 + 3002}"), ("typsend", "${t.0 * 4 + 3003}")])
+            if t.5 != 0 { out.push([("oid", "${t.5}"), ("typname", "_${t.1}"), ("typlen", "-1"), ("typcategory", "A"), ("typelem", "${t.0}"), ("typinput", "750"), ("typoutput", "751"), ("typreceive", "2400"), ("typsend", "2401")]) }
+        }
+        "pg_proc" => for p in type_procs() { out.push([("oid", "${p.0}"), ("proname", p.1.clone())]) }
+        "pg_database" => out.push([("oid", "5"), ("datname", base_name(db))])
+        "pg_roles" => out.push([("rolname", owner(db))])
+        "pg_user" => out.push([("usename", owner(db))])
+        "pg_am" => out.push([("oid", "2"), ("amname", "heap"), ("amhandler", "heap_tableam_handler"), ("amtype", "t")])
+        "pg_tables" => for t in all_seen(db) { if t.kind != "VIEW" { out.push([("tablename", t.name.clone())]) } }
+        "pg_views" => for t in all_seen(db) { if t.kind == "VIEW" { out.push([("viewname", t.name.clone()), ("definition", if db.find(t.name) is .Some(i) { db.tables[i].view.clone() } else { "" })]) } }
+        "pg_settings" => {
+            for k in knobs() { out.push([("name", k.0.clone()), ("setting", if k.0 == "timezone" { setting(db, k.0)? } else { k.1.clone() })]) }
+            out.push([("name", "memory_limit"), ("setting", setting(db, "memory_limit")?)])
+        }
+        "pg_collation" => for c in [("100", "default", ""), ("950", "C", "C"), ("951", "POSIX", "POSIX")] { out.push([("oid", c.0.clone()), ("collname", c.1.clone()), ("collcollate", c.2.clone()), ("collctype", c.2.clone())]) }
+        "pg_tablespace" => out.push([("oid", "1663"), ("spcname", "pg_default")])
+        _ => {}
+    }
+    out
+}
+
+/// A table of `pg_catalog` as a plan.
+pub fn catalog_table(mut c: Ctx, db: Db, name: str) -> Plan needs { Spill } fails { Error } {
+    let form = CATALOG[CATALOG.find_index({ t => same(t.0, name) }) ?? fail Error.new("Catalog Error: pg_catalog has no table \"$name\"")]
+    let names: Vec<str> = []
+    let types = ""
+    let usual: Vec<Option<str>> = []
+    for col in form.1.split(" ") {
+        let at = col.find(":") catch { _ => 0 }
+        names.push(col[0..at].clone())
+        types.push(col[at + 1..at + 2])
+        usual.push(if at + 2 < col.len() { .Some(col[at + 3..].clone()) } else { .None })
+    }
+    let rows: Vec<Vec<Option<str>>> = []
+    for said in catalog_rows(db, form.0)? {
+        let row = usual.clone()
+        for x in said { row[names.find_index({ n => n == x.0 }) ?? 0] = .Some(x.1.clone()) }
+        rows.push(move row)
+    }
+    made_table(mut c, names, types, rows)?
+}
+
+// ---------------------------------------------------------------- functions
+
+/// What can be written without brackets, such as `current_user`.
+pub fn known_word(db: Db, name: str) -> Option<Expr> {
+    match name.lower() {
+        "current_user" | "session_user" | "current_role" | "user" => .Some(Expr.str_const(owner(db)))
+        "current_schema" => .Some(Expr.str_const("main"))
+        "current_catalog" | "current_database" => .Some(Expr.str_const(base_name(db)))
+        _ => .None
+    }
+}
+
+priv fn literal(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+/// A name as `'birds'::regclass` has it: perhaps with a schema, perhaps in double quotes.
+priv fn plain_name(text: str) -> str {
+    let t = text.trim()
+    for s in ["pg_catalog.", "main.", "public."] { if t.starts_with(s) { t = t[s.len()..].clone() } }
+    if t.len() > 1 && t.starts_with("\"") && t.ends_with("\"") {
+        let inner = t[1..t.len() - 1].clone()
+        return inner.replace("\"\"", "\"")
+    }
+    t
+}
+
+/// The OID that a name stands for, or a number in quotes.
+priv fn number_of(db: Db, what: str, text: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(text)
+    if n.is_some() { return n }
+    let name = plain_name(text)
+    if what == "regtype" {
+        let array = name.ends_with("[]")
+        let own = (if array { name[0..name.len() - 2].clone() } else { name }).lower()
+        for t in PG_TYPES { if t.1 == own || t.2 == own || (own == "int" && t.0 == 23) || (own == "decimal" && t.0 == 1700) { return .Some(if array { t.5 } else { t.0 }) } }
+        return .None
+    }
+    if what.starts_with("regproc") { for p in type_procs() { if p.1 == name { return .Some(p.0) } }; return .None }
+    if what == "regnamespace" { return match name { "main" => .Some(IN_MAIN), "pg_catalog" => .Some(IN_CATALOG), "information_schema" => .Some(IN_INFORMATION), _ => .None } }
+    if what == "regrole" { return if name == owner(db) { .Some(10) } else { .None } }
+    if all_seen(db).any({ t => same(t.name, name) }) || is_catalog(name) { .Some(table_oid(name)) } else { .None }
+}
+
+/// CASE with a text for each number. `x` is the number.
+priv fn names_case(of: Vec<(i64, str)>, other: str) -> str {
+    if of.len() == 0 { return other.clone() }
+    let out = "case x"
+    for p in of { out.push(" when ${p.0} then ${literal(p.1)}") }
+    out.push(" else $other end")
+    out
+}
+
+/// The functions of PostgreSQL that tools need to look at a database, as formulas over what there is already. `x`, `y` and `w`
+/// are the arguments.
+priv fn catalog_formula(db: Db, name: str, mut args: Vec<Expr>) -> Option<str> fails { Error } {
+    let fixed = args.len() > 0 && args[0].op == .Const && args[0].ty == .Str
+    .Some(match name {
+        "version" if args.len() == 0 => literal(if db.user.len() > 0 { "PostgreSQL $SPEAKS (BloodyDuck $VERSION)" } else { "BloodyDuck $VERSION" })
+        // Nobody has any, as there is no way to get them.
+        "pg_advisory_unlock_all" if args.len() == 0 => "null::varchar"
+        // A query cannot change a setting. Where that makes no difference it says what a client wants to hear.
+        "set_config" if args.len() == 3 && fixed => if is_idle(args[0].text.lower()) { "y::varchar" } else { fail Error.new("Not implemented: set_config() for \"${args[0].text}\"; use SET") }
+        "current_schemas" => "case when x then ['pg_catalog', 'main'] else ['main'] end"
+        "pg_backend_pid" if args.len() == 0 => "${std.os.current_pid()}"
+        "pg_is_in_recovery" if args.len() == 0 => "false"
+        "pg_get_userbyid" => literal(owner(db))
+        "pg_encoding_to_char" => "'UTF8'"
+        "pg_has_role" => "true"
+        _ if (name.starts_with("pg_") && name.ends_with("_is_visible")) || (name.starts_with("has_") && name.ends_with("_privilege")) => "true"
+        "obj_description" | "col_description" | "shobj_description" | "pg_get_constraintdef" | "pg_get_indexdef" | "pg_get_triggerdef" | "pg_get_ruledef" | "pg_get_partkeydef" | "pg_get_function_result" | "pg_get_function_arguments" | "pg_get_function_identity_arguments" | "pg_get_functiondef" | "pg_get_serial_sequence" | "pg_get_statisticsobjdef_columns" => "null::varchar"
+        "pg_table_size" | "pg_relation_size" | "pg_total_relation_size" | "pg_indexes_size" | "pg_database_size" | "pg_tablespace_size" => "null::bigint"
+        "pg_relation_is_publishable" => "false"
+        "pg_size_pretty" => "case when abs(x) < 10240 then x::bigint || ' bytes' when abs(x) < 10484736 then round(x / 1024)::bigint || ' kB' when abs(x) < 10736369664 then round(x / 1048576)::bigint || ' MB' when abs(x) < 10994042535936 then round(x / 1073741824)::bigint || ' GB' else round(x / 1099511627776)::bigint || ' TB' end"
+        "pg_get_expr" => "x"
+        "pg_get_viewdef" => {
+            let views: Vec<(i64, str)> = [(table_oid(t.name), t.view.clone()) for t in db.tables if t.view.len() > 0]
+            if fixed { args[0] = Expr.int_const(number_of(db, "regclass", args[0].text) ?? fail no_such_relation(args[0].text)) }
+            names_case(views, "null")
+        }
+        "format_type" => {
+            let all: Vec<(i64, str)> = []
+            for t in PG_TYPES { if t.0 != 1700 { all.push((t.0, t.2.clone())) }; if t.5 != 0 { all.push((t.5, "${t.2}[]")) } }
+            "case when x = 1700 then case when y >= 4 then 'numeric(' || ((y - 4) // 65536) || ',' || ((y - 4) % 65536) || ')' else 'numeric' end else ${names_case(all, "case when x = 0 then '-' when x is not null then '???' end")} end"
+        }
+        "quote_ident" => "case when regexp_full_match(x, '[a-z_][a-z0-9_]*') then x else '\"' || replace(x, '\"', '\"\"') || '\"' end"
+        "quote_literal" => "'''' || replace(x::varchar, '''', '''''') || ''''"
+        "array_upper" => "case when y = 1 and len(x) > 0 then len(x) end"
+        "array_lower" => "case when y = 1 and len(x) > 0 then 1 end"
+        "generate_subscripts" => "unnest(range(1, len(x) + 1))"
+        "to_regclass" | "to_regtype" if fixed => if number_of(db, name[3..], args[0].text) is .Some(n) { "$n" } else { "null::bigint" }
+        "regclass" | "regtype" | "regnamespace" | "regrole" | "regproc" | "regprocedure" if fixed => "${number_of(db, name, args[0].text) ?? fail (if name == "regclass" { no_such_relation(args[0].text) } else { Error.new("Catalog Error: ${if name == "regtype" { "type" } else if name == "regrole" { "role" } else if name.starts_with("regproc") { "function" } else { "schema" }} \"${args[0].text}\" does not exist") })}"
+        "regclass" => names_case([(table_oid(t.name), quoted(t.name)) for t in all_seen(db)], "case when x = 0 then '-' else x::varchar end")
+        "regtype" => "format_type(x, null)"
+        "regnamespace" => names_case([(IN_MAIN, "main"), (IN_CATALOG, "pg_catalog"), (IN_INFORMATION, "information_schema")], "x::varchar")
+        "regrole" => names_case([(10, owner(db))], "x::varchar")
+        "regproc" | "regprocedure" => names_case(type_procs(), "case when x = 0 then '-' else x::varchar end")
+        _ => return .None
+    })
+}
+
+priv fn no_such_relation(name: str) -> Error { Error.new("Catalog Error: table \"$name\" does not exist") }
+
+/// `(name)` as the end of a cast to one of the types that stand for things in the catalog.
+pub fn is_reg_type(w: str) -> bool { one_of(w, ["regclass", "regtype", "regnamespace", "regrole", "regproc", "regprocedure"]) }
+
+/// A call of one of these functions, as an expression over others.
+pub fn catalog_call(db: Db, e: Expr) -> Option<Expr> fails { Error } {
+    if known_word(db, e.text) is .Some(x) && e.args.len() == 0 { return .Some(x.clone()) }
+    let args = e.args.clone()
+    let .Some(text) = catalog_formula(db, e.text, mut args)? else { return .None }
+    let names: Vec<(str, Expr)> = []
+    for i in 0..std.num.min(args.len(), 3) { names.push((["x", "y", "w"][i].clone(), args[i].clone())) }
+    if text.contains("y") && args.len() < 2 { names.push(("y", Expr { op: .Const, ty: .Null })) }
+    if args.len() == 0 && !(e.text is "version" | "pg_backend_pid" | "pg_is_in_recovery" | "pg_advisory_unlock_all") { fail bad("${e.text}() takes arguments") }
+    for a in args { used_twice(a)? }
+    .Some(formula_of(text, e, args.len(), names)?)
+}

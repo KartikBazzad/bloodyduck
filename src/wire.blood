@@ -1,0 +1,208 @@
+namespace bloodyduck
+
+// The bytes between the server and one client, in the messages of PostgreSQL's protocol 3: a letter, the length in 4
+// bytes and then the contents, with the most significant byte of each number first.
+
+/// What a call fails with when there is nobody to talk to any more.
+pub const HUNG_UP: str = "the connection is closed"
+
+/// The most that a client may send in one message. More is a mistake, or not PostgreSQL's protocol at all.
+const MOST: u64 = 1 << 30
+/// What is written goes out in pieces of about this size.
+const SEND_AT: u64 = 65536
+
+pub struct Wire {
+    /// The socket, which never waits by itself.
+    pub fd: i32
+    /// From the server's own process: a byte stops the statement, and the end of it ends the connection.
+    pub ctl: i32
+    /// What has come and is not read yet starts at `at`.
+    got: Vec<u8> = []
+    at: u64 = 0
+    pub out: Vec<u8> = []
+    /// Where the message that is being written begins.
+    from: u64 = 0
+    /// Until when the client has to say something, by `std.perf.now_ns`. `NONE` for no such time.
+    pub until: u64 = NONE
+    /// The statement is over, so a wish to stop it comes too late, even if its end is still on the way.
+    pub calm: bool = true
+}
+
+priv fn gone() -> Error { Error.new(HUNG_UP.clone()) }
+
+/// Waits until the socket can be used. Fails if the server ends.
+priv fn Wire.wait(mut w: Wire, what: i16) needs { std.os.Libc, Procs } fails { Error } {
+    loop {
+        let fds = std.os.poll_batch(w.fd, what)
+        fds.items[1] = std.os.PollFd { fd: w.ctl, events: std.os.POLLIN, revents: 0 }
+        let time: i32 = -1
+        if w.until != NONE {
+            let now = std.perf.now_ns()
+            if now >= w.until { fail gone() }
+            time = ((w.until - now) / 1000000 + 1).to_i32()
+        }
+        let n = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), time) catch { std.os.Errno { code } => if code == std.os.EINTR { 0 } else { fail gone() } }
+        if n <= 0 { continue }
+        if fds.items[1].revents != 0 {
+            // While a result is sent, a byte is left for `Spill.check`, which stops the statement. Otherwise it comes too late.
+            if what == std.os.POLLOUT && !w.calm {
+                if is_over(w.ctl) { fail gone() }
+                fail Error.new(INTERRUPTED.clone())
+            }
+            w.forget_stop()?
+        }
+        if fds.items[0].revents != 0 { return }
+    }
+}
+
+/// Whether the other end is closed. Bytes that came before that are not taken.
+priv fn is_over(fd: i32) -> bool needs { std.os.Libc, Procs } {
+    let b = Vec.filled<u8>(1, 0)
+    // 2 is MSG_PEEK. It fails if there is nothing yet.
+    Procs.recv(fd, mut b, 2) == 0
+}
+
+/// Forgets a wish to stop that came when nothing was running.
+pub fn Wire.forget_stop(mut w: Wire) needs { std.os.Libc, Procs } fails { Error } {
+    let b = Vec.filled<u8>(16, 0)
+    loop {
+        let n = std.os.Libc.read(w.ctl, mut b) catch { std.os.Errno { code } => { if code == std.os.EAGAIN { return }; if code == std.os.EINTR { continue }; fail gone() } }
+        if n == 0 { fail gone() }
+    }
+}
+
+/// Makes sure that `n` bytes are there.
+priv fn Wire.fill(mut w: Wire, n: u64) needs { std.os.Libc, Procs } fails { Error } {
+    if w.got.len() - w.at >= n { return }
+    if w.at > 0 {
+        w.got = w.got[w.at..].to_vec()
+        w.at = 0
+    }
+    let part = Vec.filled<u8>(std.num.min(std.num.max(n, 8192), 1 << 20), 0)
+    while w.got.len() < n {
+        let k = std.os.Libc.read(w.fd, mut part) catch { std.os.Errno { code } => {
+            if code == std.os.EAGAIN { w.wait(std.os.POLLIN)?; continue }
+            if code == std.os.EINTR { continue }
+            fail gone()
+        } }
+        if k <= 0 { fail gone() }
+        w.got.push_bytes(part[0..k.to_u64()])
+    }
+}
+
+/// The first message, which has no letter.
+pub fn Wire.first(mut w: Wire) -> Vec<u8> needs { std.os.Libc, Procs } fails { Error } {
+    w.fill(4)?
+    let n = std.bytes.load_u32_be(w.got, w.at).to_u64()
+    if n < 8 || n > 10000 { fail Error.new("Protocol Error: this is a server for clients of PostgreSQL") }
+    w.fill(n)?
+    let m = w.got[w.at + 4..w.at + n].to_vec()
+    w.at += n
+    m
+}
+
+/// The next message, with its letter.
+pub fn Wire.next(mut w: Wire) -> (u8, Vec<u8>) needs { std.os.Libc, Procs } fails { Error } {
+    w.fill(5)?
+    let n = std.bytes.load_u32_be(w.got, w.at + 1).to_u64()
+    if n < 4 || n > MOST { fail Error.new("Protocol Error: a message has a length of $n") }
+    w.fill(n + 1)?
+    let kind = w.got[w.at]
+    let m = w.got[w.at + 5..w.at + n + 1].to_vec()
+    w.at += n + 1
+    (kind, m)
+}
+
+/// Whether the client has sent something that is not read yet.
+pub fn Wire.has_more(w: Wire) -> bool { w.got.len() - w.at >= 5 }
+
+/// Whether the next message has this letter. False too if it has not come yet.
+pub fn Wire.comes(w: Wire, kind: u8) -> bool { w.at < w.got.len() && w.got[w.at] == kind }
+
+/// Sends all that is written.
+pub fn Wire.flush(mut w: Wire) needs { std.os.Libc, Procs } fails { Error } {
+    let done: u64 = 0
+    while done < w.out.len() {
+        let k = std.os.Libc.write(w.fd, w.out[done..]) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            if code != std.os.EAGAIN { fail gone() }
+            w.wait(std.os.POLLOUT) catch { Error { msg } => {
+                // The rest of a message that has begun has to follow, or the client would misread what comes next.
+                w.out = w.out[done..].to_vec()
+                fail Error { msg }
+            } }
+            continue
+        } }
+        done += k.to_u64()
+    }
+    w.out.clear()
+}
+
+/// Sends what is written if it is a lot.
+pub fn Wire.push(mut w: Wire) needs { std.os.Libc, Procs } fails { Error } { if w.out.len() >= SEND_AT { w.flush()? } }
+
+// ---------------------------------------------------------------- writing
+
+pub fn Wire.begin(mut w: Wire, kind: u8) { w.out.push(kind); w.from = w.out.len(); w.out.push_u32_be(0) }
+
+pub fn Wire.end(mut w: Wire) { let n = (w.out.len() - w.from).to_u32(); w.out.put_u32_be(w.from, n) }
+
+/// Text with a 0 after it. Text from outside may have a 0 inside, which would end it.
+pub fn Wire.text(mut w: Wire, s: str) { for i in 0..s.len() { if s.byte(i) != 0 { w.out.push(s.byte(i)) } }; w.out.push(0) }
+
+/// A message that has only a letter.
+pub fn Wire.short(mut w: Wire, kind: u8) { w.begin(kind); w.end() }
+
+pub fn Wire.setting(mut w: Wire, name: str, value: str) { w.begin('S'); w.text(name); w.text(value); w.end() }
+
+pub fn Wire.tag(mut w: Wire, tag: str) { w.begin('C'); w.text(tag); w.end() }
+
+/// Something that failed. `code` tells programs what kind of thing.
+pub fn Wire.problem(mut w: Wire, fatal: bool, msg: str, sql: str) {
+    w.begin('E')
+    let how = if fatal { "FATAL" } else { "ERROR" }
+    w.out.push('S'); w.text(how)
+    w.out.push('V'); w.text(how)
+    w.out.push('C'); w.text(code_of(msg))
+    w.out.push('M'); w.text(msg)
+    if place_of(msg, sql) is .Some(n) { w.out.push('P'); w.text("$n") }
+    w.out.push(0)
+    w.end()
+}
+
+/// What stands before the first `mark`, or everything.
+pub fn up_to(s: str, mark: str) -> str { let at = s.find(mark) catch { _ => s.len() }; s[0..at].clone() }
+
+/// The code that PostgreSQL has for such an error, as many programs look at nothing else.
+pub fn code_of(msg: str) -> str {
+    let kind = up_to(msg, ": ")
+    match kind {
+        "Interrupted" => "57014"
+        "Parser Error" => "42601"
+        "Not implemented" => "0A000"
+        "Catalog Error" => if msg.contains("prepared statement") { if msg.contains("already") { "42P05" } else { "26000" } } else if msg.contains("the portal") || msg.contains("the cursor") { "34000" } else if msg.contains("function") { "42883" } else if msg.contains("already") || msg.contains("twice") { "42P07" } else if msg.contains("column") { "42703" } else if msg.contains("setting") { "42704" } else { "42P01" }
+        "Binder Error" => if msg.contains("ambiguous") { "42702" } else if msg.contains("column") && msg.contains("not found") { "42703" } else { "42804" }
+        "Constraint Error" => if msg.contains("NULL") { "23502" } else { "23505" }
+        "Conversion Error" | "Invalid Input Error" => "22P02"
+        "Out of Range Error" => "22003"
+        "Conflict Error" => "40001"
+        "Permission Error" => "42501"
+        "Protocol Error" => "08P01"
+        "TransactionContext Error" => if msg.contains("ROLLBACK") { "25P02" } else if msg.contains("READ ONLY") { "25006" } else if msg.contains("no savepoint") { "3B001" } else if msg.contains("use BEGIN") || msg.contains("no transaction") { "25P01" } else { "25001" }
+        "IO Error" => if msg.contains("lock_timeout") { "55P03" } else if msg.contains("read-only") { "25006" } else { "58030" }
+        "Login Error" => "28P01"
+        "Too Many Connections" => "53300"
+        "Shutdown" => "57P01"
+        _ => "XX000"
+    }
+}
+
+/// Which character of the statement an error is about, from 1. Our messages count bytes from 0.
+priv fn place_of(msg: str, sql: str) -> Option<u64> {
+    let from = msg.find("(byte ") catch { _ => return .None }
+    let n: Option<u64> = try std.num.parse_u64(up_to(msg[from + 6..], ")"))
+    let .Some(at) = n else { return .None }
+    let place: u64 = 1
+    for i in 0..std.num.min(at, sql.len()) { if sql.byte(i) & 0xc0 != 0x80 { place += 1 } }
+    .Some(place)
+}

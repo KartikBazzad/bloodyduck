@@ -3,7 +3,9 @@
 
 transactions.py [SCRIPTS] [SEED]    each script runs 45 statements, then opens its database again
 
-Both must fail on the same statements and give the same answers after every step."""
+Both must fail on the same statements and give the same answers after every step. Every second script also has
+savepoints. DuckDB does not know them, so for ROLLBACK TO it rolls everything back and does the statements before
+the savepoint once more."""
 import os, pathlib, pty, random, subprocess, sys, tempfile, tty
 from concurrent.futures import ThreadPoolExecutor
 DUCK = os.environ.get("BLOODYDUCK") or str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
@@ -38,12 +40,13 @@ class Ours:
 
 def is_query(q): return q.startswith(("select", "show", "describe")) or " returning " in q
 
-def theirs(db, qs):
-    script = "".join(f".print >>\n{q};\n" for q in qs)
+def theirs(db, qs, instead={}):
+    """`instead` has what to run in place of some statements, without a look at what it says."""
+    script = "".join(".print <<\n" + "".join(f"{x};\n" for x in instead[i]) + ".print >>\n" if i in instead else f".print >>\n{q};\n" for i, q in enumerate(qs))
     out = subprocess.run(["duckdb", "-no-agent", "-csv", "-noheader", "-nullvalue", "", db], input=script, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
-    parts = out.split(">>\n")[1:]
+    parts = [p.split("<<\n")[0] for p in out.split(">>\n")[1:]]
     assert len(parts) == len(qs), out
-    return [FAILED if FAILED in p else sorted(p.splitlines()) if is_query(q) else [] for p, q in zip(parts, qs)]
+    return [[] if i in instead else FAILED if FAILED in p else sorted(p.splitlines()) if is_query(q) else [] for i, (p, q) in enumerate(zip(parts, qs))]
 
 LOOK = "select count(*), count(v), sum(k), min(k), max(k), min(v), max(v) from {}"
 
@@ -74,12 +77,24 @@ def statement(r, have):
     return r.choices([k[1] for k in kinds], [k[0] for k in kinds])[0]()
 
 class Guess:
-    """Follows what a script has done, only to choose what comes next."""
-    def __init__(self): self.have, self.saved, self.broken, self.last = set(), None, False, ""
+    """Follows what a script has done, to choose what comes next, and to tell DuckDB what a savepoint is."""
+    def __init__(self, marks): self.have, self.saved, self.broken, self.last, self.marks, self.did, self.savepoints = set(), None, False, "", [], [], marks
     def saw(self, q, failed):
+        """Returns what DuckDB has to do instead, if this is about savepoints."""
         w = q.split()
         self.last = q
-        if failed: self.broken = self.saved is not None and w[0] != "selec"
+        about = w[0] in ("savepoint", "release") or w[:2] == ["rollback", "to"]
+        if about: assert not failed, f"{q} after {self.did}"
+        if w[0] in ("begin", "start"): self.did, self.marks = [], []
+        if not failed and not about and w[0] != "checkpoint": self.did.append(q)
+        if w[0] == "savepoint": self.marks.append((w[1], len(self.did), set(self.have))); return []
+        if about:
+            i = max(i for i, m in enumerate(self.marks) if m[0] == w[-1])
+            if w[0] == "release": del self.marks[i:]; return []
+            del self.marks[i + 1:]
+            self.did, self.have, self.broken = self.did[:self.marks[i][1]], set(self.marks[i][2]), False
+            return ["rollback", *self.did]
+        if failed: self.broken = self.broken or self.saved is not None and w[0] != "selec"
         elif w[0] in ("begin", "start"): self.saved, self.broken = set(self.have), False
         elif w[0] in ("commit", "end", "rollback", "abort"):
             if self.broken or w[0] in ("rollback", "abort"): self.have = self.saved
@@ -88,6 +103,11 @@ class Guess:
         elif w[0] == "drop": self.have.discard(w[-1])
         elif w[:2] == ["alter", "table"] and w[3:5] == ["rename", "to"]: self.have = self.have - {w[2]} | {w[5]}
     def next(self, r):
+        if self.savepoints and self.saved is not None:
+            names = [m[0] for m in self.marks]
+            if names and r.random() < (.6 if self.broken else .1): return f"rollback to {r.choice(['', 'savepoint '])}{r.choice(names)}"
+            if not self.broken and r.random() < .15: return f"savepoint {r.choice('mno')}"
+            if names and not self.broken and r.random() < .06: return f"release {r.choice(['', 'savepoint '])}{r.choice(names)}"
         if self.broken and r.random() < .6 or self.saved is not None and r.random() < .06: return r.choice(["commit", "rollback"])
         while True:
             q = statement(r, self.have)
@@ -102,25 +122,26 @@ def script(seed):
     after = ["show tables", *(LOOK.format(t) for t in "abcwq"), *(f"describe {t}" for t in "abc")]
     with tempfile.TemporaryDirectory() as d:
         s = Ours(f"{d}/ours.bdb")
-        g, qs, got = Guess(), [], []
+        g, qs, got, instead = Guess(seed % 2 == 1), [], [], {}
         for _ in range(45):
             qs.append(g.next(r))
             got.append(s.run(qs[-1]))
-            g.saw(qs[-1], got[-1] == FAILED)
+            other = g.saw(qs[-1], got[-1] == FAILED)
+            if other is not None: instead[len(qs) - 1] = other
         s.leave()
         s = Ours(f"{d}/ours.bdb")
         got += [s.run(q) for q in after]
         s.leave()
-        want = theirs(f"{d}/duck.db", qs) + theirs(f"{d}/duck.db", after)
+        want = theirs(f"{d}/duck.db", qs, instead) + theirs(f"{d}/duck.db", after)
     for i, (a, b) in enumerate(zip(got, want)):
         if "show tables" == (qs + after)[i] and a != FAILED: a = [x.split(",")[0] for x in a]
         if a != b:
             where = "after reopening: " if i >= len(qs) else ""
             print(f"FAIL {seed}: {where}{(qs + after)[i]}\n     ours {a}, DuckDB {b}\n     after: " + "; ".join(qs[:i][-14:]), flush=True)
-            return False, 0, 0
-    return True, got.count(FAILED), sum(q.startswith(("commit", "end", "rollback", "abort")) and g != FAILED for q, g in zip(qs, got))
+            return False, 0, 0, 0
+    return True, got.count(FAILED), sum(q.startswith(("commit", "end", "rollback", "abort")) and g != FAILED for q, g in zip(qs, got)), sum(len(x) > 0 for x in instead.values())
 
 with ThreadPoolExecutor(4) as pool: done = list(pool.map(script, range(SEED * 10000, SEED * 10000 + SCRIPTS)))
 ok = sum(d[0] for d in done)
-print(f"{ok} of {SCRIPTS} scripts match DuckDB, with {sum(d[2] for d in done)} transactions ended and {sum(d[1] for d in done)} statements refused")
+print(f"{ok} of {SCRIPTS} scripts match DuckDB, with {sum(d[2] for d in done)} transactions ended, {sum(d[3] for d in done)} ways back to a savepoint and {sum(d[1] for d in done)} statements refused")
 sys.exit(ok != SCRIPTS or not ok)

@@ -27,11 +27,13 @@ Later versions will read the database files of this one.
 - **Works past the end of memory.** Files of any size go in and out, and sorts, joins, groups and
   windows move to a temporary file when they have to.
 - **Shares a file.** Several programs can work on one database at the same time. Reading never waits, and writers take turns.
+- **Serves other programs.** `bloodyduck serve` speaks the protocol of PostgreSQL, so `psql` and the drivers of most languages
+  can use a database [over the network](docs/SERVER.md).
 - **Keeps data safe.** Transactions, checksums on every block, and saves that survive a crash or a
   power cut.
 - **Runs inside your program,** from [Python](docs/PYTHON.md), with pandas, Arrow and polars tables as results and in queries, and from [C](docs/C.md).
 - **Has a real shell**, with line editing, history and Tab completion.
-- **Runs in a web page**, as 3.5 MB of WebAssembly.
+- **Runs in a web page**, as 3.6 MB of WebAssembly.
 
 ## Start
 

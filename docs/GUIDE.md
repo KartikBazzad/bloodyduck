@@ -550,6 +550,17 @@ select count(*) from sightings;
 After `rollback` everything is as before. `commit` keeps the changes, all of them or, if the machine
 loses power, none.
 
+To take back only the last part, set a savepoint before it:
+
+```sql
+begin;
+insert into sightings(species) values ('teal');
+savepoint before_cleaning;
+delete from sightings;
+rollback to before_cleaning;
+rollback;
+```
+
 Deleted and replaced data leaves gaps in the file. They are closed by themselves in larger files, or
 when you ask:
 
@@ -621,3 +632,4 @@ The program ends with a status other than 0 when a statement fails, and writes t
 error. `-c` can be given more than once.
 
 Programs in [Python](PYTHON.md) and [C](C.md) can also have the database inside of them, with no second process.
+Those on other computers, `psql`, and tools that draw charts can use a [server](SERVER.md): `bloodyduck serve birds.bdb`.

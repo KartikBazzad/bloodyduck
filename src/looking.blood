@@ -10,12 +10,12 @@ priv fn default_of(d: ColDef) -> Option<str> { if d.default.len() > 0 { .Some(d.
 priv fn yes_no(b: bool) -> str { if b { "YES" } else { "NO" } }
 
 /// A plan that returns `rows`. The types are written as letters: `s` text, `i` a whole number, `b` a
-/// boolean, `p` a percentage.
-priv fn made_table(mut c: Ctx, names: [str], types: str, rows: Vec<Vec<Option<str>>>) -> Plan fails { Error } {
+/// boolean, `p` a percentage, `I` and `S` lists of numbers and of texts.
+pub fn made_table(mut c: Ctx, names: [str], types: str, rows: Vec<Vec<Option<str>>>) -> Plan fails { Error } {
     let p = Plan { kind: .Rows, est: std.num.max(rows.len(), 1).to_f64() }
     let cols: Vec<Column> = []
     for i in 0..names.len() {
-        let ty: Type = match types.byte(i) { 'i' => .Int, 'b' => .Bool, 'p' => .Dec { w: 9, s: 2 }, _ => .Str }
+        let ty: Type = match types.byte(i) { 'i' => .Int, 'b' => .Bool, 'p' => .Dec { w: 9, s: 2 }, 'I' => Type.Int.listed(), 'S' => Type.Str.listed(), _ => .Str }
         let col = Column.new(.Str)
         for r in rows { col.append(if r[i] is .Some(t) { splat(Expr.str_const(t.clone()), 1).arg() } else { Column.nulls(.Str, 1).arg() }) }
         if col.offs.len() == 0 { col.offs.push(0) }
@@ -37,9 +37,9 @@ pub fn plain_table(q: Select) -> Option<From> {
 }
 
 /// A table, a view, or a table that the program around the library has handed in, which counts as a view.
-struct Seen { name: str, cols: Vec<ColDef>, kind: str }
+pub struct Seen { pub name: str, pub cols: Vec<ColDef>, pub kind: str }
 
-priv fn all_seen(db: Db) -> Vec<Seen> {
+pub fn all_seen(db: Db) -> Vec<Seen> {
     let out: Vec<Seen> = []
     for t in db.tables { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: if t.view.len() > 0 { "VIEW" } else if t.temp { "LOCAL TEMPORARY" } else { "BASE TABLE" } }) }
     for t in db.given { if t.stays { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: "VIEW" }) } }
@@ -76,22 +76,27 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
             _ => { return .None }
         }
     }
+    if f.schema == "pg_catalog" { return .Some(catalog_table(mut c, db, name)?) }
     match name {
         "tables" => {
-            for t in all_seen(db) { rows.push([.Some("main"), .Some(t.name.clone()), .Some(t.kind.clone()), .Some(yes_no(t.kind != "VIEW"))]) }
-            .Some(made_table(mut c, ["table_schema", "table_name", "table_type", "is_insertable_into"], "ssss", rows)?)
+            for t in all_seen(db) { rows.push([.Some(base_name(db)), .Some("main"), .Some(t.name.clone()), .Some(t.kind.clone()), .Some(yes_no(t.kind != "VIEW"))]) }
+            .Some(made_table(mut c, ["table_catalog", "table_schema", "table_name", "table_type", "is_insertable_into"], "sssss", rows)?)
         }
         "columns" => {
             for t in all_seen(db) { for i in 0..t.cols.len() {
                 let d = t.cols[i]
                 let digits: Option<str> = match d.ty { .Dec { w, .. } => .Some("$w"), .Int => .Some("64"), .Float => .Some("53"), _ => .None }
                 let scale: Option<str> = match d.ty { .Dec { s, .. } => .Some("$s"), .Int | .Float => .Some("0"), _ => .None }
-                rows.push([.Some("main"), .Some(t.name.clone()), .Some(d.name.clone()), .Some("${i + 1}"), default_of(d), .Some(yes_no(!d.not_null)), .Some(d.ty.name()), digits, scale])
+                rows.push([.Some(base_name(db)), .Some("main"), .Some(t.name.clone()), .Some(d.name.clone()), .Some("${i + 1}"), default_of(d), .Some(yes_no(!d.not_null)), .Some(d.ty.name()), digits, scale, .Some(pg_name_of(d.ty))])
             } }
-            .Some(made_table(mut c, ["table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable", "data_type", "numeric_precision", "numeric_scale"], "sssisssii", rows)?)
+            .Some(made_table(mut c, ["table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable", "data_type", "numeric_precision", "numeric_scale", "udt_name"], "ssssisssiis", rows)?)
         }
-        "schemata" => .Some(made_table(mut c, ["schema_name"], "s", [[.Some("main")], [.Some("information_schema")]])?)
-        _ => fail Error.new("Catalog Error: information_schema has tables, columns and schemata, but no \"${f.name}\"")
+        "views" => {
+            for t in all_seen(db) { if t.kind == "VIEW" { rows.push([.Some(base_name(db)), .Some("main"), .Some(t.name.clone()), if db.find(t.name) is .Some(i) { .Some(db.tables[i].view.clone()) } else { .None }]) } }
+            .Some(made_table(mut c, ["table_catalog", "table_schema", "table_name", "view_definition"], "ssss", rows)?)
+        }
+        "schemata" => .Some(made_table(mut c, ["catalog_name", "schema_name"], "ss", [[.Some(base_name(db)), .Some("main")], [.Some(base_name(db)), .Some("information_schema")], [.Some(base_name(db)), .Some("pg_catalog")]])?)
+        _ => fail Error.new("Catalog Error: information_schema has tables, columns, views and schemata, but no \"${f.name}\"")
     }
 }
 

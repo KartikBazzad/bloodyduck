@@ -1,0 +1,284 @@
+namespace bloodyduck
+
+// What programs made for PostgreSQL say to a server besides SQL about tables: settings, cursors, COPY through the
+// connection, and names such as `pg_catalog.version()`. All of that is sorted out here, on the tokens of a statement,
+// so that the parser and the rest of the engine need not know of it.
+
+@derive(Copy, Eq)
+pub enum WorkKind {
+    /// A statement for the engine.
+    Run
+    Show, ShowAll, Set, Reset, ResetAll
+    /// Forgets everything that belongs to the connection.
+    Discard
+    /// DEALLOCATE: `name`, or all statements if it is empty.
+    Forget
+    /// Something that asks for what is so anyway, such as SET TRANSACTION.
+    Nothing
+    /// COPY between a table or query and the client.
+    CopyIn, CopyOut
+    Declare, Fetch, CloseCursor
+}
+
+/// One statement that a client sent.
+pub struct Work {
+    pub kind: WorkKind
+    pub name: str = ""
+    pub value: str = ""
+    /// What the client is told when it is done, without the number of rows.
+    pub tag: str = ""
+    /// Fetch: how many rows, or `NONE` for all.
+    pub count: u64 = NONE
+    /// The statement for the engine, or the query of a cursor or a COPY.
+    pub toks: Vec<Tok> = []
+    pub copy: CopyForm = CopyForm {}
+}
+
+/// How the rows of a COPY are written.
+@derive(Copy)
+pub struct CopyForm { pub csv: bool = false, pub binary: bool = false, pub delim: u8 = 9, pub header: bool = false }
+
+priv fn word(toks: Vec<Tok>, i: u64, w: str) -> bool { i < toks.len() && toks[i].kind == .Word && same(toks[i].text, w) }
+priv fn sym(toks: Vec<Tok>, i: u64, w: str) -> bool { i < toks.len() && toks[i].kind == .Sym && toks[i].text == w }
+priv fn tok_name(toks: Vec<Tok>, i: u64) -> bool { i < toks.len() && toks[i].kind is .Word | .Quoted }
+
+/// What asyncpg wants to know about the types in $1 and the types of their elements, the elements first.
+const TYPES_ASKED: str = "select t.oid, 'pg_catalog' as ns, t.typname as name, t.typtype as kind, null::bigint as basetype, t.typelem as elemtype, e.typdelim as elemdelim, null::bigint as range_subtype, null::text[] as attrtypoids, null::text[] as attrnames, (t.oid <> all($1::oid[]))::int as depth, null::text as basetype_name, t.typelem::regtype::text as elemtype_name, null::text as range_subtype_name from pg_type t left join pg_type e on t.typlen = -1 and t.typelem <> 0 and t.typelem = e.oid where t.oid = any($1::oid[]) or t.oid in (select typelem from pg_type where oid = any($1::oid[])) order by depth desc"
+
+/// Splits what a client sent into its statements.
+pub fn works(sql: str) -> Vec<Work> fails { Error } {
+    let out: Vec<Work> = []
+    let own: Vec<Tok> = []
+    for t in lex(sql)? {
+        if t.kind != .End && !(t.kind == .Sym && t.text == ";") { own.push(t.clone()); continue }
+        if own.len() > 0 {
+            let toks = without_schemas(own)
+            // `\d` in psql asks for publications in a way that only PostgreSQL knows. There are none.
+            if word(toks, 0, "select") && toks.any({ x => same(x.text, "pg_publication") }) { toks = lex("select null as pubname where false")?; toks.truncate(toks.len() - 1) }
+            // asyncpg asks about types it does not know in a way that we cannot run. Most of it is for types that we do not have.
+            if word(toks, 0, "with") && word(toks, 1, "recursive") && word(toks, 2, "typeinfo_tree") { toks = lex(TYPES_ASKED)?; toks.truncate(toks.len() - 1) }
+            toks.push(Tok { kind: .End, text: "", at: t.at })
+            out.push(work_of(move toks)?)
+            own.clear()
+        }
+    }
+    out
+}
+
+/// Without the schemas that PostgreSQL has and we do not, and without COLLATE and OPERATOR().
+priv fn without_schemas(toks: Vec<Tok>) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if word(toks, i, "operator") && sym(toks, i + 1, "(") {
+            // OPERATOR(pg_catalog.~) is only ~.
+            let k = i + 2
+            while k < toks.len() && !sym(toks, k + 1, ")") { k += 1 }
+            if k + 1 < toks.len() { out.push(toks[k].clone()); i = k + 2; continue }
+        }
+        if word(toks, i, "collate") && tok_name(toks, i + 1) { i += if sym(toks, i + 2, ".") { 4 } else { 2 }; continue }
+        if tok_name(toks, i) && sym(toks, i + 1, ".") && tok_name(toks, i + 2) {
+            if t.text == "public" { i += 2; continue }
+            // Tables of the catalog keep it.
+            if same(t.text, "pg_catalog") && (sym(toks, i + 3, "(") || sym(toks, i + 3, ".") || (out.len() > 0 && (out[out.len() - 1].text == "::" || same(out[out.len() - 1].text, "as")))) { i += 2; continue }
+        }
+        out.push(t.clone())
+        i += 1
+    }
+    out
+}
+
+/// The text of a value, or of several with commas between them.
+priv fn value_text(toks: Vec<Tok>, from: u64) -> str {
+    let out = ""
+    for t in toks[from..] {
+        if t.kind == .End { break }
+        if t.kind == .Sym && t.text == "," { out.push(", "); continue }
+        out.push(t.text)
+    }
+    out
+}
+
+priv fn work_of(move toks: Vec<Tok>) -> Work fails { Error } {
+    let first = if toks[0].kind == .Word { toks[0].text.lower() } else { "" }
+    let n = toks.len() - 1
+    match first {
+        "show" if n >= 2 && toks[1].kind is .Word | .Quoted => {
+            if word(toks, 1, "all") { return Work { kind: .ShowAll, tag: "SHOW" } }
+            let name = value_text(toks, 1).lower()
+            if word(toks, 1, "transaction") { name = "transaction_isolation" }
+            if word(toks, 1, "time") && word(toks, 2, "zone") { name = "timezone" }
+            if word(toks, 1, "session") { name = "session_authorization" }
+            if is_setting(name) { return Work { kind: .Show, name, tag: "SHOW" } }
+        }
+        "set" if n >= 2 => {
+            let i: u64 = if (word(toks, 1, "session") || word(toks, 1, "local")) && !word(toks, 2, "characteristics") && !word(toks, 2, "authorization") { 2 } else { 1 }
+            if word(toks, i, "transaction") || word(toks, i, "session") || word(toks, i, "role") || word(toks, i, "constraints") { return Work { kind: .Nothing, tag: "SET" } }
+            if word(toks, i, "time") && word(toks, i + 1, "zone") { return Work { kind: .Set, name: "timezone", value: value_text(toks, i + 2), tag: "SET" } }
+            if word(toks, i, "names") { return Work { kind: .Set, name: "client_encoding", value: value_text(toks, i + 1), tag: "SET" } }
+            // Names with a point belong to extensions.
+            if sym(toks, i + 1, ".") && tok_name(toks, i + 2) { return Work { kind: .Nothing, tag: "SET" } }
+            if !(sym(toks, i + 1, "=") || word(toks, i + 1, "to")) || i + 2 >= n { fail Error.new("Parser Error: SET is written as SET name = value") }
+            return Work { kind: .Set, name: toks[i].text.lower(), value: value_text(toks, i + 2), tag: "SET" }
+        }
+        "reset" if n >= 2 => return if word(toks, 1, "all") { Work { kind: .ResetAll, tag: "RESET" } } else { Work { kind: .Reset, name: if word(toks, 1, "time") { "timezone" } else { toks[1].text.lower() }, tag: "RESET" } }
+        "unlisten" => return Work { kind: .Nothing, tag: "UNLISTEN" }
+        "discard" => return Work { kind: if word(toks, 1, "all") { .Discard } else { .Nothing }, tag: if word(toks, 1, "all") { "DISCARD ALL" } else { "DISCARD" } }
+        "deallocate" if n >= 2 => {
+            let i: u64 = if word(toks, 1, "prepare") { 2 } else { 1 }
+            let all = word(toks, i, "all")
+            return Work { kind: .Forget, name: if all { "" } else { toks[i].text.clone() }, tag: if all { "DEALLOCATE ALL" } else { "DEALLOCATE" } }
+        }
+        "begin" | "start" => {
+            // Every transaction sees one version of the data, which is more than most levels ask for.
+            let only = toks.any({ t => same(t.text, "only") })
+            let own: Vec<Tok> = [Tok { kind: .Word, text: "begin", at: toks[0].at }]
+            if only { own.push(Tok { kind: .Word, text: "read", at: toks[0].at }); own.push(Tok { kind: .Word, text: "only", at: toks[0].at }) }
+            own.push(toks[n].clone())
+            return Work { kind: .Run, tag: "BEGIN", toks: own }
+        }
+        "declare" => {
+            let at = 1u64
+            while at < n && !word(toks, at, "for") { at += 1 }
+            if at == n || n < 4 { fail Error.new("Parser Error: a cursor is made with DECLARE name CURSOR FOR query") }
+            return Work { kind: .Declare, name: toks[1].text.clone(), tag: "DECLARE CURSOR", toks: toks[at + 1..].to_vec() }
+        }
+        "fetch" => return fetch_of(toks)?
+        "close" if n == 2 => return Work { kind: .CloseCursor, name: if word(toks, 1, "all") { "" } else { toks[1].text.clone() }, tag: if word(toks, 1, "all") { "CLOSE CURSOR ALL" } else { "CLOSE CURSOR" } }
+        "copy" => if copy_of(toks)? is .Some(w) { return w.clone() }
+        _ => {}
+    }
+    Work { kind: .Run, tag: tag_of(toks), toks }
+}
+
+/// FETCH [NEXT | [FORWARD] n | ALL] FROM name.
+priv fn fetch_of(toks: Vec<Tok>) -> Work fails { Error } {
+    let i: u64 = 1
+    let count: u64 = 1
+    if word(toks, i, "forward") { i += 1 } else if word(toks, i, "next") { i += 1 }
+    if word(toks, i, "all") { count = NONE; i += 1 }
+    else if toks[i].kind == .Number { let n: Option<u64> = try std.num.parse_u64(toks[i].text); count = n ?? fail Error.new("Parser Error: FETCH takes a number of rows"); i += 1 }
+    if word(toks, i, "from") || word(toks, i, "in") { i += 1 }
+    if !tok_name(toks, i) || i + 2 != toks.len() { fail Error.new("Not implemented: this way to FETCH; a cursor only goes forward, as in FETCH 100 FROM name") }
+    Work { kind: .Fetch, name: toks[i].text.clone(), count, tag: "FETCH" }
+}
+
+/// COPY that reads from or writes to the client. With a file it is the engine's.
+priv fn copy_of(toks: Vec<Tok>) -> Option<Work> fails { Error } {
+    // The source is a table with or without columns, or a query in brackets.
+    let i: u64 = 1
+    let deep: u64 = 0
+    while toks[i].kind != .End && (deep > 0 || !(word(toks, i, "from") || word(toks, i, "to"))) {
+        if sym(toks, i, "(") { deep += 1 }
+        if sym(toks, i, ")") && deep > 0 { deep -= 1 }
+        i += 1
+    }
+    if !(word(toks, i + 1, "stdin") || word(toks, i + 1, "stdout")) { return .None }
+    let into = word(toks, i, "from")
+    let form = CopyForm {}
+    let own_delim = false
+    let k = i + 2
+    let given = sym(toks, k, "(") || (word(toks, k, "with") && sym(toks, k + 1, "("))
+    if word(toks, k, "with") { k += 1 }
+    if given { k += 1 }
+    while toks[k].kind != .End && !(given && sym(toks, k, ")")) {
+        let what = toks[k].text.lower()
+        k += 1
+        match what {
+            "format" => { let f = toks[k].text.lower(); k += 1; if f == "csv" { form.csv = true } else if f == "binary" { form.binary = true } else if f != "text" { fail Error.new("Not implemented: COPY in the format $f; there are csv, text and binary") } }
+            "csv" => form.csv = true
+            "binary" => form.binary = true
+            "header" => { form.header = !(toks[k].text.lower() is "false" | "off" | "0"); if toks[k].text.lower() is "true" | "on" | "false" | "off" | "1" | "0" { k += 1 } }
+            "delimiter" | "delimiters" => {
+                if word(toks, k, "as") { k += 1 }
+                if toks[k].text.len() != 1 { fail Error.new("Parser Error: the delimiter of COPY is one character") }
+                form.delim = toks[k].text.byte(0)
+                own_delim = true
+                k += 1
+            }
+            "null" => {
+                if word(toks, k, "as") { k += 1 }
+                if toks[k].text != (if form.csv { "" } else { "\\N" }) { fail Error.new("Not implemented: another text for NULL in COPY through the connection") }
+                k += 1
+            }
+            "encoding" => k += 1
+            "," => {}
+            _ => fail Error.new("Not implemented: the option \"$what\" of COPY through the connection")
+        }
+    }
+    if form.csv && !own_delim { form.delim = ',' }
+    let own = toks[1..i].to_vec()
+    // A query loses its brackets, and a table becomes a query, or the target of an INSERT.
+    if !into {
+        let q: Vec<Tok> = []
+        let at = toks[0].at
+        if sym(own, 0, "(") { q = own[1..own.len() - 1].to_vec() } else {
+            q.push(Tok { kind: .Word, text: "select", at })
+            if own.any({ t => t.kind == .Sym && t.text == "(" }) {
+                let from = own.find_index({ t => t.kind == .Sym && t.text == "(" }) ?? 0
+                q.append_cloned(own[from + 1..own.len() - 1].to_vec())
+                own.truncate(from)
+            } else { q.push(Tok { kind: .Sym, text: "*", at }) }
+            q.push(Tok { kind: .Word, text: "from", at })
+            q.append_cloned(own)
+        }
+        own = move q
+    }
+    own.push(Tok { kind: .End, text: "", at: toks[0].at })
+    .Some(Work { kind: if into { .CopyIn } else { .CopyOut }, tag: "COPY", toks: own, copy: form })
+}
+
+/// What PostgreSQL calls a statement when it is done.
+priv fn tag_of(toks: Vec<Tok>) -> str {
+    let i: u64 = 0
+    while sym(toks, i, "(") { i += 1 }
+    let w = toks[i].text.upper()
+    if toks[i].kind != .Word { return "SELECT" }
+    match w {
+        "CREATE" | "DROP" | "ALTER" => {
+            for t in toks[i + 1..] { if t.kind == .Word && one_of(t.text.lower(), ["table", "view"]) { return "$w ${t.text.upper()}" } }
+            w
+        }
+        "END" => "COMMIT"
+        "ABORT" => "ROLLBACK"
+        "TRUNCATE" => "TRUNCATE TABLE"
+        "INSERT" | "UPDATE" | "DELETE" | "COPY" | "EXPLAIN" | "COMMIT" | "ROLLBACK" | "CHECKPOINT" | "VACUUM" | "SAVEPOINT" | "RELEASE" => w
+        _ => "SELECT"
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+/// Settings that clients read or change, and what they are at first. Most of them make no difference here.
+const KNOBS: [(str, str); 48] = [
+    ("application_name", ""), ("bytea_output", "hex"), ("client_encoding", "UTF8"), ("client_min_messages", "notice"), ("datestyle", "ISO, MDY")
+    ("default_transaction_isolation", "repeatable read"), ("default_transaction_read_only", "off"), ("extra_float_digits", "1"), ("idle_in_transaction_session_timeout", "0")
+    ("in_hot_standby", "off"), ("integer_datetimes", "on"), ("intervalstyle", "postgres"), ("is_superuser", "on"), ("jit", "off"), ("lc_collate", "C"), ("lc_ctype", "C")
+    ("lock_timeout", "10s"), ("max_identifier_length", "63"), ("row_security", "off"), ("search_path", "main"), ("server_encoding", "UTF8"), ("server_version", SPEAKS)
+    ("server_version_num", "160000"), ("session_authorization", "bloodyduck"), ("ssl", "off"), ("standard_conforming_strings", "on"), ("statement_timeout", "0"), ("synchronous_commit", "on")
+    ("synchronize_seqscans", "on"), ("timezone", "UTC"), ("transaction_isolation", "repeatable read"), ("transaction_read_only", "off"), ("work_mem", "4MB"), ("xmloption", "content")
+    ("array_nulls", "on"), ("block_size", "8192"), ("default_table_access_method", "heap"), ("default_tablespace", ""), ("escape_string_warning", "on"), ("lc_messages", "C")
+    ("lc_monetary", "C"), ("lc_numeric", "C"), ("lc_time", "C"), ("maintenance_work_mem", "64MB"), ("max_index_keys", "32"), ("quote_all_identifiers", "off")
+    ("temp_tablespaces", ""), ("transaction_deferrable", "off")
+]
+
+/// The version of PostgreSQL that clients should take this for.
+pub const SPEAKS: str = "16.0"
+
+pub fn is_setting(name: str) -> bool { knob(name).is_some() }
+
+pub fn knob(name: str) -> Option<str> {
+    for k in KNOBS { if k.0 == name { return .Some(k.1.clone()) } }
+    .None
+}
+
+pub fn knobs() -> Vec<(str, str)> { KNOBS.to_vec() }
+
+/// Whether it makes no difference to anything here.
+pub fn is_idle(name: str) -> bool { knob(name).is_some() && !is_fixed(name) && !one_of(name, ["timezone", "lock_timeout", "statement_timeout", "client_encoding", "search_path", "transaction_isolation", "transaction_read_only", "default_transaction_read_only"]) }
+
+/// Whether a client can change it, rather than only look.
+pub fn is_fixed(name: str) -> bool {
+    one_of(name, ["in_hot_standby", "integer_datetimes", "is_superuser", "max_identifier_length", "server_encoding", "server_version", "server_version_num", "session_authorization", "ssl", "lc_collate", "lc_ctype", "block_size", "max_index_keys"])
+}

@@ -1,0 +1,68 @@
+namespace bloodyduck
+
+// Passwords, checked with SCRAM-SHA-256 as in RFC 5802 and 7677. The password itself never goes over the wire, and
+// what does is of no use to log in again.
+
+/// As many as PostgreSQL uses.
+const ROUNDS: u32 = 4096
+
+priv fn bad_password() -> Error { Error.new("Login Error: the password is wrong") }
+
+priv fn xored(a: [u8], b: [u8]) -> Vec<u8> { Vec.from_fn(a.len(), { i => a[i] ^ b[i] }) }
+
+/// The value of `k=...` among parts with commas between them.
+priv fn field_text(s: str, k: str) -> str fails { Error } {
+    for p in s.split(",") { if p.starts_with("$k=") { return p[2..].clone() } }
+    fail Error.new("Protocol Error: the login of the client cannot be read")
+}
+
+/// Asks for the password, and fails if it is another one.
+pub fn Wire.login(mut w: Wire, password: str) needs { std.os.Libc, Procs, std.sys.Random, std.sys.Clock } fails { Error } {
+    w.begin('R')
+    w.out.push_u32_be(10)
+    w.text("SCRAM-SHA-256")
+    w.out.push(0)
+    w.end()
+    w.flush()?
+    let (kind, m) = w.next()?
+    let odd = "Protocol Error: the login of the client cannot be read"
+    let at: u64 = 0
+    while at < m.len() && m[at] != 0 { at += 1 }
+    if kind != 'p' || at + 5 > m.len() || std.text.from_utf8_lossy(m[..at]) != "SCRAM-SHA-256" { fail Error.new(odd.clone()) }
+    let first = std.text.from_utf8_lossy(m[at + 5..])
+    // In front of the client's part stands whether it could use TLS, which there is none of here.
+    if !first.starts_with("n,") && !first.starts_with("y,") { fail Error.new(odd.clone()) }
+    let cut = first[2..].find(",") catch { _ => fail Error.new(odd.clone()) }
+    let front = first[0..cut + 3].clone()
+    let own = first[cut + 3..].clone()
+    let random = std.sys.Random.bytes(34) catch { std.os.Errno { .. } => fail Error.new("IO Error: this computer has no random numbers") }
+    let salt = random[0..16].to_vec()
+    let nonce = "${field_text(own, "r")?}${std.enc.base64_str(random[16..], .Standard)}"
+    let ours = "r=$nonce,s=${std.enc.base64_str(salt, .Standard)},i=$ROUNDS"
+    w.begin('R')
+    w.out.push_u32_be(11)
+    w.out.push_str(ours)
+    w.end()
+    w.flush()?
+    let (kind2, m2) = w.next()?
+    if kind2 != 'p' { fail Error.new(odd.clone()) }
+    let last = std.text.from_utf8_lossy(m2)
+    let to = last.find(",p=") catch { _ => fail Error.new(odd.clone()) }
+    let sent = field_text(last, "p")?
+    let proof = std.enc.base64_decode_vec(sent, .Standard) catch { std.Malformed { .. } => fail Error.new(odd.clone()) }
+    if proof.len() != 32 || field_text(last, "r")? != nonce || field_text(last, "c")? != std.enc.base64_str(front, .Standard) { fail Error.new(odd.clone()) }
+    let salted = std.crypto.pbkdf2_hmac_sha256(password, salt, ROUNDS, 32) catch { _ => fail bad_password() }
+    let stored = std.crypto.sha256(std.crypto.hmac_sha256(salted, "Client Key"))
+    let all = "$own,$ours,${last[0..to]}"
+    let key = xored(proof, std.crypto.hmac_sha256(stored, all))
+    if !std.crypto.ct_eq(std.crypto.sha256(key), stored) {
+        // Guessing takes time.
+        std.time.sleep(std.time.millis(500))
+        fail bad_password()
+    }
+    // The client can check that the server knows the password too.
+    w.begin('R')
+    w.out.push_u32_be(12)
+    w.out.push_str("v=${std.enc.base64_str(std.crypto.hmac_sha256(std.crypto.hmac_sha256(salted, "Server Key"), all), .Standard)}")
+    w.end()
+}

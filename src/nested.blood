@@ -260,7 +260,8 @@ pub fn Column.push_text_or_null(mut c: Column, text: [u8], none: bool) {
 /// Splits the text of a list into its elements. False when it is not one.
 priv fn split_list(s0: [u8], mut out: Column) -> bool {
     let s = trim_bytes(s0)
-    if s.len() < 2 || s[0] != '[' || s[s.len() - 1] != ']' { return false }
+    // PostgreSQL writes {1,2}.
+    if s.len() < 2 || !((s[0] == '[' && s[s.len() - 1] == ']') || (s[0] == '{' && s[s.len() - 1] == '}')) { return false }
     let inner = s[1..s.len() - 1]
     if trim_bytes(inner).len() == 0 { return true }
     let i: u64 = 0

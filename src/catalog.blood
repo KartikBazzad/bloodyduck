@@ -62,6 +62,13 @@ pub linear struct Db {
     pub patience: i64 = 10000
     /// The open transaction is only for one statement. See `enter`.
     pub brief: bool = false
+    /// Statements are only looked at, and what is found out goes to `asked`. See `asking.blood`.
+    pub asking: bool = false
+    pub asked: Asked = Asked {}
+    /// Who has logged in to the server, or nobody if this is not one.
+    pub user: str = ""
+    /// Settings that a client of the server has changed, but for those that have a place of their own.
+    pub knobs: Vec<(str, str)> = []
     /// For EXPLAIN ANALYZE.
     pub trace: Trace = Trace {}
 }
@@ -70,6 +77,13 @@ pub linear struct Db {
 pub fn Db.set_clock(mut db: Db, now: i64) {
     db.seed = mix_bits(db.seed ^ (now.to_u64()))
     if db.txn.is_none() || db.now == 0 { db.now = now }
+}
+
+/// Drops the temporary tables, outside of transactions.
+pub fn Db.drop_temp(mut db: Db) {
+    let kept: Vec<Table> = []
+    for t in std.mem.take(mut db.tables) { if !t.temp { kept.push(t.clone()) } }
+    db.tables = move kept
 }
 
 pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty(), links: Vec.new_linear(), texts: Vec.new_linear() } }

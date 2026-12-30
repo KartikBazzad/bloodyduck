@@ -1,0 +1,155 @@
+namespace bloodyduck
+
+// `bloodyduck serve FILE`: a server that programs made for PostgreSQL can talk to. This is its main process. It only
+// listens, and gives every connection a process of its own, so what goes wrong in one is no concern of the others. That
+// process opens the database file for itself. As `share.blood` lets several programs use one file, nothing else is
+// needed for many connections, and the shell can be used on the file at the same time.
+//
+// A pair of sockets joins the main process with each of the others, and never carries more than one kind of thing:
+//   down   a byte says that the statement should stop. The end says that the server ends.
+//   up     8 bytes ask to stop a statement of another connection: its number and the key that only its client knows.
+
+shareable extern service Procs {
+    fn fork() -> i32 = "fork"
+    fn waitpid(pid: i32, @ptr mut status: [i32], how: i32) -> i32 = "waitpid"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn recv(fd: i32, mut b: [u8], how: i32) -> i64 = "recv"
+    fn signal(sig: i32, how: u64) -> u64 = "signal"
+}
+
+/// What the command line says.
+pub struct Serving {
+    pub path: str = ""
+    pub port: u16 = 5432
+    pub host: str = "127.0.0.1"
+    pub password: str = ""
+    pub most: u64 = 100
+    /// Whether statements may read and write other files of this computer.
+    pub files: bool = false
+    pub readonly: bool = false
+    pub memory: u64 = NONE
+}
+
+/// A connection, as the main process sees it.
+struct Child { pid: i32, id: u32, key: u32, pipe: i32 }
+
+/// What the process of a connection knows about the server.
+pub struct Caller {
+    /// The number that the client uses to stop a statement, with the key. It is not the one of the process, which
+    /// is only known once it runs.
+    pub id: u32
+    pub key: u32
+    pub fd: i32
+    /// From and to the main process.
+    pub down: i32
+    pub up: i32
+    /// There are too many already, so all it may do is stop a statement.
+    pub full: bool = false
+}
+
+/// How many connections above the limit may come to stop a statement or to be told that there are too many.
+const SPARE_DOORS: u64 = 10
+/// How long statements have to stop when the server ends, in milliseconds.
+const PATIENCE: i64 = 5000
+
+priv fn shut(fd: i32) needs { std.os.Libc } { std.os.close(std.os.from_raw(fd)) catch { std.os.Errno { .. } => {} } }
+
+/// A pair of sockets that are joined.
+priv fn pair() -> (i32, i32) needs { std.os.Libc } fails { Error } {
+    let p = std.os.unix_pair_nonblocking() catch { std.os.Errno { .. } => fail Error.new("IO Error: this computer allows no more open files") }
+    (std.os.into_raw(move p.0), std.os.into_raw(move p.1))
+}
+
+/// Whether only programs on this computer can reach the address.
+pub fn is_near(host: str) -> bool { host == "localhost" || host == "::1" || host.starts_with("127.") }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Listens until Ctrl-C or SIGTERM. In the process of a connection it returns what that needs, and in the main process nothing.
+pub fn listen(o: Serving) -> Option<Caller> needs { std.os.Libc, std.sys.Net, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.sys.Clock, Procs } fails { Error } {
+    let to = std.sys.SocketAddr.parse_ip(if o.host == "localhost" { "127.0.0.1" } else { o.host }, o.port) catch { std.Malformed { .. } => fail Error.new("Invalid Input Error: \"${o.host}\" is not an address of this computer; write one like 127.0.0.1 or 0.0.0.0") }
+    let door = std.sys.Net.listen(to, std.sys.ListenOptions {}) catch { std.sys.IoError { kind, .. } => fail Error.new(match kind {
+        .Other { code } if code == std.os.EADDRINUSE => "IO Error: port ${o.port} is in use, maybe by PostgreSQL; choose another with -port"
+        .Denied | .NotPermitted => "IO Error: this program may not listen on port ${o.port}"
+        _ => "IO Error: cannot listen on ${o.host}:${o.port}"
+    }) }
+    std.sys.Net.set_nonblocking(door, true) catch { std.sys.IoError { .. } => {} }
+    let port = std.sys.Net.local_port(door) catch { std.sys.IoError { .. } => o.port }
+    let watch = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => { std.sys.Net.close(move door) catch { std.sys.IoError { .. } => {} }; fail Error.new("IO Error: cannot notice signals") } }
+    let bell: i32 = if std.sys.Signals.poll_fd(watch) is .Some(f) { f.raw_fd() } else { -1 }
+    let ups = pair() catch { Error { msg } => { watch.close() catch { std.sys.IoError { .. } => {} }; std.sys.Net.close(move door) catch { std.sys.IoError { .. } => {} }; fail Error { msg } } }
+    say("BloodyDuck $VERSION serves \"${o.path}\" at ${if to.is_v6() { "[${o.host}]" } else { o.host }}:$port")
+    let kids: Vec<Child> = []
+    let next: u32 = 1
+    let mine: Option<Caller> = .None
+    loop {
+        let fds = std.os.poll_batch(door.borrow().raw_fd(), std.os.POLLIN)
+        fds.items[1] = std.os.PollFd { fd: ups.0, events: std.os.POLLIN, revents: 0 }
+        fds.items[2] = std.os.PollFd { fd: bell, events: std.os.POLLIN, revents: 0 }
+        // Now and then it looks for connections that have ended.
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(3), if kids.len() > 0 { 2000 } else { -1 }) catch { std.os.Errno { .. } => 0 }
+        if fds.items[2].revents != 0 { break }
+        bury(mut kids)
+        if fds.items[1].revents != 0 { stop_one(ups.0, kids) }
+        if fds.items[0].revents == 0 { continue }
+        let raw: i32 = -1
+        try { raw = std.os.into_raw(std.sys.Net.accept_nonblocking(door)?) } catch { std.sys.IoError { kind, .. } => { if kind != .WouldBlock { std.time.sleep(std.time.millis(50)) }; continue } }
+        if kids.len() >= o.most + SPARE_DOORS { shut(raw); continue }
+        let secret = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => { shut(raw); continue } }
+        let key = std.bytes.load_u32_be(secret, 0)
+        let ends = pair() catch { Error { .. } => { shut(raw); continue } }
+        let pid = Procs.fork()
+        if pid == 0 {
+            // Another process may only end when all copies of its pipe are closed, so this one keeps none.
+            let full = kids.len() >= o.most
+            for k in kids { shut(k.pipe) }
+            kids.clear()
+            shut(ends.0)
+            shut(ups.0)
+            mine = .Some(Caller { id: next, key, fd: raw, down: ends.1, up: ups.1, full })
+            break
+        }
+        shut(raw)
+        shut(ends.1)
+        if pid < 0 { shut(ends.0); say("A connection was refused, because this computer allows no more processes"); continue }
+        kids.push(Child { pid, id: next, key, pipe: ends.0 })
+        next = next.wrapping_add(1)
+    }
+    std.sys.Net.close(move door) catch { std.sys.IoError { .. } => {} }
+    watch.close() catch { std.sys.IoError { .. } => {} }
+    if mine.is_some() {
+        // Ctrl-C reaches all processes of the terminal. The main one tells this one when to end.
+        let _ = Procs.signal(2, 1)
+        return mine
+    }
+    for k in kids { shut(k.pipe) }
+    let waited: i64 = 0
+    while kids.len() > 0 && waited < PATIENCE { bury(mut kids); std.time.sleep(std.time.millis(10)); waited += 10 }
+    for k in kids { let _ = Procs.kill(k.pid, 9) }
+    for k in kids { let s: [i32; 1] = [0]; let _ = Procs.waitpid(k.pid, mut s, 0) }
+    shut(ups.0)
+    shut(ups.1)
+    .None
+}
+
+/// Forgets the connections that have ended.
+priv fn bury(mut kids: Vec<Child>) needs { std.os.Libc, std.sys.Stdio, Procs } {
+    let i: u64 = 0
+    while i < kids.len() {
+        let how: [i32; 1] = [0]
+        if Procs.waitpid(kids[i].pid, mut how, 1) == 0 { i += 1; continue }
+        if how[0] & 127 != 0 { say("Connection ${kids[i].id} ended because of a bug or a lack of memory (signal ${how[0] & 127})") }
+        shut(kids[i].pipe)
+        let _ = kids.try_remove(i)
+    }
+}
+
+/// Passes on the wishes to stop a statement.
+priv fn stop_one(up: i32, kids: Vec<Child>) needs { std.os.Libc } {
+    let b = Vec.filled<u8>(8, 0)
+    loop {
+        let n = std.os.Libc.read(up, mut b) catch { std.os.Errno { .. } => return }
+        if n != 8 { return }
+        for k in kids { if k.id == std.bytes.load_u32_be(b, 0) && k.key == std.bytes.load_u32_be(b, 4) { let _ = std.os.Libc.write(k.pipe, [1]) catch { std.os.Errno { .. } => 0 } } }
+    }
+}

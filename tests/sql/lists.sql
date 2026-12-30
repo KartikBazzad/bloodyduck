@@ -190,3 +190,16 @@ select 0.5::double = any(list_concat(list_filter(l, lambda e: e < null), l)) fro
 select id, 5 > all(l), 5 <= any(l), 5 > all(null::int[]) from (values (1, null::int[]), (2,[1]),(3,[null]),(4,[null,1]),(5,[]),(6,[9,null])) t(id,l) order by id;
 select [1] + [2, null], [1] + null::int[], a + [7] from t where id < 5 order by id;
 select null::int[] + null::int[] a, null::int[] + [1] b, [1] + null f, null + [1] h;
+-- check
+select n from generate_series(1, 3) as n order by n;
+select n, n.generate_series, generate_series from generate_series(1, 2) as n order by 1;
+select * from range(2) r order by all;
+select r.r, r.range from range(2) as r order by all;
+select u from unnest([3, 1, 2]) as u order by u;
+select u.a, u from unnest([{'a': 1}, {'a': 2}]) as u order by all;
+select l[i] from range(1, 3) i, (select [5, 6] l) order by all;
+select s from range(1) s(x);
+select r, ordinality from range(2) with ordinality r order by all;
+select a, b from range(2) a, range(2) b where a < b;
+select count(s), sum(s) from range(10) s where s > 3;
+select n from range(date '2024-01-01', date '2024-01-03', interval 1 day) n order by n;

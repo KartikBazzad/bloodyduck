@@ -1,10 +1,12 @@
 namespace bloodyduck
 
-const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.6.0"
 
 const HELP: str = "BloodyDuck, an analytical SQL database.
 
 Usage: bloodyduck [options] [DATABASE]
+       bloodyduck serve [options] DATABASE   a server for psql and other clients of PostgreSQL;
+                                             see bloodyduck serve -help
 
 With no DATABASE, tables live in memory. SQL comes from -c, or from standard input.
 
@@ -22,6 +24,55 @@ With no DATABASE, tables live in memory. SQL comes from -c, or from standard inp
 
 Inside the shell: .tables  .schema [TABLE]  .timer on|off  .mode box|csv|json  .rows N  .read FILE  .quit
 "
+
+const SERVE_HELP: str = "Usage: bloodyduck serve [options] DATABASE
+
+Serves DATABASE to programs made for PostgreSQL, such as psql, until Ctrl-C.
+
+  -port N             listen on port N (default 5432; 0 takes any that is free)
+  -listen ADDRESS     listen on ADDRESS, such as 0.0.0.0 for everyone who can reach this computer
+                      (default 127.0.0.1, which is only this computer). That needs a password.
+  -password-file FILE ask clients for the password in FILE. The environment variable
+                      BLOODYDUCK_PASSWORD does the same.
+  -connections N      allow N connections at a time (default 100)
+  -files              let statements read and write files of this computer, as in
+                      SELECT * FROM 'birds.csv'. Whoever can connect can then read them all.
+  -readonly           nobody can change DATABASE
+  -memory SIZE        memory for the query of one connection (default: 15% of the machine's)
+"
+
+/// Reads the options after `serve`. Fails with what is wrong, or with nothing when there is nothing to do.
+priv fn read_serving(args: Vec<str>) -> Serving needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let o = Serving { password: std.sys.Env.var("BLOODYDUCK_PASSWORD") ?? "" }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = if args[i].starts_with("--") { args[i][1..].clone() } else { args[i].clone() }
+        let takes = a is "-port" | "-listen" | "-password-file" | "-connections" | "-memory"
+        if takes && i + 1 >= args.len() { fail Error.new("$a needs a value") }
+        let v = if takes { args[i + 1].clone() } else { "" }
+        let n: Option<u64> = try std.num.parse_u64(v)
+        match a {
+            "-port" => o.port = if n is .Some(x) && x <= 65535 { x.to_u16() } else { fail Error.new("-port takes a number up to 65535") }
+            "-connections" => o.most = if n is .Some(x) && x > 0 { x } else { fail Error.new("-connections takes a number from 1") }
+            "-listen" => o.host = v
+            "-memory" => o.memory = parse_size(v)?
+            "-password-file" => {
+                let text = std.sys.Fs.read_text(v) catch { _ => fail Error.new("IO Error: cannot read \"$v\"") }
+                o.password = text.trim_end().clone()
+                if o.password.len() == 0 { fail Error.new("\"$v\" has no password in it") }
+            }
+            "-files" => o.files = true
+            "-readonly" => o.readonly = true
+            "-help" | "-h" => { let _ = print_out(SERVE_HELP); fail Error.new("") }
+            _ => if a.starts_with("-") || o.path.len() > 0 { fail Error.new("unexpected argument ${args[i]}; try bloodyduck serve -help") } else { o.path = a }
+        }
+        i += if takes { 2 } else { 1 }
+    }
+    if o.path.len() == 0 { fail Error.new("bloodyduck serve needs a database file, as in bloodyduck serve birds.bdb") }
+    if std.bytes.of_str(o.password).any({ c => c >= 128 }) { fail Error.new("the password can only have ASCII characters, as clients differ in how they send others") }
+    if !is_near(o.host) && o.password.len() < 8 { fail Error.new("Others can reach ${o.host}, so clients need a password of at least 8 characters; set one with -password-file or BLOODYDUCK_PASSWORD") }
+    o
+}
 
 @derive(Copy)
 enum Mode { Box, Csv, Json }
@@ -287,6 +338,25 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
     provide { std.sys.Signals.Live, std.tasks.PoolTasks, Files.Disk, Spill.Disk, Machine, std.os.Libc } {
         let args = std.os.args()
         let most = memory_size()
+        if args.len() > 0 && args[0] == "serve" {
+            let problem = ""
+            provide { Procs, std.sys.Net.Live, std.sys.Random.Live } {
+                try {
+                    let o = read_serving(args)?
+                    std.sys.Process.ignore_sigpipe()
+                    // Mistakes in the file should be known now, and not when somebody connects.
+                    let db = new_db()
+                    let got = try open_disk(o.path, o.readonly, mut db)
+                    match move got { .Ok(d) => { d.close(); db.close() }, .Err(e) => { db.close(); let Error { msg } = move e; fail Error { msg } } }
+                    if listen(o)? is .Some(c) {
+                        if o.memory != NONE { Spill.set_limit(o.memory) } else if most != NONE { Spill.set_limit(most / 100 * 15) }
+                        talk_to(c, o)
+                    }
+                } catch { Error { msg } => { problem = msg } }
+            }
+            if problem.len() > 0 { std.sys.Stdio.eprintln(problem) }
+            return if problem.len() > 0 { 1 } else { 0 }
+        }
         if most != NONE { Spill.set_limit(most / 10 * 6) }
         Spill.set_folder(std.sys.temp_dir())
         let s = Shell { db: new_db() }

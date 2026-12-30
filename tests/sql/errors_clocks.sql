@@ -1,3 +1,4 @@
+-- check
 select time '25:00';
 select time '12';
 select time '10:60';

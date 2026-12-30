@@ -1,0 +1,139 @@
+namespace bloodyduck
+
+// What a statement would return, and which types its open values have, without running it. Clients of the server ask
+// for that before they send the values, so that they can write them in the binary form of the right type.
+//
+// The statement is planned with a `Param` for each open value. It has no type, so the binder puts a cast around it to
+// the type that it needs there, and that cast is what is looked for in the plan. While `Db.asking` is set, subqueries that
+// would have to run for planning only leave what is in them.
+
+/// The number of a `Param` that stands for an open value. Those of lambdas are small.
+const OPEN_VALUE: u64 = 1 << 32
+
+pub struct Asked {
+    pub types: Vec<Type> = []
+    pub fields: Vec<Field> = []
+    /// Whether it returns rows at all.
+    pub rows: bool = false
+}
+
+/// What stands for value `i`. `ty` is NULL if its type is not known.
+pub fn open_param(i: u64, move ty: Type) -> Expr { Expr { op: .Param, ty, index: OPEN_VALUE + i, text: "$$${i + 1}" } }
+
+priv fn is_untyped(e: Expr) -> bool { e.op == .Param && e.index >= OPEN_VALUE && e.index != NONE && e.ty == .Null }
+
+/// The casts around open values in `e`.
+pub fn open_casts(e: Expr, mut out: Vec<Expr>) {
+    if e.op == .Cast && is_untyped(e.args[0]) { out.push(e.clone()); return }
+    for a in e.args { open_casts(a, mut out) }
+    for a in e.part { open_casts(a, mut out) }
+    for o in e.order { open_casts(o.expr, mut out) }
+}
+
+pub fn plan_casts(p: Plan, mut out: Vec<Expr>) {
+    for e in p.exprs { open_casts(e, mut out) }
+    for e in p.lkeys { open_casts(e, mut out) }
+    for e in p.rkeys { open_casts(e, mut out) }
+    for o in p.sort { open_casts(o.expr, mut out) }
+    for k in p.kids { plan_casts(k, mut out) }
+}
+
+/// Stands for the value of a subquery that is not run.
+pub fn unrun(p: Plan, move ty: Type) -> Expr {
+    let e = Expr { op: .Param, ty, index: NONE, text: "a subquery" }
+    plan_casts(p, mut e.args)
+    e
+}
+
+priv fn Db.note_type(mut db: Db, i: u64, ty: Type) { if i < db.asked.types.len() && db.asked.types[i] == .Null && ty != .Null { db.asked.types[i] = ty.clone() } }
+
+priv fn Db.note_casts(mut db: Db, casts: Vec<Expr>) { for e in casts { db.note_type(e.args[0].index - OPEN_VALUE, e.ty) } }
+
+/// LIMIT and OFFSET are worked out before planning, so open values are taken out there.
+priv fn ask_limits(mut db: Db, mut q: Select) {
+    for e in q.limit_by { ask_count(mut db, e) }
+    for e in q.offset_by { ask_count(mut db, e) }
+    q.limit_by.clear()
+    q.offset_by.clear()
+    for c in mut q.ctes { ask_limits(mut db, mut c.sel) }
+    for a in mut q.arms { ask_limits(mut db, mut a.sel) }
+    for f in mut q.from { ask_from(mut db, mut f) }
+}
+
+priv fn ask_from(mut db: Db, mut f: From) {
+    for s in mut f.sub { ask_limits(mut db, mut s) }
+    for k in mut f.kids { ask_from(mut db, mut k) }
+}
+
+priv fn ask_count(mut db: Db, e: Expr) {
+    if is_untyped(e) { db.note_type(e.index - OPEN_VALUE, .Int) }
+    for a in e.args { ask_count(mut db, a) }
+}
+
+priv fn ask_query(mut db: Db, q0: Select) -> Vec<Field> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let q = q0.clone()
+    ask_limits(mut db, mut q)
+    let p = planned(db, q)?
+    let casts: Vec<Expr> = []
+    plan_casts(p, mut casts)
+    db.note_casts(casts)
+    [f.clone() for f in p.fields if !f.virt]
+}
+
+/// Values that go into columns have the types of those.
+priv fn ask_cell(mut db: Db, mut e: Expr, to: Type) {
+    if !is_untyped(e) { return }
+    db.note_type(e.index - OPEN_VALUE, to)
+    e = null_const(to)
+}
+
+/// Notes in `db.asked` what `s` returns and takes. Files that it reads are open already.
+pub fn ask(mut db: Db, s: Stmt) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    match s.kind {
+        .Query => { let f = ask_query(mut db, s.query[0])?; db.asked.fields = f; db.asked.rows = true }
+        .Explain => { db.asked.fields = [Field { id: 0, name: "plan", ty: .Str }]; db.asked.rows = true }
+        .ShowTables => { db.asked.fields = [Field { id: 0, name: "name", ty: .Str }, Field { id: 1, name: "rows", ty: .Int }]; db.asked.rows = true }
+        .Insert | .Update | .Delete => {
+            let at = db.need(s.name)?
+            if s.kind == .Insert {
+                let q = s.query[0].clone()
+                if !(q.rows.len() == 1 && q.rows[0].len() == 0) {
+                    let to: Vec<Type> = if s.by_name { [] } else { [db.tables[at].cols[i].ty.clone() for i in pick_columns(db.tables[at], s.names)?] }
+                    for k in 0..q.rows.len() { for i in 0..q.rows[k].len() {
+                        if q.rows[k][i].op == .Name && same(q.rows[k][i].text, "default") { q.rows[k][i] = null_const(.Null) }
+                        if i < to.len() { ask_cell(mut db, mut q.rows[k][i], to[i]) }
+                    } }
+                    if q.arms.len() == 0 { for i in 0..q.items.len() { if i < to.len() { ask_cell(mut db, mut q.items[i].expr, to[i]) } } }
+                    let _ = ask_query(mut db, q)?
+                }
+            } else {
+                let q = Select { from: [From { kind: .Table, name: s.name.clone(), alias: s.alias.clone() }], filter: s.filter.clone() }
+                for i in 0..s.exprs.len() {
+                    let e = s.exprs[i].clone()
+                    if e.op == .Name && e.qual.len() == 0 && same(e.text, "default") { continue }
+                    if db.tables[at].cols.find_index({ c => same(c.name, s.names[i]) }) is .Some(k) { let ty = db.tables[at].cols[k].ty.clone(); ask_cell(mut db, mut e, ty) }
+                    q.items.push(Item { expr: move e })
+                }
+                if q.items.len() == 0 { q.items.push(Item { expr: Expr.int_const(1) }) }
+                let _ = ask_query(mut db, q)?
+            }
+            if s.returning.len() > 0 {
+                let f = ask_query(mut db, Select { items: s.returning.clone(), from: [From { kind: .Table, name: s.name.clone(), alias: s.alias.clone() }] })?
+                db.asked.fields = f
+                db.asked.rows = true
+            }
+        }
+        _ => for q in s.query { let _ = ask_query(mut db, q)? }
+    }
+}
+
+/// Plans `s` in which `types` stand for the open values. What is still unknown after that is text.
+pub fn describe_open(mut db: Db, s: Stmt, types: Vec<Type>) -> Asked needs { std.sys.Fs, std.tasks.Tasks, Files, Spill } fails { Error } {
+    catch_up(mut db)?
+    db.asked = Asked { types: types.clone() }
+    db.asking = true
+    let r = try run_stmt(mut db, s)
+    db.asking = false
+    let _ = r?
+    std.mem.replace(mut db.asked, Asked {})
+}

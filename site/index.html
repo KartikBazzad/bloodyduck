@@ -166,8 +166,9 @@ group by all</code></pre>
           <li>SUMMARIZE, for a first look at any table or file</li>
           <li>Parquet, CSV and JSON files, read and written, with lists, structs and maps in them</li>
           <li>JSON inside a column, with -&gt;, -&gt;&gt; and some 25 functions</li>
-          <li>Transactions, over any number of statements</li>
+          <li>Transactions, over any number of statements, with savepoints</li>
           <li>Several programs on one file at the same time: all of them can read, and they take turns to write</li>
+          <li>A <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/SERVER.md">server</a> for psql and other programs made for PostgreSQL, with a hundred connections at a time</li>
           <li>Imports, results, sorts, joins, groups and windows larger than memory, outside the browser</li>
           <li>A shell with line editing, history and Tab completion</li>
           <li>A <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/PYTHON.md">Python package</a>, with results as pandas, Arrow or polars tables</li>
@@ -178,7 +179,6 @@ group by all</code></pre>
       <div>
         <h3>Not yet</h3>
         <ul>
-          <li>A server for programs on other computers</li>
           <li>Indexes, primary keys, and constraints other than NOT NULL</li>
           <li>Files from S3 or the web, and extensions</li>
         </ul>
@@ -203,8 +203,8 @@ group by all</code></pre>
         <li class="done"><span>In 0.7</span><div><h3>Faster grouping</h3><p>GROUP BY is about as fast as in DuckDB, for a handful of groups and for millions.</p></div></li>
         <li class="done"><span>In 0.7</span><div><h3>The missing types</h3><p>Maps, binary data, times, intervals and time zones, in tables, files, C and Python.</p></div></li>
         <li class="done"><span>In 0.7</span><div><h3>Several programs, one file</h3><p>Import in one program while others query. Nobody waits to read, and no change gets lost.</p></div></li>
-        <li><span>Next</span><div><h3>A server</h3><p>Reach a database from other computers, with the tools and drivers of PostgreSQL.</p></div></li>
-        <li><span>Then</span><div><h3>Indexes and primary keys</h3><p>Find one row among millions at once, and refuse duplicates.</p></div></li>
+        <li class="done"><span>In 0.7</span><div><h3>A server</h3><p>Reach a database from other computers, with the tools and drivers of PostgreSQL.</p></div></li>
+        <li><span>Next</span><div><h3>Indexes and primary keys</h3><p>Find one row among millions at once, and refuse duplicates.</p></div></li>
         <li><span>Then</span><div><h3>Files from the web, and extensions</h3><p>Query a Parquet file on S3 without downloading it, and add functions of your own.</p></div></li>
       </ol>
       <div>

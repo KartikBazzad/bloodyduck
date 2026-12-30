@@ -1,3 +1,4 @@
+-- check
 select map {'a': 1, 'a': 2};
 select map([1, 1], [2, 3]);
 select map([1, null], [2, 3]);

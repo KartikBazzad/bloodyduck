@@ -226,6 +226,8 @@ priv fn bind_range(name: str, args: Vec<Expr>) -> Expr fails { Error } {
 
 /// `x = ANY (list)`. ALL is NOT ANY of the opposite.
 pub fn bind_any(op: str, x: Expr, l: Expr) -> Expr fails { Error } {
+    // `= ANY($1)`, where only the other side tells what the list has.
+    if l.op == .Param && l.ty == .Null { return Expr { op: .Param, ty: .Bool, index: NONE, args: [Expr { op: .Cast, ty: x.ty.listed(), args: [l.clone()] }] } }
     let int: i64 = match op { "=" => 0, "<>" => 1, "<" => 2, "<=" => 3, ">" => 4, _ => 5 }
     if !(l.ty.is_list() || l.ty == .Null) { fail bad("ANY and ALL need a list or a query, not ${l.ty.name()}") }
     let (a, y) = with_item(need_list(l, "any", 1)?, x)?

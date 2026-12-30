@@ -10,6 +10,8 @@ pub struct Field {
     pub hidden: bool = false
     /// Left out of `*`, and found by its name only when nothing else is called that.
     pub virt: bool = false
+    /// Another name that finds it when nothing is called that.
+    pub also: str = ""
     /// Estimated distinct values.
     pub ndv: f64 = 1000.0
 }

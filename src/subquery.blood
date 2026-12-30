@@ -73,6 +73,7 @@ pub fn scalar_subquery(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { 
     let (p, open) = plan_inside(mut c, db, q, s)?
     if p.fields.len() != 1 { fail bad("a scalar subquery must return one column, not ${p.fields.len()}") }
     if !open {
+        if db.asking { return unrun(p, p.fields[0].ty.clone()) }
         let rel = execute(move p, db)?
         if rel.rows() > 1 { fail Error.new("Invalid Input Error: a scalar subquery returned more than one row") }
         for ch in rel.chunks { if ch.len > 0 { return const_of(ch.cols[0].arg()) } }
@@ -157,6 +158,7 @@ priv fn pend(mut c: Ctx, db: Db, move a: Plan, open: bool) -> Vec<Expr> needs { 
         c.pending.push(Pending { plan: move a, kind: .Left, loose: true })
         return out
     }
+    if db.asking { return [unrun(a, f.ty.clone()) for f in a.fields] }
     let rel = execute(move a, db)?
     for ch in rel.chunks { if ch.len > 0 { for x in ch.cols { out.push(const_of(x.window(0, 1))) } } }
     out
@@ -187,6 +189,7 @@ priv fn more_than(move a: Expr, move b: Expr) -> Expr { fold(Expr { op: .Gt, ty:
 pub fn exists_value(mut c: Ctx, db: Db, q: Select, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let (p, open) = plan_inside(mut c, db, q, s)?
     if !open {
+        if db.asking { return unrun(p, .Bool) }
         let rel = execute(Plan { kind: .Limit, limit: .Some(1), fields: p.fields.clone(), est: 1.0, kids: [move p] }, db)?
         return Expr.bool_const(rel.rows() > 0)
     }
@@ -201,6 +204,11 @@ pub fn in_value(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks
     let (p, open) = plan_inside(mut c, db, e.sub[0], s)?
     if p.fields.len() != 1 { return row_in(mut c, db, s, row_matches(x, p.fields)?, move p, open)? }
     if !open {
+        if db.asking {
+            let e = unrun(p, .Bool)
+            open_casts(bind_compare(.Eq, move x, Expr { op: .Param, ty: p.fields[0].ty.clone(), index: NONE })?, mut e.args)
+            return e
+        }
         let rel = execute(move p, db)?
         let args: Vec<Expr> = [move x]
         for ch in rel.chunks { for i in 0..ch.len { args.push(const_of(ch.cols[0].window(i, i + 1))) } }
@@ -237,6 +245,7 @@ priv fn every_one(es: Vec<Expr>) -> Expr {
 /// `(a, b) IN (SELECT x, y ...)` as a value. NULL when a row could be equal, if only its nulls were known.
 priv fn row_in(mut c: Ctx, db: Db, s: Scope, eqs: Vec<Expr>, move p: Plan, open: bool) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if !open {
+        if db.asking { return unrun(p, .Bool) }
         let rel = execute(p.clone(), db)?
         let n: u64 = 0
         for ch in rel.chunks { n += ch.len }

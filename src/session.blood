@@ -54,6 +54,7 @@ pub fn run_showing(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
     }
     try {
         db.allow(s)?
+        if s.kind is .Savepoint | .RollbackTo | .Release { return Outcome { note: db.savepoint(s)? } }
         if s.kind == .Begin { db.begin(s.readonly)?; return Outcome { note: "transaction started" } }
         let own: Vec<Stmt> = if db.has_views() { [s.clone()] } else { [] }
         for x in mut own { open_views(mut x, db)? }
@@ -102,6 +103,10 @@ pub fn setting(db: Db, name: str) -> str needs { Spill } fails { Error } {
     if same(name, "memory_limit") || same(name, "max_memory") { return if Spill.limit() == NONE { "none" } else { show_size(Spill.limit()) } }
     if same(name, "temp_directory") { return Spill.folder() }
     if same(name, "lock_timeout") { return "${db.patience.to_f64() / 1000.0} s" }
+    if db.user.len() > 0 {
+        for k in db.knobs { if same(k.0, name) { return k.1.clone() } }
+        if knob(name.lower()) is .Some(v) { return v.clone() }
+    }
     fail no_setting(name)
 }
 
@@ -233,6 +238,7 @@ pub fn Stmt.is_parquet(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format,
 pub fn Stmt.is_json(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format, "json") } else { is_json_name(s.path) } }
 
 priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool) -> Result<(), Error>) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if db.asking { ask(mut db, s)?; return Outcome {} }
     match s.kind {
         .Query => {
             let p = planned(db, s.query[0])?
@@ -330,7 +336,7 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         }
         .Checkpoint => Outcome { note: "checkpoint", dirty: true }
         .Set => Outcome { note: change_setting(mut db, s.name, s.value)? }
-        .Begin | .Commit | .Rollback => Outcome {}
+        .Begin | .Commit | .Rollback | .Savepoint | .RollbackTo | .Release => Outcome {}
     }
 }
 

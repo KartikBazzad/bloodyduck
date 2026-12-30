@@ -48,12 +48,14 @@ jobs:
           bin/bloodyduck -c "select 'it runs' as answer"
           tools/build-lib.sh
         env: { NAME: "${{ matrix.name }}" }
-      - name: Get the Python packages that the library works with
+      - name: Get the Python packages that the library and the server work with
         run: |
           python3 -m venv "$RUNNER_TEMP/python"
-          "$RUNNER_TEMP/python/bin/pip" install -q --only-binary :all: pandas==3.1.2 pyarrow==27.0.0 polars==2.2.0
+          "$RUNNER_TEMP/python/bin/pip" install -q --only-binary :all: pandas==3.1.2 pyarrow==27.0.0 polars==2.2.0 "psycopg[binary]==3.3.11" asyncpg==0.32.0 SQLAlchemy==2.1.10
       - name: Make the TPC-H data
         run: bench/tpch_data.sh 0.1
+      - name: Use the server with psql and drivers
+        run: '"$RUNNER_TEMP/python/bin/python" tests/drivers.py must'
       - name: Test
         run: '"$RUNNER_TEMP/python/bin/python" tests/all.py 3'
       - name: Pack

@@ -183,13 +183,15 @@ def larger():
             diff = cmp.differ(theirs(f"{check} '{out}.{e}'"), want, False)
             ok &= not diff
             if diff: print(f"FAIL DuckDB reads other rows from the {e} file: {diff}")
+        # What is not needed any more makes room for the temporary file of the sort.
+        for f in (csv, f"{out}.csv"): os.remove(f)
         step("write sorted rows", f"copy (select * from t order by s, id) to '{out}2.parquet'", None, 450)
         diff = cmp.differ(theirs(f"{check} '{out}2.parquet'"), want, False) or cmp.differ(theirs(f"select count(*) from (select s, lag(s) over () p from '{out}2.parquet') where p > s"), [["0"]], False)
         ok &= not diff
         if diff: print(f"FAIL sorted rows: {diff}")
         step("add a column", f"alter table t add column z int default 4; {check} t; select sum(z) from t", want + [["sum(z)"]] + theirs(f"select count(z) * 4 from (select 1 z from '{out}.parquet')"))
         left = sorted(os.listdir(d))
-        good = left == ["in.csv", "out.csv", "out.parquet", "out2.parquet", "x.bdb"]
+        good = left == ["out.parquet", "out2.parquet", "x.bdb"]
         ok &= good
         print(f"{'' if good else 'FAIL '}no other files are left{'' if good else ': ' + str(left)}")
     return ok

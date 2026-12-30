@@ -32,6 +32,7 @@ priv fn find_field(fields: [Field], qual: str, name: str) -> Option<Field> fails
         }
         hit = i
     }
+    if hit == NONE { for f in fields { if f.also.len() > 0 && !f.hidden && same(f.also, name) && (qual.len() == 0 || same(f.qual, qual)) { return .Some(f.clone()) } } }
     if hit == NONE { .None } else { .Some(fields[hit].clone()) }
 }
 
@@ -369,6 +370,7 @@ priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Ta
                 else if whole_row(c.outer[at], e.text) is .Some(x) { return x.clone() }
             }
             if e.qual.len() == 0 && clock_value(db, e.text) is .Some(x) { return x.clone() }
+            if e.qual.len() == 0 && known_word(db, e.text) is .Some(x) { return x.clone() }
             let near: Vec<str> = []
             for f in s.fields { if near.len() < 5 && !f.hidden && !f.virt && (f.name.lower().starts_with(head_of(e.text.lower(), 2)) || e.text.lower().starts_with(f.name.lower())) { near.push(f.name.clone()) } }
             let shown = if e.qual.len() > 0 { "${e.qual}.${e.text}" } else { e.text.clone() }
@@ -525,6 +527,7 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
         return Expr { op: .Func, func: .Random, ty: .Float, int: (mix_bits(db.seed ^ c.id()) >> 1).to_i64(), text: e.text.clone() }
     }
     if rewritten(e) is .Some(x) { return bind(mut c, db, x, s)? }
+    if catalog_call(db, e)? is .Some(x) { return bind(mut c, db, x, s)? }
     if e.text == "pi" && e.args.len() == 0 { return Expr { op: .Const, ty: .Float, float: std.f64.PI } }
     if e.text == "typeof" && e.args.len() == 1 {
         let ty = bind(mut c, db, e.args[0], s)?.ty
@@ -742,6 +745,12 @@ priv fn bind_fold(name: str, agg: str, mut c: Ctx, db: Db, args: Vec<Expr>) -> E
 
 /// Functions that are other ways to write something else.
 priv fn rewritten(e: Expr) -> Option<Expr> {
+    // PostgreSQL's names for them.
+    if one_of(e.text, ["json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array"]) {
+        let x = e.clone()
+        x.text = if e.text.ends_with("object") { "json_object" } else { "json_array" }
+        return .Some(x)
+    }
     let op: Op = match e.text {
         "add" => .Add
         "subtract" => .Sub
@@ -1082,6 +1091,8 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
         .Func => {
             let p = info_table(mut c, db, f)? ?? table_function(mut c, db, f)?
             requalify(mut p, alias, f.cols)?
+            // In `range(3) as n` the column is called n too.
+            if f.alias.len() > 0 && f.cols.len() == 0 && one_of(f.name.lower(), ["range", "generate_series", "unnest", "unlist"]) { p.fields[0].also = p.fields[0].name.clone(); p.fields[0].name = alias.clone() }
             p
         }
         _ => {
@@ -1095,6 +1106,11 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
                 let p = db.given[k].plan([c.id() for _ in db.given[k].cols], alias)
                 p.see_from(db.zone)
                 if f.cols.len() > 0 { requalify(mut p, alias, f.cols)? }
+                return p
+            }
+            if db.find(f.name).is_none() && is_catalog(f.name) {
+                let p = catalog_table(mut c, db, f.name)?
+                requalify(mut p, alias, f.cols)?
                 return p
             }
             let at = db.need(f.name)?
@@ -1292,6 +1308,7 @@ priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Ta
         if opens || f.counted || bound.any({ x => x.op != .Const || is_timely(x.ty) }) {
             if opens && (bound.len() != 1 || f.opts.len() > 1) { fail bad("unnest() in FROM takes one list; to go through several side by side, use unnest() in the select list") }
             if !opens && f.opts.len() > 0 { fail bad("$name() does not take named options") }
+            if !opens && bound.len() == 3 && bound[2].op == .Const && ((bound[2].ty == .Int && !bound[2].flag && bound[2].int == 0) || (bound[2].ty == .Span && !bound[2].flag && read_span(bound[2].raw) == Interval {})) { fail bad("$name() needs a step other than 0") }
             let depth: u64 = if f.opts.len() > 0 { depth_of(mut c, db, f.opts[0].0, f.opts[0].1)? } else { 1 }
             let l = if opens { deep_list(bound[0].clone(), depth)? } else { bind(mut c, db, Expr { op: .Call, text: name.lower(), args: f.args.clone() }, Scope { fields: [] })? }
             if contains_op(l, .Agg) || contains_op(l, .Window) { fail bad("$name() in FROM cannot read aggregates or window functions") }
@@ -1787,17 +1804,20 @@ priv fn dedupe(mut c: Ctx, move p: Plan) -> Plan {
 priv fn plan_values(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let width = q.rows[0].len()
     let grid: Vec<Vec<Expr>> = []
+    // Only filled while asking.
+    let casts: Vec<Expr> = []
     for r in q.rows {
         if r.len() != width { fail bad("VALUES rows must all have the same number of columns") }
         let b = bind_all(mut c, db, r, Scope { fields: [] })?
         for i in 0..b.len() {
             if contains_op(b[i], .Agg) || contains_op(b[i], .Window) || !covered(b[i], []) { fail bad("VALUES cannot have aggregates or read columns") }
+            if db.asking && b[i].op != .Const { open_casts(b[i], mut casts); b[i] = null_const(b[i].ty) }
             // Not folded, so either random() or something that fails, which it now does.
             if b[i].op != .Const { b[i] = const_of(eval(b[i], Batch { cols: [], len: 1 })?.arg()) }
         }
         grid.push(move b)
     }
-    let p = Plan { kind: .Rows, est: q.rows.len().to_f64() }
+    let p = Plan { kind: .Rows, est: q.rows.len().to_f64(), exprs: casts }
     let cols: Vec<Column> = []
     for k in 0..width {
         let seed = null_const(.Null)

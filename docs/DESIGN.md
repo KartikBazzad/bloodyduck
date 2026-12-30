@@ -114,6 +114,8 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
 | `library` `arrow` `given` | [The library](#the-library), results as Arrow arrays, and tables that come in as such |
 | `share` | Several programs on one file: the lock, and finding what others have saved |
+| `server` `talk` `wire` | [The server](#the-server): connections, what a client wants, and the bytes in between |
+| `dialect` `asking` `pgtypes` `pgcatalog` `login` | What PostgreSQL has and we do not: settings, types of parameters, its types and catalog, passwords |
 | `host` | What the program and the library need from the machine: memory, the clock, saving |
 
 `lib/` has the C side of the library, and `python/` the package on top of it.
@@ -288,12 +290,15 @@ every statement stands alone. The code is in `src/txn.blood`.
   an insert, or the old table for an `UPDATE`, `DELETE`, `DROP` or `CREATE OR REPLACE`. `ROLLBACK`
   goes through the notes from the last to the first. At most two old versions of a table are kept,
   however many statements change it, unless a `DROP` comes between them.
+- **A savepoint** is a name for a place in the notes, and `ROLLBACK TO` goes through them back to there. After a savepoint
+  changes are noted again, even of a table that was noted before. `RELEASE` forgets the notes that only the savepoint needed, so
+  a program that puts every row in a transaction of its own within another does not collect old versions.
 - **Isolation:** a transaction reads one version of the file from its first statement on, see below.
 - **`COMMIT`** is one save, so a crash leaves all of the transaction or none of it. If the save
   fails, the transaction is rolled back in memory too. The exception is a disk error in the very
   last step, the sync of the header: then nobody can know which version the next start will find.
 - **Errors** work as in DuckDB. A statement that fails leaves nothing to do but to end the
-  transaction, and then `COMMIT` rolls back as well. A syntax error does no harm. `CHECKPOINT` is
+  transaction or to go back to a savepoint. Without a savepoint `COMMIT` rolls back as well. A syntax error does no harm. `CHECKPOINT` is
   refused after a change. A transaction still open when the program ends is rolled back.
 - **A statement by itself** is a small transaction in the interactive shell and in the library, so a failed save takes it back. A script saves once, at its end.
 
@@ -315,6 +320,28 @@ Any number of programs can have a database file open, and the file itself is all
   file it has with the one of that name, and changes over. Whoever got the lock of a file that was replaced meanwhile does the same.
 - **Earlier versions** of BloodyDuck, up to 0.6, keep the lock as long as they are open. The file can be read then, but not changed.
 - **Network drives** often do not lock files as they should. There, only one program should write.
+
+## The server
+
+`bloodyduck serve FILE` answers clients of PostgreSQL. [Server](SERVER.md) says how to use it.
+
+- **A process for each connection.** The main process only listens, and forks for everyone who comes. The new process opens the database
+  file for itself, and as [several programs](#several-programs) can share a file, nothing more is needed for a hundred clients. Every
+  one has its own memory limit, temporary file and settings, and a crash ends one connection. A connection takes 2 to 5 ms to open. The price is that each knows for
+  itself what it has verified and cached, though the pages of the file are in memory once for all.
+- **Two pairs of sockets** join the main process with the others. A byte on the way down stops the statement, and the end of it is the end of the server. A client that wants to stop a statement comes on a
+  connection of its own, with a number and a key. Its process sends both up, and the main one finds the statement they belong to.
+- **Between protocol and engine** stands `dialect`. It works on tokens: settings, cursors and `COPY` through the connection never reach the parser, and
+  `pg_catalog.` before a function disappears.
+- **Types of parameters.** A client may ask what `$1` is before it has a value. `asking` plans the statement with values that have no type
+  yet, and looks at which casts the binder puts around them.
+- **The catalog** of PostgreSQL is made when it is read, from the tables there are, and most of its tables are empty. Tables have numbers there, which come from their names, so
+  that they are the same in every process.
+- **`COPY` from a client** first goes to a file next to the database, because the reader of CSV starts in several places at once.
+- **Logins** use SCRAM-SHA-256, so the password is not sent, and the server proves that it knows it too.
+
+Each commit waits until it is on the disk, about 7 ms here, and the lock is held until then. So the server commits around 130 times a second, however many clients there are. Committing
+several transactions with one wait would be the next step.
 
 ## Parquet
 
@@ -476,7 +503,9 @@ kinds of processor.
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, `lists` list columns, their functions, lambdas and `unnest`, `structs` and `json` the same for those, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
 | `tests/several.py` | Writers that move money between accounts, readers, and programs that compact the file, all on one file at the same time. Every now and then one is killed. Nothing that was committed may be lost, the money must add up, and nobody may see half a change or go back to an earlier version. |
-| `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. |
+| `tests/server.py` | A client written for it says all that a driver could, and much that none would: logins, values of every type as text and in binary, transactions, `COPY`, cursors, stopping, broken messages. 100 connections move money while some are killed. Every edge case of SQL, asked through the server, must give what the shell gives. And what `psql`, SQLAlchemy and others ask about the catalog must have an answer. |
+| `tests/drivers.py` | The server with `psql`, psycopg, asyncpg and SQLAlchemy, a hundred connections at a time. |
+| `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. DuckDB has no savepoints, so it starts over and repeats what came before them. |
 | `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, that a file several times the size of it can be read, imported, changed and exported, and what is left when any of that cannot be written. And that deep nesting and long chains never run out of stack. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/regex.py` | Random patterns, options and texts, with patterns as constants and out of a column, compared with DuckDB. Also that what DuckDB refuses is refused. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |

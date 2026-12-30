@@ -1,0 +1,876 @@
+namespace bloodyduck
+
+// The process of one connection to the server. It has the database open like any other program and runs what the client
+// sends, one statement after the other. See `server.blood` for the processes, `wire.blood` for the messages,
+// `dialect.blood` for what is said in them, and `pgtypes.blood` for the values.
+
+/// A statement that the client has sent ahead, to run it with values later.
+struct Prepared {
+    name: str
+    sql: str
+    /// Nothing at all, or one statement.
+    work: Vec<Work> = []
+    /// How many values it takes, and the types that the client says they have, or 0.
+    oids: Vec<u32> = []
+    /// What it returns, if the client asked for that. It must be so when it runs.
+    told: Option<Vec<Type>> = .None
+}
+
+/// A statement with its values.
+struct Door {
+    name: str
+    of: Prepared
+    values: Vec<Given> = []
+    /// Which columns the client wants in binary: none, all by one, or one by one.
+    binary: Vec<bool> = []
+    /// The client has asked for the columns, so they go out with the first rows.
+    heading: bool = false
+    /// What is left of the rows if the client takes them in parts.
+    rest: Vec<Waiting> = []
+}
+
+/// Rows that wait, as messages.
+struct Waiting { parts: Vec<Vec<u8>> = [], part: u64 = 0, at: u64 = 0, names: Vec<Field> = [], tag: str = "" }
+
+/// Rows for a client that takes them in parts may take this much memory.
+const MOST_KEPT: u64 = 1 << 30
+
+linear struct Talk {
+    db: Db
+    w: Wire
+    ready: Vec<Prepared> = []
+    doors: Vec<Door> = []
+    cursors: Vec<(str, Waiting)> = []
+    /// Statements that came together are one transaction, which this client did not ask for.
+    implied: bool = false
+    /// Milliseconds that a statement may take.
+    timeout: u64 = 0
+    /// How the paths of the files begin that hold what the client sends, and how many there were.
+    own: str
+    sent: u64 = 0
+    /// After an error everything is skipped up to a Sync.
+    skipping: bool = false
+}
+
+/// Files that statements may use: all of them, or none but what tells the time zones.
+/// `own` is how the paths begin of files that this process has made itself.
+layer Files.Fenced(open: bool, move own: str): Files needs { Files } {
+    fn read(path: str) -> Vec<u8> fails { Error } { if !path.starts_with("/usr/share/") && !path.starts_with("/var/db/timezone/") { fence(open)? }; Files.read(path)? }
+    fn map(path: str) -> std.ReadMap fails { Error } { fence(open || path.starts_with(own))?; Files.map(path)? }
+    fn find(pattern: str) -> Vec<str> fails { Error } { fence(open)?; Files.find(pattern)? }
+    fn kind(path: str) -> Option<std.sys.FileKind> fails { Error } { fence(open)?; Files.kind(path)? }
+    fn names(path: str) -> Vec<str> fails { Error } { if !path.starts_with("/usr/share/") && !path.starts_with("/var/db/timezone/") { fence(open)? }; Files.names(path)? }
+    fn make_dir(path: str) -> bool fails { Error } { fence(open)?; Files.make_dir(path)? }
+    fn write(path: str, bytes: Vec<u8>) -> bool fails { Error } { fence(open)?; Files.write(path, bytes)? }
+    fn create(path: str) -> OutFile fails { Error } { fence(open || path.starts_with(own))?; Files.create(path)? }
+    ..
+}
+
+priv fn fence(open: bool) fails { Error } { if !open { fail Error.new("Permission Error: statements may not use files of the server; it allows that if it is started with -files") } }
+
+// ---------------------------------------------------------------- the beginning
+
+/// Settings that every client is told about at the start, and when they change.
+const TOLD: [str; 11] = ["server_version", "server_encoding", "client_encoding", "application_name", "DateStyle", "IntervalStyle", "TimeZone", "integer_datetimes", "standard_conforming_strings", "is_superuser", "session_authorization"]
+
+/// Reads the client's first messages. Nothing if it only came to stop a statement of another connection.
+priv fn Wire.greet(mut w: Wire, c: Caller) -> Option<Vec<(str, str)>> needs { std.os.Libc, Procs } fails { Error } {
+    loop {
+        let m = w.first()?
+        let code = std.bytes.load_u32_be(m, 0)
+        // It would like TLS, or Kerberos, which are both not there.
+        if code == 80877103 || code == 80877104 { w.out.push('N'); w.flush()?; continue }
+        if code == 80877102 {
+            if m.len() == 12 { let _ = std.os.Libc.write(c.up, m[4..12]) catch { std.os.Errno { .. } => 0 } }
+            return .None
+        }
+        if code >> 16 != 3 { fail Error.new("Protocol Error: this is a server for clients of PostgreSQL, with version 3 of its protocol") }
+        let words: Vec<str> = []
+        let from: u64 = 4
+        for i in 4..m.len() { if m[i] == 0 { words.push(std.text.from_utf8_lossy(m[from..i])); from = i + 1 } }
+        let out: Vec<(str, str)> = []
+        let odd: Vec<str> = []
+        let i: u64 = 0
+        while i + 1 < words.len() && words[i].len() > 0 {
+            if words[i].starts_with("_pq_.") { odd.push(words[i].clone()) } else { out.push((words[i].clone(), words[i + 1].clone())) }
+            i += 2
+        }
+        if code & 0xffff != 0 || odd.len() > 0 {
+            w.begin('v')
+            w.out.push_u32_be(196608)
+            w.out.push_u32_be(odd.len().to_u32())
+            for x in odd { w.text(x) }
+            w.end()
+        }
+        return .Some(out)
+    }
+}
+
+/// Serves one client until it leaves or the server ends.
+pub fn talk_to(c: Caller, o: Serving) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Files, Spill } {
+    let dir: Option<str> = try std.path.parent(o.path)
+    let name = ""
+    // Clients cannot guess it, as it would let them past the fence.
+    for b in std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return } { name.push_u64(b.to_u64() + 100) }
+    let own = std.path.join(if dir is .Some(d) && d.len() > 0 { d } else { "." }, ".bloodyduck-sent-$name-")
+    provide { Files.Fenced(o.files, own.clone()) } { talk(c, o, own) }
+}
+
+priv fn talk(c: Caller, o: Serving, own: str) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Files, Spill } {
+    let w = Wire { fd: c.fd, ctl: c.down, until: std.perf.now_ns() + 60000000000 }
+    // Notices when the other computer is gone, and does not wait to fill packets.
+    let _ = std.os.Libc.setsockopt(c.fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, std.os.SockOpt { value: 1 }, 4) catch { std.os.Errno { .. } => 0 }
+    let _ = std.os.Libc.setsockopt(c.fd, std.os.SOL_SOCKET, if std.os.linux() { 9 } else { 8 }, std.os.SockOpt { value: 1 }, 4) catch { std.os.Errno { .. } => 0 }
+    let t = Talk { db: new_db(), w: move w, own: own.clone() }
+    let problem = ""
+    try {
+        let hello = t.w.greet(c)?
+        if hello is .Some(params) {
+            if c.full { fail Error.new("Too Many Connections: the server has ${o.most} connections already, which is its limit") }
+            if o.password.len() > 0 { t.w.login(o.password)? }
+            let d = open_disk(o.path, o.readonly, mut t.db)?
+            match move std.mem.replace(mut t.db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+            if !o.readonly { keep_near(o.path) }
+            t.start(c, params)?
+            t.w.until = NONE
+            Spill.watch(c.down)
+            Spill.watch_peer(c.fd)
+            t.converse()?
+        }
+    } catch { Error { msg } => { problem = msg } }
+    Spill.watch(-1)
+    if problem.len() > 0 && problem != HUNG_UP { t.w.problem(true, problem, ""); t.w.until = std.perf.now_ns() + 5000000000; t.w.flush() catch { Error { .. } => {} } }
+    t.db.take_back()
+    t.db.trim()
+    match move std.mem.replace(mut t.db.disk, .None) { .Some(d) => d.close(), .None => {} }
+    let Talk { db, .. } = move t
+    db.close()
+    std.os.close(std.os.from_raw(c.fd)) catch { std.os.Errno { .. } => {} }
+}
+
+priv fn Talk.start(mut t: Talk, c: Caller, params: Vec<(str, str)>) needs { std.os.Libc, Procs, Files, Spill } fails { Error } {
+    for p in params {
+        let name = p.0.lower()
+        if name == "options" {
+            let words: Vec<str> = [x.clone() for x in p.1.split(" ") if x.len() > 0]
+            for i in 0..words.len() {
+                let x = if words[i].starts_with("--") { words[i][2..].clone() } else if words[i].starts_with("-c") && words[i].len() > 2 { words[i][2..].clone() } else if i > 0 && words[i - 1] == "-c" { words[i].clone() } else { "" }
+                let at = x.find("=") catch { _ => continue }
+                t.set(x[0..at].lower().replace("-", "_"), x[at + 1..].clone(), true)?
+            }
+        } else if name == "user" { t.db.user = p.1.clone(); t.db.knobs.push(("session_authorization", p.1.clone())) }
+        else if !one_of(name, ["database", "replication"]) { t.set(name, p.1.clone(), true)? }
+    }
+    t.w.begin('R')
+    t.w.out.push_u32_be(0)
+    t.w.end()
+    for name in TOLD { let v = t.knob(name.lower())?; t.w.setting(name, v) }
+    t.w.begin('K')
+    t.w.out.push_u32_be(c.id)
+    t.w.out.push_u32_be(c.key)
+    t.w.end()
+    t.rest()?
+}
+
+// ---------------------------------------------------------------- settings
+
+/// The value of a setting as it is now.
+priv fn Talk.knob(t: Talk, name: str) -> str needs { Spill } fails { Error } {
+    match name {
+        "timezone" => return zone_name(t.db.zone)
+        "lock_timeout" => return show_wait(t.db.patience.to_u64())
+        "statement_timeout" => return show_wait(t.timeout)
+        "transaction_read_only" => return if t.db.txn is .Some(x) && x.readonly { "on" } else { "off" }
+        _ => {}
+    }
+    for k in t.db.knobs { if k.0 == name { return k.1.clone() } }
+    knob(name) ?? fail Error.new("Catalog Error: there is no setting \"$name\"")
+}
+
+priv fn show_wait(n: u64) -> str { if n == 0 { "0" } else if n % 60000 == 0 { "${n / 60000}min" } else if n % 1000 == 0 { "${n / 1000}s" } else { "${n}ms" } }
+
+/// A time in milliseconds, as a number or with a unit.
+priv fn parse_ms(name: str, v: str) -> u64 fails { Error } {
+    let n: Option<u64> = try std.num.parse_u64(v.trim())
+    if n is .Some(x) { return x }
+    let bad = Error.new("Invalid Input Error: \"$v\" is not a time for $name; write one like 500ms or 1min")
+    let x = parse_span(v) ?? fail bad
+    if x.months != 0 || x.days != 0 || x.us < 0 { fail bad }
+    x.us.to_u64() / 1000
+}
+
+/// Changes a setting. `soft` leaves out those that are not known, for what a client says at the start.
+priv fn Talk.set(mut t: Talk, name: str, value: str, soft: bool) needs { Files, Spill } fails { Error } {
+    if one_of(name, ["memory_limit", "max_memory", "temp_directory"]) { fail Error.new("Permission Error: only whoever starts the server can choose $name") }
+    let known = knob(name)
+    if known.is_none() {
+        // Names with a point belong to extensions, and mean nothing to anyone else.
+        if soft || name.contains(".") { return }
+        fail Error.new("Catalog Error: there is no setting \"$name\"")
+    }
+    if is_fixed(name) { if soft { return }; fail Error.new("Catalog Error: the setting \"$name\" cannot be changed") }
+    let v = if same(value, "default") { known ?? "" } else { value.clone() }
+    match name {
+        "timezone" => t.db.zone = if same(value, "default") || same(value, "local") { t.db.home.clone() } else { find_zone(value, t.db.home)? }
+        "lock_timeout" => t.db.patience = parse_ms(name, v)?.to_i64()
+        "statement_timeout" => t.timeout = parse_ms(name, v)?
+        "client_encoding" => if !one_of(v.lower().replace("-", "").replace("'", ""), ["utf8", "unicode", "sql_ascii"]) { fail Error.new("Not implemented: the encoding \"$v\"; everything is UTF-8") }
+        _ => {
+            let at = t.db.knobs.find_index({ k => k.0 == name })
+            if at is .Some(i) { t.db.knobs[i].1 = v.clone() } else { t.db.knobs.push((name.clone(), v.clone())) }
+        }
+    }
+    for x in TOLD { if x.lower() == name && !soft { let now = t.knob(name)?; t.w.setting(x, now) } }
+}
+
+// ---------------------------------------------------------------- the messages
+
+/// Tells the client that it is its turn, and whether a transaction is open.
+priv fn Talk.rest(mut t: Talk) needs { std.os.Libc, Procs } fails { Error } {
+    t.w.begin('Z')
+    t.w.out.push(match t.db.txn { .None => 'I', .Some(x) => if x.broken { 'E' } else { 'T' } })
+    t.w.end()
+    t.w.flush()?
+}
+
+/// Reads the parts of a message.
+struct Message { b: Vec<u8>, at: u64 = 0 }
+
+priv fn short_message() -> Error { Error.new("Protocol Error: a message is shorter than it says") }
+
+priv fn Message.word(mut c: Message) -> str fails { Error } {
+    let from = c.at
+    while c.at < c.b.len() && c.b[c.at] != 0 { c.at += 1 }
+    if c.at == c.b.len() { fail short_message() }
+    c.at += 1
+    std.text.from_utf8(c.b[from..c.at - 1].to_vec()) catch { _ => fail Error.new("Invalid Input Error: the text is not in UTF-8") }
+}
+
+priv fn Message.u16(mut c: Message) -> u16 fails { Error } { if c.at + 2 > c.b.len() { fail short_message() }; c.at += 2; std.bytes.load_u16_be(c.b, c.at - 2) }
+priv fn Message.u32(mut c: Message) -> u32 fails { Error } { if c.at + 4 > c.b.len() { fail short_message() }; c.at += 4; std.bytes.load_u32_be(c.b, c.at - 4) }
+
+priv fn Talk.converse(mut t: Talk) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Files, Spill } fails { Error } {
+    loop {
+        let (kind, m) = t.w.next()?
+        if kind == 'X' { return }
+        if t.skipping && kind != 'S' { continue }
+        // What the client had sent to stop came too late for the statement before.
+        t.w.forget_stop()?
+        t.w.calm = false
+        let sql = ""
+        let c = Message { b: move m }
+        Spill.stop_at(if t.timeout == 0 { NONE } else { std.perf.now_ns() + t.timeout * 1000000 })
+        let done = try {
+            match kind {
+                'Q' => { sql = c.word()?; t.simple(sql)? }
+                'P' => t.prepare(mut c, mut sql)?
+                'B' => t.bind_door(mut c)?
+                'D' => t.describe(mut c)?
+                'E' => t.execute_door(mut c)?
+                'C' => {
+                    if c.b.len() == 0 { fail short_message() }
+                    let what = c.b[0]
+                    c.at = 1
+                    let name = c.word()?
+                    if what == 'S' { t.ready = [r.clone() for r in t.ready if r.name != name] } else { t.doors = [d.clone() for d in t.doors if d.name != name]; if name.len() > 0 { t.cursors = [x.clone() for x in t.cursors if x.0 != name] } }
+                    t.w.short('3')
+                }
+                'S' => { let had = t.skipping; t.skipping = false; t.finish(had)? }
+                'H' => t.w.flush()?
+                // What belongs to a COPY that has failed already.
+                'd' | 'c' | 'f' => {}
+                _ => fail Error.new("Protocol Error: the message \"${std.text.from_utf8_lossy([kind])}\" is not known here")
+            }
+        }
+        t.w.calm = true
+        if move done is .Err(e) {
+            let Error { msg } = move e
+            if msg == HUNG_UP { fail Error { msg } }
+            Spill.clear()
+            t.w.problem(false, msg, sql)
+            // Some clients wait for it before they say more.
+            t.w.flush()?
+            t.db.break_txn()
+            leave(mut t.db, true, false) catch { Error { .. } => {} }
+            // The client asked for nothing that would have to be rolled back.
+            if t.implied || kind == 'S' { t.implied = false; t.db.take_back(); t.db.trim(); leave(mut t.db, false, false) catch { Error { .. } => {} } }
+            t.skipping = !(kind is 'Q' | 'S')
+        }
+        if kind is 'Q' | 'S' {
+            if t.db.txn.is_none() { t.doors.clear(); t.cursors.clear() }
+            t.rest()?
+        }
+        Spill.stop_at(NONE)
+        t.w.push()?
+    }
+}
+
+/// Ends the transaction that the client did not ask for.
+priv fn Talk.finish(mut t: Talk, failed: bool) needs { std.sys.Fs, std.tasks.Tasks, Files } fails { Error } {
+    if !t.implied { return }
+    t.implied = false
+    if failed { t.db.take_back(); t.db.trim() } else { let _ = save_or_end(mut t.db, Stmt { kind: .Commit })?; let _ = t.db.keep() }
+    leave(mut t.db, false, false)?
+}
+
+/// A message with statements in it. Several are one transaction.
+priv fn Talk.simple(mut t: Talk, sql: str) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Files, Spill } fails { Error } {
+    let all = works(sql)?
+    if all.len() == 0 { t.w.short('I'); return }
+    for w in all {
+        if all.len() > 1 { t.imply(w)? }
+        let d = Door { name: "", of: Prepared { name: "", sql: sql.clone(), work: [w.clone()] }, heading: true }
+        t.run(mut d, NONE)?
+    }
+    t.finish(false)?
+}
+
+/// Starts a transaction for statements that came together, unless there is one or they are about transactions.
+priv fn Talk.imply(mut t: Talk, w: Work) fails { Error } {
+    if w.kind == .Run && one_of(w.tag, ["BEGIN", "COMMIT", "ROLLBACK", "CHECKPOINT", "VACUUM"]) {
+        // What came before BEGIN belongs to it, as in PostgreSQL.
+        t.implied = false
+        return
+    }
+    if t.db.txn.is_none() { t.db.begin(false)?; t.implied = true }
+}
+
+/// Parse: a statement for later.
+priv fn Talk.prepare(mut t: Talk, mut c: Message, mut sql: str) needs { std.os.Libc } fails { Error } {
+    let name = c.word()?
+    sql = c.word()?
+    let r = Prepared { name: name.clone(), sql: sql.clone(), work: works(sql)? }
+    if r.work.len() > 1 { fail Error.new("Parser Error: a prepared statement is one statement, not ${r.work.len()}") }
+    for _ in 0..c.u16()? { r.oids.push(c.u32()?) }
+    if r.work.len() == 1 {
+        let toks = r.work[0].toks.clone()
+        for j in 0..toks.len() { if toks[j].kind == .Open {
+            let x = toks[j].clone()
+            let n: Option<u64> = try std.num.parse_u64(x.text)
+            let k = n ?? 0
+            if k == 0 || k > 65535 { fail Error.new("Parser Error: values are written as $$1, $$2 and so on, not \"$$${x.text}\"") }
+            while r.oids.len() < k { r.oids.push(0) }
+            // To us an OID is any whole number. Clients that wrote it as one expect it to be sent as one.
+            if r.oids[k - 1] == 0 && toks.len() > j + 2 && toks[j + 1].text == "::" && toks[j + 2].kind == .Word && same(toks[j + 2].text, "oid") {
+                r.oids[k - 1] = if toks.len() > j + 3 && toks[j + 3].text == "[" { 1028 } else { 26 }
+            }
+        } }
+        // Mistakes in the grammar are reported now.
+        if r.work[0].toks.len() > 0 { let _ = parse_tokens(r.work[0].toks, r.sql, open_values_of(r))? }
+    }
+    if name.len() > 0 && t.ready.any({ x => x.name == name }) { fail Error.new("Catalog Error: the prepared statement \"$name\" already exists") }
+    t.ready = [x.clone() for x in t.ready if x.name != name]
+    t.ready.push(move r)
+    t.w.short('1')
+}
+
+priv fn open_values_of(r: Prepared) -> Vec<Given> { Vec.from_fn(r.oids.len(), { i => Given { name: "${i + 1}", value: open_param(i, type_of_oid(r.oids[i]) ?? (if r.oids[i] == 0 || r.oids[i] == 705 { .Null } else { .Str })) } }) }
+
+/// Bind: values for a statement.
+priv fn Talk.bind_door(mut t: Talk, mut c: Message) fails { Error } {
+    let name = c.word()?
+    let of = c.word()?
+    let i = t.ready.find_index({ r => r.name == of }) ?? fail Error.new("Catalog Error: the prepared statement \"$of\" does not exist")
+    let d = Door { name, of: t.ready[i].clone() }
+    let forms: Vec<bool> = []
+    for _ in 0..c.u16()? { forms.push(c.u16()? == 1) }
+    let n = c.u16()?.to_u64()
+    if n != d.of.oids.len() { fail Error.new("Protocol Error: the statement takes ${d.of.oids.len()} values, but there are $n") }
+    for k in 0..n {
+        let size = c.u32()?
+        let binary = if forms.len() == 0 { false } else if forms.len() == 1 { forms[0] } else if k < forms.len() { forms[k] } else { false }
+        let v: Option<[u8]> = .None
+        if size != 4294967295 {
+            if c.at + size.to_u64() > c.b.len() { fail short_message() }
+            c.at += size.to_u64()
+            v = .Some(c.b[c.at - size.to_u64()..c.at])
+        }
+        d.values.push(Given { name: "${k + 1}", value: param_value(d.of.oids[k], binary, v)? })
+    }
+    for _ in 0..c.u16()? { d.binary.push(c.u16()? == 1) }
+    t.doors = [x.clone() for x in t.doors if x.name != d.name]
+    t.doors.push(move d)
+    t.w.short('2')
+}
+
+/// Describe: what a statement takes and returns.
+priv fn Talk.describe(mut t: Talk, mut c: Message) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Files, Spill } fails { Error } {
+    if c.b.len() == 0 { fail short_message() }
+    c.at = 1
+    let door = c.b[0] != 'S'
+    let name = c.word()?
+    if door {
+        // A cursor is a portal as well.
+        if t.cursors.find_index({ x => x.0 == name }) is .Some(k) { put_heading(mut t.w, t.cursors[k].1.names, []); return }
+        let i = t.doors.find_index({ d => d.name == name }) ?? fail Error.new("Catalog Error: the portal \"$name\" does not exist")
+        // Nearly always it runs next, and then the columns go out with the rows.
+        if t.w.comes('E') { t.doors[i].heading = true; return }
+        let r = t.doors[i].of.clone()
+        let a = t.asked_of(r, t.doors[i].values.clone())?
+        if a.rows { put_heading(mut t.w, a.fields, t.doors[i].binary); t.doors[i].of.told = .Some([f.ty.clone() for f in a.fields]) } else { t.w.short('n') }
+        return
+    }
+    let i = t.ready.find_index({ r => r.name == name }) ?? fail Error.new("Catalog Error: the prepared statement \"$name\" does not exist")
+    let r = t.ready[i].clone()
+    let a = t.asked_of(r, open_values_of(r)) catch { Error { msg } => {
+        // Something that has to be known for planning is open. The types are then left to the client.
+        if !msg.contains("has no value") { fail Error { msg } }
+        let some: Vec<Given> = [Given { name: g.name.clone(), value: null_const(g.value.ty) } for g in open_values_of(r)]
+        t.asked_of(r, some)?
+    } }
+    for k in 0..r.oids.len() { if r.oids[k] is 0 | 705 && k < a.types.len() { t.ready[i].oids[k] = oid_of(a.types[k]) } }
+    let oids = t.ready[i].oids.clone()
+    t.w.begin('t')
+    t.w.out.push_u16_be(oids.len().to_u16())
+    for x in oids { t.w.out.push_u32_be(x) }
+    t.w.end()
+    if a.rows { put_heading(mut t.w, a.fields, []); t.ready[i].told = .Some([f.ty.clone() for f in a.fields]) } else { t.w.short('n') }
+}
+
+priv fn Talk.asked_of(mut t: Talk, r: Prepared, move values: Vec<Given>) -> Asked needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Files, Spill } fails { Error } {
+    if r.work.len() == 0 { return Asked {} }
+    let w = r.work[0]
+    match w.kind {
+        .Show => Asked { rows: true, fields: [Field { id: 0, name: w.name.clone(), ty: .Str }] }
+        .ShowAll => Asked { rows: true, fields: [Field { id: i, name: ["name", "setting", "description"][i].clone(), ty: .Str } for i in 0..3u64] }
+        .Fetch => {
+            let k = t.cursors.find_index({ x => x.0 == w.name }) ?? fail no_cursor(w.name)
+            Asked { rows: true, fields: t.cursors[k].1.names.clone() }
+        }
+        .Run => {
+            let s = parse_tokens(w.toks, r.sql, move values)?
+            if !(s.kind is .Query | .Explain | .ShowTables | .Insert | .Update | .Delete | .CreateTable) { return Asked { types: [g.value.ty.clone() for g in open_values_of(r)] } }
+            t.db.set_clock(time_now())
+            describe_open(mut t.db, s, [g.value.ty.clone() for g in open_values_of(r)])?
+        }
+        _ => Asked {}
+    }
+}
+
+priv fn put_heading(mut w: Wire, fields: Vec<Field>, binary: Vec<bool>) {
+    w.begin('T')
+    w.out.push_u16_be(fields.len().to_u16())
+    for i in 0..fields.len() {
+        let oid = oid_of(fields[i].ty)
+        w.text(fields[i].name)
+        w.out.push_u32_be(0)
+        w.out.push_u16_be(0)
+        w.out.push_u32_be(oid)
+        w.out.push_u16_be((size_of_oid(oid).to_i32() & 0xffff).to_u16())
+        w.out.push_u32_be(typmod_of(fields[i].ty).to_u32())
+        w.out.push_u16_be(if wants_binary(binary, i) { 1 } else { 0 })
+    }
+    w.end()
+}
+
+priv fn wants_binary(b: Vec<bool>, i: u64) -> bool { if b.len() == 1 { b[0] } else { i < b.len() && b[i] } }
+
+/// Execute: runs a statement, or goes on with it.
+priv fn Talk.execute_door(mut t: Talk, mut c: Message) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Files, Spill } fails { Error } {
+    let name = c.word()?
+    let most = c.u32()?.to_u64()
+    let i = t.doors.find_index({ d => d.name == name }) ?? fail Error.new("Catalog Error: the portal \"$name\" does not exist")
+    let d = t.doors[i].clone()
+    // Statements that come together without a Sync between them stand or fall together.
+    if d.of.work.len() > 0 && !t.w.comes('S') { t.imply(d.of.work[0])? }
+    t.run(mut d, if most == 0 { NONE } else { most })?
+    // Running COMMIT may have closed them all.
+    if t.doors.find_index({ x => x.name == name }) is .Some(k) { t.doors[k] = move d }
+}
+
+// ---------------------------------------------------------------- running
+
+/// Runs one statement for the engine. The rows go to `take`.
+priv fn run_kept(mut db: Db, s: Stmt, take: (Vec<Field>, move Vec<Chunk>) -> Result<(), Error>) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Files, Spill } fails { Error } {
+    enter(mut db, s, true)?
+    let ended = try save_or_end(mut db, s)
+    if ended is .Err(_) { leave(mut db, true, false) catch { Error { .. } => {} } }
+    if (match move ended { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }) { leave(mut db, false, false)?; return .None }
+    db.set_clock(time_now())
+    let got = try run_showing(mut db, s, { fields, move chunks, _ => take(fields, move chunks) })
+    // Rows of RETURNING only go out once the changes they are about are safe.
+    let kept = try leave(mut db, got.is_err(), false)
+    let o = match move got { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
+    match move kept { .Ok(_) => {}, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
+    if o.rel is .Some(r) { match take(r.fields, r.chunks.clone()) { .Ok(_) => {}, .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
+    o.changed
+}
+
+priv fn went(move r: Result<Option<u64>, Error>) -> Option<u64> fails { Error } { match move r { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
+
+priv fn no_wire() -> Wire { Wire { fd: -1, ctl: -1 } }
+
+/// Where rows go.
+struct Sender { heading: bool, binary: Vec<bool>, told: Option<Vec<Type>>, first: bool = true, rows: u64 = 0, keep: bool = false, kept: Waiting = Waiting {}, size: u64 = 0 }
+
+/// Rows as what the client was told they would be.
+priv fn as_told(move chunks: Vec<Chunk>, told: Vec<Type>) -> Vec<Chunk> fails { Error } {
+    let out: Vec<Chunk> = []
+    for c in move chunks {
+        if c.cols.len() == told.len() { for i in 0..c.cols.len() { if c.cols[i].ty != told[i] { c.cols[i] = cast(c.cols[i].arg(), told[i], false)? } } }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn Sender.take(mut k: Sender, mut w: Wire, fields: Vec<Field>, move chunks: Vec<Chunk>) needs { std.os.Libc, Procs, std.tasks.Tasks, Spill } fails { Error } {
+    if k.first {
+        k.first = false
+        if k.heading { put_heading(mut w, fields, k.binary) }
+        k.kept.names = fields.clone()
+    }
+    let ready = if k.told is .Some(t) { as_told(move chunks, t)? } else { move chunks }
+    let wide = Vec.from_fn(fields.len(), { i => wants_binary(k.binary, i) })
+    for x in stretches(ready, at_once()) {
+        for b in move row_parts(ready[x.0..x.1], wide)? {
+            if k.keep {
+                k.size += b.len()
+                if k.size > MOST_KEPT { fail Error.new("Out of Memory Error: the result is too big to be taken in parts; add a LIMIT, or take it as a whole") }
+                k.kept.parts.push(move b)
+            } else { w.out.push_bytes(b); w.push()? }
+        }
+        for c in ready[x.0..x.1] { k.rows += c.len }
+    }
+}
+
+/// Sends up to `most` of the rows that wait. Says how many, and whether there are more.
+priv fn Waiting.send(mut k: Waiting, mut w: Wire, most: u64) -> (u64, bool) needs { std.os.Libc, Procs } fails { Error } {
+    let n: u64 = 0
+    while k.part < k.parts.len() {
+        if k.at == k.parts[k.part].len() { k.parts[k.part] = []; k.part += 1; k.at = 0; continue }
+        if n == most { return (n, true) }
+        let to = k.at + 1 + std.bytes.load_u32_be(k.parts[k.part], k.at + 1).to_u64()
+        w.out.push_bytes(k.parts[k.part][k.at..to])
+        w.push()?
+        k.at = to
+        n += 1
+    }
+    (n, false)
+}
+
+priv fn no_cursor(name: str) -> Error { Error.new("Catalog Error: the cursor \"$name\" does not exist") }
+
+/// Runs the statement of a door and tells the client what came of it. At most `most` rows go out.
+priv fn Talk.run(mut t: Talk, mut d: Door, most: u64) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Files, Spill } fails { Error } {
+    if d.of.work.len() == 0 { t.w.short('I'); return }
+    if d.rest.len() > 0 {
+        let (n, more) = d.rest[0].send(mut t.w, most)?
+        if more { t.w.short('s') } else { t.w.tag("SELECT $n") }
+        return
+    }
+    let w = d.of.work[0].clone()
+    let heading = d.heading
+    d.heading = false
+    if t.db.txn is .Some(x) && x.broken && !(w.kind == .Run && one_of(w.tag, ["COMMIT", "ROLLBACK"])) { t.db.allow(Stmt { kind: .Query })? }
+    match w.kind {
+        .Run => {}
+        .Show | .ShowAll => {
+            let rows: Vec<Vec<str>> = []
+            if w.kind == .Show { rows.push([t.knob(w.name)?]) } else { for k in knobs() { rows.push([k.0.clone(), t.knob(k.0)?, ""]) } }
+            let names: Vec<str> = if w.kind == .Show { [w.name.clone()] } else { ["name", "setting", "description"] }
+            let r = table_of(names, [text_column([x[i].clone() for x in rows]) for i in 0..names.len()])
+            let k = Sender { heading, binary: d.binary.clone(), told: .None }
+            k.take(mut t.w, r.fields, r.chunks.clone())?
+            t.w.tag("SHOW")
+            return
+        }
+        .Set => t.set(w.name, w.value, false)?
+        .Reset => t.set(w.name, "default", false)?
+        .ResetAll | .Discard => {
+            t.db.knobs = [k.clone() for k in t.db.knobs if k.0 == "session_authorization"]
+            for name in ["timezone", "lock_timeout", "statement_timeout"] { t.set(name, "default", false)? }
+            if w.kind == .Discard { t.ready.clear(); t.doors.clear(); t.cursors.clear(); if t.db.txn.is_none() { t.db.drop_temp() } }
+        }
+        .Forget => t.ready = [r.clone() for r in t.ready if w.name.len() > 0 && r.name != w.name]
+        .CloseCursor => t.cursors = [c.clone() for c in t.cursors if w.name.len() > 0 && c.0 != w.name]
+        .Nothing => {}
+        .Declare => {
+            if t.db.txn.is_none() { fail Error.new("TransactionContext Error: a cursor only lives in a transaction; use BEGIN first") }
+            let s = parse_tokens(w.toks, d.of.sql, d.values.clone())?
+            if s.kind != .Query { fail Error.new("Parser Error: a cursor needs a query") }
+            let k = Sender { heading: false, binary: [], told: .None, keep: true }
+            let wire = no_wire()
+            let _ = run_kept(mut t.db, s, { fields, move chunks => try k.take(mut wire, fields, move chunks) })?
+            t.cursors = [c.clone() for c in t.cursors if c.0 != w.name]
+            t.cursors.push((w.name.clone(), k.kept.clone()))
+        }
+        .Fetch => {
+            let i = t.cursors.find_index({ x => x.0 == w.name }) ?? fail no_cursor(w.name)
+            if heading { put_heading(mut t.w, t.cursors[i].1.names, []) }
+            let (n, _) = t.cursors[i].1.send(mut t.w, w.count)?
+            t.w.tag("FETCH $n")
+            return
+        }
+        .CopyIn => { t.copy_in(w, d.of.sql)?; return }
+        .CopyOut => { t.copy_out(w, d.of.sql)?; return }
+    }
+    if w.kind != .Run { t.w.tag(w.tag); return }
+    let s = parse_tokens(w.toks, d.of.sql, d.values.clone())?
+    if s.kind == .Set { fail Error.new("Not implemented: PRAGMA through the server") }
+    if s.kind is .Savepoint | .RollbackTo | .Release && (t.implied || t.db.txn.is_none()) { fail Error.new("TransactionContext Error: savepoints only live in a transaction: no transaction is active") }
+    let k = Sender { heading, binary: d.binary.clone(), told: d.of.told.clone(), keep: most != NONE }
+    let returns = s.kind is .Query | .Explain | .ShowTables || s.returning.len() > 0
+    if heading && !returns { t.w.short('n'); k.heading = false }
+    let broken = t.db.txn is .Some(x) && x.broken
+    // A COMMIT or ROLLBACK without a transaction does nothing, as in PostgreSQL.
+    if s.kind is .Commit | .Rollback && t.db.txn.is_none() { t.w.tag(w.tag); return }
+    // And one in a transaction does not start another.
+    if s.kind == .Begin && t.db.txn.is_some() && !broken { t.w.tag(w.tag); return }
+    let wire = std.mem.replace(mut t.w, no_wire())
+    let r = try run_kept(mut t.db, s, { fields, move chunks => try k.take(mut wire, fields, move chunks) })
+    t.w = move wire
+    let changed = went(move r)?
+    if k.keep && returns {
+        let (n, more) = k.kept.send(mut t.w, most)?
+        d.rest = [k.kept.clone()]
+        if more { t.w.short('s'); return }
+        k.rows = n
+    }
+    let n = changed ?? k.rows
+    t.w.tag(match w.tag {
+        "SELECT" => "SELECT $n"
+        "INSERT" => "INSERT 0 $n"
+        "UPDATE" | "DELETE" | "COPY" => "${w.tag} $n"
+        "COMMIT" if broken => "ROLLBACK"
+        _ => w.tag.clone()
+    })
+}
+
+// ---------------------------------------------------------------- COPY
+
+/// Turns lines with tabs between the values and `\N` for NULL into CSV. What is left of the last line stays in `b`.
+priv fn lines_to_csv(mut b: Vec<u8>, delim: u8, mut out: Vec<u8>, last: bool) {
+    let i: u64 = 0
+    let done: u64 = 0
+    if last && b.len() > 0 && b[b.len() - 1] != '\n' { b.push('\n') }
+    loop {
+        // One line, whose end is not behind a backslash.
+        let to = i
+        while to < b.len() && b[to] != '\n' { to += if b[to] == '\\' { 2 } else { 1 } }
+        if to >= b.len() { break }
+        let line = b[i..to]
+        let k: u64 = 0
+        let first = true
+        if !(line.len() == 2 && line[0] == '\\' && line[1] == '.') {
+            loop {
+                if !first { out.push(',') }
+                first = false
+                if k + 1 < line.len() && line[k] == '\\' && line[k + 1] == 'N' && (k + 2 == line.len() || line[k + 2] == delim) { k += 2 } else {
+                    out.push('"')
+                    while k < line.len() && line[k] != delim {
+                        let c = line[k]
+                        if c == '\\' && k + 1 < line.len() {
+                            k += 1
+                            c = match line[k] { 'b' => 8u8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => line[k] }
+                        }
+                        if c == '"' { out.push('"') }
+                        out.push(c)
+                        k += 1
+                    }
+                    out.push('"')
+                }
+                if k >= line.len() { break }
+                k += 1
+            }
+            out.push('\n')
+        }
+        i = to + 1
+        done = i
+    }
+    b = b[done..].to_vec()
+}
+
+/// How a COPY in binary begins: this, some flags and the size of what else there is before the first row.
+const BINARY_MARK: [u8; 11] = ['P', 'G', 'C', 'O', 'P', 'Y', '\n', 255, '\r', '\n', 0]
+
+/// Turns rows in binary into CSV. What is left of the last row stays in `b`. True after the last one.
+priv fn binary_to_csv(mut b: Vec<u8>, oids: Vec<u32>, mut out: Vec<u8>, mut begun: bool) -> bool fails { Error } {
+    let bad = Error.new("Protocol Error: the data for COPY cannot be read")
+    let i: u64 = 0
+    if !begun {
+        if b.len() < 19 { return false }
+        if !std.bytes.starts_with(b, BINARY_MARK) { fail bad }
+        i = 19 + std.bytes.load_u32_be(b, 15).to_u64()
+        if b.len() < i { return false }
+        begun = true
+    }
+    let cell: Vec<u8> = []
+    let over = false
+    loop {
+        // Only whole rows are read.
+        if i + 2 > b.len() { break }
+        let n = std.bytes.load_u16_be(b, i)
+        if n == 65535 { over = true; break }
+        if n.to_u64() != oids.len() { fail bad }
+        let k = i + 2
+        let whole = true
+        for _ in oids {
+            if k + 4 > b.len() { whole = false; break }
+            let size = std.bytes.load_u32_be(b, k)
+            k += 4
+            if size != 4294967295 { k += size.to_u64() }
+            if k > b.len() { whole = false; break }
+        }
+        if !whole { break }
+        k = i + 2
+        for c in 0..oids.len() {
+            if c > 0 { out.push(',') }
+            let size = std.bytes.load_u32_be(b, k)
+            k += 4
+            if size == 4294967295 { continue }
+            cell.clear()
+            put_binary_as_text(mut cell, oids[c], b[k..k + size.to_u64()])?
+            k += size.to_u64()
+            out.push('"')
+            for x in cell { if x == '"' { out.push('"') }; out.push(x) }
+            out.push('"')
+        }
+        out.push('\n')
+        i = k
+    }
+    b = b[i..].to_vec()
+    over
+}
+
+/// COPY t FROM STDIN. What the client sends goes to a file first, because the readers of CSV begin in many places at once.
+priv fn Talk.copy_in(mut t: Talk, w: Work, sql: str) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Files, Spill } fails { Error } {
+    t.sent += 1
+    let path = "${t.own}${t.sent}"
+    let at = w.toks[0].at
+    let toks: Vec<Tok> = [Tok { kind: .Word, text: "copy", at }]
+    toks.append_cloned(w.toks[0..w.toks.len() - 1].to_vec())
+    toks.push(Tok { kind: .Word, text: "from", at })
+    toks.push(Tok { kind: .Text, text: path.clone(), at })
+    toks.push(Tok { kind: .End, text: "", at })
+    let s = parse_tokens(toks, sql, [])?
+    s.format = "csv"
+    s.header = .Some(w.copy.csv && w.copy.header)
+    s.delim = .Some(if w.copy.csv { w.copy.delim } else { ',' })
+    // Before the client sends anything it should know whether that will do.
+    catch_up(mut t.db)?
+    t.db.allow(s)?
+    let into = t.db.need(s.name)?
+    let oids: Vec<u32> = [oid_of(t.db.tables[into].cols[i].ty) for i in pick_columns(t.db.tables[into], s.names)?]
+    let how: u16 = if w.copy.binary { 1 } else { 0 }
+    t.w.begin('G')
+    t.w.out.push(how.to_u8())
+    t.w.out.push_u16_be(oids.len().to_u16())
+    for _ in oids { t.w.out.push_u16_be(how) }
+    t.w.end()
+    t.w.flush()?
+    let f = Files.create(path)?
+    let got = try {
+        let b: Vec<u8> = []
+        let head = !w.copy.csv && w.copy.header
+        let begun = false
+        let over = false
+        loop {
+            let (kind, m) = t.w.next()?
+            if kind == 'd' {
+                if w.copy.csv { Files.append(mut f, m)?; continue }
+                if over { continue }
+                b.push_bytes(m)
+                let out: Vec<u8> = []
+                if w.copy.binary { over = binary_to_csv(mut b, oids, mut out, mut begun)?; Files.append(mut f, out)?; continue }
+                lines_to_csv(mut b, w.copy.delim, mut out, false)
+                if head && out.len() > 0 { let end = out.find_index({ c => c == '\n' }) ?? 0; out = out[end + 1..].to_vec(); head = false }
+                Files.append(mut f, out)?
+            } else if kind == 'c' {
+                if w.copy.binary && (!begun || b.len() > 2) { fail Error.new("Protocol Error: the data for COPY ends in the middle of a row") }
+                if !w.copy.csv && !w.copy.binary { let out: Vec<u8> = []; lines_to_csv(mut b, w.copy.delim, mut out, true); Files.append(mut f, out)? }
+                break
+            } else if kind == 'f' { let c = Message { b: move m }; fail Error.new("Interrupted: the client ended the COPY: ${c.word()?}") }
+            else if !(kind is 'H' | 'S') { fail Error.new("Protocol Error: a COPY is not finished") }
+        }
+    }
+    if move got is .Err(e) { let Error { msg } = move e; Files.abandon(move f); fail Error { msg } }
+    Files.finish(move f)?
+    let r = try run_kept(mut t.db, s, { _, move c => c.clear(); Result.Ok(()) })
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} }
+    // Nobody should wonder what this file is.
+    let n = match move r { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error.new(msg.replace(path, "the data")) } }
+    t.w.tag("COPY ${n ?? 0}")
+}
+
+/// COPY ... TO STDOUT.
+priv fn Talk.copy_out(mut t: Talk, w: Work, sql: str) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Files, Spill } fails { Error } {
+    let s = parse_tokens(w.toks, sql, [])?
+    if s.kind != .Query { fail Error.new("Parser Error: COPY ... TO STDOUT needs a table or a query") }
+    let k = CopySender { form: w.copy }
+    // Out of `t` for a while, since the rows need both it and the database.
+    let wire = std.mem.replace(mut t.w, no_wire())
+    let r = try run_kept(mut t.db, s, { fields, move chunks => try k.take(mut wire, fields, move chunks) })
+    t.w = move wire
+    let _ = went(move r)?
+    if w.copy.binary { t.w.begin('d'); t.w.out.push_u16_be(65535); t.w.end() }
+    t.w.short('c')
+    t.w.tag("COPY ${k.rows}")
+}
+
+struct CopySender { form: CopyForm, first: bool = true, rows: u64 = 0 }
+
+priv fn CopySender.take(mut k: CopySender, mut w: Wire, fields: Vec<Field>, move chunks: Vec<Chunk>) needs { std.os.Libc, Procs, std.tasks.Tasks, Spill } fails { Error } {
+    let form = k.form
+    if k.first {
+        k.first = false
+        let how: u16 = if form.binary { 1 } else { 0 }
+        w.begin('H')
+        w.out.push(how.to_u8())
+        w.out.push_u16_be(fields.len().to_u16())
+        for _ in fields { w.out.push_u16_be(how) }
+        w.end()
+        if form.binary { w.begin('d'); w.out.push_bytes(BINARY_MARK); w.out.push_u64_be(0); w.end() }
+        if form.header {
+            w.begin('d')
+            if form.csv { w.out.push_bytes(csv_header(fields, form.delim)) } else {
+                for i in 0..fields.len() { if i > 0 { w.out.push(form.delim) }; put_copy_text(mut w.out, std.bytes.of_str(fields[i].name), form.delim) }
+                w.out.push('\n')
+            }
+            w.end()
+        }
+    }
+    for x in stretches(chunks, at_once()) {
+        let parts = std.tasks.par_map_dynamic(chunks[x.0..x.1], 1, { c => let b: Vec<u8> = []; if !is_stopping() { put_copy_rows(mut b, c, form) }; b })
+        Spill.check()?
+        for b in move parts { w.out.push_bytes(b); w.push()? }
+        for c in chunks[x.0..x.1] { k.rows += c.len }
+    }
+}
+
+/// Each row as a message of its own.
+priv fn put_copy_rows(mut out: Vec<u8>, c: Chunk, form: CopyForm) {
+    let args = [x.arg() for x in c.cols]
+    let oids = [oid_of(x.ty) for x in c.cols]
+    let cell: Vec<u8> = []
+    if form.binary {
+        // The same as the rows of a query but for the letter.
+        put_data_rows(mut out, c, Vec.filled<bool>(c.cols.len(), true))
+        let at: u64 = 0
+        while at < out.len() { out[at] = 'd'; at += 1 + std.bytes.load_u32_be(out, at + 1).to_u64() }
+        return
+    }
+    for i in 0..c.len {
+        out.push('d')
+        let from = out.len()
+        out.push_u32_be(0)
+        for k in 0..args.len() {
+            if k > 0 { out.push(form.delim) }
+            if args[k].ty == .Null || !args[k].is_valid(i) { if !form.csv { out.push_str("\\N") }; continue }
+            cell.clear()
+            put_pg_text(mut cell, args[k], i, oids[k])
+            if form.csv { quote(mut out, cell, form.delim, true) } else { put_copy_text(mut out, cell, form.delim) }
+        }
+        out.push('\n')
+        let n = (out.len() - from).to_u32()
+        out.put_u32_be(from, n)
+    }
+}
+
+priv fn put_copy_text(mut out: Vec<u8>, s: [u8], delim: u8) {
+    for c in s {
+        match c {
+            '\\' => out.push_str("\\\\"), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t")
+            _ => { if c == delim { out.push('\\') }; out.push(c) }
+        }
+    }
+}

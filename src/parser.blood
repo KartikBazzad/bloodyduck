@@ -55,6 +55,14 @@ pub fn tables_read(sql: str, move given: Vec<Given>) -> Vec<str> fails { Error }
     out
 }
 
+/// One statement whose text is taken apart already.
+pub fn parse_tokens(toks: Vec<Tok>, sql: str, move given: Vec<Given>) -> Stmt fails { Error } {
+    let p = Parser { toks: toks.clone(), src: sql.clone(), given }
+    let s = p.statement()?
+    if !p.at_end() { fail p.unexpected("the end of the statement") }
+    s
+}
+
 priv fn Parser.statements(mut p: Parser) -> Vec<Stmt> fails { Error } {
     let out: Vec<Stmt> = []
     loop {
@@ -262,7 +270,13 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         return Stmt { kind: .Begin, readonly }
     }
     if p.eat("commit") || p.eat("end") { p.txn_word(); return Stmt { kind: .Commit } }
-    if p.eat("rollback") || p.eat("abort") { p.txn_word(); return Stmt { kind: .Rollback } }
+    if p.eat("rollback") || p.eat("abort") {
+        p.txn_word()
+        if p.eat("to") { let _ = p.eat("savepoint"); return Stmt { kind: .RollbackTo, name: p.ident()? } }
+        return Stmt { kind: .Rollback }
+    }
+    if p.eat("savepoint") { return Stmt { kind: .Savepoint, name: p.ident()? } }
+    if p.eat("release") { let _ = p.eat("savepoint"); return Stmt { kind: .Release, name: p.ident()? } }
     if p.eat("reset") { return Stmt { kind: .Set, name: p.ident()?, value: "default", format: "reset" } }
     if p.eat("set") {
         let zone = p.eat2("time", "zone")
@@ -494,6 +508,7 @@ priv fn Parser.plain_type(mut p: Parser) -> Type fails { Error } {
     let ty: Type = match_type(w) ?? .Null
     if ty == .Null { fail Error.new("Not implemented: type ${w.upper()} is not supported") }
     if w == "double" { let _ = p.eat("precision") }
+    if w == "character" || w == "char" { let _ = p.eat("varying") }
     if (w == "timestamp" || w == "time") && p.eat("without") { p.need("time")?; p.need("zone")? }
     if (w == "timestamp" || w == "time") && p.is("with") && p.is_at(1, "time") && p.is_at(2, "zone") {
         if w == "time" { fail Error.new("Not implemented: type TIME WITH TIME ZONE is not supported") }
@@ -521,11 +536,11 @@ pub fn one_of(w: str, xs: [str]) -> bool {
 }
 
 pub fn match_type(w: str) -> Option<Type> {
-    if one_of(w, ["bigint", "int", "integer", "int8", "int4", "int2", "smallint", "tinyint", "long", "int64", "int32"]) { return .Some(.Int) }
+    if one_of(w, ["bigint", "int", "integer", "int8", "int4", "int2", "smallint", "tinyint", "long", "int64", "int32", "oid"]) { return .Some(.Int) }
     if one_of(w, ["double", "float", "real", "float8", "float4"]) { return .Some(.Float) }
-    if one_of(w, ["varchar", "text", "string", "char", "bpchar"]) { return .Some(.Str) }
+    if one_of(w, ["varchar", "text", "string", "char", "bpchar", "character", "name"]) { return .Some(.Str) }
     if one_of(w, ["boolean", "bool"]) { return .Some(.Bool) }
-    if w == "json" { return .Some(.Json) }
+    if w == "json" || w == "jsonb" { return .Some(.Json) }
     if w == "date" { return .Some(.Date) }
     if one_of(w, ["timestamp", "datetime"]) { return .Some(.Time) }
     if w == "timestamptz" { return .Some(.Zoned { of: [] }) }
@@ -854,7 +869,7 @@ pub fn Parser.table(mut p: Parser) -> From fails { Error } {
         f.name = p.ident()?
         if p.eat(".") {
             let schema = f.name.lower()
-            if !one_of(schema, ["main", "information_schema"]) { fail Error.new("Catalog Error: there is no schema \"${f.name}\"; tables are in main") }
+            if !one_of(schema, ["main", "information_schema", "pg_catalog"]) { fail Error.new("Catalog Error: there is no schema \"${f.name}\"; tables are in main") }
             f.name = p.ident()?
             if schema != "main" { f.schema = schema }
         }
@@ -1130,11 +1145,18 @@ priv fn Parser.sign(mut p: Parser) -> Expr fails { Error } {
     x
 }
 
+/// `e` as the type that follows.
+priv fn Parser.cast_to(mut p: Parser, move e: Expr, soft: bool) -> Expr fails { Error } {
+    // `'birds'::regclass` is the number of a table, and `oid::regclass` its name.
+    if p.toks[p.i].kind == .Word && is_reg_type(p.toks[p.i].text.lower()) { return Expr { op: .Call, text: p.ident()?.lower(), args: [move e] } }
+    Expr { op: .Cast, ty: p.type_name()?, args: [move e], flag: soft }
+}
+
 pub fn Parser.casts(mut p: Parser, move a: Expr) -> Expr fails { Error } {
     let e = move a
     loop {
         if p.is(".") && p.toks[p.i + 1].kind is .Word | .Quoted { p.i += 1; e = Expr { op: .Call, text: FIELD, qual: p.ident()?, args: [move e] }; continue }
-        if p.eat("::") { e = Expr { op: .Cast, ty: p.type_name()?, args: [move e] }; continue }
+        if p.eat("::") { e = p.cast_to(move e, false)?; continue }
         if !p.eat("[") { break }
         // l[2], l[2:3] and l[1:9:2]. `-` stands for an end that is left out.
         let from: Vec<Expr> = if p.is(":") { [] } else { [p.expr()?] }
@@ -1309,9 +1331,9 @@ pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
             p.i += 2
             let e = p.expr()?
             p.need("as")?
-            let ty = p.type_name()?
+            let x = p.cast_to(move e, soft)?
             p.need(")")?
-            return Expr { op: .Cast, ty, args: [move e], flag: soft }
+            return x
         }
         if p.is("x") && p.toks[p.i + 1].kind == .Text && p.toks[p.i].end == p.toks[p.i + 1].at {
             p.i += 1

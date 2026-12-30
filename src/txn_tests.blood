@@ -52,3 +52,69 @@ test "a long transaction keeps no more than two old versions of a table" {
         assert left == "[\"1000\",\"499500\"]"
     }
 }
+
+/// What the tables look like after ROLLBACK TO, compared with how they looked at the savepoint, and after all is rolled back.
+priv fn back_to_mark(before: str, after: str) -> bool needs { std.tasks.Tasks, Files, Spill } {
+    let db = Db.new()
+    let same_there = false
+    try {
+        let _ = run_all(mut db, "create table a as select 1 x; create table b as select 2 x; create table c as select 3 x")?
+        let start = picture(mut db)?
+        let _ = run_all(mut db, "begin; $before")?
+        let then = picture(mut db)?
+        let _ = run_all(mut db, "savepoint s; $after; savepoint t; $before")?
+        db.break_txn()
+        let _ = run_all(mut db, "rollback to s")?
+        same_there = picture(mut db)? == then
+        // The savepoint is still there, and what comes after it can be kept or taken back.
+        let _ = run_all(mut db, "$after; savepoint t; release t; rollback to savepoint s; $after; release savepoint s; rollback")?
+        same_there = same_there && picture(mut db)? == start
+    } catch { Error { .. } => same_there = false }
+    db.close()
+    same_there
+}
+
+priv fn picture(mut db: Db) -> str needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let out = ""
+    for name in [t.name.clone() for t in db.tables] { out = "$out $name ${run_all(mut db, "select * from $name")?}" }
+    out
+}
+
+test "ROLLBACK TO goes back to the savepoint and no further" {
+    provide { std.tasks.Tasks.Deterministic, Files.None, Spill.None } {
+        // Each of these leaves a, b and c as something that the next one can work with.
+        let steps = [
+            "select 1"
+            "insert into b values (9)"
+            "update b set x = x + 1; insert into a values (4)"
+            "delete from c; insert into c values (7); insert into b values (5)"
+            "drop table a; create table a as select 6 x; insert into b values (9)"
+            "drop table b; create table d as select 5 y; create table b as select 8 x; drop table d; update c set x = 0"
+            "alter table b add column z int default 3; alter table b drop column z; insert into b values (2)"
+        ]
+        for p in steps { for q in steps { assert back_to_mark(p, q) } }
+    }
+}
+
+/// How much is noted after many savepoints that are released, and the table after ROLLBACK.
+priv fn many_marks() -> (u64, str) needs { std.tasks.Tasks, Files, Spill } {
+    let db = Db.new()
+    let notes: u64 = 0
+    let out = ""
+    try {
+        let _ = run_all(mut db, "create table t as select range x from range(1000); begin")?
+        for _ in 0..50 { let _ = run_all(mut db, "savepoint a; insert into t values (1); savepoint b; update t set x = x + 1; release b; release a")? }
+        if db.txn is .Some(t) { notes = t.undo.len() }
+        out = run_all(mut db, "rollback; select count(*), sum(x) from t")?
+    } catch { Error { msg } => out = msg }
+    db.close()
+    (notes, out)
+}
+
+test "savepoints that are released leave no old versions behind" {
+    provide { std.tasks.Tasks.Deterministic, Files.None, Spill.None } {
+        let (notes, left) = many_marks()
+        assert notes == 2
+        assert left == "[\"1000\",\"499500\"]"
+    }
+}

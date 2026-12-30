@@ -33,6 +33,7 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | `DELETE FROM t [WHERE ...] [RETURNING ...]`, `TRUNCATE t` | |
 | `COPY t FROM 'file'`, `COPY t TO 'file'`, `COPY (SELECT ...) TO 'file'` | See [reading](#reading-files) and [writing](#writing-files) files |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Also around `CREATE` and `DROP` |
+| `SAVEPOINT a`, `ROLLBACK TO a`, `RELEASE a` | Takes back a part of a transaction. DuckDB does not have these |
 | `CHECKPOINT` or `VACUUM` | Rewrites the file without its gaps |
 | `SUMMARIZE`, `DESCRIBE`, `SHOW TABLES`, `EXPLAIN [ANALYZE]` | See [Looking around](#looking-around) |
 | `SET memory_limit = '2GB'`, `SET temp_directory = '...'` | `'none'` turns the limit off |
@@ -42,7 +43,7 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 Programs that use the [Python package](PYTHON.md#values-from-your-program) or the [C library](C.md) can leave values open, as `?`, `$1` or `$name`. They
 can stand wherever an expression can, and in a `LIMIT`, but not in a view or a `DEFAULT`.
 
-A failed statement inside a transaction leaves only one way on: ending the transaction.
+A failed statement inside a transaction leaves only one way on: ending the transaction, or going back to a savepoint.
 
 ### Several programs
 
@@ -87,7 +88,9 @@ select table_name, data_type from information_schema.columns where column_name =
 |---|---|
 | `SUMMARIZE t`, `SUMMARIZE SELECT ...` | Range, spread, quartiles and share of NULLs of each column |
 | `DESCRIBE t`, `DESCRIBE SELECT ...`, `PRAGMA table_info('t')` | Columns and their types |
-| `SHOW TABLES`, `information_schema.tables`, `.columns` and `.schemata` | What is in the database |
+| `SHOW TABLES`, `information_schema.tables`, `.columns`, `.views` and `.schemata` | What is in the database |
+| `pg_catalog`, as in `pg_class` and `pg_attribute`, `format_type(oid, n)`, `'birds'::regclass` | The same, for tools made for PostgreSQL. See [Server](SERVER.md) |
+| `version()`, `current_database()`, `current_schema()`, `current_user` | Where a query runs |
 | `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()` | The same, with the SQL that makes each one |
 | `EXPLAIN SELECT ...` | The plan |
 | `EXPLAIN ANALYZE SELECT ...` | Runs the query, and shows the time and rows of each step |
@@ -184,7 +187,7 @@ NULL. `PIVOT` finds the columns by itself, or takes them from `IN (...)`. Both `
 | `BIGINT` | `INT`, `INTEGER`, `SMALLINT`, `TINYINT` and others | Whole numbers of 64 bits. All smaller names mean this one |
 | `DOUBLE` | `FLOAT`, `REAL` | Floating point of 64 bits |
 | `DECIMAL(w, s)` | `NUMERIC` | Exact numbers of up to 38 digits, `s` of them after the point |
-| `VARCHAR` | `TEXT`, `STRING` | UTF-8 text |
+| `VARCHAR` | `TEXT`, `STRING`, `CHARACTER VARYING` | UTF-8 text |
 | `BOOLEAN` | `BOOL` | `true` or `false` |
 | `DATE` | | `date '2024-03-01'` |
 | `TIME` | `TIME WITHOUT TIME ZONE` | `time '18:30:00'`, with microseconds |
@@ -196,7 +199,7 @@ NULL. `PIVOT` finds the columns by itself, or takes them from `IN (...)`. Both `
 | `STRUCT(a INT, b VARCHAR)` | `ROW(a INT, b VARCHAR)` | [Structs](#structs): several values with names |
 | `TUPLE(INT, VARCHAR)` | | The same without names |
 | `MAP(VARCHAR, INT)` | | [Maps](#maps): any number of keys with their values |
-| `JSON` | | Any [JSON](#json) value, as text that is known to be valid |
+| `JSON` | `JSONB` | Any [JSON](#json) value, as text that is known to be valid |
 
 Numbers written with a point are DECIMAL, so `0.1 + 0.2` is exactly `0.3`. Division with `/` gives a DOUBLE,
 and `//` a whole number. Convert with `CAST(x AS type)` or `x::type`; `TRY_CAST` gives NULL instead of an
@@ -619,7 +622,7 @@ select upper(species) as loud, strftime(day, '%d %B %Y') as nice, time_bucket(in
 from birds order by id limit 2;
 ```
 
-`range` leaves its end out, and `generate_series` includes it.
+`range` leaves its end out, and `generate_series` includes it. In `FROM range(3) AS n` the column is called `n`, as is that of `unnest(l) AS n`.
 
 ## Aggregates
 
@@ -709,7 +712,7 @@ a fixed size, as in `INT[3]`. No UUID, ENUM, UNION or BIT, and no TIME with a ti
 **Time zones.** `AT TIME ZONE` takes a constant, not a column. A timestamp as text can have an offset, `Z` or `UTC`, but no other name of a zone.
 
 **Statements.** No indexes, constraints other than `NOT NULL`, sequences, macros, schemas, `ATTACH`, `PREPARE` and `EXECUTE`,
-`MERGE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING` or savepoints.
+`MERGE`, `ON CONFLICT`, `UPDATE ... FROM` or `DELETE ... USING`.
 
 **Queries.**
 - A subquery in the `ON` of a join cannot read the query around it. Neither can a recursive query, a `LIMIT` with a

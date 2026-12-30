@@ -1,3 +1,4 @@
+-- check
 select interval '';
 select interval 'x';
 select interval '1';

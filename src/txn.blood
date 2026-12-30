@@ -14,8 +14,12 @@ priv enum Undo {
     Dropped { at: u64, was: Table }
 }
 
+/// A place in a transaction to go back to: how many changes were noted when it was set.
+priv struct Savepoint { name: str, notes: u64, saves: bool }
+
 pub struct Txn {
     undo: Vec<Undo> = []
+    marks: Vec<Savepoint> = []
     /// It changed more than temporary tables.
     saves: bool = false
     readonly: bool = false
@@ -48,7 +52,12 @@ pub fn Db.keep(mut db: Db) -> bool {
 pub fn Db.take_back(mut db: Db) {
     let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
     let Txn { undo, .. } = move t
-    while undo.try_pop() is .Some(u) {
+    db.undo_to(mut undo, 0)
+}
+
+/// Takes back all but the first `n` changes.
+priv fn Db.undo_to(mut db: Db, mut undo: Vec<Undo>, n: u64) {
+    while undo.len() > n && undo.try_pop() is .Some(u) {
         match move u {
             .Added { at, groups, last } => {
                 db.tables[at].groups.truncate(groups - last.len())
@@ -61,7 +70,44 @@ pub fn Db.take_back(mut db: Db) {
     }
 }
 
-/// After an error, an open transaction accepts nothing but its end.
+/// Whether the open transaction has a savepoint, so that an error need not be its end.
+pub fn Db.has_marks(db: Db) -> bool { db.txn is .Some(t) && t.marks.len() > 0 }
+
+/// SAVEPOINT, ROLLBACK TO and RELEASE. Of several savepoints with one name, the last counts.
+pub fn Db.savepoint(mut db: Db, s: Stmt) -> str needs { Files } fails { Error } {
+    let .Some(t) = std.mem.replace(mut db.txn, .None) else { fail txn_error("savepoints only live in a transaction: no transaction is active") }
+    if s.kind == .Savepoint {
+        t.marks.push(Savepoint { name: s.name.clone(), notes: t.undo.len(), saves: t.saves })
+        db.txn = .Some(move t)
+        return "savepoint set"
+    }
+    let at = NONE
+    for k in 0..t.marks.len() { if same(t.marks[k].name, s.name) { at = k } }
+    if at == NONE { db.txn = .Some(move t); fail txn_error("there is no savepoint \"${s.name}\"") }
+    let notes = t.marks[at].notes
+    if s.kind == .RollbackTo {
+        db.undo_to(mut t.undo, notes)
+        t.saves = t.marks[at].saves
+        t.broken = false
+        // The savepoint itself stays.
+        t.marks.truncate(at + 1)
+        db.txn = .Some(move t)
+        db.trim()
+        return "rolled back to the savepoint"
+    }
+    t.marks.truncate(at)
+    // Changes that were noted only because of the savepoint are forgotten, or many savepoints would keep many old versions.
+    let later: Vec<Undo> = []
+    while t.undo.len() > notes && t.undo.try_pop() is .Some(u) { later.push(move u) }
+    while later.try_pop() is .Some(u) {
+        let extra = match u { .Added { at: a, .. } => t.covers(a, true), .Replaced { at: a, .. } => t.covers(a, false), _ => false }
+        if !extra { t.undo.push(move u) }
+    }
+    db.txn = .Some(move t)
+    "savepoint released"
+}
+
+/// After an error, an open transaction accepts nothing but its end, or going back to a savepoint.
 pub fn Db.break_txn(mut db: Db) {
     if db.txn is .Some(_) {
         let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
@@ -73,7 +119,7 @@ pub fn Db.break_txn(mut db: Db) {
 /// Refuses statements the open transaction, if there is one, does not allow.
 pub fn Db.allow(db: Db, s: Stmt) fails { Error } {
     let .Some(t) = db.txn else { return }
-    if t.broken { fail txn_error("the current transaction is aborted because a statement in it failed; use ROLLBACK") }
+    if t.broken && s.kind != .RollbackTo { fail txn_error("the current transaction is aborted because a statement in it failed; use ROLLBACK") }
     // Dropping a table that is not there changes nothing, and temporary ones are never saved.
     let at = db.find(s.name)
     let temp = s.temp || (at is .Some(i) && db.tables[i].temp)
@@ -85,7 +131,9 @@ pub fn Db.allow(db: Db, s: Stmt) fails { Error } {
 /// rows, so that another note would add nothing. This bounds what a long transaction keeps.
 priv fn Txn.covers(t: Txn, at: u64, rows: bool) -> bool {
     let k = t.undo.len()
-    while k > 0 {
+    // What was noted before a savepoint does not say how things were at the savepoint.
+    let first = if t.marks.len() > 0 { t.marks[t.marks.len() - 1].notes } else { 0 }
+    while k > first {
         k -= 1
         match t.undo[k] {
             .Created { at: a } | .Replaced { at: a, .. } => if a == at { return true }

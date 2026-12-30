@@ -100,6 +100,7 @@ def main():
         folder = tempfile.TemporaryDirectory()
         for f in sys.argv[2:] or sorted((ROOT / "tests/sql").glob("*.sql")):
             setup, *queries = pathlib.Path(f).read_text().split("-- check\n")
+            if not queries: sys.exit(f"{f} checks nothing: it has no line `-- check`")
             if stored:
                 files[setup] = f"{folder.name}/{len(files)}.bdb"
                 _, e, code = ours(files[setup], setup, write=True)

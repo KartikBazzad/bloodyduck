@@ -1,3 +1,4 @@
+-- check
 select 'é'::blob;
 select '\x'::blob;
 select '\xZZ'::blob;

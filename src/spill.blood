@@ -16,9 +16,12 @@ const LEAST: u64 = 1000
 
 /// The error of a statement that was stopped with Ctrl-C.
 pub const INTERRUPTED: str = "Interrupted"
+pub const TOO_LATE: str = "Interrupted: the statement took longer than statement_timeout allows"
 
 /// How often the running statement looks for Ctrl-C, in nanoseconds.
 const LOOK_EVERY: u64 = 10000000
+/// And how often it looks whether anyone is still there. What is short runs to its end in any case.
+const PEER_EVERY: u64 = 1000000000
 
 /// The memory limit and the temporary file of the running statement, and whether it should stop.
 pub shareable service Spill {
@@ -41,6 +44,10 @@ pub shareable service Spill {
     fn clear()
     /// Statements stop once there is something to read from `fd`. None is watched if it is negative.
     fn watch(fd: i32)
+    /// The statement stops at this time too, by `std.perf.now_ns`. `NONE` for no such time.
+    fn stop_at(ns: u64) {}
+    /// It stops when the other end of this socket is gone, as nobody waits for it any more. -1 for none.
+    fn watch_peer(fd: i32) {}
     /// A different number on every call, from 1. It tells the batches of a statement apart.
     fn ticket() -> u64
     /// Fails if the statement should stop. Cheap enough to call every few thousand rows.
@@ -94,6 +101,9 @@ pub layer Spill.Disk: Spill needs { std.os.Libc } {
     let watched: std.sync.Atomic<i32> = std.sync.Atomic.new(-1i32)
     let looked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let stopped: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    let end: std.sync.Atomic<u64> = std.sync.Atomic.new(NONE)
+    let peer: std.sync.Atomic<i32> = std.sync.Atomic.new(-1i32)
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let tickets: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     fn room() -> u64 { left_of(most.load(.Relaxed), taken.load(.Relaxed)) }
     fn limit() -> u64 { most.load(.Relaxed) }
@@ -114,18 +124,26 @@ pub layer Spill.Disk: Spill needs { std.os.Libc } {
     fn free(at: u64, size: u64) { space.with({ mut s => s.give(at, size) }) }
     fn used() -> u64 { space.with({ mut s => s.end }) }
     fn watch(fd: i32) { watched.store(fd, .Relaxed) }
+    fn stop_at(ns: u64) { end.store(ns, .Relaxed); seen.store(std.perf.now_ns(), .Relaxed) }
+    fn watch_peer(fd: i32) { peer.store(fd, .Relaxed) }
     fn ticket() -> u64 { tickets.fetch_add(1, .Relaxed) + 1 }
     fn check() fails { Error } {
         let fd = watched.load(.Relaxed)
-        if fd < 0 { return }
+        let last = end.load(.Relaxed)
+        if fd < 0 && last == NONE { return }
         let now = std.perf.now_ns()
         if stopped.load(.Relaxed) == 0 {
             if now.saturating_sub(looked.load(.Relaxed)) < LOOK_EVERY { return }
             looked.store(now, .Relaxed)
-            if !is_readable(fd) { return }
-            stopped.store(1, .Relaxed)
+            if fd >= 0 && is_readable(fd) { stopped.store(1, .Relaxed) } else if now >= last { stopped.store(2, .Relaxed) } else {
+                let other = peer.load(.Relaxed)
+                if other < 0 || now.saturating_sub(seen.load(.Relaxed)) < PEER_EVERY { return }
+                seen.store(now, .Relaxed)
+                if !is_gone(other) { return }
+                stopped.store(1, .Relaxed)
+            }
         }
-        fail Error.new(INTERRUPTED.clone())
+        fail Error.new(if stopped.load(.Relaxed) == 2 { TOO_LATE.clone() } else { INTERRUPTED.clone() })
     }
     fn clear() {
         taken.store(0, .Relaxed)
@@ -140,6 +158,15 @@ pub layer Spill.Disk: Spill needs { std.os.Libc } {
 pub fn is_stopping() -> bool needs { Spill } {
     let r: Result<(), Error> = try Spill.check()
     r.is_err()
+}
+
+/// Whether the other end of a socket is closed.
+priv fn is_gone(fd: i32) -> bool needs { std.os.Libc } {
+    // Linux only tells of an end that is half closed when it is asked for POLLRDHUP.
+    let how: i16 = if std.os.linux() { 0x2000 } else { std.os.POLLHUP }
+    let what = std.os.poll_batch(fd, how)
+    let n = std.os.Libc.poll(mut what, std.ffi.CNfds.from_u64(1), 0) catch { std.os.Errno { .. } => 0 }
+    n > 0 && what.items[0].revents != 0
 }
 
 priv fn is_readable(fd: i32) -> bool needs { std.os.Libc } {

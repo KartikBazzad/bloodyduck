@@ -54,7 +54,8 @@ priv fn changed_error() -> Error { Error.new("Conflict Error: another program ha
 /// Takes the lock, waiting for whoever has it, and then loads what they have saved. If `seen`, there must be nothing new.
 pub fn Disk.hold(mut d: Disk, mut db: Db, seen: bool) needs { std.sys.Fs, std.sys.Clock, Spill } fails { Error } {
     if d.held || d.readonly { return }
-    let until = std.sys.Clock.now().wrapping_add(db.patience.to_u64() * 1000000)
+    let start = std.sys.Clock.now()
+    let until = start.wrapping_add(db.patience.to_u64() * 1000000)
     let pause: i64 = 1
     loop {
         let got = try { std.sys.Fs.lock(d.fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
@@ -72,8 +73,9 @@ pub fn Disk.hold(mut d: Disk, mut db: Db, seen: bool) needs { std.sys.Fs, std.sy
         if now >= until { fail Error.new("IO Error: \"${d.path}\" is being written by another program, for longer than the ${db.patience.to_f64() / 1000.0} seconds that lock_timeout allows") }
         Spill.check()?
         std.time.sleep(std.time.millis(std.num.min(pause, ((until - now) / 1000000).to_i64() + 1)))
-        // Not all at the same time.
-        pause = std.num.min(pause * 2, 20 + (now / 1000 % 30).to_i64())
+        // Less and less often at first, but who has waited for long asks more often than who has just come.
+        let waited = (now - start) / 1000000
+        pause = if waited < 300 { std.num.min(pause * 2, 20 + (now / 1000 % 30).to_i64()) } else if waited < 1000 { 10 } else if waited < 2000 { 4 } else { 1 }
     }
     let before = d.version
     let r: Result<(), Error> = try {
@@ -105,7 +107,7 @@ priv fn changes_file(db: Db, s: Stmt) -> bool {
 /// Has to come before each statement: gets what other programs have saved, and the lock if it is needed. With `each`, the statement
 /// is saved by itself, and so taken back if that fails.
 pub fn enter(mut db: Db, s: Stmt, each: bool) needs { std.sys.Fs, std.sys.Clock, Spill } fails { Error } {
-    if s.kind is .Begin | .Commit | .Rollback | .Set { return }
+    if s.kind is .Begin | .Commit | .Rollback | .Savepoint | .RollbackTo | .Release | .Set { return }
     let seen = db.has_seen()
     let writes = false
     match move std.mem.replace(mut db.disk, .None) {
@@ -133,8 +135,8 @@ pub fn leave(mut db: Db, failed: bool, dirty: bool) needs { std.sys.Fs, std.task
         db.brief = false
         if failed || !db.can_commit() { db.take_back(); db.trim() } else if db.has_changes() { r = try { write_db(mut db, .Commit) catch { Error { msg } => fail Error.new(msg.replace("the transaction was rolled back", "nothing was changed").replace("the transaction is committed", "the change is saved")) } } } else { let _ = db.keep() }
     }
-    // A transaction in which something failed can only be ended, so others need not wait for that.
-    if db.txn is .Some(t) && t.broken { db.take_back(); db.trim(); db.txn = .Some(Txn { broken: true }) }
+    // A transaction in which something failed can only be ended, so others need not wait for that. Unless it has a savepoint.
+    if db.txn is .Some(t) && t.broken && !db.has_marks() { db.take_back(); db.trim(); db.txn = .Some(Txn { broken: true }) }
     if !db.has_changes() && !dirty && (db.txn.is_none() || !db.can_commit()) {
         match move std.mem.replace(mut db.disk, .None) {
             .None => {}
