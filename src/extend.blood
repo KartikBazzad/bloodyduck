@@ -1,0 +1,843 @@
+namespace bloodyduck
+
+// Extensions: programs that add functions, and functions for FROM such as readers of other file formats. LOAD starts
+// one and asks what it has. After that its functions are used like the others. The engine sends the arguments of many
+// rows at once to the standard input of the program, and it writes the results to its standard output.
+// docs/EXTENSIONS.md describes the messages. The processes are in `crew.blood`.
+//
+// A call cannot be worked out where it stands in an expression, as that has nowhere to wait and cannot fail halfway.
+// So `lift_calls` moves the calls out of the expressions of a plan into steps of their own, before it runs.
+
+/// Messages to an extension, and from it.
+const M_HELLO: u32 = 1
+const M_CALL: u32 = 2
+const M_OPEN: u32 = 3
+const M_READ: u32 = 4
+const M_CLOSE: u32 = 5
+const M_HAS: u32 = 101
+const M_COLUMN: u32 = 102
+const M_COLUMNS: u32 = 103
+const M_ROWS: u32 = 104
+const M_CLOSED: u32 = 105
+const M_FAILED: u32 = 199
+
+const PROTOCOL: u64 = 1
+
+/// How the values of a column travel.
+const W_BOOL: u64 = 1
+const W_INT: u64 = 2
+const W_FLOAT: u64 = 3
+const W_TEXT: u64 = 4
+const W_BYTES: u64 = 5
+
+/// How long a program may take to say what it has, in nanoseconds. Some load a lot first.
+const TIME_TO_START: u64 = 60000000000
+
+/// Rows that a function in FROM is asked for at a time.
+const FEED_ROWS: u64 = 61440
+
+/// `ty` is `.Null` if anything goes. `given` is the default, if there is one.
+pub struct ExtParam { name: str, ty: Type, given: Vec<Expr> = [] }
+
+pub struct ExtFunc {
+    name: str
+    params: Vec<ExtParam> = []
+    /// The last parameter can be there any number of times, also not at all.
+    many: bool = false
+    /// Different each time, like random().
+    random: bool = false
+    /// It wants to see rows with NULL too. Otherwise the result is NULL for them.
+    nulls: bool = false
+    ty: Type = .Null
+    about: str = ""
+    /// It belongs in FROM, and reads files with these endings.
+    table: bool = false
+    ends: Vec<str> = []
+}
+
+/// A program that LOAD has started. `gen` is a new number each time.
+pub struct Extension { name: str, program: str, version: str = "", about: str = "", gen: u64 = 0, funcs: Vec<ExtFunc> = [] }
+
+/// A call in FROM. `ask` is the message that opens it, and `cols` the columns that it has then.
+pub struct ExtFeed { at: u64, name: str, program: str, gen: u64, ask: Vec<u8>, cols: Vec<ColDef>, rows: u64 }
+
+// ---------------------------------------------------------------- messages
+
+priv fn message(kind: u32) -> Vec<u8> {
+    let m: Vec<u8> = []
+    m.push_bytes(MARK)
+    m.push_u32_le(kind)
+    m.push_u64_le(0)
+    m
+}
+
+priv fn seal(mut m: Vec<u8>) { let n = m.len() - HEAD; m.put_u64_le(8, n) }
+
+/// Everything starts at a multiple of 8.
+priv fn fill_up(mut m: Vec<u8>) { while m.len() % 8 != 0 { m.push(0) } }
+
+priv fn put_bytes(mut m: Vec<u8>, b: [u8]) { m.push_u64_le(b.len()); m.push_bytes(b); fill_up(mut m) }
+
+/// Takes a message apart.
+priv struct Mail { d: Vec<u8>, at: u64 = HEAD, from: str }
+
+priv fn Mail.bad(m: Mail) -> Error { Error.new("IO Error: the extension ${m.from} sent a message that is not complete") }
+
+priv fn Mail.num(mut m: Mail) -> u64 fails { Error } {
+    if m.d.len() - m.at < 8 { fail m.bad() }
+    m.at += 8
+    std.bytes.load_u64_le(m.d, m.at - 8)
+}
+
+/// `n` bytes and what fills them up. They start at the result.
+priv fn Mail.skip(mut m: Mail, n: u64) -> u64 fails { Error } {
+    let left = m.d.len() - m.at
+    if n > left { fail m.bad() }
+    let at = m.at
+    m.at += std.num.min((n + 7) / 8 * 8, left)
+    at
+}
+
+priv fn Mail.text(mut m: Mail) -> str fails { Error } {
+    let n = m.num()?
+    let at = m.skip(n)?
+    std.text.from_utf8_lossy(m.d[at..at + n])
+}
+
+/// Sends a message, and takes the answer if it is one of the kind `want`.
+priv fn ask_extension(who: u64, program: str, move m: Vec<u8>, want: u32, within: u64) -> Mail needs { Spill } fails { Error } {
+    let own = move m
+    seal(mut own)
+    let d = Spill.tell(who, own, within)?
+    let kind = std.bytes.load_u32_le(d, 4)
+    let out = Mail { d, from: short_name(program) }
+    if kind == M_FAILED {
+        // The program is as good as before.
+        Spill.dismiss(who)
+        let msg = out.text()?
+        fail Error.new(if msg.trim().len() == 0 { "Extension Error: ${out.from} has failed" } else { "Extension Error: ${msg.trim()}" })
+    }
+    if kind != want { fail Error.new("IO Error: the extension ${out.from} gave an answer to something else (${kind} instead of $want)") }
+    out
+}
+
+/// A copy of the program that knows what it is there for.
+priv fn hire_ready(program: str, gen: u64) -> u64 needs { Spill } fails { Error } {
+    let (who, fresh) = Spill.hire(program, gen)?
+    if fresh { let _ = ask_extension(who, program, hello(), M_HAS, TIME_TO_START)? }
+    who
+}
+
+priv fn hello() -> Vec<u8> {
+    let m = message(M_HELLO)
+    m.push_u64_le(PROTOCOL)
+    put_bytes(mut m, std.bytes.of_str("BloodyDuck $VERSION"))
+    m
+}
+
+// ---------------------------------------------------------------- columns
+
+/// How values of a type travel. Those that would need more explaining go as text: DECIMAL and INTERVAL
+/// as they are shown, and nested ones as JSON. The binder puts in casts for that.
+priv fn travels_as(ty: Type) -> Type { match ty { .Dec { .. } | .Span | .Null => .Str, .List { .. } | .Map { .. } | .Struct { .. } => .Json, _ => ty.clone() } }
+
+/// `e` as it travels.
+priv fn outward(move e: Expr) -> Expr fails { Error } { let to = travels_as(e.ty); coerce(move e, to)? }
+
+/// `e`, which has come from an extension, as a value of the type `ty`.
+priv fn inward(move e: Expr, ty: Type) -> Expr fails { Error } {
+    if ty is .List { .. } | .Map { .. } | .Struct { .. } { return coerce(coerce(move e, .Json)?, ty)? }
+    coerce(move e, ty)?
+}
+
+/// JSON is text to those who send it, and not trusted.
+priv fn arrives_as(ty: Type) -> Type { match ty { .Dec { .. } | .Span | .Null | .Json | .List { .. } | .Map { .. } | .Struct { .. } => .Str, _ => ty.clone() } }
+
+priv fn wire_kind(k: Kind) -> u64 { match k { .Bool => W_BOOL, .Float => W_FLOAT, .Str | .Json => W_TEXT, .Blob => W_BYTES, _ => W_INT } }
+
+priv fn send_column(mut m: Vec<u8>, a: Arg, name: str) {
+    put_bytes(mut m, std.bytes.of_str(name))
+    let kind = wire_kind(a.ty)
+    m.push_u64_le(kind)
+    m.push_u64_le(if a.valid.len() > 0 { 1 } else { 0 })
+    let n = a.len
+    if a.valid.len() > 0 { m.push_bytes(a.valid[0..n]); fill_up(mut m) }
+    if kind == W_BOOL { for i in 0..n { m.push(if a.is_valid(i) { a.bools[i] } else { 0 }) }; fill_up(mut m) }
+    else if kind == W_FLOAT { m.reserve(n * 8); for i in 0..n { m.push_u64_le(if a.is_valid(i) { a.floats[i].to_bits() } else { 0 }) } }
+    else if kind == W_INT { m.reserve(n * 8); for i in 0..n { m.push_u64_le(if a.is_valid(i) { a.ints[i].to_u64() } else { 0 }) } }
+    else {
+        let size: u64 = 0
+        m.reserve(n * 8 + 8)
+        m.push_u64_le(0)
+        for i in 0..n { if a.is_valid(i) { size += a.text(i).len() }; m.push_u64_le(size) }
+        m.reserve(size + 8)
+        for i in 0..n { if a.is_valid(i) { m.push_bytes(a.text(i)) } }
+        fill_up(mut m)
+    }
+}
+
+/// Takes a column of `n` values out of a message. Nothing in it is trusted.
+priv fn Mail.column(mut m: Mail, n: u64, ty: Type) -> Column fails { Error } {
+    let _ = m.text()?
+    let kind = m.num()?
+    if kind != wire_kind(ty.kind()) { fail Error.new("IO Error: the extension ${m.from} said that this is ${ty.name()}, and then sent something else") }
+    let c = Column { ty: ty.clone(), len: n }
+    if m.num()? != 0 {
+        let at = m.skip(n)?
+        let any = false
+        c.valid = [if x != 0 { 1u8 } else { any = true; 0u8 } for x in m.d[at..at + n]]
+        if !any { c.valid = [] }
+    }
+    if kind == W_BOOL {
+        let at = m.skip(n)?
+        c.bools = [if x != 0 { 1u8 } else { 0u8 } for x in m.d[at..at + n]]
+    } else if kind == W_INT || kind == W_FLOAT {
+        if n > m.d.len() { fail m.bad() }
+        let at = m.skip(n * 8)?
+        let d: [u8] = m.d
+        if kind == W_INT { c.ints = Vec.from_fn(n, { i => std.bytes.load_u64_le(d, at + i * 8).to_i64() }) } else { c.floats = Vec.from_fn(n, { i => f64.from_bits(std.bytes.load_u64_le(d, at + i * 8)) }) }
+        if ty == .Clock { for i in 0..n { if c.arg().is_valid(i) && (c.ints[i] < 0 || c.ints[i] > DAY_US) { fail Error.new("Out of Range Error: the extension ${m.from} sent a time that is not between 00:00 and 24:00") } } }
+    } else {
+        if n > m.d.len() { fail m.bad() }
+        let at = m.skip((n + 1) * 8)?
+        c.offs = Vec.with_capacity(n + 1)
+        let last: u64 = 0
+        for i in 0..n + 1 {
+            let x = std.bytes.load_u64_le(m.d, at + i * 8)
+            if x < last || x > LONGEST || (i == 0 && x != 0) { fail m.bad() }
+            last = x
+            c.offs.push(x.to_u32())
+        }
+        let from = m.skip(last)?
+        c.bytes = m.d[from..from + last].to_vec()
+        if ty != .Blob {
+            // Each value on its own, as two halves of a letter could also be next to each other.
+            let good = std.bytes.is_valid_utf8(c.bytes)
+            for i in 0..n { if c.offs[i].to_u64() < last && (c.bytes[c.offs[i]] & 192) == 128 { good = false } }
+            if !good { fail Error.new("Invalid Input Error: the extension ${m.from} sent text that is not UTF-8") }
+        }
+    }
+    c
+}
+
+// ---------------------------------------------------------------- LOAD
+
+/// `x` and `./x` are programs in this folder, and a name without quotes one called bloodyduck-name in the PATH.
+pub fn program_of(what: str, is_name: bool) -> str { if is_name { "bloodyduck-$what" } else if what.contains("/") { what.clone() } else { "./$what" } }
+
+priv fn is_fair_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 100 || is_reserved(s) || (s.byte(0) >= '0' && s.byte(0) <= '9') { return false }
+    for b in std.bytes.of_str(s) { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false } }
+    true
+}
+
+/// Whether the engine has a function of its own with this name.
+priv fn is_ours(db: Db, name: str) -> bool needs { std.tasks.Tasks, Files, Spill } {
+    if one_of(name, ["range", "generate_series", "unnest", "unlist", "glob", "describe", "summarize", "coalesce", "if", "cast", "try_cast", "extract", "interval", "exists", "any", "all", "row", "map", "struct", "list", "array", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"]) { return true }
+    if reads_csv(name) || reads_json(name) || reads_parquet(name) || name.starts_with("duckdb_") || name.starts_with("pragma_") || name.starts_with("pg_") { return true }
+    // Of an extension that was looked at before.
+    if db.find_extra(name, false).is_some() || db.find_extra(name, true).is_some() { return false }
+    for k in 0..2u64 {
+        let args: Vec<Expr> = if k == 0 { [] } else { [Expr { op: .Const, ty: .Null }] }
+        let c = Ctx {}
+        let r = try bind_alone(mut c, db, Expr { op: .Call, text: name.clone(), args })
+        match move r { .Ok(_) => { return true }, .Err(e) => { if e.msg != "Catalog Error: function \"$name\" does not exist" { return true } } }
+    }
+    false
+}
+
+/// Asks a program what it has.
+pub fn meet_extension(db: Db, program: str, gen: u64) -> Extension needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let (who, _) = Spill.hire(program, gen)?
+    let m = ask_extension(who, program, hello(), M_HAS, TIME_TO_START)?
+    Spill.dismiss(who)
+    let version = m.num()?
+    if version != PROTOCOL { fail Error.new("IO Error: ${m.from} is made for version $version of the protocol of extensions, and this is version $PROTOCOL") }
+    let x = Extension { name: m.text()?, program: program.clone(), version: m.text()?, about: m.text()?, gen }
+    if x.name.trim().len() == 0 { x.name = m.from.clone() }
+    let wrong = "Invalid Input Error: the extension ${x.name} has"
+    for _ in 0..m.num()? {
+        let f = ExtFunc { name: m.text()?.lower(), about: m.text()? }
+        let flags = m.num()?
+        f.table = flags & 1 != 0
+        f.random = flags & 2 != 0
+        f.nulls = flags & 4 != 0
+        f.many = flags & 8 != 0
+        if !is_fair_name(f.name) { fail Error.new("$wrong a function called \"${f.name}\"; names have letters, digits and _") }
+        if x.funcs.any({ o => o.name == f.name }) { fail Error.new("$wrong two functions called ${f.name}()") }
+        if is_ours(db, f.name) { fail Error.new("$wrong a function called ${f.name}(), and there is one already") }
+        let ty = m.text()?
+        if !f.table {
+            f.ty = read_type(ty) catch { Error { .. } => fail Error.new("$wrong ${f.name}(), which returns \"$ty\", and that is not a type") }
+        }
+        for _ in 0..m.num()? {
+            let p = ExtParam { name: m.text()?.lower(), ty: .Null }
+            let t = m.text()?
+            if !same(t, "any") { p.ty = read_type(t) catch { Error { .. } => fail Error.new("$wrong ${f.name}(), which takes \"$t\", and that is not a type") } }
+            if m.num()? != 0 {
+                let text = m.text()?
+                let e = read_value(db, text) catch { Error { .. } => fail Error.new("$wrong ${f.name}(), where the default of ${p.name} is $text, and that is not a value") }
+                p.given.push(if p.ty == .Null { move e } else { coerce(move e, p.ty)? })
+            }
+            if p.name.len() == 0 || f.params.any({ o => o.name == p.name }) { fail Error.new("$wrong ${f.name}(), with two parameters called \"${p.name}\"") }
+            f.params.push(move p)
+        }
+        for _ in 0..m.num()? {
+            let e = m.text()?.lower()
+            if !e.starts_with(".") { e = ".$e" }
+            if one_of(e, [".csv", ".tsv", ".parquet", ".json", ".ndjson", ".jsonl"]) || e.len() < 2 { fail Error.new("$wrong ${f.name}() for files that end in \"$e\", which are read without it") }
+            f.ends.push(move e)
+        }
+        if f.many && f.params.len() == 0 { fail Error.new("$wrong ${f.name}(), which takes any number of nothing") }
+        x.funcs.push(move f)
+    }
+    x
+}
+
+/// A constant written in SQL.
+priv fn read_value(db: Db, text: str) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let p = Parser { toks: lex(text)?, src: text.clone() }
+    let c = Ctx {}
+    let e = bind_alone(mut c, db, p.expr()?)?
+    if e.op != .Const || !p.at_end() { fail Error.new("") }
+    e
+}
+
+/// Puts an extension in the place of the one with its name or its program, if there is one.
+pub fn Db.add_extension(mut db: Db, move x: Extension) fails { Error } {
+    let keep: Vec<Extension> = [o.clone() for o in db.extras if o.program != x.program && !same(o.name, x.name)]
+    for o in keep { for f in o.funcs { if x.funcs.any({ g => g.name == f.name }) { fail Error.new("Catalog Error: the extension ${o.name} has a function ${f.name}() too") } } }
+    keep.push(move x)
+    db.extras = move keep
+}
+
+/// Extensions of DuckDB whose work is done without any here. So scripts that load them go on.
+pub fn is_built_in(name: str) -> bool { one_of(name.lower(), ["httpfs", "http", "https", "s3", "aws", "parquet", "json", "icu", "core_functions", "autocomplete"]) }
+
+pub fn load_extension(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if s.path.len() == 0 { return Outcome { note: "${s.name} is built in" } }
+    if db.guest { fail Error.new("Permission Error: clients cannot load extensions; the server does it when it starts, with -load") }
+    db.loads += 1
+    let x = meet_extension(db, s.path, db.loads)?
+    let note = "loaded ${x.name}${if x.version.len() > 0 { " ${x.version}" } else { "" }}, with ${std.text.join(["${f.name}()" for f in x.funcs], ", ")}"
+    db.add_extension(move x)?
+    Outcome { note }
+}
+
+/// `-load WHAT` on the command line: a program, or the name of one called bloodyduck-WHAT in the PATH.
+pub fn Db.load_program(mut db: Db, what: str) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let _ = load_extension(mut db, Stmt { kind: .Load, path: program_of(what, !what.contains("/") && !what.contains(".")) })?
+}
+
+pub fn Db.find_extra(db: Db, name: str, table: bool) -> Option<(u64, u64)> {
+    for i in 0..db.extras.len() { for k in 0..db.extras[i].funcs.len() { let f = db.extras[i].funcs[k]; if f.table == table && same(f.name, name) { return .Some((i, k)) } } }
+    .None
+}
+
+/// The function that reads files such as `path`.
+pub fn Db.reader_of(db: Db, path: str) -> Option<str> {
+    let p = path.lower()
+    let best = ""
+    let out: Option<str> = .None
+    for x in db.extras { for f in x.funcs { for e in f.ends { if p.ends_with(e) && e.len() > best.len() { best = e.clone(); out = .Some(f.name.clone()) } } } }
+    out
+}
+
+/// `f(a BIGINT, b VARCHAR := 'x', ...)`.
+priv fn ExtFunc.shown(f: ExtFunc) -> str {
+    let ps: Vec<str> = ["${p.name} ${if p.ty == .Null { "ANY" } else { p.ty.name() }}${if p.given.len() > 0 { " := ${show_expr(p.given[0])}" } else { "" }}" for p in f.params]
+    "${f.name}(${std.text.join(ps, ", ")}${if f.many { ", ..." } else { "" }})"
+}
+
+/// For duckdb_extensions() and duckdb_functions().
+pub fn extension_rows(db: Db) -> Vec<Vec<Option<str>>> { [[.Some(x.name.clone()), .Some("true"), .Some(x.program.clone()), .Some(x.version.clone()), .Some(x.about.clone())] for x in db.extras] }
+
+pub fn extension_functions(db: Db) -> Vec<Vec<Option<str>>> {
+    let out: Vec<Vec<Option<str>>> = []
+    for x in db.extras { for f in x.funcs {
+        out.push([.Some("main"), .Some(f.name.clone()), .Some(if f.table { "table" } else { "scalar" }), .Some("[${std.text.join([in_quotes(p.name) for p in f.params], ", ")}]"), if f.table { .None } else { .Some(f.ty.name()) }, .Some(f.shown()), .Some("true"), .Some(x.name.clone())])
+    } }
+    out
+}
+
+// ---------------------------------------------------------------- binding
+
+/// Puts the arguments in the order of the parameters, with the defaults of those that are not there.
+/// `args` are bound, and `names` what they were called.
+priv fn ExtFunc.arrange(f: ExtFunc, args: Vec<Expr>, names: Vec<str>) -> Vec<Expr> fails { Error } {
+    let slots: Vec<Vec<Expr>> = [[] for _ in f.params]
+    let rest: Vec<Expr> = []
+    let fixed = if f.many { f.params.len() - 1 } else { f.params.len() }
+    let named = false
+    for i in 0..args.len() {
+        if names[i].len() == 0 {
+            if named { fail bad("${f.name}() has a value after those with names") }
+            if i < fixed { slots[i].push(args[i].clone()) } else if f.many { rest.push(args[i].clone()) } else { fail bad("${f.name}() takes at most ${f.params.len()} argument${if f.params.len() == 1 { "" } else { "s" }}; it is ${f.shown()}") }
+            continue
+        }
+        named = true
+        let k = f.params.find_index({ p => same(p.name, names[i]) }) ?? fail bad("${f.name}() has no parameter \"${names[i]}\"; it is ${f.shown()}")
+        if k >= fixed || slots[k].len() > 0 { fail bad("${f.name}() gets \"${names[i]}\" twice; it is ${f.shown()}") }
+        slots[k].push(args[i].clone())
+    }
+    let out: Vec<Expr> = []
+    for k in 0..fixed {
+        if slots[k].len() > 0 { out.push(slots[k][0].clone()) } else if f.params[k].given.len() > 0 { out.push(f.params[k].given[0].clone()) } else { fail bad("${f.name}() needs \"${f.params[k].name}\"; it is ${f.shown()}") }
+    }
+    out.append_move(move rest)
+    for i in 0..out.len() {
+        let p = f.params[std.num.min(i, f.params.len() - 1)]
+        let e = out[i].clone()
+        if is_null_const(e) || e.ty == .Null { out[i] = null_const(if p.ty == .Null { .Str } else { p.ty.clone() }); continue }
+        if p.ty == .Null { continue }
+        if (p.ty is .Int | .Float | .Dec { .. }) && e.ty is .Str | .Json && e.op != .Const { fail bad("${f.name}() needs a number for \"${p.name}\", not ${e.ty.name()}") }
+        if p.ty.is_list() != e.ty.is_list() && !(e.ty is .Json) && p.ty != .Str { fail bad("${f.name}() needs ${p.ty.name()} for \"${p.name}\", not ${e.ty.name()}") }
+        out[i] = coerce(move e, p.ty)?
+    }
+    out
+}
+
+/// The names of the types, as the program gets them.
+priv fn type_names(args: Vec<Expr>) -> Vec<u8> { let m: Vec<u8> = []; for a in args { put_bytes(mut m, std.bytes.of_str(a.ty.name())) }; m }
+
+/// The arguments of a call, and their names.
+priv fn call_values(mut c: Ctx, db: Db, args: Vec<Expr>, s: Scope) -> (Vec<Expr>, Vec<str>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let out: Vec<Expr> = []
+    let names: Vec<str> = []
+    for a in args {
+        let named = a.op == .Call && a.text == NAMED
+        names.push(if named { a.qual.clone() } else { "" })
+        out.push(bind(mut c, db, if named { a.args[0] } else { a }, s)?)
+    }
+    (out, names)
+}
+
+/// A call of function `at` of an extension.
+pub fn bind_extension(mut c: Ctx, db: Db, e: Expr, at: (u64, u64), s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let x = db.extras[at.0]
+    let f = x.funcs[at.1]
+    let (args, names) = call_values(mut c, db, e.args, s)?
+    let own = f.arrange(args, names)?
+    let ty = f.ty.in_zone(db.zone)
+    let out = Expr { op: .Func, func: .Ext, ty: arrives_as(ty), text: f.name.clone(), qual: x.program.clone(), index: x.gen, int: if f.nulls { 1 } else { 0 }, flag: f.random, raw: type_names(own) }
+    for a in move own { out.args.push(outward(move a)?) }
+    inward(move out, ty)?
+}
+
+/// Asks the function `at` in FROM for its columns.
+pub fn Db.open_feed(mut db: Db, f: From, at: (u64, u64)) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let x = db.extras[at.0].clone()
+    let own = x.funcs[at.1].clone()
+    let c = Ctx {}
+    let given: Vec<Expr> = if f.list { [Expr { op: .Call, text: "list_value", args: f.args.clone() }] } else { f.args.clone() }
+    for o in f.opts { given.push(Expr { op: .Call, text: NAMED, qual: o.0.clone(), args: [o.1.clone()] }) }
+    let r = try call_values(mut c, db, given, Scope { fields: [], subqueries: false })
+    let (args, names) = match move r {
+        .Ok(x) => move x
+        .Err(e) => fail if e.msg.starts_with("Binder Error: column \"") { bad("the arguments of ${own.name}() must be constants, not columns of other tables") } else { e }
+    }
+    if c.pending.len() > 0 { fail bad("the arguments of ${own.name}() must be constants") }
+    let vals = own.arrange(args, names)?
+    let m = message(M_OPEN)
+    put_bytes(mut m, std.bytes.of_str(own.name))
+    m.push_u64_le(vals.len())
+    for v in vals {
+        let e = if calls_out(v) { const_of(eval_far(outward(v.clone())?, Batch { cols: [], len: 1, seed: Spill.ticket() })?.arg()) } else { fold(outward(fold(v.clone()))?) }
+        if e.op != .Const { fail bad("the arguments of ${own.name}() must be constants") }
+        send_column(mut m, splat(e, 1).arg(), v.ty.name())
+    }
+    let who = hire_ready(x.program, x.gen)?
+    let (cols, rows) = open_table(who, x.program, m)?
+    if db.feed_at(f.at).is_some() { fail bad("${own.name}() cannot be used here") }
+    db.feeds.push(ExtFeed { at: f.at, name: own.name.clone(), program: x.program.clone(), gen: x.gen, ask: m, cols, rows })
+    db.opened.push(std.sync.Atomic.new(who))
+}
+
+priv fn open_table(who: u64, program: str, ask: Vec<u8>) -> (Vec<ColDef>, u64) needs { Spill } fails { Error } {
+    let got = ask_extension(who, program, ask.clone(), M_COLUMNS, NONE)?
+    let cols: Vec<ColDef> = []
+    for _ in 0..got.num()? {
+        let name = got.text()?
+        let t = got.text()?
+        let ty = read_type(t) catch { Error { .. } => fail Error.new("Invalid Input Error: the extension ${got.from} has a column \"$name\" of the type \"$t\", and there is no such type") }
+        if cols.any({ c => same(c.name, name) }) { name = "${name}_${cols.len()}" }
+        cols.push(ColDef { name, ty: ty.stored() })
+    }
+    if cols.len() == 0 { fail Error.new("Invalid Input Error: the extension ${got.from} gives a table without columns") }
+    (cols, got.num()?)
+}
+
+priv fn Db.feed_at(db: Db, at: u64) -> Option<u64> { for i in 0..db.feeds.len() { if db.feeds[i].at == at { return .Some(i) } }; .None }
+
+/// The rows of a function in FROM as a plan.
+pub fn plan_feed(mut c: Ctx, db: Db, f: From) -> Plan fails { Error } {
+    let at = db.feed_at(f.at) ?? fail bad("${f.name}() cannot be used here")
+    if f.counted { fail Error.new("Not implemented: WITH ORDINALITY after ${f.name}()") }
+    let x = db.feeds[at]
+    let p = Plan { kind: .Feed, table: at, est: if x.rows == 0 { 10000.0 } else { x.rows.to_f64() } }
+    for i in 0..x.cols.len() {
+        p.fields.push(Field { id: c.id(), name: x.cols[i].name.clone(), ty: x.cols[i].ty.in_zone(db.zone), ndv: std.num.min(p.est, 1000.0) })
+        p.cols.push(i)
+    }
+    p
+}
+
+/// Tables that were opened to see their columns, and never read.
+pub fn Db.close_feeds(mut db: Db) needs { Spill } {
+    for x in db.left_open() { stop_reading(x.0, x.1) catch { Error { .. } => {} } }
+    db.feeds = []
+    db.opened = []
+}
+
+priv fn Db.left_open(db: Db) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for i in 0..db.feeds.len() {
+        let who = db.opened[i].swap(NONE, .AcqRel)
+        if who != NONE { out.push((who, db.feeds[i].program.clone())) }
+    }
+    out
+}
+
+priv fn stop_reading(who: u64, program: str) needs { Spill } fails { Error } {
+    let _ = ask_extension(who, program, message(M_CLOSE), M_CLOSED, 1000000000)?
+    Spill.dismiss(who)
+}
+
+// ---------------------------------------------------------------- moving calls into steps
+
+priv fn is_ext(e: Expr) -> bool { e.op == .Func && e.func == .Ext }
+
+pub fn calls_out(e: Expr) -> bool { is_ext(e) || e.args.any({ a => calls_out(a) }) || e.part.any({ a => calls_out(a) }) || e.order.any({ o => calls_out(o.expr) }) }
+
+priv fn Plan.calls_out(p: Plan) -> bool { p.exprs.any({ e => calls_out(e) }) || p.lkeys.any({ e => calls_out(e) }) || p.rkeys.any({ e => calls_out(e) }) || p.sort.any({ o => calls_out(o.expr) }) || p.kids.any({ k => k.calls_out() }) }
+
+/// Calls that go into the steps below one step of the plan.
+priv struct Lifting {
+    calls: Vec<Expr> = []
+    ids: Vec<u64> = []
+    /// In which of the steps, counted from 1, as the argument of a call can be another call.
+    levels: Vec<u64> = []
+}
+
+/// Moves the calls of functions of extensions out of all expressions.
+pub fn lift_calls(mut p: Plan) fails { Error } {
+    if !p.calls_out() { return }
+    let next: u64 = 1 << 40
+    lift_plan(mut p, mut next)?
+}
+
+priv fn lift_plan(mut p: Plan, mut next: u64) fails { Error } {
+    for i in 0..p.kids.len() { lift_plan(mut p.kids[i], mut next)? }
+    if p.kind == .Call { return }
+    if p.kind == .Filter && p.exprs.any({ e => calls_out(e) }) {
+        // Conditions that cost less come first.
+        let plain: Vec<Expr> = []
+        let late: Vec<Expr> = []
+        for e in std.mem.take(mut p.exprs) { if calls_out(e) { late.push(e.clone()) } else { plain.push(e.clone()) } }
+        if plain.len() > 0 {
+            let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
+            let fields = kid.fields.clone()
+            p.kids.push(Plan { kind: .Filter, exprs: plain, fields, est: std.num.max(p.est, 1.0), kids: [move kid] })
+        }
+        p.exprs = move late
+    }
+    if p.kind is .Join | .AsOf {
+        let one = Lifting {}
+        let two = Lifting {}
+        for e in mut p.lkeys { one.take_from(mut e, .None, p.kids[0], mut next)? }
+        for e in mut p.rkeys { two.take_from(mut e, .None, p.kids[1], mut next)? }
+        // What reads both sides has to wait until they are together.
+        let after: Vec<Expr> = []
+        let extra: Vec<Expr> = []
+        for e in std.mem.take(mut p.exprs) {
+            let x = e.clone()
+            if split_sides(mut x, mut one, mut two, p.kids[0], p.kids[1], mut next)? { extra.push(move x) }
+            else if p.kind == .Join && p.join is .Inner | .Cross { after.push(move x) }
+            else { fail Error.new("Not implemented: a function of an extension in the ON of an outer join that reads both of its sides") }
+        }
+        p.exprs = move extra
+        let r = p.kids.try_pop() ?? Plan { kind: .Rows }
+        let l = p.kids.try_pop() ?? Plan { kind: .Rows }
+        p.kids = [one.under(move l), two.under(move r)]
+        if after.len() > 0 {
+            let fields = p.fields.clone()
+            let est = p.est
+            let kid = std.mem.replace(mut p, Plan { kind: .Filter, exprs: after, fields, est })
+            p.kids.push(move kid)
+            lift_plan_here(mut p, mut next)?
+        }
+        return
+    }
+    lift_plan_here(mut p, mut next)?
+}
+
+/// The calls of a step with one input.
+priv fn lift_plan_here(mut p: Plan, mut next: u64) fails { Error } {
+    if p.kids.len() != 1 || !(p.exprs.any({ e => calls_out(e) }) || p.sort.any({ o => calls_out(o.expr) })) { return }
+    let l = Lifting {}
+    for e in mut p.exprs { l.take_from(mut e, .None, p.kids[0], mut next)? }
+    for o in mut p.sort { l.take_from(mut o.expr, .None, p.kids[0], mut next)? }
+    let kid = p.kids.try_pop() ?? Plan { kind: .Rows }
+    p.kids.push(l.under(move kid))
+    // What is worked out for a condition can be of use to the steps above it.
+    if p.kind == .Filter { for i in 0..p.kids[0].fields.len() { let f = p.kids[0].fields[i].clone(); if !has_id(p.fields, f.id) { p.fields.push(move f) } } }
+}
+
+/// Takes the calls out of a condition of a join, each on the side that has what it reads. False if one reads both.
+priv fn split_sides(mut e: Expr, mut one: Lifting, mut two: Lifting, l: Plan, r: Plan, mut next: u64) -> bool fails { Error } {
+    if !calls_out(e) { return true }
+    if is_ext(e) || e.op == .Case {
+        if covered(e, l.fields) { one.take_from(mut e, .None, l, mut next)?; return true }
+        if covered(e, r.fields) { two.take_from(mut e, .None, r, mut next)?; return true }
+        return false
+    }
+    for a in mut e.args { if !split_sides(mut a, mut one, mut two, l, r, mut next)? { return false } }
+    true
+}
+
+/// True for the rows in which none of the first `k` conditions of a CASE holds, and with `own` the next one does.
+priv fn branch_of(e: Expr, k: u64, own: bool, guard: Option<Expr>) -> Option<Expr> {
+    if k == 0 && !own { return guard.clone() }
+    let c = Expr { op: .Case, ty: .Bool, flag: true }
+    for i in 0..k { c.args.push(e.args[i * 2].clone()); c.args.push(Expr.bool_const(false)) }
+    if own { c.args.push(e.args[k * 2].clone()); c.args.push(Expr.bool_const(true)); c.args.push(Expr.bool_const(false)) } else { c.args.push(Expr.bool_const(true)) }
+    .Some(if guard is .Some(g) { Expr { op: .And, ty: .Bool, args: [g.clone(), move c] } } else { move c })
+}
+
+/// Replaces each call in `e` by a column. It is only made for rows in which `guard` holds. `below` is the input.
+priv fn Lifting.take_from(mut l: Lifting, mut e: Expr, guard: Option<Expr>, below: Plan, mut next: u64) fails { Error } {
+    if !calls_out(e) { return }
+    if e.op == .Case {
+        let pairs = if e.flag { (e.args.len() - 1) / 2 } else { e.args.len() / 2 }
+        for k in 0..pairs {
+            if calls_out(e.args[k * 2]) { l.take_from(mut e.args[k * 2], branch_of(e, k, false, guard), below, mut next)? }
+            if calls_out(e.args[k * 2 + 1]) { l.take_from(mut e.args[k * 2 + 1], branch_of(e, k, true, guard), below, mut next)? }
+        }
+        if e.flag { let last = e.args.len() - 1; if calls_out(e.args[last]) { l.take_from(mut e.args[last], branch_of(e, pairs, false, guard), below, mut next)? } }
+        return
+    }
+    for a in mut e.args { l.take_from(mut a, guard, below, mut next)? }
+    for a in mut e.part { l.take_from(mut a, guard, below, mut next)? }
+    for o in mut e.order { l.take_from(mut o.expr, guard, below, mut next)? }
+    if !is_ext(e) { return }
+    if contains_op(e, .Param) { fail Error.new("Not implemented: ${e.text}() in a lambda, as it is a function of an extension; use unnest() to get at the elements of the list") }
+    if contains_op(e, .Agg) || contains_op(e, .Window) || contains_op(e, .Unnest) { fail misplaced_call(e.text) }
+    let ty = e.ty.clone()
+    let name = e.text.clone()
+    if guard is .Some(g) { e.part = [g.clone()] }
+    if !is_random(e) {
+        for i in 0..l.calls.len() { if expr_eq(l.calls[i], e) { e = Expr { op: .Col, ty, index: l.ids[i], text: name }; return } }
+        // A condition further down may have needed it already.
+        if e.part.len() == 0 && made_below(below, e) is .Some(id) { e = Expr { op: .Col, ty, index: id, text: name }; return }
+    }
+    let ids: Vec<u64> = []
+    col_ids(e, mut ids)
+    let level: u64 = 0
+    for i in 0..l.ids.len() { if ids.contains(l.ids[i]) { level = std.num.max(level, l.levels[i]) } }
+    next += 1
+    l.ids.push(next)
+    l.levels.push(level + 1)
+    l.calls.push(std.mem.replace(mut e, Expr { op: .Col, ty, index: next, text: name }))
+}
+
+priv fn misplaced_call(name: str) -> Error { Error.new("Not implemented: $name() cannot be used here, as it is a function of an extension; work it out in a subquery first") }
+
+/// The column of a step below that has this very call. All steps in between pass their columns on.
+priv fn made_below(p: Plan, e: Expr) -> Option<u64> {
+    if p.kind == .Call { for i in 0..p.exprs.len() { if expr_eq(p.exprs[i], e) { return .Some(p.fields[p.fields.len() - p.exprs.len() + i].id) } } }
+    if p.kind is .Call | .Filter && p.kids.len() == 1 { made_below(p.kids[0], e) } else { .None }
+}
+
+/// The input with the steps for the calls on top of it.
+priv fn Lifting.under(l: Lifting, move kid: Plan) -> Plan {
+    let out = move kid
+    let level: u64 = 1
+    loop {
+        let mine: Vec<u64> = [i for i in 0..l.calls.len() if l.levels[i] == level]
+        if mine.len() == 0 { return out }
+        let p = Plan { kind: .Call, est: out.est, fields: out.fields.clone() }
+        for i in mine {
+            p.exprs.push(l.calls[i].clone())
+            p.fields.push(Field { id: l.ids[i], name: l.calls[i].text.clone(), ty: l.calls[i].ty.clone() })
+        }
+        p.kids.push(move out)
+        out = move p
+        level += 1
+    }
+}
+
+// ---------------------------------------------------------------- running
+
+/// Like `eval`, for expressions that are not part of a plan and may have calls of extensions in them.
+pub fn eval_far(e: Expr, b: Batch) -> Column needs { Spill } fails { Error } {
+    if !calls_out(e) { return eval(e, b)? }
+    let l = Lifting {}
+    let next: u64 = 1 << 40
+    let x = e.clone()
+    l.take_from(mut x, .None, Plan { kind: .Rows }, mut next)?
+    let own: Vec<Column> = []
+    let have: Vec<Field> = []
+    let level: u64 = 1
+    while own.len() < l.calls.len() {
+        for i in 0..l.calls.len() {
+            if l.levels[i] != level { continue }
+            let call = l.calls[i].clone()
+            locate(mut call, have)?
+            let c = run_call(call, Batch { cols: [o.arg() for o in own], len: b.len, seed: Spill.ticket() })?
+            own.push(move c)
+            have.push(Field { id: l.ids[i], name: call.text.clone(), ty: call.ty.clone() })
+        }
+        level += 1
+    }
+    locate(mut x, have)?
+    let c = Batch { cols: [o.arg() for o in own], len: b.len, seed: b.seed }
+    if x.op == .Col { return c.cols[x.index].to_column() }
+    eval(x, c)?
+}
+
+/// What the call `e` gives for the rows of `b`.
+pub fn run_call(e: Expr, b: Batch) -> Column needs { Spill } fails { Error } {
+    let n = b.len
+    let ids: Vec<u64> = []
+    col_ids(e, mut ids)
+    // The same for every row.
+    if ids.len() == 0 && !e.flag && e.part.len() == 0 && n > 1 {
+        let one = run_call(e, Batch { cols: [], len: 1, seed: b.seed })?
+        return gather(one.arg(), Vec.filled<u32>(n, 0))
+    }
+    let sel: Vec<u32> = []
+    let all = true
+    if e.part.len() > 0 {
+        sel = Vec.filled<u32>(n, 0)
+        sel.truncate(eval_filter(e.part[0], b, mut sel)?)
+        if sel.len() == 0 { return Column.nulls(e.ty, n) }
+        all = sel.len() == n
+    }
+    let some: Vec<Column> = if all { [] } else { gather_batch(b, sel) }
+    let part = if all { Batch { cols: b.cols.clone(), len: n, seed: b.seed } } else { Batch { cols: args_of(some), len: sel.len(), seed: b.seed } }
+    let own: Vec<Column> = [eval_own(a, part)? for a in e.args]
+    let args: Vec<Arg> = [pick(e.args[i], part, own[i]) for i in 0..own.len()]
+    // Rows with a NULL need no answer.
+    let less: Vec<Column> = []
+    if e.int == 0 && args.any({ a => a.valid.len() > 0 }) {
+        let good: Vec<u32> = [i.to_u32() for i in 0..part.len if args.all({ a => a.is_valid(i) })]
+        if good.len() == 0 { return Column.nulls(e.ty, n) }
+        if good.len() < part.len {
+            less = [gather(a, good) for a in args]
+            sel = if all { move good } else { [sel[i] for i in good] }
+            all = false
+        }
+    }
+    let m = message(M_CALL)
+    put_bytes(mut m, std.bytes.of_str(e.text))
+    let rows = if all { n } else { sel.len() }
+    m.push_u64_le(rows)
+    m.push_u64_le(args.len())
+    let names = Mail { d: e.raw.clone(), at: 0, from: e.text.clone() }
+    for i in 0..args.len() { send_column(mut m, if less.len() > 0 { less[i].arg() } else { args[i] }, names.text()?) }
+    let who = hire_ready(e.qual, e.index)?
+    let got = ask_extension(who, e.qual, move m, M_COLUMN, NONE)?
+    let count = got.num()?
+    if count != rows { fail Error.new("Invalid Input Error: ${e.text}() of the extension ${got.from} got $rows rows and gave $count") }
+    let c = got.column(rows, e.ty)?
+    Spill.dismiss(who)
+    if all { return c }
+    let back = Vec.filled<u32>(n, NO_ROW)
+    for i in 0..sel.len() { back[sel[i]] = i.to_u32() }
+    gather_or_null(c.arg(), back)
+}
+
+/// Reads the rows of a function in FROM. They stay in memory if there is room. Stops after `stop` rows.
+pub fn read_feed(p: Plan, db: Db, stop: u64, keep: u64) -> Vec<Chunk> needs { Spill } fails { Error } {
+    let f = db.feeds[p.table]
+    let who = db.opened[p.table].swap(NONE, .AcqRel)
+    if who == NONE {
+        // It runs a second time, as the query around it does.
+        who = hire_ready(f.program, f.gen)?
+        let (cols, _) = open_table(who, f.program, f.ask)?
+        let same_cols = cols.len() == f.cols.len()
+        for i in 0..std.num.min(cols.len(), f.cols.len()) { if cols[i].name != f.cols[i].name || cols[i].ty != f.cols[i].ty { same_cols = false } }
+        if !same_cols { fail Error.new("IO Error: ${f.name}() has other columns than a moment ago") }
+    }
+    let out: Vec<Chunk> = []
+    let size: u64 = 0
+    let total: u64 = 0
+    let cur: Vec<Column> = []
+    let n: u64 = 0
+    let over = false
+    while !over {
+        Spill.check()?
+        let most = std.num.min(FEED_ROWS, if stop == NONE { FEED_ROWS } else { std.num.max(stop - total - n, 1) })
+        let m = message(M_READ)
+        m.push_u64_le(most)
+        m.push_u64_le(p.cols.len())
+        for c in p.cols { m.push_u64_le(c) }
+        let got = ask_extension(who, f.program, move m, M_ROWS, NONE)?
+        let rows = got.num()?
+        if rows > most * 16 { fail Error.new("Invalid Input Error: ${f.name}() of the extension ${got.from} was asked for $most rows and gave $rows") }
+        over = rows == 0
+        if rows > 0 {
+            let cols: Vec<Column> = []
+            for i in 0..p.cols.len() {
+                let ty = p.fields[i].ty
+                let c = got.column(rows, arrives_as(ty))?
+                if ty is .List { .. } | .Map { .. } | .Struct { .. } { let j = cast(c.arg(), .Json, false)?; c = move j }
+                if c.ty != ty || ty is .Zoned { .. } { let x = cast(c.arg(), ty, false)?; c = move x }
+                cols.push(move c)
+            }
+            if n == 0 { cur = move cols } else { for i in 0..cols.len() { cur[i].append(cols[i].arg()) } }
+            n += rows
+        }
+        let full = stop != NONE && total + n >= stop
+        // Parts that are too small would each cost as much as a large one.
+        if n > 0 && (over || full || n >= FEED_ROWS) {
+            let c = Chunk { len: n, cols: std.mem.take(mut cur) }
+            total += n
+            n = 0
+            let cost = c.cost()
+            if keep != NONE && size + cost > keep && c.cols.len() > 0 { out.push((move c).to_temp()?) } else { size += cost; out.push(move c) }
+        }
+        if full && !over { stop_reading(who, f.program)?; return out }
+    }
+    Spill.dismiss(who)
+    out
+}
+
+// ---------------------------------------------------------------- tests
+
+test "columns survive the way" {
+    let cols = [
+        Column { ty: .Int, len: 3, ints: [1, -5, 9223372036854775807], valid: [1, 0, 1] },
+        Column { ty: .Float, len: 3, floats: [0.5, -0.0, 1e300] },
+        Column { ty: .Bool, len: 3, bools: [1, 0, 1], valid: [1, 1, 0] },
+        Column { ty: .Str, len: 3, offs: [0, 2, 2, 5], bytes: b"abxyz".to_vec() },
+        Column { ty: .Str, len: 3, offs: [0, 1, 3], bytes: b"xyz".to_vec(), codes: [1, 0, 1] },
+    ]
+    let m = message(M_COLUMN)
+    for c in cols { send_column(mut m, c.arg(), c.ty.name()) }
+    seal(mut m)
+    assert m.len() % 8 == 0 && std.bytes.load_u64_le(m, 8) == m.len() - HEAD
+    let r = Mail { d: m.clone(), from: "x" }
+    for c in cols {
+        let got = r.column(3, c.ty)?
+        for i in 0..3u64 {
+            let ok = c.arg().is_valid(i)
+            assert ok == got.arg().is_valid(i)
+            if ok && c.ty == .Str { assert c.arg().text(i).to_vec() == got.arg().text(i).to_vec() }
+            if ok && c.ty == .Int { assert c.ints[i] == got.ints[i] }
+        }
+    }
+    assert r.at == m.len()
+    // Cut off anywhere, it is refused.
+    for n in HEAD..m.len() {
+        let r = Mail { d: m[0..n].to_vec(), from: "x" }
+        let bad = false
+        for c in cols { let x = try r.column(3, c.ty); if x.is_err() { bad = true; break } }
+        assert bad || n > m.len() - 8
+    }
+}
+
+test "names of programs and functions" {
+    assert program_of("geo", true) == "bloodyduck-geo" && program_of("a.py", false) == "./a.py" && program_of("/x/a", false) == "/x/a" && short_name("/x/a b") == "a b"
+    assert is_fair_name("a_1") && !is_fair_name("1a") && !is_fair_name("select") && !is_fair_name("a-b") && !is_fair_name("")
+}

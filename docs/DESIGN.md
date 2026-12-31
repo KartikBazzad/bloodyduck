@@ -113,6 +113,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
 | `keys` `merge` | [Indexes and keys](#indexes-and-keys); ON CONFLICT and MERGE |
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
+| `recipes` `extend` `crew` | [Functions of your own](#functions-of-your-own): written in SQL, those of extensions, and the programs that these are |
 | `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
 | `library` `arrow` `given` | [The library](#the-library), results as Arrow arrays, and tables that come in as such |
 | `share` | Several programs on one file: the lock, and finding what others have saved |
@@ -120,7 +121,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `dialect` `asking` `pgtypes` `pgcatalog` `login` | What PostgreSQL has and we do not: settings, types of parameters, its types and catalog, passwords |
 | `host` | What the program and the library need from the machine: memory, the clock, saving |
 
-`lib/` has the C side of the library, and `python/` the package on top of it.
+`lib/` has the C side of the library, `python/` the package on top of it, and `extensions/` what helps to write extensions.
 
 ## Storage
 
@@ -282,6 +283,25 @@ A view is kept as its text and planned again each time, so it follows changes to
 and its kin run one aggregate for each set of columns. If the input is more than a table with a filter, such as a join,
 it is worked out once and kept for all of them. `corr`, `regr_*`, `skewness` and others
 are formulas over simpler aggregates, which share their sums.
+
+## Functions of your own
+
+**In SQL.** A function is kept as its text, like a view. Before a statement is planned, each call is replaced by the body. The parameters
+become holes, and what fills them is bound first and apart, with the names that the caller knows. The body is bound with none of these names. So no
+column can be mistaken for another, and an argument that is a subquery or `random()` is worked out once.
+
+**Extensions** are programs, not libraries that are loaded into this one. A crash there is an error message here, any language will do, and nothing
+depends on the memory layout of this version. What it costs is a copy of each column through a pipe, about 20 ns for a call.
+
+An expression cannot wait for another program, nor fail halfway through a vector. So once the plan is made, every call moves out into a step of its own below
+the one that uses it, `CALL` in `EXPLAIN`, which adds a column. Calls inside of arguments go into a step further down. One in a branch of `CASE` takes the conditions before it along, and is only made for rows in which these hold.
+Conditions with calls run after all others. Equal calls share a column, unless they are volatile.
+
+`crew.blood` keeps the programs. A worker takes one that has nothing to do, or starts another, and gives it back after the answer. While it waits, it looks for Ctrl-C and the
+end of the client. A program that fails to answer as it should is stopped and never used again. Those that wait end when their input does, which happens
+whatever way this program ends. All that comes from one is checked: lengths, types, order of offsets, UTF-8.
+
+A function in `FROM` is opened while the statement is planned, as its columns have to be known, and read when it runs. Its rows go where those of any operator go that has to be read to its end, to memory or the temporary file.
 
 ## Transactions
 
@@ -567,8 +587,9 @@ kinds of processor.
 | `tests/remote.py` | Files from the web and from S3 against the same files on the disk. Its servers know no ranges, send you elsewhere, break off, are busy or slow, or give a file that changes; its S3 checks every signature and answers in pages. Also which bytes a query asks for, that it asks for none twice, that keys show up nowhere, Ctrl-C, and the same queries in DuckDB. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
-| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 2,877 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |
-| `tests/docs.py` | Runs every example in the guide, the reference and the pages for Python and C, compares the output that is shown, and checks that the reference names every function. |
+| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 3,124 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |
+| `tests/extensions.py` | 35 kinds of queries in which a function of an extension must give what the same formula gives in SQL, with much and little memory. Values of every type there and back. Programs that end, hang, or send messages that are cut off, too long, or of the wrong kind. That none is left running, however the shell, a client or the server ends. And the helpers for Python and C, the latter with the checks of clang for memory errors. |
+| `tests/docs.py` | Runs every example in the guide, the reference and the pages for Python, C and extensions, compares the output that is shown, and checks that the reference names every function. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |
 
 ## Known weak spots

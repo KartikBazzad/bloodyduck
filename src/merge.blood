@@ -122,7 +122,7 @@ priv fn set_from(mut db: Db, mut e: Edit, s: Stmt, how: Conflict, to: Vec<u64>, 
     let conds: Vec<Expr> = []
     for f in how.filter { conds.push(boolean(bind(mut c, db, f, scope)?, "WHERE")?) }
     let vals: Vec<Expr> = [fields[fields.len() - 1].col()]
-    for k in 0..to.len() { vals.push(if how.all { fields[e.t.cols.len() + to[k]].col() } else { bind(mut c, db, value_for(e.t, to[k], how.exprs[k])?, scope)? }) }
+    for k in 0..to.len() { vals.push(if how.all { fields[e.t.cols.len() + to[k]].col() } else { bind(mut c, db, value_for(db, e.t, to[k], how.exprs[k])?, scope)? }) }
     if vals.any({ v => contains_op(v, .Agg) || contains_op(v, .Window) }) || conds.any({ v => contains_op(v, .Agg) || contains_op(v, .Window) }) { fail bad("DO UPDATE cannot have aggregates or window functions") }
     let Rel { fields: got, chunks } = execute(choose(mut c, move from, move conds, move vals), db)?
     let rows = concat(move chunks, got)
@@ -195,7 +195,7 @@ pub fn merge(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
             } else {
                 to = if w.act == .Insert && w.exprs.len() == 0 { [] } else { pick_columns(t, w.names)? }
                 if to.len() != w.exprs.len() { fail bad("table \"${s.name}\" needs ${to.len()} values but ${w.exprs.len()} were given") }
-                for k in 0..to.len() { made.push(bind(mut c, db, value_for(t, to[k], w.exprs[k])?, scope)?) }
+                for k in 0..to.len() { made.push(bind(mut c, db, value_for(db, t, to[k], w.exprs[k])?, scope)?) }
             }
         }
         if contains_op(cond, .Agg) || contains_op(cond, .Window) || made.any({ v => contains_op(v, .Agg) || contains_op(v, .Window) }) { fail bad("the WHENs of MERGE cannot have aggregates or window functions") }

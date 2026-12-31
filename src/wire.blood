@@ -187,6 +187,7 @@ pub fn code_of(msg: str) -> str {
         "Out of Range Error" => "22003"
         "Conflict Error" => "40001"
         "Permission Error" => "42501"
+        "Extension Error" => "38000"
         "Protocol Error" => "08P01"
         "TransactionContext Error" => if msg.contains("ROLLBACK") { "25P02" } else if msg.contains("READ ONLY") { "25006" } else if msg.contains("no savepoint") { "3B001" } else if msg.contains("use BEGIN") || msg.contains("no transaction") { "25P01" } else { "25001" }
         "IO Error" => if msg.contains("lock_timeout") { "55P03" } else if msg.contains("read-only") { "25006" } else { "58030" }

@@ -13,7 +13,7 @@ const JSON_MAGIC: u64 = 3904673976740561986
 const LONG_MAGIC: u64 = 3976731570778489922
 /// "BDUCK008", which files get with a column that has a BLOB, a TIME, an INTERVAL, a MAP or a time zone in it.
 const MORE_MAGIC: u64 = 4048789164816417858
-/// "BDUCK009", with an index in it.
+/// "BDUCK009", with an index or a function in it.
 const KEY_MAGIC: u64 = 4120846758854345794
 const OLD_MAGIC: u64 = 3544386006550922306
 const SLOT: u64 = 4096
@@ -563,7 +563,7 @@ priv fn Db.magic(db: Db) -> u64 {
 priv fn Db.has_extras(db: Db) -> bool { db.tables.any({ t => !t.temp && (t.view.len() > 0 || t.cols.any({ c => c.default.len() > 0 })) }) }
 
 /// Whether the file needs the part that came with "BDUCK009".
-priv fn Db.has_keys(db: Db) -> bool { db.tables.any({ t => !t.temp && t.index.is_some() }) }
+priv fn Db.has_keys(db: Db) -> bool { db.tables.any({ t => !t.temp && (t.index.is_some() || t.is_recipe()) }) }
 
 /// The tables, and after them what "BDUCK003" added: for each table the query it is a view of, and what
 /// its columns have as DEFAULT. Then come the numbers of the row groups and what each index is of. Temporary tables are not saved.

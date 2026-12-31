@@ -199,8 +199,8 @@ pub fn Parser.table_name(mut p: Parser) -> str fails { Error } {
 pub fn Parser.text_since(p: Parser, from: u64) -> str { std.text.from_utf8_lossy(std.bytes.of_str(p.src)[p.toks[from].at..p.toks[p.i - 1].end]) }
 
 /// What is kept as text cannot have values that are only given now.
-priv fn Parser.no_open(p: Parser, from: u64) fails { Error } {
-    for t in p.toks[from..p.i] { if t.kind == .Open { fail bad("a view or a DEFAULT cannot have parameters") } }
+pub fn Parser.no_open(p: Parser, from: u64) fails { Error } {
+    for t in p.toks[from..p.i] { if t.kind == .Open { fail bad("a view, a function or a DEFAULT cannot have parameters such as ? and $$name") } }
 }
 
 pub fn Parser.is_query(p: Parser) -> bool { p.is("select") || p.is("with") || p.is("values") || p.is("from") }
@@ -267,6 +267,28 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         if p.eat("where") { s.filter.push(p.expr()?) }
         p.returning(mut s)?
         return s
+    }
+    if p.is("drop") && (p.is_at(1, "function") || p.is_at(1, "macro")) {
+        p.i += 2
+        let view = p.eat("table")
+        let if_exists = p.eat2("if", "exists")
+        let s = Stmt { kind: .DropFunction, name: p.table_name()?, if_exists, view }
+        p.end_drop()
+        return s
+    }
+    if p.is("load") && p.i + 1 < p.toks.len() && p.toks[p.i + 1].kind is .Text | .Word | .Quoted {
+        p.i += 1
+        let is_name = p.toks[p.i].kind != .Text
+        let what = if is_name { p.ident()? } else { p.text()? }
+        if is_built_in(what) { return Stmt { kind: .Load, name: what } }
+        return Stmt { kind: .Load, path: program_of(what, is_name) }
+    }
+    if p.is("install") && p.i + 1 < p.toks.len() && p.toks[p.i + 1].kind is .Text | .Word | .Quoted {
+        p.i += 1
+        let what = if p.toks[p.i].kind != .Text { p.ident()? } else { p.text()? }
+        if p.eat("from") { let _ = if p.toks[p.i].kind != .Text { p.ident()? } else { p.text()? } }
+        if is_built_in(what) { return Stmt { kind: .Load, name: what } }
+        fail Error.new("Not implemented: INSTALL. An extension is a program here: put $what somewhere on this computer, and use LOAD with its path")
     }
     if p.eat2("merge", "into") { return p.merge()? }
     if p.is("drop") && (p.is_at(1, "secret") || (p.is_at(1, "temporary") && p.is_at(2, "secret"))) {
@@ -460,6 +482,7 @@ pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
     if p.is("index") || (p.is("unique") && p.is_at(1, "index")) { return p.create_index()? }
     let s = Stmt { kind: .CreateTable, replace: p.eat2("or", "replace"), temp: p.eat("temp") || p.eat("temporary") }
     if p.is("secret") || (p.is("persistent") && p.is_at(1, "secret")) { return p.secret(move s)? }
+    if p.eat("function") || p.eat("macro") { return p.create_recipe(move s)? }
     if p.eat("view") { s.kind = .CreateView } else { p.need("table")? }
     if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
     s.name = p.table_name()?
@@ -1040,7 +1063,7 @@ priv fn Parser.is_wrapped_query(p: Parser) -> bool {
 pub fn Parser.table(mut p: Parser) -> From fails { Error } {
     let f = From { kind: .Table }
     let file = ""
-    if p.is("lateral") && p.is_at(1, "(") { p.i += 1 }
+    if p.is("lateral") && (p.is_at(1, "(") || (p.i + 2 < p.toks.len() && p.toks[p.i + 1].kind == .Word && p.is_at(2, "("))) { p.i += 1 }
     if p.eat("(") {
         let about = (p.is("describe") || p.is("summarize") || p.is("pivot") || p.is("unpivot")) && !p.is_at(1, ")") && !p.is_at(1, ",") && !p.is_at(1, "join")
         if p.is_query() || p.is_wrapped_query() || about {
@@ -1062,6 +1085,7 @@ pub fn Parser.table(mut p: Parser) -> From fails { Error } {
         f.name = if bare.lower().ends_with(".parquet") { "read_parquet" } else if is_json_name(bare) { "read_json" } else { "read_csv" }
         file = stem(bare)
         f.args.push(Expr.str_const(path))
+        f.bare = true
     } else {
         f.at = p.i + 1
         f.name = p.ident()?
@@ -1734,7 +1758,7 @@ pub fn Parser.call(mut p: Parser, move name: str) -> Expr fails { Error } {
     if e.text == "mod" && e.args.len() == 2 { return Expr { op: .Mod, args: move e.args } }
     if p.eat("filter") {
         p.need("(")?
-        p.need("where")?
+        let _ = p.eat("where")
         let c = p.expr()?
         p.need(")")?
         e.args.push(Expr { op: .Call, text: FILTER_MARK, args: [move c] })

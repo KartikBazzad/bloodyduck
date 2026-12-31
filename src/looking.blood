@@ -41,7 +41,7 @@ pub struct Seen { pub name: str, pub cols: Vec<ColDef>, pub kind: str }
 
 pub fn all_seen(db: Db) -> Vec<Seen> {
     let out: Vec<Seen> = []
-    for t in db.tables { if t.index.is_none() { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: if t.view.len() > 0 { "VIEW" } else if t.temp { "LOCAL TEMPORARY" } else { "BASE TABLE" } }) } }
+    for t in db.tables { if t.is_seen() { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: if t.view.len() > 0 { "VIEW" } else if t.temp { "LOCAL TEMPORARY" } else { "BASE TABLE" } }) } }
     for t in db.given { if t.stays { out.push(Seen { name: t.name.clone(), cols: t.cols.clone(), kind: "VIEW" }) } }
     out
 }
@@ -89,8 +89,14 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
                 }
                 return .Some(made_table(mut c, ["name", "type", "provider", "persistent", "storage", "scope", "secret_string"], "sssbsSs", rows)?)
             }
+            "duckdb_functions" => {
+                let all = recipe_rows(db)?
+                all.append_move(extension_functions(db))
+                return .Some(made_table(mut c, ["schema_name", "function_name", "function_type", "parameters", "return_type", "sql", "temporary", "extension"], "sssSssbs", all)?)
+            }
+            "duckdb_extensions" => { return .Some(made_table(mut c, ["extension_name", "loaded", "install_path", "extension_version", "description"], "sbsss", extension_rows(db))?) }
             "duckdb_views" => {
-                for t in db.tables { if t.view.len() > 0 { rows.push([.Some("main"), .Some(t.name.clone()), .Some("false"), .Some("${t.temp}"), .Some("${t.cols.len()}"), .Some(create_text(db, t))]) } }
+                for t in db.tables { if t.view.len() > 0 && !t.is_recipe() { rows.push([.Some("main"), .Some(t.name.clone()), .Some("false"), .Some("${t.temp}"), .Some("${t.cols.len()}"), .Some(create_text(db, t))]) } }
                 return .Some(made_table(mut c, ["schema_name", "view_name", "internal", "temporary", "column_count", "sql"], "ssbbis", rows)?)
             }
             "duckdb_columns" => {
@@ -150,7 +156,7 @@ priv fn constraints(db: Db) -> Vec<Constraint> {
     out
 }
 
-priv fn in_quotes(s: str) -> str { "'${s.replace("'", "''")}'" }
+pub fn in_quotes(s: str) -> str { "'${s.replace("'", "''")}'" }
 
 /// A field inside the name of a type. Unlike `quoted`, capitals need no quotes, as in DuckDB.
 pub fn field_name(name: str) -> str {
@@ -169,6 +175,7 @@ pub fn quoted(name: str) -> str {
 /// The statement that makes such a table or view.
 pub fn create_text(db: Db, t: Table) -> str {
     let temp = if t.temp { "TEMP " } else { "" }
+    if t.is_recipe() { return recipe_text(t) }
     if t.view.len() > 0 { return "CREATE ${temp}VIEW ${quoted(t.name)} AS ${t.view};" }
     let keys = [k.clone() for k in db.keys(.Some(t.name.clone())) if !k.made]
     let cols: Vec<str> = []

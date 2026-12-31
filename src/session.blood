@@ -160,6 +160,8 @@ priv fn run_linking(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, boo
     if s.kind == .CopyFrom && s.is_parquet() { found.push(FileUse { from: copy_source(s) }) }
     try {
         for f in found {
+            if db.find_extra(f.from.name, true) is .Some(x) { db.open_feed(f.from, x)?; continue }
+            if !(reads_parquet(f.from.name) || reads_csv(f.from.name) || reads_json(f.from.name) || same(f.from.name, "glob")) { continue }
             let key = file_args(db, f.from)?
             if same(f.from.name, "glob") {
                 for p in key.paths { if is_web(p) { db.lists.push((p.clone(), find_paths(mut db, p)?)) } }
@@ -178,9 +180,10 @@ priv fn run_linking(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, boo
             db.open_texts(FileUse { from: From { kind: .Func } }, FileArgs { paths: [s.path.clone()], header: s.header, delim: s.delim, json: JsonArgs { form: s.form } }, want, NONE, s.is_json())?
         }
         let o = run_linked(mut db, s, show)?
+        db.close_feeds()
         db.unlink()
         o
-    } catch { Error { msg } => { db.unlink(); fail Error { msg } } }
+    } catch { Error { msg } => { db.close_feeds(); db.unlink(); fail Error { msg } } }
 }
 
 /// The Parquet, CSV and JSON files that a query reads, in any part of it, and whether it names a column `filename`.
@@ -203,7 +206,7 @@ priv fn files_of(q: Select, mut out: Vec<FileUse>, mut named: bool) {
 }
 
 priv fn files_from(f: From, conds: Vec<Expr>, alone: bool, mut out: Vec<FileUse>, mut named: bool) {
-    if f.kind == .Func && (reads_parquet(f.name) || reads_csv(f.name) || reads_json(f.name) || same(f.name, "glob")) { out.push(FileUse { from: f.clone(), conds: conds.clone(), alone }) }
+    if f.kind == .Func && f.schema.len() == 0 { out.push(FileUse { from: f.clone(), conds: conds.clone(), alone }) }
     for c in f.using_cols { if same(c, "filename") { named = true } }
     // Conditions on `(select * from f)`, which is what most views of files are, are conditions on f.
     if f.kind == .Sub && f.cols.len() == 0 && plain_table(f.sub[0]) is .Some(x) && x.kind == .Func && x.pivot.len() == 0 {
@@ -335,6 +338,9 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         .Update => update(mut db, s)?
         .Merge => merge(mut db, s)?
         .CreateIndex => create_index(mut db, s)?
+        .Load => load_extension(mut db, s)?
+        .CreateFunction => create_recipe(mut db, s)?
+        .DropFunction => drop_recipe(mut db, s)?
         .DropIndex => {
             let .Some(i) = db.find_index(s.name) else {
                 if s.if_exists { return Outcome {} }
@@ -345,9 +351,9 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             Outcome { note: "dropped \"${s.name}\"", dirty }
         }
         .ShowTables => {
-            let names: Vec<str> = [t.name.clone() for t in db.tables if t.index.is_none()]
+            let names: Vec<str> = [t.name.clone() for t in db.tables if t.is_seen()]
             let rows = Column.new(.Int)
-            for t in db.tables { if t.index.is_none() { rows.append(if t.view.len() > 0 { Column.nulls(.Int, 1).arg() } else { splat(Expr.int_const(t.rows().to_i64()), 1).arg() }) } }
+            for t in db.tables { if t.is_seen() { rows.append(if t.view.len() > 0 { Column.nulls(.Int, 1).arg() } else { splat(Expr.int_const(t.rows().to_i64()), 1).arg() }) } }
             for t in db.given {
                 let n: u64 = 0
                 for c in t.chunks { n += c.len }
@@ -426,6 +432,8 @@ pub fn describe_plan(p: Plan, db: Db, depth: u64, trace: Trace, mut out: Vec<str
         }
         .UnionAll => "UNION ALL"
         .Window => "WINDOW ${p.exprs.len()} functions"
+        .Call => "CALL ${std.text.join(exprs, ", ")}"
+        .Feed => "READ ${db.feeds[p.table].name}() [${std.text.join(named, ", ")}]"
         .Unnest => "UNNEST ${if p.join == .Left { "LEFT " } else { "" }}${std.text.join(exprs, ", ")}"
     }
     out.push("$pad$what  ${trace.note(p)}")

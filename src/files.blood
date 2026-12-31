@@ -320,7 +320,7 @@ pub fn FileSet.rules_out(s: FileSet, part: u64, cols: Vec<u64>, conds: [Expr]) -
     for e in conds {
         let ids: Vec<u64> = []
         col_ids(e, mut ids)
-        if ids.len() == 0 || ids.any({ i => p.cols[cols[i]] < FIXED }) { continue }
+        if ids.len() == 0 || ids.any({ i => p.cols[cols[i]] < FIXED }) || calls_out(e) { continue }
         if row.len() == 0 {
             for c in cols { row.push(if p.cols[c] < FIXED || p.cols[c] == NONE { Column.nulls(s.cols[c].ty, 1) } else { fixed_column(p.fixed[p.cols[c] - FIXED], 1) }) }
         }

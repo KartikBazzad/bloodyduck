@@ -50,6 +50,8 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "library": [PY, "tests/library.py", "c", "package", "values", "tables"],
     "library, sql": [PY, "tests/library.py", "sql"],
     "library, tables": [PY, "tests/library.py", "outside"],
+    "extensions": [PY, "tests/extensions.py", "answers", "values", "tables", "broken"],
+    "extensions, lives": [PY, "tests/extensions.py", "lives", "server", "library", "examples"],
     "shell": [PY, "tests/shell.py"],
     "tpch": [PY, "tests/compare.py", "tpch"],
     "docs": [PY, "tests/docs.py"],

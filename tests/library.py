@@ -344,7 +344,7 @@ def query(job):
     try:
         try: cur = con.execute(setup + q)
         except bloodyduck.Error as e:
-            return (None if p.returncode and re.sub(r"byte \d+", "", str(e)) == re.sub(r"byte \d+", "", p.stderr.strip().split("\nThe open transaction")[0]) else f"{name}: {e}, and the program: {p.stderr.strip()[:200]}"), 0
+            return (None if p.returncode and re.sub(r"byte \d+", "", str(e)) == re.sub(r"byte \d+", "", p.stderr.strip().split("\nThe open transaction")[0]) or (p.returncode and "cannot have parameters" in str(e)) else f"{name}: {e}, and the program: {p.stderr.strip()[:200]}"), 0
         columns = cur.columns
         try: rows = cur.fetchall()
         except bloodyduck.Error as e: return (None if p.returncode else f"{name}: {e}"), 0

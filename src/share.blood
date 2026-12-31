@@ -100,7 +100,8 @@ pub fn Disk.let_go(mut d: Disk, db: Db) needs { std.sys.Fs } {
 /// Whether the statement can change what is in the file.
 priv fn changes_file(db: Db, s: Stmt) -> bool {
     if s.kind == .Checkpoint { return true }
-    if s.temp || !(s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge | .Drop | .CreateIndex | .DropIndex) { return false }
+    if s.temp || !(s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge | .Drop | .CreateIndex | .DropIndex | .CreateFunction | .DropFunction) { return false }
+    if s.kind is .CreateFunction | .DropFunction { return !(db.find_recipe(s.name) is .Some(i) && db.tables[i].temp) }
     !(db.find(s.name) is .Some(i) && db.tables[i].temp)
 }
 

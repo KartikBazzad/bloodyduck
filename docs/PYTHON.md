@@ -229,5 +229,5 @@ Ctrl-C stops a query, and the database is as good as before. From another thread
 
 - **Types:** what the [SQL reference](SQL.md#not-supported) lists. Python has no dates
   before the year 1 or after 9999, so cast those to VARCHAR in the query.
-- **Your own functions** in Python, called from SQL.
+- **Your own functions** from the same program, called from SQL. An [extension](EXTENSIONS.md#in-python) does it with a program of its own: `con.execute("load 'geo.py'")`.
 - **Windows, and Macs with Intel processors.**

@@ -17,7 +17,7 @@ pub struct Field {
 }
 
 @derive(Copy, Eq)
-pub enum PlanKind { Scan, Rows, Filter, Project, Join, Agg, Sort, Limit, UnionAll, Window, AsOf, Unnest }
+pub enum PlanKind { Scan, Rows, Filter, Project, Join, Agg, Sort, Limit, UnionAll, Window, AsOf, Unnest, Call, Feed }
 
 pub const NONE: u64 = 0xffffffffffffffff
 
@@ -44,8 +44,9 @@ pub struct Plan {
     pub kind: PlanKind
     pub kids: Vec<Plan> = []
     pub fields: Vec<Field> = []
-    /// Filter: conjuncts. Project: outputs. Unnest: the lists. Agg: group keys, then arguments. Join: extra conditions.
+    /// Filter: conjuncts. Project: outputs. Unnest: the lists. Call: calls of extensions, each with a condition in `part`. Agg: group keys, then arguments. Join: extra conditions.
     pub exprs: Vec<Expr> = []
+    /// For a Feed, the position in `Db.feeds`.
     pub table: u64 = 0
     /// Scan: read these Parquet files, a position in `Db.sets`, instead of a table.
     pub link: u64 = NONE
@@ -111,7 +112,7 @@ pub fn reads_any(e: Expr, fields: [Field]) -> bool {
 
 pub fn expr_eq(a: Expr, b: Expr) -> bool {
     // Two calls of random() give two values.
-    if a.op == .Func && a.func == .Random { return false }
+    if a.op == .Func && (a.func == .Random || (a.func == .Ext && a.flag)) { return false }
     if a.op != b.op || a.ty != b.ty || !std.bytes.eq(a.ty.inside(), b.ty.inside()) || a.flag != b.flag || a.args.len() != b.args.len() { return false }
     match a.op {
         .Col | .Param => { return a.index == b.index }
@@ -129,7 +130,7 @@ pub fn expr_eq(a: Expr, b: Expr) -> bool {
 
 /// Whether `e` can be different each time it is worked out, so that it must be done once and in place.
 pub fn is_random(e: Expr) -> bool {
-    (e.op == .Func && e.func == .Random) || (e.op == .Call && same(e.text, "random")) || e.args.any({ a => is_random(a) }) || e.part.any({ a => is_random(a) }) || e.order.any({ o => is_random(o.expr) })
+    (e.op == .Func && (e.func == .Random || (e.func == .Ext && e.flag))) || (e.op == .Call && same(e.text, "random")) || e.args.any({ a => is_random(a) }) || e.part.any({ a => is_random(a) }) || e.order.any({ o => is_random(o.expr) })
 }
 
 pub fn contains_op(e: Expr, op: Op) -> bool {
@@ -446,7 +447,7 @@ pub fn Plan.made(p: Plan) -> u64 { p.exprs.len() + (if p.counted { 1 } else { 0 
 pub fn misplaced() -> Error { Error.new("Binder Error: unnest() can only be in the select list, in GROUP BY and in FROM, and not inside another unnest(), an aggregate or a window function") }
 
 /// Turns column ids into input positions.
-priv fn locate(mut e: Expr, fields: [Field]) fails { Error } {
+pub fn locate(mut e: Expr, fields: [Field]) fails { Error } {
     if e.op == .Col {
         for i in 0..fields.len() { if fields[i].id == e.index { e.index = i; return } }
         fail Error.new("Not implemented: this part of the query cannot read \"${e.text}\" from the query around it")
@@ -476,8 +477,13 @@ priv fn swap_sides(mut p: Plan) {
 
 /// Drops columns nobody above needs, then replaces ids with positions. Run once, from the root.
 pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
+    lift_calls(mut p)?
+    settle_plan(mut p, need)?
+}
+
+priv fn settle_plan(mut p: Plan, need: Vec<u64>) fails { Error } {
     match p.kind {
-        .Scan => {
+        .Scan | .Feed => {
             let at: Vec<u64> = []
             let kept = keep_needed(p.fields, need, mut at)
             let cols: Vec<u64> = []
@@ -493,7 +499,7 @@ pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
             let below = need.clone()
             for e in p.exprs { col_ids(e, mut below) }
             for o in p.sort { col_ids(o.expr, mut below) }
-            resolve(mut p.kids[0], below)?
+            settle_plan(mut p.kids[0], below)?
             for i in 0..p.exprs.len() { locate(mut p.exprs[i], p.kids[0].fields)? }
             for i in 0..p.sort.len() { locate(mut p.sort[i].expr, p.kids[0].fields)? }
             p.cols = []
@@ -510,7 +516,7 @@ pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
                     fields.push(p.fields[i].clone())
                 }
             }
-            resolve(mut p.kids[0], below)?
+            settle_plan(mut p.kids[0], below)?
             for i in 0..exprs.len() { locate(mut exprs[i], p.kids[0].fields)? }
             p.exprs = move exprs
             p.fields = move fields
@@ -521,8 +527,8 @@ pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
             for e in p.exprs { col_ids(e, mut below) }
             for e in p.lkeys { col_ids(e, mut below) }
             for e in p.rkeys { col_ids(e, mut below) }
-            resolve(mut p.kids[0], below)?
-            resolve(mut p.kids[1], below)?
+            settle_plan(mut p.kids[0], below)?
+            settle_plan(mut p.kids[1], below)?
             for i in 0..p.lkeys.len() { locate(mut p.lkeys[i], p.kids[0].fields)? }
             for i in 0..p.rkeys.len() { locate(mut p.rkeys[i], p.kids[1].fields)? }
             let both = p.kids[0].fields.clone()
@@ -544,14 +550,14 @@ pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
         .Agg => {
             let below: Vec<u64> = []
             for e in p.exprs { col_ids(e, mut below) }
-            resolve(mut p.kids[0], below)?
+            settle_plan(mut p.kids[0], below)?
             for i in 0..p.exprs.len() { locate(mut p.exprs[i], p.kids[0].fields)? }
         }
         .Window | .Unnest => {
             let below: Vec<u64> = []
             for n in need { if has_id(p.kids[0].fields, n) { below.push(n) } }
             for e in p.exprs { col_ids(e, mut below) }
-            resolve(mut p.kids[0], below)?
+            settle_plan(mut p.kids[0], below)?
             for i in 0..p.exprs.len() { locate(mut p.exprs[i], p.kids[0].fields)? }
             let made = p.fields.slice(p.fields.len() - p.made(), p.fields.len())
             // Only the columns wanted above are carried over.
@@ -562,15 +568,30 @@ pub fn resolve(mut p: Plan, need: Vec<u64>) fails { Error } {
             }
             p.fields.append_move(move made)
         }
+        .Call => {
+            let own = p.fields.len() - p.exprs.len()
+            let exprs: Vec<Expr> = []
+            let made: Vec<Field> = []
+            let below: Vec<u64> = []
+            for n in need { if has_id(p.kids[0].fields, n) { below.push(n) } }
+            // Nobody waits for the others.
+            for i in 0..p.exprs.len() { if need.contains(p.fields[own + i].id) { col_ids(p.exprs[i], mut below); exprs.push(p.exprs[i].clone()); made.push(p.fields[own + i].clone()) } }
+            settle_plan(mut p.kids[0], below)?
+            for i in 0..exprs.len() { locate(mut exprs[i], p.kids[0].fields)? }
+            p.exprs = move exprs
+            p.cols = []
+            p.fields = keep_needed(p.kids[0].fields, need, mut p.cols)
+            p.fields.append_move(move made)
+        }
         .Limit => {
-            resolve(mut p.kids[0], need)?
+            settle_plan(mut p.kids[0], need)?
             p.fields = p.kids[0].fields.clone()
         }
         .UnionAll => {
             for k in 0..p.kids.len() {
                 let all: Vec<u64> = []
                 for f in p.kids[k].fields { all.push(f.id) }
-                resolve(mut p.kids[k], all)?
+                settle_plan(mut p.kids[k], all)?
             }
         }
     }

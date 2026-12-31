@@ -82,6 +82,14 @@ pub linear struct Db {
     pub cloud: Cloud = Cloud {}
     /// What `glob()` of the statement finds there.
     pub lists: Vec<(str, Vec<str>)> = []
+    /// Programs that add functions, how many there have been, and the tables that the statement gets from them.
+    /// A client of a server, who may do less.
+    pub guest: bool = false
+    pub extras: Vec<Extension> = []
+    pub loads: u64 = 0
+    pub feeds: Vec<ExtFeed> = []
+    /// Which process has each of them open, or `NONE`.
+    pub opened: Vec<std.sync.Atomic<u64>> = []
 }
 
 /// Sets the time for the next statement. In a transaction it stays the time when that began.
@@ -279,7 +287,7 @@ pub fn Table.rows(t: Table) -> u64 {
 }
 
 pub fn Db.find(db: Db, name: str) -> Option<u64> {
-    for i in 0..db.tables.len() { if db.tables[i].index.is_none() && same(db.tables[i].name, name) { return .Some(i) } }
+    for i in 0..db.tables.len() { if same(db.tables[i].name, name) && db.tables[i].is_seen() { return .Some(i) } }
     .None
 }
 

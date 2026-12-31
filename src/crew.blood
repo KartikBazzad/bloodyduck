@@ -1,0 +1,204 @@
+namespace bloodyduck
+
+// The programs that extensions are, while they run. Each copy of one does one thing at a time: it gets a message and
+// answers it. A worker that needs an extension takes a copy that has nothing to do, or starts another, and gives it back
+// when it is done. They stay for the next statement, as some take long to start, and end with the database.
+//
+// What the messages say is no concern of this file, see `extend.blood`. It only knows their first 16 bytes.
+
+/// What every message starts with, then its kind in 4 bytes and the length of what follows in 8.
+pub const MARK: [u8; 4] = [66, 68, 85, 88]
+pub const HEAD: u64 = 16
+
+/// No answer is longer.
+const LONGEST: u64 = 4000000000
+
+/// A copy of a program. `gen` says which LOAD it belongs to, as the program may be another by now.
+pub struct Kid { child: std.sys.IoChild, program: str, gen: u64, id: u64, busy: bool }
+
+pub struct Crew { kids: Vec<Kid>, next: u64 }
+
+pub fn Crew.new() -> Crew { Crew { kids: Vec.new_linear(), next: 1 } }
+
+/// The end of the name of a program, for messages.
+pub fn short_name(program: str) -> str {
+    let at: u64 = 0
+    for i in 0..program.len() { if program.byte(i) == '/' { at = i + 1 } }
+    program[at..].clone()
+}
+
+priv fn Crew.idle(mut c: Crew, program: str, gen: u64) -> Option<u64> {
+    for i in 0..c.kids.len() {
+        let k = c.kids.view_linear()[i]
+        if !k.busy && k.gen == gen && k.program == program {
+            let id = k.id
+            c.mark(id, true)
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+priv fn Crew.place(c: Crew, id: u64) -> Option<u64> {
+    let ks = c.kids.view_linear()
+    for i in 0..ks.len() { if ks[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Crew.mark(mut c: Crew, id: u64, busy: bool) {
+    match c.take(id) { .Some(k) => { let x = move k; x.busy = busy; c.kids.push(move x) }, .None => {} }
+}
+
+priv fn Crew.take(mut c: Crew, id: u64) -> Option<Kid> {
+    let i = c.place(id) ?? return .None
+    c.kids.try_remove(i)
+}
+
+/// Takes out what matches: with `all` every program, else those that somebody still has, or that are from an older LOAD.
+priv fn Crew.sort_out(mut c: Crew, all: bool, program: str, gen: u64) -> Vec<Kid> {
+    let out: Vec<Kid> = Vec.new_linear()
+    let i: u64 = 0
+    while i < c.kids.len() {
+        let k = c.kids.view_linear()[i]
+        let old = program.len() > 0 && !k.busy && k.program == program && k.gen != gen
+        if !(all || old || (program.len() == 0 && k.busy)) { i += 1; continue }
+        match c.kids.try_remove(i) { .Some(x) => out.push(move x), .None => {} }
+    }
+    out
+}
+
+/// Programs that wait for a message end when there will be none. Those that are still at work are stopped.
+pub fn end_kids(move kids: Vec<Kid>, gently: bool) needs { std.sys.Process, std.sys.Clock } {
+    let left = move kids
+    let waits: Vec<std.sys.IoChild> = Vec.new_linear()
+    left.drain_with({ move k =>
+        let Kid { child, busy, .. } = move k
+        let c = move child
+        if gently && !busy { std.sys.IoChild.close_stdin(mut c); waits.push(move c) } else { std.sys.IoChild.abort(move c) }
+    })
+    let until = std.perf.now_ns() + 300000000
+    waits.drain_with({ move c =>
+        let x = move c
+        let _ = try std.sys.IoChild.wait_within(mut x, std.num.max(until.saturating_sub(std.perf.now_ns()), 1))
+        std.sys.IoChild.abort(move x)
+    })
+}
+
+pub fn end_crew(move crew: std.sync.Mutex<Crew>) needs { std.sys.Process, std.sys.Clock } {
+    let Crew { kids, .. } = std.sync.Mutex.into_inner(move crew)
+    end_kids(move kids, true)
+}
+
+/// Starts a program.
+priv fn start(program: str) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    let o = std.sys.SpawnOptions.piped()
+    // What it writes about its troubles goes where ours does. Ctrl-C is for us, and we tell it when to stop.
+    o.stderr = .Inherit
+    o.own_group = true
+    let got = try std.sys.spawn_io(std.sys.command(program), o)
+    let why = match move got { .Ok(c) => { return move c }, .Err(e) => e.kind }
+    if why == .Denied && program.ends_with(".py") {
+        let cmd = std.sys.command("python3")
+        cmd.args = [program.clone()]
+        let again = try std.sys.spawn_io(cmd, o)
+        match move again { .Ok(c) => { return move c }, .Err(_) => fail Error.new("IO Error: cannot start python3, which runs the extension \"$program\"") }
+    }
+    fail Error.new(match why {
+        .NotFound => "IO Error: there is no program \"$program\""
+        .Denied | .NotPermitted => "IO Error: \"$program\" cannot be run; an extension is a program, so it needs the right to be one (chmod +x)"
+        k => "IO Error: cannot start the program \"$program\": ${k.message()}"
+    })
+}
+
+pub fn hire_from(crew: std.sync.Mutex<Crew>, program: str, gen: u64) -> (u64, bool) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if crew.with({ mut v => v.idle(program, gen) }) is .Some(id) { return (id, false) }
+    end_kids(crew.with({ mut v => v.sort_out(false, program, gen) }), true)
+    let child = start(program)?
+    let id = crew.with({ mut v =>
+        v.next += 1
+        v.kids.push(Kid { child, program: program.clone(), gen, id: v.next, busy: true })
+        v.next
+    })
+    (id, true)
+}
+
+pub fn let_go(crew: std.sync.Mutex<Crew>, id: u64) { crew.with({ mut v => v.mark(id, false) }) }
+
+/// Ends the programs that somebody still has, because the statement they were for has failed, or all of them.
+pub fn send_home(crew: std.sync.Mutex<Crew>, all: bool) needs { std.sys.Process, std.sys.Clock } { end_kids(crew.with({ mut v => v.sort_out(all, "", 0) }), all) }
+
+/// Sends a message and waits for the answer, for `within` nanoseconds at most. The program is gone if that fails.
+pub fn talk_with(crew: std.sync.Mutex<Crew>, id: u64, message: [u8], within: u64, eye: Eye) -> Vec<u8> needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Error } {
+    let k = crew.with({ mut v => v.take(id) })
+    match move k {
+        .None => fail Error.new("Internal Error: the program of an extension is gone")
+        .Some(k) => {
+            let Kid { child, program, gen, .. } = move k
+            let c = move child
+            let got = try exchange(mut c, short_name(program), message, within, eye)
+            match move got {
+                .Ok(b) => { crew.with({ mut v => v.kids.push(Kid { child: move c, program, gen, id, busy: true }) }); b }
+                .Err(e) => { std.sys.IoChild.abort(move c); let Error { msg } = move e; fail Error { msg } }
+            }
+        }
+    }
+}
+
+/// How it ended, for a message.
+priv fn how_ended(mut c: std.sys.IoChild) -> str needs { std.sys.Clock } {
+    let r = try std.sys.IoChild.wait_within(mut c, 1000000000)
+    match r {
+        .Ok(.Some(.Code { code })) => if code == 0 { "has ended" } else if code == 127 { "ended with error 127, so it needs a program that is not there" } else { "ended with error $code" }
+        .Ok(.Some(.Signal { number })) => "was stopped by signal $number${if number == 11 || number == 10 { ", which is a bug in it" } else { "" }}"
+        _ => "closed its output"
+    }
+}
+
+priv fn exchange(mut c: std.sys.IoChild, name: str, message: [u8], within: u64, eye: Eye) -> Vec<u8> needs { std.sys.Clock, std.os.Libc } fails { Error } {
+    let last = if within == NONE { NONE } else { std.perf.now_ns() + within }
+    let late = Error.new("IO Error: the extension $name does not answer")
+    let sent: u64 = 0
+    let nap: u64 = 20000
+    while sent < message.len() {
+        let w = try std.sys.IoChild.write_some(mut c, message[sent..])
+        match w {
+            .Ok(n) => { sent += n; nap = 20000 }
+            .Err(e) => {
+                // Its pipe is full. It reads all of the message before it answers.
+                if e.kind == .BrokenPipe { fail Error.new("IO Error: the extension $name ${how_ended(mut c)}") }
+                eye.check()?
+                if std.perf.now_ns() > last { fail late }
+                std.time.sleep(std.time.nanos(nap))
+                nap = std.num.min(nap * 2, 2000000)
+            }
+        }
+    }
+    let got = std.bytes.Bytes.new()
+    let want = HEAD
+    let known = false
+    while got.len() < want {
+        let r = try std.sys.IoChild.read_stdout_within(mut c, mut got, 50000000)
+        match r {
+            .Ok(0) => fail Error.new("IO Error: the extension $name ${how_ended(mut c)}")
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind != .TimedOut && e.kind != .WouldBlock { fail Error.new("IO Error: cannot read from the extension $name") }
+                eye.check()?
+                if std.perf.now_ns() > last { fail late }
+                continue
+            }
+        }
+        if !known && got.len() >= HEAD {
+            let h = got.view_of()
+            if !std.bytes.eq(h[0..4], MARK) { fail stray(name) }
+            let n = std.bytes.load_u64_le(h, 8)
+            if n > LONGEST { fail Error.new("Out of Range Error: the extension $name sends ${show_size(n)} at once; at most ${show_size(LONGEST)} are possible") }
+            want = HEAD + n
+            known = true
+        }
+    }
+    if got.len() > want { fail stray(name) }
+    got.view_of().to_vec()
+}
+
+priv fn stray(name: str) -> Error { Error.new("IO Error: $name sent something that does not belong to the protocol of extensions. Is it one? If so, it must not write to its standard output itself") }

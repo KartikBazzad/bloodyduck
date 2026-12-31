@@ -7,7 +7,7 @@ BloodyDuck follows DuckDB's dialect. What works, works the same, unless
 - [Queries](#queries) · [Joins](#joins) · [Subqueries and recursion](#subqueries-and-recursion) · [Totals and pivots](#totals-and-pivots)
 - [Types](#types) · [Operators](#operators) · [Times and time zones](#times-and-time-zones) · [Lists](#lists) · [Structs](#structs) · [Maps](#maps) · [JSON](#json) · [Regular expressions](#regular-expressions)
 - [Reading files](#reading-files) · [Writing files](#writing-files)
-- [Functions](#functions) · [Aggregates](#aggregates) · [Window functions](#window-functions)
+- [Functions](#functions) · [Aggregates](#aggregates) · [Window functions](#window-functions) · [Functions of your own](#functions-of-your-own)
 - [Where answers differ](#where-answers-differ) · [Not supported](#not-supported)
 
 The examples use this table:
@@ -27,6 +27,8 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | `CREATE TABLE t AS SELECT ...` | `WITH NO DATA` takes only the columns |
 | `CREATE [OR REPLACE] [TEMP] VIEW [IF NOT EXISTS] v [(a, b)] AS SELECT ...` | |
 | `DROP TABLE [IF EXISTS] t`, `DROP VIEW [IF EXISTS] v` | |
+| `CREATE [OR REPLACE] [TEMP] FUNCTION [IF NOT EXISTS] f(x, y := 1) AS ...`, `DROP FUNCTION [IF EXISTS] f` | Also with `MACRO`. See [Functions of your own](#functions-of-your-own) |
+| `LOAD 'program'` | Adds the functions of an [extension](EXTENSIONS.md). `INSTALL httpfs` and `LOAD httpfs` do nothing, as that is built in |
 | `CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (a, b)`, `DROP INDEX [IF EXISTS] i` | See [Keys and indexes](#keys-and-indexes) |
 | `ALTER TABLE t ...`, `ALTER VIEW v RENAME TO w` | See [Changing tables](#changing-tables) |
 | `INSERT INTO t [(a, b)] VALUES ...` or `SELECT ...` | Also `BY NAME`, `DEFAULT VALUES`, [`ON CONFLICT`](#rows-that-are-there-already) and `RETURNING` |
@@ -153,6 +155,8 @@ select table_name, data_type from information_schema.columns where column_name =
 | `pg_catalog`, as in `pg_class` and `pg_attribute`, `format_type(oid, n)`, `'birds'::regclass` | The same, for tools made for PostgreSQL. See [Server](SERVER.md) |
 | `version()`, `current_database()`, `current_schema()`, `current_user` | Where a query runs |
 | `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`, `duckdb_indexes()`, `duckdb_constraints()` | The same, with the SQL that makes each one |
+| `duckdb_functions()` | [Functions of your own](#functions-of-your-own), and those of extensions |
+| `duckdb_extensions()` | The [extensions](EXTENSIONS.md) that are loaded |
 | `duckdb_secrets()` | The [keys for S3](#files-from-the-web-and-from-s3), without what is secret in them |
 | `EXPLAIN SELECT ...` | The plan |
 | `EXPLAIN ANALYZE SELECT ...` | Runs the query, and shows the time and rows of each step |
@@ -772,8 +776,50 @@ order by day, id;
 Frames can be `ROWS`, `RANGE` or `GROUPS`, with any combination of `UNBOUNDED`, `CURRENT ROW` and offsets,
 which may be columns. `QUALIFY` filters by the result.
 
+## Functions of your own
+
+```sql
+create function per_day(n, days := 30) as round(n / days, 2);
+create function seen_since(d) as table select id, species from birds where day >= d;
+select per_day(45) as a, per_day(45, days := 90) as b;
+select * from seen_since(date '2024-03-05') order by id;
+```
+
+```text
+┌────────┬────────┐
+│ a      │ b      │
+│ double │ double │
+├────────┼────────┤
+│    1.5 │    0.5 │
+└────────┴────────┘
+1 row
+┌────────┬─────────┐
+│ id     │ species │
+│ bigint │ varchar │
+├────────┼─────────┤
+│      2 │ teal    │
+│      3 │ smew    │
+│      4 │ NULL    │
+└────────┴─────────┘
+3 rows
+```
+
+A function is an expression with holes for its parameters, or with `AS TABLE` a query to use in `FROM`. DuckDB calls it a macro, and
+`CREATE MACRO` does the same. It is part of the database file, unless it is `TEMP`.
+
+- **Parameters** can have a default, `days := 30`, and a type, `d date`. Several forms with other numbers or types of parameters
+  stand behind each other: `create function area(r) as pi() * r * r, (a, b) as a * b`.
+- **Aggregates** are fine: with `create function spread(x) as max(x) - min(x)` you can write `spread(seen) FILTER (WHERE id > 1)` and `GROUP BY` as with `sum`.
+- **Your names win:** a function called `lower` takes the place of the one that is there.
+- **It costs nothing extra,** as a query looks as if you had written the body where the call is.
+
+For what SQL cannot do, or for another file format, write an [extension](EXTENSIONS.md) in Python, C or any other language.
+
 ## Where answers differ
 
+- **The body of a function of your own** sees its parameters and nothing else of the query around it. In DuckDB a column there that has the name of one in
+  the body can get in between. An argument is worked out once, so `f(random())` uses one number wherever `f` has its parameter. A parameter goes before a column of the same name, where DuckDB refuses the function. And
+  `OVER`, `FILTER` and `DISTINCT` work behind a function that is made of aggregates.
 - **Every whole number is a BIGINT.** Where DuckDB's answer depends on a smaller type, as in
   `bit_count(-1)` or `typeof(1)`, or needs 128 bits, as in `factorial(21)`, ours differs or is an error.
 - **Whole numbers beyond BIGINT** that you write down are `DECIMAL(n,0)`, where DuckDB has HUGEINT, and hold the same digits.
@@ -818,7 +864,7 @@ a fixed size, as in `INT[3]`. No UUID, ENUM, UNION or BIT, and no TIME with a ti
 
 **Time zones.** `AT TIME ZONE` takes a constant, not a column. A timestamp as text can have an offset, `Z` or `UTC`, but no other name of a zone.
 
-**Statements.** No `CHECK`, foreign keys, sequences, macros, schemas, `ATTACH`, `PREPARE` or `EXECUTE`. No index on an expression or on
+**Statements.** No `CHECK`, foreign keys, sequences, schemas, `ATTACH`, `PREPARE` or `EXECUTE`. No index on an expression or on
 some of the rows, and no way to take a key away from a table again.
 
 **Queries.**

@@ -8,13 +8,15 @@ pub struct Ctx {
     outer: Vec<Vec<Field>> = []
     pending: Vec<Pending> = []
     depth: u64 = 0
+    /// What fills the holes in the bodies of functions, see `recipes.blood`.
+    pub holes: Vec<Filled> = []
 }
 
 pub fn Ctx.id(mut c: Ctx) -> u64 { c.next += 1; c.next - 1 }
 
 /// What names mean while an expression is bound.
 /// `params` are those of the lambdas around, outermost first; their place is their number.
-priv struct Scope { fields: Vec<Field>, items: Vec<Item> = [], subqueries: bool = true, params: Vec<Field> = [] }
+pub struct Scope { fields: Vec<Field>, items: Vec<Item> = [], subqueries: bool = true, params: Vec<Field> = [] }
 
 pub fn bad(move m: str) -> Error { Error.new("Binder Error: $m") }
 
@@ -335,9 +337,10 @@ priv fn bind_all(mut c: Ctx, db: Db, es: Vec<Expr>, s: Scope) -> Vec<Expr> needs
 }
 
 /// Resolves names, picks types and inserts casts.
-priv fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+pub fn bind(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     match e.op {
         .Const => e.clone()
+        .Name if e.int != 0 => c.filled(e)?
         .Name => {
             if e.qual.len() == 0 { for i in 0..s.params.len() {
                 let k = s.params.len() - 1 - i
@@ -480,6 +483,9 @@ priv fn clock_value(db: Db, name: str) -> Option<Expr> {
     .None
 }
 
+/// Names that mean the same everywhere, unless a column has one of them.
+pub fn is_clock_word(name: str) -> bool { one_of(name.lower(), ["current_date", "today", "now", "current_timestamp", "localtimestamp", "current_localtimestamp", "localtime", "current_localtime", "current_time", "current_user", "session_user", "current_role", "user", "current_schema", "current_catalog", "current_database"]) }
+
 /// avg() and mad() of dates and times are formulas over other aggregates.
 priv fn timely_formula(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Option<Expr> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if !one_of(e.text, ["avg", "mean", "mad"]) { return .None }
@@ -502,6 +508,7 @@ priv fn check_count(e: Expr, info: FuncInfo) fails { Error } {
 }
 
 priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if e.text == RECIPE_CALL { return bind_recipe(mut c, db, e, s)? }
     if timely_formula(mut c, db, e, s)? is .Some(x) { return bind(mut c, db, x, s)? }
     if match_agg(e.text) is .Some(kind) { return bind_agg(mut c, db, e, kind, s)? }
     if as_formula(e)? is .Some(x) { return bind(mut c, db, x, s)? }
@@ -579,7 +586,11 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     if e.text == LAMBDA_MARK { fail bad("a lambda can only be given to a list function such as list_transform()") }
     let special_name = is_map_func(e.text) || is_blob_func(e.text) || is_time_func(e.text) || is_list_func(e.text) || e.text == "current_setting"
     let found = match_func(e.text)
-    if !special_name && found.is_none() { fail Error.new("Catalog Error: function \"${e.text}\" does not exist") }
+    if !special_name && found.is_none() {
+        if db.find_extra(e.text, false) is .Some(at) { return bind_extension(mut c, db, e, at, s)? }
+        if db.find_extra(e.text, true).is_some() { fail bad("${e.text}() gives a table, so it has to be in FROM") }
+        fail Error.new("Catalog Error: function \"${e.text}\" does not exist")
+    }
     if !special_name && found is .Some(x) { check_count(e, x)? }
     // Bound once: each binding of nested calls would double the work.
     let args = bind_all(mut c, db, e.args, s)?
@@ -1072,6 +1083,11 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
     let alias = if f.alias.len() > 0 { f.alias.clone() } else { f.name.clone() }
     match f.kind {
         .Sub => {
+            if f.args.len() > 0 {
+                let w = wrap_project(mut c, plan_recipe(mut c, db, f)?)
+                requalify(mut w, alias, f.cols)?
+                return w
+            }
             let ctes = if f.closed { std.mem.take(mut c.ctes) } else { [] }
             let outer = if f.closed { std.mem.take(mut c.outer) } else { [] }
             let p = plan_select(mut c, db, f.sub[0])?
@@ -1091,7 +1107,7 @@ priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
             p
         }
         .Func => {
-            let p = info_table(mut c, db, f)? ?? table_function(mut c, db, f)?
+            let p = info_table(mut c, db, f)? ?? (if db.find_extra(f.name, true).is_some() { plan_feed(mut c, db, f)? } else { table_function(mut c, db, f)? })
             requalify(mut p, alias, f.cols)?
             // In `range(3) as n` the column is called n too.
             if f.alias.len() > 0 && f.cols.len() == 0 && one_of(f.name.lower(), ["range", "generate_series", "unnest", "unlist"]) { p.fields[0].also = p.fields[0].name.clone(); p.fields[0].name = alias.clone() }
@@ -1227,7 +1243,7 @@ pub fn wanted_files(db: Db, u: FileUse, key: FileArgs, paths: Vec<str>, folders:
         if !known { continue }
         let c = Ctx {}
         let b = bind(mut c, db, e, Scope { fields: fields.clone(), subqueries: false }) catch { Error { .. } => continue }
-        if b.ty != .Bool || contains_op(b, .Agg) || contains_op(b, .Window) { continue }
+        if b.ty != .Bool || contains_op(b, .Agg) || contains_op(b, .Window) || calls_out(b) { continue }
         let r = eval(b, Batch { cols: [x.arg() for x in row], len: paths.len() }) catch { Error { .. } => continue }
         if r.len != paths.len() { continue }
         for i in 0..keep.len() { if !r.arg().is_valid(i) || r.bools[i] == 0 { keep[i] = false } }
@@ -1599,6 +1615,7 @@ priv fn show_list(xs: Vec<Expr>) -> str {
 pub fn show_expr(e: Expr) -> str {
     match e.op {
         .Name => e.text.clone()
+        .Call if e.text == RECIPE_CALL => e.qual.clone()
         .Call if e.text == FIELD => "(${show_expr(e.args[0])}).${e.qual}"
         .Call if e.text == NAMED => "${quoted(e.qual)} := ${show_expr(e.args[0])}"
         .Call if e.text == "row" => "(${show_list(e.args)})"
@@ -1815,7 +1832,7 @@ priv fn plan_values(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tas
             if contains_op(b[i], .Agg) || contains_op(b[i], .Window) || !covered(b[i], []) { fail bad("VALUES cannot have aggregates or read columns") }
             if db.asking && b[i].op != .Const { open_casts(b[i], mut casts); b[i] = null_const(b[i].ty) }
             // Not folded, so either random() or something that fails, which it now does.
-            if b[i].op != .Const { b[i] = const_of(eval(b[i], Batch { cols: [], len: 1 })?.arg()) }
+            if b[i].op != .Const { b[i] = const_of(eval_far(b[i], Batch { cols: [], len: 1, seed: Spill.ticket() })?.arg()) }
         }
         grid.push(move b)
     }

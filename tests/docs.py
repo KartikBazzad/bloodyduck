@@ -4,7 +4,7 @@
 docs.py           fails if an example does, or if its output is not the one in the document
 docs.py write     puts the output of today into the documents
 """
-import os, pathlib, re, subprocess, sys, tempfile
+import os, pathlib, re, shutil, subprocess, sys, tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DUCK = os.environ.get("BLOODYDUCK") or str(ROOT / "bin/bloodyduck")
 bad = done = 0
@@ -12,17 +12,19 @@ bad = done = 0
 def run(cmd, cwd, sql=None):
     return subprocess.run(cmd, input=sql, capture_output=True, text=True, cwd=cwd, timeout=60, shell=isinstance(cmd, str))
 
-for name in ("docs/GUIDE.md", "docs/SQL.md"):
+for name in ("docs/GUIDE.md", "docs/SQL.md", "docs/EXTENSIONS.md"):
     path = ROOT / name
     text, out, end = path.read_text(), [], 0
     blocks = list(re.finditer(r"```(\w+)\n(.*?)```", text, re.S))
     with tempfile.TemporaryDirectory() as tmp:
+        for f in ("bloodyduck_extension.py", "bloodyduck_extension.h"): shutil.copy(ROOT / "extensions" / f, tmp)
         last = ""
         for b in blocks:
             kind, body = b.groups()
             # What is on the web is made up. remote.py tests such queries.
             if kind == "sql" and re.search(r"from '(https|s3)://", body): continue
-            if kind in ("sql", "bash"):
+            if kind in ("python", "c"): (pathlib.Path(tmp) / re.match(r"(?:#|//) (\S+)\n", body)[1]).write_text(body)
+            elif kind in ("sql", "bash"):
                 p = run([DUCK, "docs.bdb"], tmp, body) if kind == "sql" else run(body.replace("bin/bloodyduck birds.bdb", f"{DUCK} docs.bdb"), tmp)
                 done += 1
                 last = p.stdout
@@ -58,7 +60,7 @@ else: print("skipped: the examples in Python and C, because tools/build-lib.sh h
 
 # README examples need files that are not there, so only its links are checked, like all others.
 def anchor(h): return re.sub(r"[^\w\- ]", "", h.lower()).strip().replace(" ", "-")
-for name in ("README.md", "docs/GUIDE.md", "docs/SQL.md", "docs/DESIGN.md", "docs/ROADMAP.md", "docs/PYTHON.md", "docs/C.md"):
+for name in ("README.md", "docs/GUIDE.md", "docs/SQL.md", "docs/DESIGN.md", "docs/ROADMAP.md", "docs/PYTHON.md", "docs/C.md", "docs/SERVER.md", "docs/EXTENSIONS.md"):
     for to in re.findall(r"\]\(([^)]+)\)", (ROOT / name).read_text()):
         if to.startswith("http"): continue
         file, _, part = to.partition("#")

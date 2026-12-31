@@ -543,6 +543,26 @@ create temp table todo as from spots;
 
 A temporary table is gone when the program ends, and never gets into the file.
 
+A calculation that you need again and again can have a name as well:
+
+```sql
+create or replace function in_dozens(n) as n // 12 || ' dozen and ' || n % 12;
+select species, in_dozens(sum(birds)::bigint) as birds from sightings group by species order by species limit 2;
+```
+
+```text
+┌─────────┬───────────────────┐
+│ species │ birds             │
+│ varchar │ varchar           │
+├─────────┼───────────────────┤
+│ mallard │ 30833 dozen and 4 │
+│ pintail │ 32500 dozen and 0 │
+└─────────┴───────────────────┘
+2 rows
+```
+
+What SQL cannot do, a program can: an [extension](EXTENSIONS.md) adds functions and file formats written in Python, C or another language.
+
 ## Finding and replacing single rows
 
 A table knows nothing about its rows unless you say so. With a primary key it refuses a row that is there already, and finds one row

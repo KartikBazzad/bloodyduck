@@ -756,7 +756,7 @@ pub fn Edit.widen(mut e: Edit, mut db: Db, d: ColDef, fill: Expr) needs { std.ta
         from += now.len()
         let t: view Table = e.t
         let made: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(now, 1, { g => try {
-            let c = eval(fill, Batch { cols: [], len: t.groups[g].len, seed: Spill.ticket() })?
+            let c = eval_far(fill, Batch { cols: [], len: t.groups[g].len, seed: Spill.ticket() })?
             check_nulls(t.name, d, c.valid)?
             Chunk { len: c.len, cols: [move c] }.with_stats()
         } })

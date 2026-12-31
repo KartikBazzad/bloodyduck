@@ -7,6 +7,8 @@ pub enum Func {
     Abs, Round, Floor, Ceil, Sqrt, Ln, Log10, Log2, Exp, Pow, Sign, Greatest, Least
     Lower, Upper, Length, Trim, LTrim, RTrim, Substr, Replace, StartsWith, EndsWith, Contains, StrPos, Left, Right, Reverse, SplitPart, LPad, RPad, Repeat
     Coalesce, NullIf, Random, OnlyRow
+    /// A function of an extension: `text` of the program `qual`. See `extend.blood`.
+    Ext
     DatePart, DateTrunc, AddMonths, MakeDate, DateDiff
     // math_funcs.blood
     Sin, Cos, Tan, Cot, Asin, Acos, Atan, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Degrees, Radians, Cbrt, Gamma, LnGamma, Even, Trunc
@@ -441,6 +443,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         .DayName | .MonthName | .LastDay | .Strftime | .Strptime | .MakeTime | .EpochUs | .EpochMs | .EpochNs | .FromEpoch | .DateSub | .TimeBucket | .MakeClock | .ZonePart | .MomentMean => date_func(e, v, n)?
         .Chr | .Ascii | .Unicode | .ByteLen | .BitLen | .Levenshtein | .Hamming | .Jaccard | .ConcatWs | .Translate | .TrimSet | .LTrimSet | .RTrimSet | .Hex | .Bin | .ToBase | .Md5 | .Sha1 | .Sha256 => text_func(e, v, n)?
         .ListValue | .ListOne | .ListGet | .ListSlice | .ListLen | .ListHas | .ListAt | .ListAny | .ListCat | .ListSort | .ListGrade | .ListReverse | .ListDistinct | .ListUnique | .ListHasAny | .ListHasAll | .ListIntersect | .ListResize | .ListSelect | .ListWhere | .ListFlat | .ListJoin | .ListRepeat | .ListMath | .ListRange | .TextSplit | .TextSlice => list_func(e, v, n)?
+        .Ext => fail Error.new("Not implemented: ${e.text}() cannot be used here, as it is a function of an extension")
         .AsBlob | .Decode | .ToBase64 | .FromBase64 | .Unhex | .BlobSlice => blob_func(e, v, n)?
         .SpanOf | .SpanSum | .SpanTimes | .SpanEven | .SpanCut | .SpanMean | .SpanGap | .MomentLess | .Age | .MomentPlus | .SpanPart | .SpanWhole => span_func(e, v, n)?
         .MapMake | .MapGet | .MapJoin | .MapPart | .MapSize | .MapHas => map_func(e, v, n)?

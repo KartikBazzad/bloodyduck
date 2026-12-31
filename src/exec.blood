@@ -220,7 +220,7 @@ priv fn trim(move chunks: Vec<Chunk>, offset: u64, limit: Option<u64>, fields: V
     out
 }
 
-priv fn is_streaming(p: Plan) -> bool { p.kind is .Filter | .Project | .Unnest || (p.kind == .Join && !keeps_build(p.join)) }
+priv fn is_streaming(p: Plan) -> bool { p.kind is .Filter | .Project | .Unnest | .Call || (p.kind == .Join && !keeps_build(p.join)) }
 
 /// Joins that report on hashed rows after every probe is done.
 pub fn keeps_build(k: JoinKind) -> bool { k is .Full | .Right | .RightSemi | .RightAnti }
@@ -277,6 +277,13 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     stages.reverse()
     joins.reverse()
     let ready = made || !(cur.kind is .Scan | .Rows)
+    if cur.kind == .Feed {
+        // It does not have to be read to its end if each of its rows becomes one of the result.
+        let all = stages.all({ s => s.kind is .Project | .Call })
+        own = read_feed(cur, db, if all && joins.len() == 0 { goal.stop } else { NONE }, share(left))?
+        for c in own { db.trace.gave(cur.tag, c.len) }
+        made = true
+    }
     if ready && !made { own = run(cur, db, known, left, share(left))? }
     let linked = !made && cur.kind == .Scan && cur.link != NONE
     let conds: [Expr] = if stages.len() > 0 && stages[0].kind == .Filter { stages[0].exprs } else { [] }
@@ -650,7 +657,7 @@ pub fn below(p: Plan, hints: Vec<Hint>, side: u64) -> Vec<Hint> {
         match p.kind {
             .Filter | .Sort => to = p.cols[h.col]
             .Project => if p.exprs[h.col].op == .Col { to = p.exprs[h.col].index }
-            .Unnest => if h.col < p.cols.len() { to = p.cols[h.col] }
+            .Unnest | .Call => if h.col < p.cols.len() { to = p.cols[h.col] }
             .Agg => if h.col < p.nkeys && p.exprs[h.col].op == .Col { to = p.exprs[h.col].index }
             .Join => {
                 let c = p.cols[h.col]
@@ -782,6 +789,13 @@ priv fn stage(p: Pipe, st: u64, joined: u64, b: Batch, mut s: Sink) needs { Spil
             push(p, st + 1, joined, Batch { cols, len: b.len, seed: Spill.ticket() }, mut s)?
         }
         .Unnest => unnest(p, plan, st, joined, b, mut s)?
+        .Call => {
+            let own: Vec<Column> = [run_call(e, b)? for e in plan.exprs]
+            let cols: Vec<Arg> = []
+            for i in plan.cols { cols.push(b.cols[i].clone()) }
+            for i in 0..own.len() { let a = own[i].arg(); cols.push(a) }
+            push(p, st + 1, joined, Batch { cols, len: b.len, seed: Spill.ticket() }, mut s)?
+        }
         _ => probe(p, plan, st, joined, b, mut s)?
     }
 }

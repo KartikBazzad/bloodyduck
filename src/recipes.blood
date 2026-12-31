@@ -1,0 +1,488 @@
+namespace bloodyduck
+
+// Functions written in SQL: CREATE FUNCTION f(a, b := 2) AS a + b, and AS TABLE SELECT ... for one in FROM.
+//
+// Such a function is kept as text among the tables. Where it is called, the call is replaced by its body before anything
+// else looks at the statement, like the name of a view by its query. The body and the caller do not
+// see each other's names: `best(b)` finds the `b` of the caller, even if the body reads a table that has a `b` too. So
+// the arguments are not written into the body. It has a numbered hole for each parameter instead, and the binder
+// binds the arguments where the call is, and puts the results into the holes.
+
+/// One way to call a function. `kinds` are the types of the parameters, or nothing for any, and `given` what they have as a default.
+pub struct Recipe { params: Vec<str> = [], kinds: Vec<Vec<Type>> = [], given: Vec<Vec<Expr>> = [], body: Vec<Expr> = [], query: Vec<Select> = [] }
+
+/// How the text of a function begins that is kept in place of the query of a view.
+const RECIPE: str = "CREATE FUNCTION "
+
+/// What a call becomes: one BODY for each way that fits, with the body first and then an ARG for each hole. `qual` is the
+/// call as it was written, and `int` the number that the holes have.
+pub const RECIPE_CALL: str = "function :"
+priv const BODY: str = "body :"
+priv const ARG: str = "argument :"
+
+/// A statement cannot have more calls than this, with those inside of functions.
+const MOST_CALLS: u64 = 20000
+/// Nor can an expression be deeper than this once all of them are open. Each level takes stack.
+const MOST_DEEP: u64 = 600
+
+pub fn Table.is_recipe(t: Table) -> bool { t.view.starts_with(RECIPE) }
+
+/// Whether it is a table or a view, not something else that is kept among them.
+pub fn Table.is_seen(t: Table) -> bool { t.index.is_none() && !t.is_recipe() }
+
+pub fn Db.find_recipe(db: Db, name: str) -> Option<u64> { db.tables.find_index({ t => same(t.name, name) && t.is_recipe() }) }
+
+// ---------------------------------------------------------------- parsing
+
+/// What follows CREATE FUNCTION and its name: `(a, b := 2) AS a + b, (a) AS a`.
+pub fn Parser.recipes(mut p: Parser) -> Vec<Recipe> fails { Error } {
+    let out: Vec<Recipe> = []
+    loop {
+        let r = Recipe {}
+        p.need("(")?
+        while !p.is(")") {
+            let name = p.ident()?
+            if r.params.any({ x => same(x, name) }) { fail Error.new("Parser Error: the parameter \"$name\" is there twice") }
+            r.params.push(move name)
+            r.kinds.push(if p.is(",") || p.is(")") || p.is(":=") || p.is("=>") || p.is("default") { [] } else { [p.type_name()?] })
+            if p.eat(":=") || p.eat("=>") || p.eat("default") {
+                let e = p.expr()?
+                if has_query(e) || free_name(e, []) is .Some(_) { fail bad("the default of a parameter has to be a value") }
+                r.given.push([move e])
+            } else {
+                if r.given.any({ g => g.len() > 0 }) { fail Error.new("Parser Error: after a parameter with a default, all others need one too") }
+                r.given.push([])
+            }
+            if !p.eat(",") { break }
+        }
+        p.need(")")?
+        p.need("as")?
+        if p.eat("table") { r.query.push(p.select()?) } else {
+            let e = p.expr()?
+            if free_name(e, r.params) is .Some(n) { fail bad("column \"$n\" not found; outside of subqueries, a function only knows its parameters") }
+            r.body.push(move e)
+        }
+        if out.len() > 0 && (out[0].query.len() > 0) != (r.query.len() > 0) { fail bad("a function gives either a value or a table, in all of its forms") }
+        if out.any({ o => same_kinds(o, r) }) { fail bad("the function has two forms with the same parameters") }
+        out.push(move r)
+        if !p.eat(",") { return out }
+    }
+}
+
+priv fn same_kinds(a: Recipe, b: Recipe) -> bool {
+    if a.params.len() != b.params.len() { return false }
+    for i in 0..a.params.len() { if a.kinds[i].len() != b.kinds[i].len() || (a.kinds[i].len() > 0 && a.kinds[i][0] != b.kinds[i][0]) { return false } }
+    true
+}
+
+/// CREATE FUNCTION, after that word.
+pub fn Parser.create_recipe(mut p: Parser, move s: Stmt) -> Stmt fails { Error } {
+    s.kind = .CreateFunction
+    if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
+    s.name = p.table_name()?
+    let from = p.i
+    s.view = p.recipes()?[0].query.len() > 0
+    p.no_open(from)?
+    s.text = "$RECIPE${quoted(s.name)}${p.text_since(from)}"
+    s
+}
+
+priv fn read_recipes(text: str) -> Vec<Recipe> fails { Error } {
+    let p = Parser { toks: lex(text)?, src: text.clone(), i: 3 }
+    p.recipes()?
+}
+
+/// A name in `e` that is neither a parameter nor in a subquery.
+priv fn free_name(e: Expr, params: [str]) -> Option<str> {
+    if e.op == .Name {
+        let n = if e.qual.len() > 0 { e.qual.clone() } else { e.text.clone() }
+        return if params.any({ p => same(p, n) }) || (e.qual.len() == 0 && is_clock_word(e.text)) { .None } else { .Some(move n) }
+    }
+    let known = params.to_vec()
+    if e.op == .Call && e.text == LAMBDA_MARK { for x in e.args[1..] { known.push(x.text.clone()) } }
+    for a in e.args { if free_name(a, known) is .Some(n) { return .Some(move n) } }
+    for a in e.part { if free_name(a, known) is .Some(n) { return .Some(move n) } }
+    for o in e.order { if free_name(o.expr, known) is .Some(n) { return .Some(move n) } }
+    .None
+}
+
+// ---------------------------------------------------------------- opening calls
+
+/// What the parameters of an open call are replaced by.
+/// `late` are those that have to be bound first, to see whether their type is the right one.
+priv struct Filling { id: u64, names: Vec<str>, values: Vec<Expr>, late: Vec<bool> }
+
+/// Puts holes into the place of the parameters. Values that are written out go there themselves, as
+/// some places need to know them early.
+priv fn Filling.expr(f: Filling, mut e: Expr) {
+    if e.op == .Name && e.int == 0 {
+        let field = e.qual.len() > 0
+        for k in 0..f.names.len() {
+            if !same(f.names[k], if field { e.qual } else { e.text }) { continue }
+            let x = if f.values[k].op == .Const && !f.late[k] { f.values[k].clone() } else { Expr { op: .Name, text: f.names[k].clone(), int: f.id.to_i64(), index: k } }
+            e = if field { Expr { op: .Call, text: FIELD, qual: e.text.clone(), args: [move x] } } else { move x }
+            return
+        }
+        return
+    }
+    if e.op == .Call && e.text == LAMBDA_MARK {
+        // Its own parameters hide those of the function.
+        let own: Vec<str> = [x.text.clone() for x in e.args[1..]]
+        let keep: Vec<u64> = [k for k in 0..f.names.len() if !own.any({ o => same(o, f.names[k]) })]
+        let g = Filling { id: f.id, names: [if keep.contains(k) { f.names[k].clone() } else { "" } for k in 0..f.names.len()], values: f.values.clone(), late: f.late.clone() }
+        g.expr(mut e.args[0])
+        return
+    }
+    for a in mut e.args { f.expr(mut a) }
+    for a in mut e.part { f.expr(mut a) }
+    for o in mut e.order { f.expr(mut o.expr) }
+    for q in mut e.sub { f.select(mut q) }
+}
+
+priv fn Filling.select(f: Filling, mut q: Select) {
+    for c in mut q.ctes { f.select(mut c.sel) }
+    for x in mut q.from { f.from(mut x) }
+    for i in mut q.items { f.expr(mut i.expr) }
+    for e in mut q.filter { f.expr(mut e) }
+    for e in mut q.on { f.expr(mut e) }
+    for e in mut q.group { f.expr(mut e) }
+    for e in mut q.having { f.expr(mut e) }
+    for e in mut q.qualify { f.expr(mut e) }
+    for e in mut q.limit_by { f.expr(mut e) }
+    for e in mut q.offset_by { f.expr(mut e) }
+    for r in mut q.rows { for e in mut r { f.expr(mut e) } }
+    for a in mut q.arms { f.select(mut a.sel) }
+    for o in mut q.order { f.expr(mut o.expr) }
+}
+
+priv fn Filling.from(f: Filling, mut x: From) {
+    for e in mut x.args { f.expr(mut e) }
+    for o in mut x.opts { f.expr(mut o.1) }
+    for q in mut x.sub { f.select(mut q) }
+    for k in mut x.kids { f.from(mut k) }
+    for e in mut x.on { f.expr(mut e) }
+    for y in mut x.pivot { for z in mut y.on { for q in mut z.query { f.select(mut q) } } }
+}
+
+/// How a call can be read: the way that is called, and what each of its parameters gets.
+priv struct Version { recipe: Recipe, values: Vec<Expr> }
+
+/// The ways that fit the arguments.
+priv fn readings(name: str, all: Vec<Recipe>, args: [Expr], db: Db, mut o: Opening) -> Vec<Version> fails { Error } {
+    let plain: Vec<Expr> = []
+    let named: Vec<(str, Expr)> = []
+    for a in args {
+        if a.op == .Call && a.text == NAMED { named.push((a.qual.clone(), a.args[0].clone())); continue }
+        if named.len() > 0 { fail bad("$name() has a value after those with names") }
+        plain.push(a.clone())
+    }
+    let out: Vec<Version> = []
+    for r in all {
+        if plain.len() > r.params.len() || !named.all({ n => r.params.find_index({ p => same(p, n.0) }) is .Some(k) && k >= plain.len() }) { continue }
+        let values: Vec<Expr> = []
+        for k in 0..r.params.len() {
+            if k < plain.len() { values.push(plain[k].clone()) }
+            else if named.find_index({ n => same(n.0, r.params[k]) }) is .Some(i) { values.push(named[i].1.clone()) }
+            else if r.given[k].len() > 0 {
+                let g = r.given[k][0].clone()
+                open_expr(mut g, db, mut o)?
+                values.push(move g)
+            }
+            else { break }
+            // Before the holes are filled, so that all of them get the value as this type.
+            if r.kinds[k].len() > 0 && all.len() == 1 {
+                let ty = r.kinds[k][0].clone()
+                values[k] = if values[k].op == .Const { coerce(values[k].clone(), ty)? } else { Expr { op: .Cast, ty, args: [values[k].clone()] } }
+            }
+        }
+        if values.len() == r.params.len() { out.push(Version { recipe: r.clone(), values }) }
+    }
+    if out.len() == 0 { fail bad("$name() cannot be called like that; there is ${std.text.join([show_recipe(name, r) for r in all], " and ")}") }
+    out
+}
+
+/// `f(a, b BIGINT, c := 5)`.
+pub fn show_recipe(name: str, r: Recipe) -> str {
+    let ps: Vec<str> = []
+    for k in 0..r.params.len() { ps.push("${quoted(r.params[k])}${if r.kinds[k].len() > 0 { " ${r.kinds[k][0].name()}" } else { "" }}${if r.given[k].len() > 0 { " := ${show_expr(r.given[k][0])}" } else { "" }}") }
+    "${quoted(name)}(${std.text.join(ps, ", ")})"
+}
+
+priv fn Opening.enter(mut o: Opening, name: str) fails { Error } {
+    if o.within.any({ v => v == "$name()" }) { fail bad("the function $name() calls itself") }
+    o.calls += 1
+    if o.calls > MOST_CALLS { fail bad("the functions of this statement call each other more than $MOST_CALLS times") }
+}
+
+/// Replaces a call by the body of its function. The arguments are open already.
+pub fn open_call(mut e: Expr, db: Db, at: u64, mut o: Opening) fails { Error } {
+    let name = db.tables[at].name.clone()
+    o.enter(name)?
+    let all = read_recipes(db.tables[at].view)?
+    if all[0].query.len() > 0 { fail bad("$name() gives a table, so it has to be in FROM") }
+    let many = if e.frame.own != NONE { e.frame.own } else { e.args.len() }
+    let parts = call_parts(e.args[0..many])
+    let special = e.op == .Window || e.flag || parts.args.len() < many || many < e.args.len()
+    let bodies: Vec<Expr> = []
+    o.next += 1
+    let id = o.next
+    let shown = show_expr(e)
+    let found = readings(name, all, parts.args, db, mut o)?
+    for r in found {
+        let f = Filling { id, names: r.recipe.params.clone(), values: r.values.clone(), late: [all.len() > 1 && x.len() > 0 for x in r.recipe.kinds] }
+        let body = r.recipe.body[0].clone()
+        // Whatever else belongs to an aggregate comes from the caller, and gets holes too.
+        let like = e.clone()
+        like.args = []
+        let extra: Vec<Expr> = r.values.clone()
+        if special {
+            for i in 0..e.args.len() { if i >= many || (is_mark(e.args[i])) { let x = e.args[i].clone(); hollow(mut x, id, mut extra); like.args.push(move x) } }
+            for x in mut like.part { hollow(mut x, id, mut extra) }
+            for x in mut like.order { hollow(mut x.expr, id, mut extra) }
+        }
+        let held = std.mem.replace(mut o.shift, id << 32)
+        let ctes = std.mem.take(mut o.ctes)
+        o.within.push("$name()")
+        open_expr(mut body, db, mut o)?
+        let _ = o.within.try_pop()
+        o.ctes = move ctes
+        o.shift = held
+        f.expr(mut body)
+        if special && spread_over(mut body, like, many - parts_marks(e.args[0..many]))? == 0 { fail bad("$name() is not made of aggregates, so it cannot have ${if e.op == .Window { "OVER" } else if e.flag { "DISTINCT" } else { "ORDER BY or FILTER" }}") }
+        let b = Expr { op: .Call, text: BODY, args: [move body] }
+        for k in 0..extra.len() { b.args.push(Expr { op: .Call, text: ARG, ty: if k < r.recipe.params.len() && r.recipe.kinds[k].len() > 0 { r.recipe.kinds[k][0].clone() } else { .Null }, args: [extra[k].clone()] }) }
+        bodies.push(move b)
+    }
+    e = Expr { op: .Call, text: RECIPE_CALL, qual: shown, int: id.to_i64(), args: bodies }
+    if depth(e) > MOST_DEEP { fail bad("the calls of functions such as $name() are nested too deeply") }
+}
+
+priv fn is_mark(e: Expr) -> bool { e.op == .Call && (e.text == ORDER_MARK || e.text == FILTER_MARK) }
+
+priv fn parts_marks(args: [Expr]) -> u64 { let n: u64 = 0; for a in args { if is_mark(a) { n += 1 } }; n }
+
+/// Leaves holes in `e` where it reads something of the caller, and adds that to `values`.
+priv fn hollow(mut e: Expr, id: u64, mut values: Vec<Expr>) {
+    if is_mark(e) {
+        for a in mut e.args { hollow(mut a, id, mut values) }
+        for x in mut e.order { hollow(mut x.expr, id, mut values) }
+        return
+    }
+    if e.op is .Const | .Star { return }
+    let x = std.mem.replace(mut e, Expr { op: .Name, text: "value", int: id.to_i64(), index: values.len() })
+    values.push(move x)
+}
+
+/// Gives the aggregates in `f` what the call `e` has besides its arguments. Says how many there are.
+priv fn spread_over(mut f: Expr, e: Expr, many: u64) -> u64 fails { Error } {
+    if f.op is .Call | .Window && (match_agg(f.text).is_some() || is_formula(f.text)) {
+        if f.op == .Window || f.flag || (f.args.any({ a => is_mark(a) }) && e.args.any({ a => is_mark(a) })) {
+            fail Error.new("Not implemented: DISTINCT, FILTER, ORDER BY or OVER for a function that has them itself")
+        }
+        let was = std.mem.replace(mut f, e.clone())
+        f.text = was.text.clone()
+        f.args = was.args.clone()
+        let own = f.args.len()
+        f.args.append_cloned(e.args)
+        // The ends of the frame come after the arguments and the marks.
+        if e.frame.own != NONE { f.frame.own = e.frame.own - many + own }
+        if e.frame.lo_at != NONE { f.frame.lo_at = e.frame.lo_at - many + own }
+        if e.frame.hi_at != NONE { f.frame.hi_at = e.frame.hi_at - many + own }
+        return 1
+    }
+    let n: u64 = 0
+    // Not the arguments of calls inside: those are of the caller.
+    if f.op == .Call && f.text == RECIPE_CALL { for b in mut f.args { n += spread_over(mut b.args[0], e, many)? }; return n }
+    for a in mut f.args { n += spread_over(mut a, e, many)? }
+    n
+}
+
+priv fn depth(e: Expr) -> u64 {
+    let n: u64 = 0
+    for a in e.args { n = std.num.max(n, depth(a)) }
+    for a in e.part { n = std.num.max(n, depth(a)) }
+    for a in e.order { n = std.num.max(n, depth(a.expr)) }
+    n + 1
+}
+
+/// The same for a function in FROM, which becomes a subquery.
+pub fn open_table_call(mut f: From, db: Db, at: u64, mut o: Opening) fails { Error } {
+    let name = db.tables[at].name.clone()
+    o.enter(name)?
+    let all = read_recipes(db.tables[at].view)?
+    if all[0].query.len() == 0 { fail bad("$name() gives one value and no table; use SELECT ${show_recipe(name, all[0])}") }
+    if f.counted { fail Error.new("Not implemented: WITH ORDINALITY after $name()") }
+    let args: Vec<Expr> = if f.list { [Expr { op: .Call, text: "list_value", args: f.args.clone() }] } else { f.args.clone() }
+    for x in f.opts { args.push(Expr { op: .Call, text: NAMED, qual: x.0.clone(), args: [x.1.clone()] }) }
+    let found = readings(name, all, args, db, mut o)?
+    if found.len() > 1 { fail Error.new("Not implemented: forms of a function in FROM that only differ in their types") }
+    let r = found[0]
+    o.next += 1
+    let id = o.next
+    let fill = Filling { id, names: r.recipe.params.clone(), values: r.values.clone(), late: [all.len() > 1 && x.len() > 0 for x in r.recipe.kinds] }
+    let q = r.recipe.query[0].clone()
+    let held = std.mem.replace(mut o.shift, id << 32)
+    let ctes = std.mem.take(mut o.ctes)
+    o.within.push("$name()")
+    open_select(mut q, db, mut o)?
+    let _ = o.within.try_pop()
+    o.ctes = move ctes
+    o.shift = held
+    fill.select(mut q)
+    f.kind = .Sub
+    f.sub = [move q]
+    f.closed = true
+    f.at = id
+    f.args = r.values.clone()
+    f.opts = []
+    f.list = false
+}
+
+// ---------------------------------------------------------------- binding
+
+/// What fills hole `k` of the call `id`.
+pub struct Filled { id: i64, k: u64, value: Expr }
+
+pub fn Ctx.filled(c: Ctx, e: Expr) -> Expr fails { Error } {
+    for i in 0..c.holes.len() { let h = c.holes[c.holes.len() - 1 - i]; if h.id == e.int && h.k == e.index { return h.value.clone() } }
+    fail bad("\"${e.text}\" cannot be used here")
+}
+
+/// The same columns, but nothing finds them by their names.
+priv fn nameless(fs: Vec<Field>) -> Vec<Field> { [Field { id: f.id, name: "", ty: f.ty.clone(), hidden: true, ndv: f.ndv } for f in fs] }
+
+/// What is around a body while it is bound: the names of the caller mean nothing in there.
+pub struct Away { ctes: Vec<Cte>, outer: Vec<Vec<Field>>, holes: u64 }
+
+pub fn Ctx.leave(mut c: Ctx) -> Away {
+    let a = Away { ctes: std.mem.take(mut c.ctes), outer: c.outer.clone(), holes: c.holes.len() }
+    c.outer = [nameless(x) for x in a.outer]
+    a
+}
+
+pub fn Ctx.back(mut c: Ctx, move a: Away) {
+    c.holes.truncate(a.holes)
+    c.outer = a.outer.clone()
+    c.ctes = a.ctes.clone()
+}
+
+/// Binds a call that `open_call` has opened.
+pub fn bind_recipe(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let at = NONE
+    let values: Vec<Expr> = []
+    let loose = NONE
+    for i in 0..e.args.len() {
+        let b = e.args[i]
+        // With several ways to call it, the arguments are bound again for each. What that left waiting is forgotten.
+        let held = if e.args.len() > 1 { c.pending.clone() } else { [] }
+        let got: Vec<Expr> = []
+        for a in b.args[1..] { got.push(bind(mut c, db, a.args[0], s)?) }
+        let typed = true
+        let close = true
+        for k in 0..got.len() {
+            let want = b.args[k + 1].ty.clone()
+            if want == .Null || want == got[k].ty { continue }
+            typed = false
+            // A number with decimals is no whole number, not even nearly.
+            if !(got[k].ty == .Null || (is_number(got[k].ty) && is_number(want) && want != .Int)) { close = false }
+        }
+        if typed || e.args.len() == 1 { at = i; values = move got; break }
+        c.pending = move held
+        if loose == NONE && close { loose = i }
+    }
+    if at == NONE {
+        at = loose
+        if at == NONE { fail bad("no form of ${e.qual} takes values of these types") }
+        for a in e.args[at].args[1..] { let x = bind(mut c, db, a.args[0], s)?; values.push(if a.ty == .Null { move x } else { coerce(move x, a.ty)? }) }
+    }
+    let was = c.leave()
+    let k: u64 = 0
+    for v in move values { c.holes.push(Filled { id: e.int, k, value: move v }); k += 1 }
+    let out = bind(mut c, db, e.args[at].args[0], Scope { fields: nameless(s.fields), subqueries: s.subqueries, params: nameless(s.params) })?
+    c.back(move was)
+    out
+}
+
+priv fn is_number(t: Type) -> bool { t is .Int | .Float | .Dec { .. } }
+
+/// Plans the query of a function in FROM.
+pub fn plan_recipe(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let values: Vec<Expr> = []
+    for a in f.args { values.push(if a.op == .Const { a.clone() } else { bind(mut c, db, a, Scope { fields: [] })? }) }
+    let was = c.leave()
+    let k: u64 = 0
+    for v in move values { c.holes.push(Filled { id: f.at.to_i64(), k, value: move v }); k += 1 }
+    let p = plan_select(mut c, db, f.sub[0])?
+    c.back(move was)
+    p
+}
+
+// ---------------------------------------------------------------- statements
+
+/// Refuses functions that read what is not there. The parameters are NULL for this, so other errors say nothing yet.
+priv fn check_recipe(db: Db, s: Stmt) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    for r in read_recipes(s.text)? {
+        let o = Opening { within: ["${s.name}()"] }
+        let values: Vec<Expr> = []
+        for k in 0..r.params.len() { values.push(if r.kinds[k].len() > 0 { coerce(Expr.leaf(.Const), r.kinds[k][0])? } else { Expr.leaf(.Const) }) }
+        let f = Filling { id: 0, names: r.params.clone(), values, late: Vec.filled<bool>(r.params.len(), false) }
+        let c = Ctx {}
+        let e = if r.query.len() > 0 {
+            let q = r.query[0].clone()
+            open_select(mut q, db, mut o)?
+            f.select(mut q)
+            plan_select(mut c, db, q) catch { x => { refuse_unknown(x)?; continue } }
+            continue
+        } else { r.body[0].clone() }
+        open_expr(mut e, db, mut o)?
+        f.expr(mut e)
+        bind(mut c, db, e, Scope { fields: [] }) catch { x => { refuse_unknown(x)?; continue } }
+    }
+}
+
+priv fn refuse_unknown(e: Error) fails { Error } {
+    let m = e.msg
+    if m.starts_with("Catalog Error") || m.contains("\" not found") { fail Error.new(m.clone()) }
+}
+
+pub fn create_recipe(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if !(s.if_exists && db.find_recipe(s.name).is_some()) { check_recipe(db, s)? }
+    let t = Table { name: s.name.clone(), cols: [], view: s.text.clone(), temp: s.temp }
+    if db.find_recipe(s.name) is .Some(i) {
+        if s.if_exists { return Outcome { note: "${s.name}() already exists" } }
+        if !s.replace { fail Error.new("Catalog Error: the function ${s.name}() already exists; CREATE OR REPLACE FUNCTION changes it") }
+        let dirty = !s.temp || !db.tables[i].temp
+        db.put_table(i, move t)
+        return Outcome { note: "created ${s.name}()", dirty }
+    }
+    db.add_table(move t)
+    Outcome { note: "created ${s.name}()", dirty: !s.temp }
+}
+
+pub fn drop_recipe(mut db: Db, s: Stmt) -> Outcome fails { Error } {
+    let .Some(i) = db.find_recipe(s.name) else {
+        if s.if_exists { return Outcome {} }
+        fail Error.new("Catalog Error: there is no function ${s.name}() that was made with CREATE FUNCTION")
+    }
+    if s.view && read_recipes(db.tables[i].view)?[0].query.len() == 0 { fail Error.new("Catalog Error: ${s.name}() does not give a table; use DROP FUNCTION ${quoted(s.name)}") }
+    if db.default_with(s.name)? is .Some(t) { fail Error.new("Dependency Error: the DEFAULT of a column of \"$t\" uses ${s.name}(), so it cannot be dropped") }
+    let dirty = !db.tables[i].temp
+    db.drop_table(i)
+    Outcome { note: "dropped ${s.name}()", dirty }
+}
+
+/// The functions that were added, for duckdb_functions(): the name, the kind, the parameters and what it is.
+pub fn recipe_rows(db: Db) -> Vec<Vec<Option<str>>> fails { Error } {
+    let out: Vec<Vec<Option<str>>> = []
+    for t in db.tables {
+        if !t.is_recipe() { continue }
+        for r in read_recipes(t.view)? {
+            let table = r.query.len() > 0
+            out.push([.Some("main"), .Some(t.name.clone()), .Some(if table { "table_macro" } else { "macro" }), .Some("[${std.text.join([in_quotes(p) for p in r.params], ", ")}]"), .None, .Some(recipe_text(t)), .Some("${t.temp}"), .None])
+        }
+    }
+    out
+}
+
+/// The statement that makes the function.
+pub fn recipe_text(t: Table) -> str { "CREATE ${if t.temp { "TEMP " } else { "" }}${t.view[7..]};" }

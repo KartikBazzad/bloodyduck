@@ -19,6 +19,8 @@ With no DATABASE, tables live in memory. SQL comes from -c, or from standard inp
   -rows N      show at most N rows in tables (default 40)
   -memory SIZE use at most about SIZE of memory for a query, such as 500MB (default: 60% of the
                machine's). What does not fit goes to a temporary file.
+  -load X      load an extension, as LOAD does: a program such as ./geo.py, or the name of one called
+               bloodyduck-X that is in the PATH (may be repeated)
   -version     print the version
   -help        print this
 
@@ -38,6 +40,8 @@ Serves DATABASE to programs made for PostgreSQL, such as psql, until Ctrl-C.
   -files              let statements read and write files of this computer, as in
                       SELECT * FROM 'birds.csv', and read files from the web. Whoever can connect
                       can then read everything that this computer can.
+  -load X             load an extension for all connections (may be repeated). Its functions can do
+                      whatever this program can, also without -files.
   -readonly           nobody can change DATABASE
   -memory SIZE        memory for the query of one connection (default: 15% of the machine's)
 "
@@ -48,7 +52,7 @@ priv fn read_serving(args: Vec<str>) -> Serving needs { std.sys.Env, std.sys.Fs,
     let i: u64 = 1
     while i < args.len() {
         let a = if args[i].starts_with("--") { args[i][1..].clone() } else { args[i].clone() }
-        let takes = a is "-port" | "-listen" | "-password-file" | "-connections" | "-memory"
+        let takes = a is "-port" | "-listen" | "-password-file" | "-connections" | "-memory" | "-load"
         if takes && i + 1 >= args.len() { fail Error.new("$a needs a value") }
         let v = if takes { args[i + 1].clone() } else { "" }
         let n: Option<u64> = try std.num.parse_u64(v)
@@ -63,6 +67,7 @@ priv fn read_serving(args: Vec<str>) -> Serving needs { std.sys.Env, std.sys.Fs,
                 if o.password.len() == 0 { fail Error.new("\"$v\" has no password in it") }
             }
             "-files" => o.files = true
+            "-load" => o.loads.push(v)
             "-readonly" => o.readonly = true
             "-help" | "-h" => { let _ = print_out(SERVE_HELP); fail Error.new("") }
             _ => if a.starts_with("-") || o.path.len() > 0 { fail Error.new("unexpected argument ${args[i]}; try bloodyduck serve -help") } else { o.path = a }
@@ -350,10 +355,17 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
                     // Mistakes in the file should be known now, and not when somebody connects.
                     let db = new_db()
                     let got = try open_disk(o.path, o.readonly, mut db)
-                    match move got { .Ok(d) => { d.close(); db.close() }, .Err(e) => { db.close(); let Error { msg } = move e; fail Error { msg } } }
+                    match move got { .Ok(d) => d.close(), .Err(e) => { db.close(); let Error { msg } = move e; fail Error { msg } } }
+                    let bad = ""
+                    for x in o.loads { if bad.len() == 0 { try { db.load_program(x)? } catch { Error { msg } => { bad = msg } } } }
+                    // Every connection starts its own when it needs them.
+                    Spill.disband()
+                    let extras = db.extras.clone()
+                    db.close()
+                    if bad.len() > 0 { fail Error { msg: bad } }
                     if listen(o)? is .Some(c) {
                         if o.memory != NONE { Spill.set_limit(o.memory) } else if most != NONE { Spill.set_limit(most / 100 * 15) }
-                        talk_to(c, o)
+                        talk_to(c, o, extras)
                     }
                 } catch { Error { msg } => { problem = msg } }
             }
@@ -364,15 +376,17 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
         Spill.set_folder(std.sys.temp_dir())
         let s = Shell { db: new_db() }
         let sql: Vec<str> = []
+        let loads: Vec<str> = []
         let path = ""
         let readonly = false
         let i: u64 = 0
         while i < args.len() && !s.done {
             let a = if args[i].starts_with("--") { args[i][1..].clone() } else { args[i].clone() }
-            let takes = a is "-c" | "-rows" | "-memory"
+            let takes = a is "-c" | "-rows" | "-memory" | "-load"
             if takes && i + 1 >= args.len() { s.fail_with("$a needs a value"); s.done = true; break }
             match a {
                 "-c" => sql.push(args[i + 1].clone())
+                "-load" => loads.push(args[i + 1].clone())
                 "-rows" => { let n: Option<u64> = try std.num.parse_u64(args[i + 1]); s.rows = n ?? 40 }
                 "-memory" => { try { Spill.set_limit(parse_size(args[i + 1])?) } catch { Error { msg } => { s.fail_with(msg); s.done = true } } }
                 "-box" => s.mode = .Box
@@ -393,6 +407,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
             try { let d = open_disk(path, readonly, mut s.db)?; match move std.mem.replace(mut s.db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
             if problem.len() > 0 { s.fail_with(problem); s.done = true }
             else if !readonly { keep_near(path) }
+        }
+        for x in loads {
+            if s.done { break }
+            let problem = ""
+            try { s.db.load_program(x)? } catch { Error { msg } => { problem = msg } }
+            if problem.len() > 0 { s.fail_with(problem); s.done = true }
         }
         if !s.done {
             if sql.len() > 0 { for q in sql { if q.starts_with(".") { s.command(q) } else { let _ = s.run(q) }; if s.failed || s.done { break } } }

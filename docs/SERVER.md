@@ -31,6 +31,7 @@ The SQL is that of BloodyDuck, as in the [SQL reference](SQL.md), and not that o
 | `-password-file FILE` | The password is the first line of the file |
 | `-connections N` | How many can be connected at a time, 100 if nothing else is said |
 | `-files` | Statements may read and write files of the server's computer, and read files [from the web](SQL.md#files-from-the-web-and-from-s3) |
+| `-load X` | Loads an [extension](EXTENSIONS.md) for all connections, as `LOAD` does. Can be there several times |
 | `-readonly` | Nobody can change the database |
 | `-memory SIZE` | Memory for the query of one connection, such as `2GB`. Otherwise it is 15% of the machine's |
 
@@ -74,6 +75,8 @@ psql -h 127.0.0.1 -c "\copy birds from 'birds.csv' csv header"
 - **On the same computer** every program can connect, whoever runs it, unless there is a password.
 - **Files** of the server cannot be read or written by statements such as `FROM 'x.csv'` or `COPY t TO 'x.csv'`,
   unless it runs with `-files`. Then everyone who can connect can read whatever the server can, also on the web, in its own network and with the keys for S3 in its environment.
+- **Extensions** come with `-load`, for all connections. Clients cannot use `LOAD`. What an [extension](EXTENSIONS.md) does, the server does, so one that
+  reads files lets clients read files.
 - **Everyone who can connect can change everything**, unless it runs with `-readonly`.
 
 ## Many at once

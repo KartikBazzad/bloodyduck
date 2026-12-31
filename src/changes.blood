@@ -42,14 +42,29 @@ priv fn can_store(from: Type, to: Type) -> bool {
 }
 
 /// What DEFAULT says, or NULL.
-priv fn default_expr(d: ColDef) -> Expr fails { Error } {
+priv fn default_expr(db: Db, d: ColDef) -> Expr fails { Error } {
     if d.default.len() == 0 { return null_const(.Null) }
     let p = Parser { toks: lex(d.default)?, src: d.default.clone() }
-    p.other()?
+    let e = p.other()?
+    let o = Opening {}
+    open_expr(mut e, db, mut o)?
+    e
 }
 
+/// The table with a column whose DEFAULT calls the function.
+pub fn Db.default_with(db: Db, name: str) -> Option<str> fails { Error } {
+    for t in db.tables { for d in t.cols {
+        if d.default.len() == 0 { continue }
+        let p = Parser { toks: lex(d.default)?, src: d.default.clone() }
+        if calls_name(p.other()?, name) { return .Some(t.name.clone()) }
+    } }
+    .None
+}
+
+priv fn calls_name(e: Expr, name: str) -> bool { (e.op == .Call && same(e.text, name)) || e.args.any({ a => calls_name(a, name) }) }
+
 priv fn bind_default(mut c: Ctx, db: Db, d: ColDef) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let e = bind_alone(mut c, db, default_expr(d)?)?
+    let e = bind_alone(mut c, db, default_expr(db, d)?)?
     if contains_op(e, .Agg) || contains_op(e, .Window) { fail bad("the DEFAULT of \"${d.name}\" cannot have aggregates or window functions") }
     if !can_store(e.ty, d.ty) { fail bad("column \"${d.name}\" is ${d.ty.name()} but its DEFAULT is ${e.ty.name()}; add an explicit CAST") }
     e
@@ -91,7 +106,7 @@ pub fn insert(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Sp
         let to = pick_columns(t, s.names)?
         let q = s.query[0].clone()
         for r in mut q.rows { for i in 0..r.len() {
-            if i < to.len() && is_default(r[i]) { r[i] = Expr { op: .Cast, ty: t.cols[to[i]].ty.clone(), args: [default_expr(t.cols[to[i]])?] } }
+            if i < to.len() && is_default(r[i]) { r[i] = Expr { op: .Cast, ty: t.cols[to[i]].ty.clone(), args: [default_expr(db, t.cols[to[i]])?] } }
         } }
         let p = planned(db, q)?
         return add_rows(mut db, at, s, to, move p)?
@@ -218,8 +233,8 @@ priv fn rows_to_change(s: Stmt) -> Select {
 }
 
 /// What a value in SET is for column `c`, whose type it gets.
-priv fn value_for(t: Table, c: u64, e: Expr) -> Expr fails { Error } {
-    Expr { op: .Cast, ty: t.cols[c].ty.clone(), args: [if is_default(e) && t.find_column("default").is_none() { default_expr(t.cols[c])? } else { e.clone() }] }
+priv fn value_for(db: Db, t: Table, c: u64, e: Expr) -> Expr fails { Error } {
+    Expr { op: .Cast, ty: t.cols[c].ty.clone(), args: [if is_default(e) && t.find_column("default").is_none() { default_expr(db, t.cols[c])? } else { e.clone() }] }
 }
 
 pub fn delete(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
@@ -257,7 +272,7 @@ pub fn update(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Sp
     let e = db.edit(at)
     let to = pick_columns(e.t, s.names)?
     let q = rows_to_change(s)
-    for k in 0..to.len() { q.items.push(Item { expr: value_for(e.t, to[k], s.exprs[k])? }) }
+    for k in 0..to.len() { q.items.push(Item { expr: value_for(db, e.t, to[k], s.exprs[k])? }) }
     let (fields, rest) = rows_of(db, q)?
     let new: Vec<Field> = [fields[i].clone() for i in 1..fields.len()]
     let fit = fitting(db, only_columns(e.t, to), Vec.from_fn(to.len(), { i => i }), new)?

@@ -173,6 +173,8 @@ group by all</code></pre>
           <li>Primary keys, UNIQUE and indexes: find one row among millions at once, and refuse duplicates</li>
           <li>INSERT with ON CONFLICT, MERGE, UPDATE with FROM and DELETE with USING</li>
           <li>Imports, results, sorts, joins, groups and windows larger than memory, outside the browser</li>
+          <li>Functions of your own, written in SQL and kept in the database</li>
+          <li><a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/EXTENSIONS.md">Extensions</a> in Python, C or any other language, which add functions and file formats</li>
           <li>A shell with line editing, history and Tab completion</li>
           <li>A <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/PYTHON.md">Python package</a>, with results as pandas, Arrow or polars tables</li>
           <li>DataFrames as tables: a query in Python reads a pandas, Arrow or polars table by its name, without a copy</li>
@@ -183,7 +185,6 @@ group by all</code></pre>
         <h3>Not yet</h3>
         <ul>
           <li>CHECK, foreign keys and sequences</li>
-          <li>Extensions</li>
         </ul>
       </div>
     </div>
@@ -209,7 +210,8 @@ group by all</code></pre>
         <li class="done"><span>0.7</span><div><h3>A server</h3><p>Reach a database from other computers, with the tools and drivers of PostgreSQL.</p></div></li>
         <li class="done"><span>Ready</span><div><h3>Indexes and primary keys</h3><p>Find one row among millions at once, refuse duplicates, and update what is there already with ON CONFLICT and MERGE.</p></div></li>
         <li class="done"><span>Ready</span><div><h3>Files from the web and S3</h3><p>Query a Parquet file on S3 without downloading it. Only the parts that a query needs are fetched.</p></div></li>
-        <li><span>Next</span><div><h3>Extensions</h3><p>Add functions and file formats of your own.</p></div></li>
+        <li class="done"><span>Ready</span><div><h3>Extensions</h3><p>Add functions and file formats of your own, in SQL, Python, C or any other language.</p></div></li>
+        <li><span>Next</span><div><h3>Rules for tables</h3><p>CHECK, foreign keys, and columns that number their rows, also for tools that make their own tables.</p></div></li>
       </ol>
       <div>
         <h3>Later, in no fixed order</h3>

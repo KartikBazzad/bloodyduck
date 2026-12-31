@@ -64,6 +64,14 @@ pub shareable service Spill {
     fn view_scratch(fd: i32) -> std.ReadMap from {} fails { Error } { fail Error.new("IO Error: files from the web are not available here") }
     /// Rows `from..from + n` of column `col` in a table that the program around the engine has. See `given.blood`.
     fn given(batch: u64, col: u64, from: u64, n: u64, ty: Type) -> Column fails { Error } { fail Error.new("Internal Error: there is no such table") }
+    /// A copy of a program that nobody else has, and whether it was only started now. See `crew.blood`.
+    fn hire(program: str, gen: u64) -> (u64, bool) fails { Error } { fail Error.new("IO Error: extensions are programs, and none can be started here") }
+    /// Sends it a message and waits for the answer. After an error the program is gone.
+    fn tell(who: u64, message: [u8], within: u64) -> Vec<u8> fails { Error } { fail Error.new("Internal Error: there are no programs here") }
+    /// Lets others have it.
+    fn dismiss(who: u64) {}
+    /// Ends all programs.
+    fn disband() {}
 }
 
 /// Which parts of the file are in use. Sizes are rounded up, so that freed parts are easy to reuse.
@@ -145,6 +153,8 @@ pub layer Spill.Disk: Spill needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.
     let came: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let scratches: std.sync.Mutex<Vec<i32>> = std.sync.Mutex.new([])
     let tickets: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let crew: std.sync.Mutex<Crew> = std.sync.Mutex.new(Crew.new())
+    defer end_crew(move crew)
     fn room() -> u64 { left_of(most.load(.Relaxed), taken.load(.Relaxed)) }
     fn limit() -> u64 { most.load(.Relaxed) }
     fn folder() -> str { space.with({ mut s => s.folder.clone() }) }
@@ -187,7 +197,12 @@ pub layer Spill.Disk: Spill needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.
     fn ticket() -> u64 { tickets.fetch_add(1, .Relaxed) + 1 }
     fn check() fails { Error } { eye.check()? }
     fn pause() { std.time.sleep(std.time.millis(1)) }
+    fn hire(program: str, gen: u64) -> (u64, bool) fails { Error } { hire_from(crew, program, gen)? }
+    fn tell(who: u64, message: [u8], within: u64) -> Vec<u8> fails { Error } { talk_with(crew, who, message, within, eye)? }
+    fn dismiss(who: u64) { let_go(crew, who) }
+    fn disband() { send_home(crew, true) }
     fn clear() {
+        send_home(crew, false)
         taken.store(0, .Relaxed)
         eye.stopped.store(0, .Relaxed)
         asked.store(0, .Relaxed)

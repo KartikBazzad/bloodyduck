@@ -16,6 +16,7 @@ tag = f"py3-none-{TAGS[name]}"
 info = f"bloodyduck-{version}.dist-info"
 files = {f"bloodyduck/{p.name}": p.read_bytes() for p in sorted((ROOT / "python/bloodyduck").glob("*.py"))}
 files[f"bloodyduck/libbloodyduck.{'dylib' if name.startswith('macos') else 'so'}"] = library.read_bytes()
+files["bloodyduck_extension.py"] = (ROOT / "extensions/bloodyduck_extension.py").read_bytes()
 files[f"{info}/licenses/LICENSE"] = (ROOT / "LICENSE").read_bytes()
 files[f"{info}/METADATA"] = f"""Metadata-Version: 2.4
 Name: bloodyduck

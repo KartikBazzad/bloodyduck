@@ -3,7 +3,7 @@ namespace bloodyduck
 // Views. Before a statement runs, the name of each view in it is replaced by the view's query. So
 // everything that looks at a statement, such as the search for the files it reads, sees through views.
 
-priv struct Opening {
+pub struct Opening {
     /// Names that mean something in WITH rather than a table.
     ctes: Vec<str> = []
     /// The views whose queries this is inside of, and all that were opened.
@@ -12,9 +12,12 @@ priv struct Opening {
     /// Keeps the numbers of function calls apart, see `From.at`.
     shift: u64 = 0
     next: u64 = 0
+    /// How many calls of functions were opened, see `recipes.blood`.
+    calls: u64 = 0
 }
 
-pub fn Db.has_views(db: Db) -> bool { db.tables.any({ t => t.view.len() > 0 }) }
+/// Whether there are views or functions written in SQL.
+pub fn Db.has_views(db: Db) -> bool { db.extras.len() > 0 || db.tables.any({ t => t.view.len() > 0 }) }
 
 /// Puts the queries of views in the place of their names.
 pub fn open_views(mut s: Stmt, db: Db) fails { Error } {
@@ -22,10 +25,13 @@ pub fn open_views(mut s: Stmt, db: Db) fails { Error } {
     for q in mut s.query { open_select(mut q, db, mut o)? }
     for e in mut s.filter { open_expr(mut e, db, mut o)? }
     for e in mut s.exprs { open_expr(mut e, db, mut o)? }
+    for i in mut s.returning { open_expr(mut i.expr, db, mut o)? }
+    for c in mut s.conflict { for e in mut c.exprs { open_expr(mut e, db, mut o)? }; for e in mut c.filter { open_expr(mut e, db, mut o)? } }
+    for w in mut s.whens { for e in mut w.cond { open_expr(mut e, db, mut o)? }; for e in mut w.exprs { open_expr(mut e, db, mut o)? } }
     if s.kind == .CreateView && o.seen.any({ v => same(v, s.name) }) { fail bad("the view \"${s.name}\" would read itself") }
 }
 
-priv fn open_select(mut q: Select, db: Db, mut o: Opening) fails { Error } {
+pub fn open_select(mut q: Select, db: Db, mut o: Opening) fails { Error } {
     let base = o.ctes.len()
     for c in mut q.ctes {
         // Only a recursive query knows its own name.
@@ -48,11 +54,12 @@ priv fn open_select(mut q: Select, db: Db, mut o: Opening) fails { Error } {
     o.ctes.truncate(base)
 }
 
-priv fn open_expr(mut e: Expr, db: Db, mut o: Opening) fails { Error } {
+pub fn open_expr(mut e: Expr, db: Db, mut o: Opening) fails { Error } {
     for s in mut e.sub { open_select(mut s, db, mut o)? }
     for a in mut e.args { open_expr(mut a, db, mut o)? }
     for a in mut e.part { open_expr(mut a, db, mut o)? }
     for x in mut e.order { open_expr(mut x.expr, db, mut o)? }
+    if e.op is .Call | .Window && db.find_recipe(e.text) is .Some(at) { open_call(mut e, db, at, mut o)? }
 }
 
 priv fn open_from(mut f: From, db: Db, mut o: Opening) fails { Error } {
@@ -61,6 +68,10 @@ priv fn open_from(mut f: From, db: Db, mut o: Opening) fails { Error } {
     for k in mut f.kids { open_from(mut k, db, mut o)? }
     for e in mut f.on { open_expr(mut e, db, mut o)? }
     for x in mut f.pivot { for y in mut x.on { for q in mut y.query { open_select(mut q, db, mut o)? } } }
+    for e in mut f.args { open_expr(mut e, db, mut o)? }
+    for x in mut f.opts { open_expr(mut x.1, db, mut o)? }
+    if f.bare && db.reader_of(f.args[0].text) is .Some(n) { f.name = n.clone() }
+    if f.kind == .Func && f.schema.len() == 0 && db.find_recipe(f.name) is .Some(at) { open_table_call(mut f, db, at, mut o)?; return }
     if f.kind != .Table || f.schema.len() > 0 || o.ctes.any({ n => same(n, f.name) }) { return }
     let .Some(at) = db.find(f.name) else { return }
     if db.tables[at].view.len() == 0 { return }

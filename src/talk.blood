@@ -108,21 +108,24 @@ priv fn Wire.greet(mut w: Wire, c: Caller) -> Option<Vec<(str, str)>> needs { st
 }
 
 /// Serves one client until it leaves or the server ends.
-pub fn talk_to(c: Caller, o: Serving) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Files, Spill } {
+/// `extras` are the extensions that the server has loaded.
+pub fn talk_to(c: Caller, o: Serving, extras: Vec<Extension>) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Files, Spill } {
     let dir: Option<str> = try std.path.parent(o.path)
     let name = ""
     // Clients cannot guess it, as it would let them past the fence.
     for b in std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return } { name.push_u64(b.to_u64() + 100) }
     let own = std.path.join(if dir is .Some(d) && d.len() > 0 { d } else { "." }, ".bloodyduck-sent-$name-")
-    provide { Files.Fenced(o.files, own.clone()) } { talk(c, o, own) }
+    provide { Files.Fenced(o.files, own.clone()) } { talk(c, o, own, extras) }
 }
 
-priv fn talk(c: Caller, o: Serving, own: str) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Files, Spill } {
+priv fn talk(c: Caller, o: Serving, own: str, extras: Vec<Extension>) needs { std.os.Libc, Procs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Files, Spill } {
     let w = Wire { fd: c.fd, ctl: c.down, until: std.perf.now_ns() + 60000000000 }
     // Notices when the other computer is gone, and does not wait to fill packets.
     let _ = std.os.Libc.setsockopt(c.fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, std.os.SockOpt { value: 1 }, 4) catch { std.os.Errno { .. } => 0 }
     let _ = std.os.Libc.setsockopt(c.fd, std.os.SOL_SOCKET, if std.os.linux() { 9 } else { 8 }, std.os.SockOpt { value: 1 }, 4) catch { std.os.Errno { .. } => 0 }
     let t = Talk { db: new_db(), w: move w, own: own.clone() }
+    t.db.guest = true
+    t.db.extras = extras.clone()
     let problem = ""
     try {
         let hello = t.w.greet(c)?

@@ -298,7 +298,7 @@ priv fn catalog_formula(db: Db, name: str, mut args: Vec<Expr>) -> Option<str> f
         "pg_size_pretty" => "case when abs(x) < 10240 then x::bigint || ' bytes' when abs(x) < 10484736 then round(x / 1024)::bigint || ' kB' when abs(x) < 10736369664 then round(x / 1048576)::bigint || ' MB' when abs(x) < 10994042535936 then round(x / 1073741824)::bigint || ' GB' else round(x / 1099511627776)::bigint || ' TB' end"
         "pg_get_expr" => "x"
         "pg_get_viewdef" => {
-            let views: Vec<(i64, str)> = [(table_oid(t.name), t.view.clone()) for t in db.tables if t.view.len() > 0]
+            let views: Vec<(i64, str)> = [(table_oid(t.name), t.view.clone()) for t in db.tables if t.view.len() > 0 && !t.is_recipe()]
             if fixed { args[0] = Expr.int_const(number_of(db, "regclass", args[0].text) ?? fail no_such_relation(args[0].text)) }
             names_case(views, "null")
         }

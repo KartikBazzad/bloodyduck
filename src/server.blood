@@ -28,6 +28,8 @@ pub struct Serving {
     pub files: bool = false
     pub readonly: bool = false
     pub memory: u64 = NONE
+    /// Extensions that all connections have.
+    pub loads: Vec<str> = []
 }
 
 /// A connection, as the main process sees it.

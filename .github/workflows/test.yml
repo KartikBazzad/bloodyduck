@@ -64,12 +64,12 @@ jobs:
           cp bin/bloodyduck README.md LICENSE out/bloodyduck/
           tar -C out -czf "out/bloodyduck-$NAME.tar.gz" bloodyduck
           mkdir -p out/libbloodyduck
-          cp bin/libbloodyduck.* lib/bloodyduck.h LICENSE out/libbloodyduck/
+          cp bin/libbloodyduck.* lib/bloodyduck.h extensions/bloodyduck_extension.h LICENSE out/libbloodyduck/
           tar -C out -czf "out/libbloodyduck-$NAME.tar.gz" libbloodyduck
           python3 tools/build-wheel.py bin/libbloodyduck.* "$NAME"
           # The wheel has to work where the repository is not.
           "$RUNNER_TEMP/python/bin/pip" install -q --no-index out/*.whl
-          cd "$RUNNER_TEMP" && python/bin/python -c "import bloodyduck; print(bloodyduck.__file__, bloodyduck.connect().execute('select 40 + 2').fetchall())"
+          cd "$RUNNER_TEMP" && python/bin/python -c "import bloodyduck; print(bloodyduck.__file__, bloodyduck.connect().execute('select 40 + 2').fetchall()); import bloodyduck_extension"
         env: { NAME: "${{ matrix.name }}" }
       - uses: actions/upload-artifact@v7
         with:

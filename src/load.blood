@@ -51,7 +51,7 @@ priv fn Fit.make(f: Fit, x: Chunk) -> Fitted needs { Spill } fails { Error } {
             out.cols.push(.None)
             continue
         }
-        let c = if f.from[i] is .Some(k) { cast(x.cols[k].arg(), d.ty, false)? } else if d.default.len() == 0 { Column.nulls(d.ty, x.len) } else { eval(f.fill[i], own)? }
+        let c = if f.from[i] is .Some(k) { cast(x.cols[k].arg(), d.ty, false)? } else if d.default.len() == 0 { Column.nulls(d.ty, x.len) } else { eval_far(f.fill[i], own)? }
         check_nulls(f.name, d, c.valid)?
         if is_tidy(x.len) { out.stats.push(c.stat()) }
         out.cols.push(.Some(move c))
