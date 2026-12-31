@@ -7,6 +7,7 @@ The first folder of an address says how the server behaves:
 /new        another version at every request      /secret  refuses with 403
 /dead       always 500                           /slow    sends a little every tenth of a second
 /chunked    no ranges, in chunks of any size     /wrong   sends other bytes than it was asked for
+/torn       in chunks, every other half of them  /late    answers after a moment
 """
 import hashlib, hmac, http.server, os, pathlib, re, threading, time, urllib.parse
 
@@ -46,7 +47,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         size = os.path.getsize(path)
         tag = f'"{size}-{os.stat(path).st_mtime_ns}{time.time_ns() if how == "new" else ""}"'
         r = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
-        if r and how not in ("whole", "old", "chunked"):
+        if r and how not in ("whole", "old", "chunked", "torn"):
             a, b = (max(size - int(r[2]), 0), size) if r[1] == "" else (int(r[1]), min(int(r[2] or size) + 1, size))
             if a >= b: return self.say(416, b"no such part", {"Content-Range": f"bytes */{size}"})
             if how == "wrong": a, b = a + 1, b + 1
@@ -56,16 +57,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if how == "old": self.protocol_version, self.close_connection = "HTTP/1.0", True
         self.note(head[0], len(body) if self.command != "HEAD" else 0)
         self.send_response(head[0])
-        for k, v in {"ETag": tag, **head[1], **({"Transfer-Encoding": "chunked"} if how == "chunked" else {} if how == "old" else {"Content-Length": str(len(body))})}.items(): self.send_header(k, v)
+        for k, v in {"ETag": tag, **head[1], **({"Transfer-Encoding": "chunked"} if how in ("chunked", "torn") else {} if how == "old" else {"Content-Length": str(len(body))})}.items(): self.send_header(k, v)
         self.end_headers()
         if self.command == "HEAD": return
         if how == "cut" and self.nth() % 2: self.wfile.write(body[:len(body) // 2]); self.close_connection = True; return
         if how == "slow":
             for i in range(0, len(body), 1000): self.wfile.write(body[i:i + 1000]); self.wfile.flush(); time.sleep(.1)
             return
-        if how == "chunked":
+        if how in ("chunked", "torn"):
             at, n = 0, 1
+            # Only that the last chunk is missing says that this is not all.
+            torn = how == "torn" and self.nth() % 2
+            if torn: body = body[:len(body) // 2]
             while at < len(body): part = body[at:at + n]; self.wfile.write(b"%x\r\n" % len(part) + part + b"\r\n"); at += n; n = min(n * 3 + 1, 100000)
+            if torn: self.close_connection = True; return
             self.wfile.write(b"0\r\n\r\n"); return
         self.wfile.write(body)
     def do_HEAD(self): self.do_GET()
@@ -82,6 +87,7 @@ class Web(Handler):
         if how == "moved": return self.say(302, b"over there", {"Location": f"/plain/{urllib.parse.quote(name)}"})
         if how == "secret": return self.say(403, b"no")
         if how == "dead" or (how == "busy" and self.nth() % 2): return self.say(500 if how == "dead" else 503, b"later")
+        if how == "late": time.sleep(.05)
         path = self.server.root / name
         self.file(path, how) if path.is_file() else self.say(404, b"<html>no such page</html>")
 

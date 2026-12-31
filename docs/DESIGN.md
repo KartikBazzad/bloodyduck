@@ -324,6 +324,7 @@ where it belongs, and the readers take it from there.
 - **CSV and JSON** need the whole file. It comes in pieces of 8 MB on several connections, if the server can do that.
 - **A server without ranges** sends the whole file, and that is then used. A file that changes while a query reads it has
   another `ETag`, and the query fails instead of mixing the two.
+  An answer that does not say how long it is counts as whole only if curl ended without an error.
 - **S3:** requests are signed with version 4 of Amazon's signatures (`s3.blood`). Patterns such as `s3://bucket/year=*/*.parquet`
   list the bucket from the part before the first `*` on. A bucket in another region says which one it is, and the request is
   made again there. A secret without a server of its own uses the one that the settings name, so that no key goes to another one.

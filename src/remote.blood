@@ -241,7 +241,7 @@ priv fn run_curl(asks: [Ask], mut out: Vec<Reply>, eye: Eye) -> End needs { std.
             eye.check()?
             let b = std.bytes.Bytes.new()
             let n = std.sys.PipeChild.read_within(mut c, mut b, 100000000) catch { std.sys.IoError { kind, .. } => { if kind == .TimedOut { continue }; break } }
-            if n == 0 { t.end(mut out); break }
+            if n == 0 { break }
             step = t.feed(asks, mut out, b.view_of())?
         }
         step
@@ -253,7 +253,10 @@ priv fn run_curl(asks: [Ask], mut out: Vec<Reply>, eye: Eye) -> End needs { std.
         .Ok(.More) => {}
     }
     let o = std.sys.PipeChild.close(move c) catch { std.sys.IoError { .. } => return .Broken { why: "curl was stopped" } }
-    let code: u8 = match o.status { .Code { code } => code, _ => 255 }
+    // Ctrl-C in a terminal ends curl too, perhaps before we hear of it. Whoever tries again looks for that first.
+    let code: u8 = match o.status { .Code { code } => code, _ => return .Broken { why: "curl was stopped" } }
+    // Without a length only curl knows whether that was all.
+    if code == 0 { t.end(mut out) }
     // curl: (6) Could not resolve host: nowhere.example
     let why = o.stderr.trim().clone()
     if why.starts_with("curl: (") { why = why[(why.find(")") ?? 0) + 1..].trim().clone() }

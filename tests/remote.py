@@ -68,7 +68,7 @@ def same(s, how, name):
 def servers(pool):
     s = web.Server(TOP / "data", web.Web)
     at = f"http://127.0.0.1:{s.port}"
-    jobs = [pool.submit(same, s, how, name) for how in ("plain", "whole", "old", "moved", "chunked", "busy", "cut") for name in QUERIES]
+    jobs = [pool.submit(same, s, how, name) for how in ("plain", "whole", "old", "moved", "chunked", "torn", "busy", "cut") for name in QUERIES]
     jobs += [pool.submit(same, s, "slow", n) for n in ("tiny.parquet", "one.csv")]
     for j in jobs: j.result()
     def fails(q, *words, **env):
@@ -110,7 +110,7 @@ def needed(_):
     files = sorted(str(p.relative_to(TOP / "data")) for p in (TOP / "data/parts").rglob("*.parquet"))
     all_of = "read_parquet([" + ", ".join(f"'@/{f}'" for f in files) + "])"
     n, k, out = cost(s, f"select count(*), sum(id) from {all_of} where y = 2021 and m = 7"); said(k <= 4 and out.split()[1] == "25000,3750025000", "one folder of 36", n, k, out)
-    n, k, out = cost(s, f"select count(*), sum(id), max(v) from {all_of}"); said(out.split()[1] == "300000,44999850000,v99999" and s.connections <= 40 and (s.most > 1 or os.cpu_count() == 1), "36 files", k, s.connections, s.most, out)
+    n, k, out = cost(s, f"select count(*), sum(id), max(v) from {all_of}".replace("@", f"http://127.0.0.1:{s.port}/late")); said(out.split()[1] == "300000,44999850000,v99999" and s.connections <= 40 and (s.most > 1 or os.cpu_count() == 1), "36 files", k, s.connections, s.most, out)
     out = cost(s, "explain analyze select sum(x) from '@/wide.parquet'")[2]; m = re.search(r"From the web: ([\d.]+) MB in (\d+) requests", out); said(m and abs(float(m[1]) - s.bytes() / 1e6) < .06 and int(m[2]) == len(s.log), "EXPLAIN ANALYZE", out)
     n, k, _ = cost(s, "select count(*) from '@/big.csv'"); said(n == os.path.getsize(TOP / "data/big.csv"), "a CSV file", n, k)
     return 13
@@ -188,6 +188,13 @@ def stop(_):
         assert "curl -q -K -" in seen and f"curl -q -K - http" not in seen
         t = time.time(); p.send_signal(signal.SIGINT); out, err = p.communicate(timeout=20)
         assert time.time() - t < 2 and p.returncode == -signal.SIGINT, (time.time() - t, p.returncode, err)
+    # A terminal tells curl too, and that may end first.
+    for _ in range(6):
+        p = subprocess.Popen([DUCK, "-c", q], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV, cwd=TOP)
+        time.sleep(.4)
+        for c in subprocess.run(["pgrep", "-P", str(p.pid), "-x", "curl"], capture_output=True, text=True).stdout.split(): os.kill(int(c), signal.SIGINT)
+        time.sleep(.03); p.send_signal(signal.SIGINT); out, err = p.communicate(timeout=20)
+        assert p.returncode == -signal.SIGINT and "curl" not in err, (p.returncode, err)
     # In the shell only the statement ends. What it remembers has no keys in it.
     import shell
     shell.WORK = str(TOP)
@@ -205,7 +212,7 @@ def stop(_):
         time.sleep(.1)
     assert curls() <= before, "curl is still running"
     assert not [f for f in os.listdir(TOP) if f.startswith(".bloodyduck")], os.listdir(TOP)
-    return 6
+    return 12
 
 def serve(_):
     sys.argv = [sys.argv[0], "none"]
