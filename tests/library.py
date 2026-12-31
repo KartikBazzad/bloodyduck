@@ -488,6 +488,7 @@ def query_outside(job):
                 # Arrow has no JSON, and no name for what a query without a type gives.
                 if "JSON" in str(cur.types): return None, 0
                 b.register(t, shuffled(cur.arrow(), r))
+            for s in re.findall(r"\bcreate (?:function|macro) [^;]*;", setup, re.I): b.execute(s)  # They look into the tables, so they come last.
         except bloodyduck.Error as e: return f"{name}: the setup: {e}", 0
         def run(con):
             try: cur = con.execute(q); return cur.columns, cur.types, [list(row) for row in cur.fetchall()]
