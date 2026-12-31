@@ -52,6 +52,16 @@ pub shareable service Spill {
     fn ticket() -> u64
     /// Fails if the statement should stop. Cheap enough to call every few thousand rows.
     fn check() fails { Error }
+    /// Waits a moment, for something that another worker does.
+    fn pause() {}
+    /// Asks the web, see `remote.blood`.
+    fn fetch(asks: [Ask]) -> Vec<Reply> fails { Error } { fail Error.new("IO Error: files from the web are not available here") }
+    /// Requests and bytes since `clear`.
+    fn fetched() -> (u64, u64) { (0, 0) }
+    /// A new empty temporary file, which is closed by `clear`, a part of it, and all of it as it is and as it will be.
+    fn scratch() -> i32 fails { Error } { fail Error.new("IO Error: files from the web are not available here") }
+    fn peek(fd: i32, at: u64, size: u64) -> Vec<u8> fails { Error } { fail Error.new("IO Error: files from the web are not available here") }
+    fn view_scratch(fd: i32) -> std.ReadMap from {} fails { Error } { fail Error.new("IO Error: files from the web are not available here") }
     /// Rows `from..from + n` of column `col` in a table that the program around the engine has. See `given.blood`.
     fn given(batch: u64, col: u64, from: u64, n: u64, ty: Type) -> Column fails { Error } { fail Error.new("Internal Error: there is no such table") }
 }
@@ -92,18 +102,48 @@ priv fn Space.reset(mut s: Space) {
 
 priv fn left_of(limit: u64, held: u64) -> u64 { if limit == NONE { NONE } else { std.num.max(limit.saturating_sub(held), limit / 4) } }
 
+/// Tells when the running statement has to stop.
+pub struct Eye {
+    watched: std.sync.Atomic<i32>
+    looked: std.sync.Atomic<u64>
+    stopped: std.sync.Atomic<u32>
+    end: std.sync.Atomic<u64>
+    peer: std.sync.Atomic<i32>
+    seen: std.sync.Atomic<u64>
+}
+
+pub fn Eye.new() -> Eye { Eye { watched: std.sync.Atomic.new(-1i32), looked: std.sync.Atomic.new(0u64), stopped: std.sync.Atomic.new(0u32), end: std.sync.Atomic.new(NONE), peer: std.sync.Atomic.new(-1i32), seen: std.sync.Atomic.new(0u64) } }
+
+/// Fails if it has to. See `Spill.check`.
+pub fn Eye.check(e: Eye) needs { std.os.Libc } fails { Error } {
+    let fd = e.watched.load(.Relaxed)
+    let last = e.end.load(.Relaxed)
+    if fd < 0 && last == NONE { return }
+    let now = std.perf.now_ns()
+    if e.stopped.load(.Relaxed) == 0 {
+        if now.saturating_sub(e.looked.load(.Relaxed)) < LOOK_EVERY { return }
+        e.looked.store(now, .Relaxed)
+        if fd >= 0 && is_readable(fd) { e.stopped.store(1, .Relaxed) } else if now >= last { e.stopped.store(2, .Relaxed) } else {
+            let other = e.peer.load(.Relaxed)
+            if other < 0 || now.saturating_sub(e.seen.load(.Relaxed)) < PEER_EVERY { return }
+            e.seen.store(now, .Relaxed)
+            if !is_gone(other) { return }
+            e.stopped.store(1, .Relaxed)
+        }
+    }
+    fail Error.new(if e.stopped.load(.Relaxed) == 2 { TOO_LATE.clone() } else { INTERRUPTED.clone() })
+}
+
 /// Temporary data in a file, which is made when the first of it is written.
-pub layer Spill.Disk: Spill needs { std.os.Libc } {
+pub layer Spill.Disk: Spill needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let most: std.sync.Atomic<u64> = std.sync.Atomic.new(NONE)
     let taken: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let file: std.sync.Atomic<i32> = std.sync.Atomic.new(-1i32)
     let space: std.sync.Mutex<Space> = std.sync.Mutex.new(Space {})
-    let watched: std.sync.Atomic<i32> = std.sync.Atomic.new(-1i32)
-    let looked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-    let stopped: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
-    let end: std.sync.Atomic<u64> = std.sync.Atomic.new(NONE)
-    let peer: std.sync.Atomic<i32> = std.sync.Atomic.new(-1i32)
-    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let eye: Eye = Eye.new()
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let came: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let scratches: std.sync.Mutex<Vec<i32>> = std.sync.Mutex.new([])
     let tickets: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     fn room() -> u64 { left_of(most.load(.Relaxed), taken.load(.Relaxed)) }
     fn limit() -> u64 { most.load(.Relaxed) }
@@ -113,7 +153,7 @@ pub layer Spill.Disk: Spill needs { std.os.Libc } {
     fn hold(bytes: u64) { let _ = taken.fetch_add(bytes, .Relaxed) }
     fn write(b: [u8]) -> u64 fails { Error } {
         let got: Result<u64, Error> = space.with({ mut s => try {
-            if file.load(.Relaxed) < 0 { file.store(open_temp(s.folder)?, .Release) }
+            if file.load(.Relaxed) < 0 { file.store(open_temp(s.folder, "the query needs more memory than the limit")?, .Release) }
             s.take(b.len())
         } })
         let at = match move got { .Ok(x) => x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
@@ -123,31 +163,36 @@ pub layer Spill.Disk: Spill needs { std.os.Libc } {
     fn read(at: u64, size: u64) -> Vec<u8> fails { Error } { read_temp(file.load(.Acquire), at, size)? }
     fn free(at: u64, size: u64) { space.with({ mut s => s.give(at, size) }) }
     fn used() -> u64 { space.with({ mut s => s.end }) }
-    fn watch(fd: i32) { watched.store(fd, .Relaxed) }
-    fn stop_at(ns: u64) { end.store(ns, .Relaxed); seen.store(std.perf.now_ns(), .Relaxed) }
-    fn watch_peer(fd: i32) { peer.store(fd, .Relaxed) }
-    fn ticket() -> u64 { tickets.fetch_add(1, .Relaxed) + 1 }
-    fn check() fails { Error } {
-        let fd = watched.load(.Relaxed)
-        let last = end.load(.Relaxed)
-        if fd < 0 && last == NONE { return }
-        let now = std.perf.now_ns()
-        if stopped.load(.Relaxed) == 0 {
-            if now.saturating_sub(looked.load(.Relaxed)) < LOOK_EVERY { return }
-            looked.store(now, .Relaxed)
-            if fd >= 0 && is_readable(fd) { stopped.store(1, .Relaxed) } else if now >= last { stopped.store(2, .Relaxed) } else {
-                let other = peer.load(.Relaxed)
-                if other < 0 || now.saturating_sub(seen.load(.Relaxed)) < PEER_EVERY { return }
-                seen.store(now, .Relaxed)
-                if !is_gone(other) { return }
-                stopped.store(1, .Relaxed)
-            }
-        }
-        fail Error.new(if stopped.load(.Relaxed) == 2 { TOO_LATE.clone() } else { INTERRUPTED.clone() })
+    fn watch(fd: i32) { eye.watched.store(fd, .Relaxed) }
+    fn stop_at(ns: u64) { eye.end.store(ns, .Relaxed); eye.seen.store(std.perf.now_ns(), .Relaxed) }
+    fn watch_peer(fd: i32) { eye.peer.store(fd, .Relaxed) }
+    fn fetch(asks: [Ask]) -> Vec<Reply> fails { Error } {
+        let got = make_requests(asks, eye)?
+        for r in got { let _ = asked.fetch_add(1, .Relaxed); let _ = came.fetch_add(r.len, .Relaxed) }
+        got
     }
+    fn fetched() -> (u64, u64) { (asked.load(.Relaxed), came.load(.Relaxed)) }
+    fn scratch() -> i32 fails { Error } {
+        let fd = open_temp(space.with({ mut s => s.folder.clone() }), "files from the web are read through the disk")?
+        scratches.with({ mut s => s.push(fd) })
+        fd
+    }
+    fn peek(fd: i32, at: u64, size: u64) -> Vec<u8> fails { Error } { read_temp(fd, at, size)? }
+    fn view_scratch(fd: i32) -> std.ReadMap fails { Error } {
+        let f = std.os.from_raw(fd)
+        let m: Result<std.ReadMap, std.sys.IoError> = try std.sys.Fs.mmap_ro_fd(f)
+        let _ = std.os.into_raw(move f)
+        match move m { .Ok(x) => move x, .Err(_) => fail Error.new("IO Error: cannot read temporary data") }
+    }
+    fn ticket() -> u64 { tickets.fetch_add(1, .Relaxed) + 1 }
+    fn check() fails { Error } { eye.check()? }
+    fn pause() { std.time.sleep(std.time.millis(1)) }
     fn clear() {
         taken.store(0, .Relaxed)
-        stopped.store(0, .Relaxed)
+        eye.stopped.store(0, .Relaxed)
+        asked.store(0, .Relaxed)
+        came.store(0, .Relaxed)
+        for fd in scratches.with({ mut s => std.mem.take(mut s) }) { std.os.close(std.os.from_raw(fd)) catch { std.os.Errno { .. } => {} } }
         space.with({ mut s => s.reset() })
         let fd = file.swap(-1, .AcqRel)
         if fd >= 0 { std.os.close(std.os.from_raw(fd)) catch { std.os.Errno { .. } => {} } }
@@ -175,12 +220,20 @@ priv fn is_readable(fd: i32) -> bool needs { std.os.Libc } {
     n > 0
 }
 
-priv fn open_temp(folder: str) -> i32 needs { std.os.Libc } fails { Error } {
-    let path = std.path.join(if folder.len() == 0 { "." } else { folder }, ".bloodyduck-${std.perf.now_ns()}.tmp")
+/// `why` says what needs it.
+priv fn open_temp(folder: str, why: str) -> i32 needs { std.os.Libc } fails { Error } {
     let how = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
-    let fd = std.os.Libc.open(path, how, 384u32) catch { std.os.Errno { .. } => fail Error.new("IO Error: the query needs more memory than the limit, and no temporary file can be made in \"$folder\"; set temp_directory to a folder that can be written") }
-    let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => 0 }
-    fd
+    for i in 0..1000 {
+        let path = std.path.join(if folder.len() == 0 { "." } else { folder }, ".bloodyduck-${std.perf.now_ns()}-$i.tmp")
+        let fd = std.os.Libc.open(path, how, 384u32) catch { std.os.Errno { code } => {
+            // Others ask for one too, and the clock can tell them the same time.
+            if code == std.os.EEXIST || code == std.os.EINTR { continue }
+            break
+        } }
+        let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => 0 }
+        return fd
+    }
+    fail Error.new("IO Error: $why, and no temporary file can be made in \"$folder\"; set temp_directory to a folder that can be written")
 }
 
 priv fn write_temp(fd: i32, at: u64, b: [u8]) needs { std.os.Libc } fails { Error } {

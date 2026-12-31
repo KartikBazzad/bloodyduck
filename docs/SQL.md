@@ -40,6 +40,7 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | `SUMMARIZE`, `DESCRIBE`, `SHOW TABLES`, `EXPLAIN [ANALYZE]` | See [Looking around](#looking-around) |
 | `SET memory_limit = '2GB'`, `SET temp_directory = '...'` | `'none'` turns the limit off |
 | `SET lock_timeout = '1 minute'` | How long to wait for [another program](#several-programs) that writes to the same file. 10 seconds otherwise |
+| `CREATE SECRET ... (TYPE s3, ...)`, `DROP SECRET`, `SET s3_region = '...'` | See [Files from the web and from S3](#files-from-the-web-and-from-s3) |
 | `SET timezone = 'Europe/Paris'`, `RESET timezone` | See [Times and time zones](#times-and-time-zones) |
 
 Programs that use the [Python package](PYTHON.md#values-from-your-program) or the [C library](C.md) can leave values open, as `?`, `$1` or `$name`. They
@@ -152,6 +153,7 @@ select table_name, data_type from information_schema.columns where column_name =
 | `pg_catalog`, as in `pg_class` and `pg_attribute`, `format_type(oid, n)`, `'birds'::regclass` | The same, for tools made for PostgreSQL. See [Server](SERVER.md) |
 | `version()`, `current_database()`, `current_schema()`, `current_user` | Where a query runs |
 | `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`, `duckdb_indexes()`, `duckdb_constraints()` | The same, with the SQL that makes each one |
+| `duckdb_secrets()` | The [keys for S3](#files-from-the-web-and-from-s3), without what is secret in them |
 | `EXPLAIN SELECT ...` | The plan |
 | `EXPLAIN ANALYZE SELECT ...` | Runs the query, and shows the time and rows of each step |
 
@@ -602,6 +604,51 @@ otherwise. `month=01` is text, because of the zero. `__HIVE_DEFAULT_PARTITION__`
 Parquet files may use any page version or encoding, and Snappy, Gzip, Zstandard, LZ4_RAW or no
 compression. Nested columns become [lists](#lists), [structs](#structs) and [maps](#maps). A UUID becomes text, and small and half floats DOUBLE.
 
+### Files from the web and from S3
+
+```sql
+from 'https://example.com/birds.parquet';
+select species, sum(seen) from 's3://my-birds/year=*/*.parquet' where year = 2024 group by all;
+```
+
+A name that begins with `http://`, `https://` or `s3://` works wherever that of a file does, except for writing. Of a Parquet file only the
+columns and row groups that the query needs are fetched. A CSV or JSON file is fetched whole. `EXPLAIN ANALYZE` says how much came over the
+network, and nothing is kept for the next statement. The [folders](#reading-files) of an address are columns too, and rule files out before they are opened.
+
+Names in `s3://` can be patterns, also in `glob()`. Those in `https://` cannot, as a web server has no list of its files.
+
+Keys for S3 come from the first of these that has some:
+
+```sql
+create secret birds (type s3, key_id 'AKIA...', secret '...', region 'eu-west-1', scope 's3://my-birds');
+set s3_region = 'eu-west-1';
+select name, scope from duckdb_secrets();
+drop secret birds;
+```
+
+1. A secret whose `scope` the address begins with. If there are several, the one with the longest scope. Without a `scope` it is for all of `s3://`.
+2. The settings `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `s3_region`, `s3_endpoint`, `s3_url_style` and `s3_use_ssl`.
+3. The environment: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` and `AWS_ENDPOINT_URL`.
+
+Without any, the request is made without a key, which is enough for public buckets.
+
+| In `CREATE SECRET` | Is |
+|---|---|
+| `type s3` | Always needed |
+| `key_id`, `secret`, `session_token` | The key |
+| `region` | Where the bucket is. If that is wrong and the server says so, the right one is used |
+| `endpoint` | Another server than Amazon's, such as `'localhost:9000'` |
+| `url_style 'path'` or `'vhost'` | Whether the bucket comes after the name of the server or in front of it. With an `endpoint` it comes after |
+| `use_ssl false` | `http` instead of `https`, for a server of your own |
+| `scope 's3://bucket'`, `scope ['s3://a', 's3://b']` | What the secret is for |
+| `provider credential_chain` | Takes the key from the environment or from `~/.aws`, where `AWS_PROFILE` picks one |
+
+`CREATE OR REPLACE SECRET` changes one, and `IF NOT EXISTS` leaves it. Secrets are gone when the program ends. They are not written into the
+database, the history of the shell or messages.
+
+This needs the program `curl`, which macOS and most Linux systems have. It also takes the proxy from the environment. The temporary folder
+needs room for what is fetched.
+
 ## Writing files
 
 ```sql
@@ -786,7 +833,8 @@ some of the rows, and no way to take a key away from a table again.
 `s.upper()`. `strptime()` reads neither week numbers nor the names of time zones, and takes one format, not a list.
 
 **Files.** No `OVERWRITE`, `FILENAME_PATTERN` or `COMPRESSION` in `COPY`. No Excel, no compressed CSV or JSON,
-no `dateformat` for JSON, and no files from the web.
+no `dateformat` for JSON. Files can be read [from the web](#files-from-the-web-and-from-s3), but not written there, and of S3 there are no `r2://`, `gcs://` or
+`hf://`, no permanent secrets, and none for other servers than S3.
 
 **Size.** These have to fit in memory, whatever the limit says: temporary tables, a database without a file, the
 rows a recursive query finds, the right side of an `ASOF` join, a window without `PARTITION BY`, all values of one group for a median, `string_agg`, `list` or `mode`, and the hashed side of an outer,

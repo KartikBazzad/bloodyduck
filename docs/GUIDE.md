@@ -512,6 +512,15 @@ copy (select 100000 as id, date '2025-01-01' as day, 'coot' as species, 3 as bir
 select max(year) from 'years/*/*.parquet';
 ```
 
+The files can also be on a web server or in S3. This works like with a folder on your disk, and fetches only the columns and
+row groups that the query needs:
+
+```sql
+select species, sum(birds) from 's3://my-birds/year=*/*.parquet' where year = 2024 group by all;
+```
+
+The [reference](SQL.md#files-from-the-web-and-from-s3) says how to give it the keys for S3.
+
 CSV and JSON files work the same way. The reference lists all options for [reading](SQL.md#reading-files) and
 [writing](SQL.md#writing-files).
 

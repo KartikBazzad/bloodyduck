@@ -269,6 +269,11 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         return s
     }
     if p.eat2("merge", "into") { return p.merge()? }
+    if p.is("drop") && (p.is_at(1, "secret") || (p.is_at(1, "temporary") && p.is_at(2, "secret"))) {
+        p.i += if p.is_at(1, "secret") { 2 } else { 3 }
+        let if_exists = p.eat2("if", "exists")
+        return Stmt { kind: .DropSecret, name: p.ident()?, if_exists }
+    }
     if p.is("drop") && p.is_at(1, "index") {
         p.i += 2
         let if_exists = p.eat2("if", "exists")
@@ -454,6 +459,7 @@ priv fn no_constraint(what: str) -> Error { Error.new("Not implemented: ${if sam
 pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
     if p.is("index") || (p.is("unique") && p.is_at(1, "index")) { return p.create_index()? }
     let s = Stmt { kind: .CreateTable, replace: p.eat2("or", "replace"), temp: p.eat("temp") || p.eat("temporary") }
+    if p.is("secret") || (p.is("persistent") && p.is_at(1, "secret")) { return p.secret(move s)? }
     if p.eat("view") { s.kind = .CreateView } else { p.need("table")? }
     if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
     s.name = p.table_name()?
@@ -473,6 +479,30 @@ pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
     }
     p.need(")")?
     if s.cols.len() == 0 { fail Error.new("Parser Error: a table needs at least one column") }
+    s
+}
+
+/// CREATE SECRET name (TYPE s3, KEY_ID '...', ...). A list of texts becomes several values with the same name.
+priv fn Parser.secret(mut p: Parser, move s: Stmt) -> Stmt fails { Error } {
+    if p.is("persistent") { fail Error.new("Not implemented: secrets that are kept, as they would have to be written to the disk; the keys can be in the environment too") }
+    p.i += 1
+    s.kind = .CreateSecret
+    if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
+    if !p.is("(") { s.name = p.ident()? }
+    p.need("(")?
+    loop {
+        let name = p.ident()?.lower()
+        let _ = p.eat("=") || p.eat(":=")
+        let end = if p.eat("[") { "]" } else if p.eat("(") { ")" } else { "" }
+        loop {
+            s.names.push(name.clone())
+            s.exprs.push(Expr.str_const(if p.toks[p.i].kind == .Text { p.text()? } else { p.ident()? }))
+            if end.len() == 0 || !p.eat(",") { break }
+        }
+        if end.len() > 0 { p.need(end)? }
+        if !p.eat(",") { break }
+    }
+    p.need(")")?
     s
 }
 
@@ -1028,8 +1058,9 @@ pub fn Parser.table(mut p: Parser) -> From fails { Error } {
         f.kind = .Func
         f.at = p.i + 1
         let path = p.text()?
-        f.name = if path.lower().ends_with(".parquet") { "read_parquet" } else if is_json_name(path) { "read_json" } else { "read_csv" }
-        file = stem(path)
+        let bare = bare_path(path)
+        f.name = if bare.lower().ends_with(".parquet") { "read_parquet" } else if is_json_name(bare) { "read_json" } else { "read_csv" }
+        file = stem(bare)
         f.args.push(Expr.str_const(path))
     } else {
         f.at = p.i + 1

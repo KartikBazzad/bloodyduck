@@ -302,7 +302,7 @@ fn TextSet.read_json(s: TextSet, files: [TextFile], part: u64, cols: Vec<u64>) -
     try { len = j.rows(d[..x.to], x.from, j.forms[x.file], last, want, mut cur)? } catch { Error { msg } => {
         let hint = if msg.contains("Malformed") && j.forms[x.file] == .Lines { "; if the values take more than one line further down, add format='unstructured'" }
             else if s.guessed && !msg.contains("Malformed") { "; look at more values with sample_size=-1, or name the types with columns={...}" } else { "" }
-        fail Error.new(if s.files.len() == 1 { "$msg$hint" } else { "$msg$hint (\"${files[s.files[x.file]].path}\")" })
+        fail Error.new(if s.files.len() == 1 { "$msg$hint" } else { "$msg$hint (\"${shown_path(files[s.files[x.file]].path)}\")" })
     } }
     let out: Vec<Column> = []
     // From the last to the first, as they are taken off the end.

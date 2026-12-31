@@ -36,7 +36,8 @@ Serves DATABASE to programs made for PostgreSQL, such as psql, until Ctrl-C.
                       BLOODYDUCK_PASSWORD does the same.
   -connections N      allow N connections at a time (default 100)
   -files              let statements read and write files of this computer, as in
-                      SELECT * FROM 'birds.csv'. Whoever can connect can then read them all.
+                      SELECT * FROM 'birds.csv', and read files from the web. Whoever can connect
+                      can then read everything that this computer can.
   -readonly           nobody can change DATABASE
   -memory SIZE        memory for the query of one connection (default: 15% of the machine's)
 "

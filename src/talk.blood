@@ -60,6 +60,7 @@ layer Files.Fenced(open: bool, move own: str): Files needs { Files } {
     fn find(pattern: str) -> Vec<str> fails { Error } { fence(open)?; Files.find(pattern)? }
     fn kind(path: str) -> Option<std.sys.FileKind> fails { Error } { fence(open)?; Files.kind(path)? }
     fn names(path: str) -> Vec<str> fails { Error } { if !path.starts_with("/usr/share/") && !path.starts_with("/var/db/timezone/") { fence(open)? }; Files.names(path)? }
+    fn reach(path: str) fails { Error } { fence(open)?; Files.reach(path)? }
     fn make_dir(path: str) -> bool fails { Error } { fence(open)?; Files.make_dir(path)? }
     fn write(path: str, bytes: Vec<u8>) -> bool fails { Error } { fence(open)?; Files.write(path, bytes)? }
     fn create(path: str) -> OutFile fails { Error } { fence(open || path.starts_with(own))?; Files.create(path)? }

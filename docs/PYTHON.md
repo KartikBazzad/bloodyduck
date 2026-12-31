@@ -44,7 +44,7 @@ teal 6
 ```
 
 - `connect()` without a name gives a database in memory, and `connect(name, read_only=True)` never writes to the file.
-- Everything in the [SQL reference](SQL.md) works, so `con.execute("from 'data/*.parquet'")` reads files with nothing to import.
+- Everything in the [SQL reference](SQL.md) works, so `con.execute("from 'data/*.parquet'")` reads files with nothing to import. So do files [from the web and from S3](SQL.md#files-from-the-web-and-from-s3).
 - A statement is saved as soon as it is done, unless you [begin a transaction](#transactions).
 - `with bloodyduck.connect(name) as con:` closes the file at the end, and so does `con.close()`.
 

@@ -1,0 +1,306 @@
+namespace bloodyduck
+
+// The files from the web that a statement reads. Each is a temporary file that fills up with the parts
+// that are needed. See "Files from the web" in docs/DESIGN.md, and `remote.blood` for how the parts come.
+
+pub struct Remote {
+    pub path: str
+    /// The region, if a server has said that it is another one than we thought.
+    area: str = ""
+    fd: i32
+    /// `NONE` until a server has said how large the file is.
+    pub size: u64 = NONE
+    tag: str = ""
+    /// The bytes before this are there.
+    upto: u64 = 0
+    /// For Parquet: those from here on are there too, and which columns of which row groups.
+    tail: u64 = NONE
+    have: Vec<std.sync.Atomic<u32>> = []
+}
+
+/// Bytes `from..to` of file `of` in `Db.remotes`.
+@derive(Copy)
+pub struct Piece { pub of: u64, pub from: u64, pub to: u64 }
+
+/// What is asked for before anything is known about a file: this much of the end, which has the footer of
+/// a Parquet file in it, or of the start.
+const FIRST_TAIL: u64 = 65536
+const FIRST_HEAD: u64 = 4 << 20
+
+/// Pieces that are this close to each other come together with what is between them.
+const CLOSE: u64 = 65536
+/// Larger ones are divided, so that several workers can fetch them, and not all is lost if the connection breaks.
+const PIECE_MOST: u64 = 8 << 20
+/// What one worker fetches at a time, in bytes and requests.
+const LOAD: u64 = 16 << 20
+const LOAD_ASKS: u64 = 64
+
+/// Makes requests for pieces. `what` says which, and all of them together are one load for one worker.
+priv fn fetch_load(rs: [Remote], cloud: Cloud, load: [Piece]) needs { Spill } fails { Error } {
+    if load.len() == 0 { return }
+    let asks: Vec<Ask> = [cloud.ask(rs[p.of].path, rs[p.of].area, p.from, p.to, rs[p.of].fd, rs[p.of].tag) for p in load]
+    let got = Spill.fetch(asks)?
+    for i in 0..got.len() {
+        let f = rs[load[i].of]
+        if got[i].status != 206 && got[i].status != 200 { fail web_error(f.path, got[i]) }
+        if got[i].total != NONE && got[i].total != f.size { fail has_changed(f.path) }
+    }
+    if got.len() < load.len() { fail Error.new("IO Error: cannot read \"${shown_path(rs[load[got.len()].of].path)}\"") }
+}
+
+/// Puts neighbours together, and cuts what is large into parts of `most`.
+priv fn tidy_pieces(move all: Vec<Piece>, most: u64) -> Vec<Piece> {
+    all.sort_by({ a, b => if a.of == b.of { a.from.cmp(b.from) } else { a.of.cmp(b.of) } })
+    let one: Vec<Piece> = []
+    for p in all {
+        if p.to <= p.from { continue }
+        let k = one.len()
+        if k > 0 && one[k - 1].of == p.of && p.from <= one[k - 1].to + CLOSE { one[k - 1].to = std.num.max(one[k - 1].to, p.to) } else { one.push(p) }
+    }
+    let out: Vec<Piece> = []
+    for p in one {
+        let n = std.num.max((p.to - p.from + most - 1) / most, 1)
+        for i in 0..n { out.push(Piece { of: p.of, from: p.from + (p.to - p.from) * i / n, to: p.from + (p.to - p.from) * (i + 1) / n }) }
+    }
+    out
+}
+
+/// Fetches pieces on as many connections as there are workers.
+pub fn fetch_pieces(rs: [Remote], cloud: Cloud, move all: Vec<Piece>) needs { std.tasks.Tasks, Spill } fails { Error } {
+    let ps = tidy_pieces(move all, PIECE_MOST)
+    let total: u64 = 0
+    for p in ps { total += p.to - p.from }
+    // Starting curl and connecting takes a while, so each does several, but in the end all should be busy.
+    let most = std.num.min(std.num.max(total / (std.tasks.Tasks.width() * 2), 1 << 20), LOAD)
+    let loads: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let size: u64 = 0
+    for i in 0..ps.len() {
+        size += ps[i].to - ps[i].from
+        if size >= most || i + 1 - from >= LOAD_ASKS || i + 1 == ps.len() { loads.push((from, i + 1)); from = i + 1; size = 0 }
+    }
+    let got: Vec<Result<(), Error>> = std.tasks.par_map_dynamic(loads, 1, { l => try { fetch_load(rs, cloud, ps[l.0..l.1])? } })
+    for r in move got { passed(move r)? }
+}
+
+pub fn Db.remote(db: Db, path: str) -> Option<u64> { db.remotes.find_index({ r => r.path == path }) }
+
+/// Asks for the first part of files that nothing is known about.
+priv fn first_contact(mut rs: Vec<Remote>, mut cloud: Cloud, move todo: Vec<u64>, tail: bool) needs { std.tasks.Tasks, Spill } fails { Error } {
+    let moves = todo.len() + 2
+    while todo.len() > 0 {
+        let n = std.num.min(std.tasks.Tasks.width(), todo.len())
+        let groups: Vec<(u64, u64)> = Vec.from_fn(n, { i => (todo.len() * i / n, todo.len() * (i + 1) / n) })
+        let all: [Remote] = rs
+        let old: view Cloud = cloud
+        let asked: Vec<str> = [if is_s3(all[at].path) { old.spot(all[at].path, all[at].area).area.clone() } else { "" } for at in todo]
+        let got: Vec<Result<Vec<Reply>, Error>> = std.tasks.par_map_dynamic(groups, 1, { g => try {
+            let asks: Vec<Ask> = [old.ask(all[k].path, all[k].area, if tail { NONE } else { 0 }, if tail { FIRST_TAIL } else { FIRST_HEAD }, all[k].fd, "") for k in todo[g.0..g.1]]
+            Spill.fetch(asks)?
+        } })
+        let again: Vec<u64> = []
+        let i: u64 = 0
+        for x in move got {
+            let g = groups[i]
+            i += 1
+            let replies = match move x { .Ok(v) => move v, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }
+            for k in 0..g.1 - g.0 {
+                let at = todo[g.0 + k]
+                if k >= replies.len() { again.push(at); continue }
+                let r = replies[k]
+                let place = r.place()
+                if is_s3(rs[at].path) && place.len() > 0 && is_refusal(r.status) && asked[g.0 + k] != place && moves > 0 {
+                    // The bucket is somewhere else.
+                    moves -= 1
+                    let bucket = split_s3(rs[at].path).0
+                    cloud.remember(bucket, place)
+                    for x in mut rs { if is_s3(x.path) && split_s3(x.path).0 == bucket { x.area = place.clone() } }
+                    again.push(at)
+                    continue
+                }
+                rs[at].learn(r, tail)?
+            }
+        }
+        // In every round at least the first of each group gets an answer or a region.
+        todo = move again
+    }
+}
+
+priv fn Remote.learn(mut f: Remote, r: Reply, tail: bool) fails { Error } {
+    match r.status {
+        200 => { f.size = r.len; f.upto = r.len }
+        206 => {
+            f.size = r.total
+            if !tail { f.upto = r.len } else if r.len == r.total { f.upto = r.len } else { f.tail = r.total - r.len }
+        }
+        416 => { if r.total != 0 && r.total != NONE { fail web_error(f.path, r) }; f.size = 0 }
+        _ => fail web_error(f.path, r)
+    }
+    f.tag = r.tag.clone()
+}
+
+/// Which of the paths are on the web, as places in `remotes`. New ones are added.
+priv fn Db.know(mut db: Db, paths: Vec<str>) -> Vec<u64> needs { Files, Spill } fails { Error } {
+    let out: Vec<u64> = []
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..db.remotes.len() { let _ = seen.insert(db.remotes[i].path.clone(), i) }
+    for p in paths {
+        if !is_web(p) { continue }
+        if seen.get_cloned(p) is .Some(i) { out.push(i); continue }
+        Files.reach(p)?
+        db.remotes.push(Remote { path: p.clone(), area: db.cloud.known(p), fd: Spill.scratch()? })
+        let _ = seen.insert(p.clone(), db.remotes.len() - 1)
+        out.push(db.remotes.len() - 1)
+    }
+    out
+}
+
+/// Fetches the footers of Parquet files. What is on the disk is left out.
+pub fn Db.bring_footers(mut db: Db, paths: Vec<str>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let ids = db.know(paths)?
+    if ids.len() == 0 { return }
+    let new: Vec<u64> = [i for i in ids if db.remotes[i].size == NONE]
+    first_contact(mut db.remotes, mut db.cloud, new.clone(), true)?
+    let more: Vec<Piece> = []
+    for i in new {
+        let r = db.remotes[i]
+        if r.tail == NONE || r.size < 12 { continue }
+        let end = Spill.peek(r.fd, r.size - 8, 8)?
+        let from = (r.size - 8).saturating_sub(std.bytes.load_u32_le(end, 0).to_u64())
+        if from < r.tail && std.bytes.eq(end[4..], b"PAR1") { more.push(Piece { of: i, from, to: r.tail }); db.remotes[i].tail = from }
+    }
+    fetch_pieces(db.remotes, db.cloud, move more)?
+}
+
+/// Fetches whole files, or without `all` at least their start.
+pub fn Db.bring_files(mut db: Db, paths: Vec<str>, all: bool) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let ids = db.know(paths)?
+    if ids.len() == 0 { return }
+    first_contact(mut db.remotes, mut db.cloud, [i for i in ids if db.remotes[i].size == NONE], false)?
+    if !all { return }
+    let more: Vec<Piece> = []
+    for i in ids { let r = db.remotes[i]; if r.upto < r.size { more.push(Piece { of: i, from: r.upto, to: r.size }); db.remotes[i].upto = r.size } }
+    fetch_pieces(db.remotes, db.cloud, move more)?
+}
+
+/// A file as it is in memory, on the web or not. Of one on the web, what has not been fetched is zeros, and may
+/// stay so if it is fetched later.
+pub fn Db.view_file(db: Db, path: str) -> std.ReadMap from {} needs { Files, Spill } fails { Error } {
+    if db.remote(path) is .Some(i) { if db.remotes[i].size == 0 { std.ReadMap.empty() } else { Spill.view_scratch(db.remotes[i].fd)? } } else { Files.map(path)? }
+}
+
+/// How much of the start of a file is there.
+pub fn Db.start_of(db: Db, path: str) -> u64 { if db.remote(path) is .Some(i) { db.remotes[i].upto } else { NONE } }
+
+/// The files that `paths` stand for, in the order they are written.
+pub fn all_files(mut db: Db, paths: Vec<str>) -> Vec<str> needs { Files, Spill } fails { Error } {
+    let out: Vec<str> = []
+    for p in paths {
+        // A question mark in an address is no pattern, and there is no list of all files of a server.
+        if !is_pattern(p) || (is_web(p) && !is_s3(p)) { out.push(p.clone()); continue }
+        let got = find_paths(mut db, p)?
+        if got.len() == 0 { fail Error.new("IO Error: no files found that match the pattern \"$p\"") }
+        out.append_move(move got)
+    }
+    out
+}
+
+pub fn find_paths(mut db: Db, pattern: str) -> Vec<str> needs { Files, Spill } fails { Error } {
+    if is_s3(pattern) { db.cloud.list(pattern)? } else if is_web(pattern) { [pattern.clone()] } else { Files.find(pattern)? }
+}
+
+// ---------------------------------------------------------------- scans
+
+/// What the workers of a scan fetch at a time: the missing parts of one row group or of several.
+pub struct Pull {
+    /// The first of the chunks it is for.
+    pub at: u64
+    pieces: Vec<Piece> = []
+    /// Which of `Remote.have` this is.
+    places: Vec<(u64, u64)> = []
+    size: u64 = 0
+    /// 1 once a worker is on it, 2 when it is there, and 3 if it could not be fetched.
+    state: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+}
+
+/// Room to note which columns of which row groups are there.
+pub fn Remote.prepare(mut r: Remote, q: Parquet) {
+    if r.have.len() == 0 { r.have = Vec.from_fn(q.spans.len() * (q.cols.len() + q.leaves.len()), { _ => std.sync.Atomic.new(0u32) }) }
+}
+
+/// Adds the parts of column `col` of a row group that are missing.
+pub fn Pull.want(mut p: Pull, rs: [Remote], of: u64, q: Parquet, group: u64, col: u64) {
+    if rs[of].upto == rs[of].size { return }
+    let width = q.cols.len() + q.leaves.len()
+    for k in q.stored_as(col) {
+        let at = group * width + k
+        if rs[of].have[at].load(.Acquire) != 0 { continue }
+        p.places.push((of, at))
+        let sp = q.spans[group][k]
+        p.pieces.push(Piece { of, from: sp.at, to: sp.at + sp.size })
+        p.size += sp.size
+    }
+}
+
+pub fn Pull.is_empty(p: Pull) -> bool { p.pieces.len() == 0 }
+
+/// Fetches it, unless someone else has begun with that. Says whether it did.
+fn Pull.fetch(p: Pull, rs: [Remote], cloud: Cloud) -> bool needs { Spill } fails { Error } {
+    if !p.state.compare_exchange(0, 1, .AcqRel, .Acquire).1 { return false }
+    try { fetch_load(rs, cloud, tidy_pieces(p.pieces.clone(), PIECE_MOST))? } catch { Error { msg } => { p.state.store(3, .Release); fail Error { msg } } }
+    p.done(rs)
+    true
+}
+
+priv fn Pull.done(p: Pull, rs: [Remote]) {
+    for x in p.places { rs[x.0].have[x.1].store(1, .Release) }
+    p.state.store(2, .Release)
+}
+
+/// Puts what is needed for each chunk into loads for the workers. If there are only a few chunks, everything
+/// is fetched at once instead, as there may be more workers than chunks. `ahead` says that all chunks will be read.
+pub fn plan_pulls(rs: [Remote], cloud: Cloud, move each: Vec<Pull>, ahead: bool) -> Vec<Pull> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let width = std.tasks.Tasks.width()
+    if !ahead { return each }
+    if each.len() < width * 2 {
+        let all: Vec<Piece> = []
+        for i in 0..each.len() { for x in each[i].pieces { all.push(x) } }
+        fetch_pieces(rs, cloud, move all)?
+        for i in 0..each.len() { each[i].done(rs) }
+        return []
+    }
+    let total: u64 = 0
+    for i in 0..each.len() { total += each[i].size }
+    let most = std.num.min(std.num.max(total / (width * 2), 1 << 20), LOAD)
+    let out: Vec<Pull> = []
+    for p in move each {
+        let k = out.len()
+        if k > 0 && out[k - 1].size + p.size <= most {
+            out[k - 1].size += p.size
+            for x in p.pieces { out[k - 1].pieces.push(x) }
+            for x in p.places { out[k - 1].places.push(x) }
+        } else { out.push(move p) }
+    }
+    out
+}
+
+/// Makes sure that everything for chunk `at` is there. A worker that would have to wait for another one
+/// first fetches something that will be needed soon.
+pub fn bring_chunk(pulls: [Pull], rs: [Remote], cloud: Cloud, at: u64, ahead: u64) needs { Spill } fails { Error } {
+    // The last one that does not begin after it.
+    let lo: u64 = 0
+    let hi = pulls.len()
+    while lo < hi { let m = (lo + hi) / 2; if pulls[m].at <= at { lo = m + 1 } else { hi = m } }
+    if lo == 0 { return }
+    let my = lo - 1
+    if pulls[my].state.load(.Acquire) == 2 || pulls[my].fetch(rs, cloud)? { return }
+    for k in lo..std.num.min(lo + ahead, pulls.len()) { if pulls[k].fetch(rs, cloud)? { break } }
+    while pulls[my].state.load(.Acquire) == 1 { Spill.check()?; Spill.pause() }
+    // The one who tried says why.
+    if pulls[my].state.load(.Acquire) == 3 { fail Error.new("") }
+}
+
+test "pieces are joined and divided" {
+    let p = tidy_pieces([Piece { of: 1, from: 0, to: 10 }, Piece { of: 0, from: 100, to: 200 }, Piece { of: 0, from: 0, to: 50 }, Piece { of: 0, from: 9000000, to: 9000000 + PIECE_MOST * 2 }, Piece { of: 0, from: 5, to: 5 }], PIECE_MOST)
+    assert p.len() == 4 && p[0].to == 200 && p[1].from == 9000000 && p[1].to == 9000000 + PIECE_MOST && p[2].to == 9000000 + PIECE_MOST * 2 && p[3].of == 1
+}

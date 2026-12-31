@@ -82,6 +82,13 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
                 for x in constraints(db) { rows.push([.Some("main"), .Some(x.table.clone()), .Some("${rows.len()}"), .Some(x.kind.clone()), .Some(x.text.clone()), .None, .Some("[${std.text.join(["$i" for i in x.cols], ", ")}]"), .Some("[${std.text.join([in_quotes(n) for n in x.names], ", ")}]"), .Some(x.name.clone()), .None, .Some("[]")]) }
                 return .Some(made_table(mut c, ["schema_name", "table_name", "constraint_index", "constraint_type", "constraint_text", "expression", "constraint_column_indexes", "constraint_column_names", "constraint_name", "referenced_table", "referenced_column_names"], "ssisssISssS", rows)?)
             }
+            "duckdb_secrets" => {
+                for k in db.cloud.secrets {
+                    let has: Vec<str> = [x.0.clone() for x in [("key_id=${k.key}", k.key.len()), ("secret=${hidden(k.word)}", k.word.len()), ("session_token=${hidden(k.token)}", k.token.len()), ("region=${k.area}", k.area.len()), ("endpoint=${k.server}", k.server.len()), ("url_style=${k.style}", k.style.len()), ("use_ssl=${k.ssl ?? true}", if k.ssl.is_some() { 1 } else { 0 })] if x.1 > 0]
+                    rows.push([.Some(k.name.clone()), .Some("s3"), .Some(k.provider.clone()), .Some("false"), .Some("memory"), .Some("[${std.text.join([in_quotes(x) for x in k.scope], ", ")}]"), .Some(std.text.join(has, ";"))])
+                }
+                return .Some(made_table(mut c, ["name", "type", "provider", "persistent", "storage", "scope", "secret_string"], "sssbsSs", rows)?)
+            }
             "duckdb_views" => {
                 for t in db.tables { if t.view.len() > 0 { rows.push([.Some("main"), .Some(t.name.clone()), .Some("false"), .Some("${t.temp}"), .Some("${t.cols.len()}"), .Some(create_text(db, t))]) } }
                 return .Some(made_table(mut c, ["schema_name", "view_name", "internal", "temporary", "column_count", "sql"], "ssbbis", rows)?)

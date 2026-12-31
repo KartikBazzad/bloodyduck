@@ -153,7 +153,7 @@ priv fn serve(mut db: Db, at: u64) -> i64 needs { Client, Taker, std.sys.Clock, 
 @export("bduck_serve")
 @target(os = "linux", os = "macos")
 pub fn bduck_serve(at: u64) -> i32 {
-    provide { Client, Arrow, Machine, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { Client, Arrow, Machine, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
         provide { Files.Disk, Spill.Disk, Taker.Client(at) } {
             provide { Spill.WithGiven } {
                 let most = memory_size()

@@ -51,8 +51,8 @@ pub struct Parquet {
 }
 
 /// An opened Parquet file, mapped into memory while a statement uses it.
-/// `as_text` says that `binary_as_string` was asked for.
-pub linear struct Link { pub path: str, pub as_text: bool, pub map: std.ReadMap, pub pq: Parquet }
+/// `as_text` says that `binary_as_string` was asked for. `far` is its place in `Db.remotes`, if it is on the web.
+pub linear struct Link { pub path: str, pub as_text: bool, pub map: std.ReadMap, pub pq: Parquet, pub far: u64 = NONE }
 
 fn torn() -> Error { Error.new("IO Error: the Parquet file is damaged") }
 
@@ -158,9 +158,9 @@ priv fn thrift(d: [u8], mut at: u64, id: i64, kind: u8, depth: u64) -> Node fail
 
 // ---------------------------------------------------------------- footer
 
-/// Reads the footer of a Parquet file.
-pub fn read_footer(d: [u8], path: str, as_text: bool) -> Parquet fails { Error } {
-    if d.len() < 12 || !std.bytes.eq(d[0..4], b"PAR1") { fail Error.new("IO Error: \"$path\" is not a Parquet file") }
+/// Reads the footer of a Parquet file. Of a file that is `far`, only the footer is there.
+pub fn read_footer(d: [u8], path: str, as_text: bool, far: bool) -> Parquet fails { Error } {
+    if d.len() < 12 || !std.bytes.eq(if far { d[d.len() - 4..] } else { d[0..4] }, if far && d[d.len() - 1] == 'E' { b"PARE" } else { b"PAR1" }) { fail Error.new("IO Error: \"$path\" is not a Parquet file") }
     if std.bytes.eq(d[d.len() - 4..], b"PARE") { fail Error.new("Not implemented: \"$path\" is encrypted") }
     let size = std.bytes.load_u32_le(d, d.len() - 8).to_u64()
     if !std.bytes.eq(d[d.len() - 4..], b"PAR1") || size + 12 > d.len() { fail torn() }
@@ -466,12 +466,33 @@ pub fn Parquet.dict_len(q: Parquet, file: [u8], group: u64, col: u64) -> u64 {
 }
 
 /// One column of a row group.
-pub fn Parquet.load(q: Parquet, file: [u8], group: u64, col: u64) -> Column fails { Error } {
+pub fn Parquet.load(q: Parquet, file: [u8], group: u64, col: u64) -> Column fails { Error } { q.load_from(file, q.spans[group], group, col)? }
+
+/// The same for a file from the web, of which the column has been written to a temporary file.
+pub fn Parquet.load_far(q: Parquet, fd: i32, group: u64, col: u64) -> Column needs { Spill } fails { Error } {
+    if q.cols[col].why.len() > 0 { return q.load(b"", group, col)? }
+    let spans: Vec<Span> = [s for s in q.spans[group]]
+    let buf: Vec<u8> = []
+    for k in q.stored_as(col) {
+        let part = Spill.peek(fd, spans[k].at, spans[k].size)?
+        spans[k].at = buf.len()
+        if buf.len() == 0 { buf = move part } else { buf.append_move(move part) }
+    }
+    q.load_from(buf, spans, group, col)?
+}
+
+/// The columns of the file that hold a column, as positions in `spans`. It is one, unless there are lists or structs in it.
+pub fn Parquet.stored_as(q: Parquet, col: u64) -> Vec<u64> {
+    let t = q.cols[col].tree
+    if t.len() == 0 { [col] } else { [q.cols.len() + k for k in t[0].from..t[0].to] }
+}
+
+priv fn Parquet.load_from(q: Parquet, file: [u8], spans: [Span], group: u64, col: u64) -> Column fails { Error } {
     let c = q.cols[col]
     if c.why.len() > 0 { fail Error.new("Not implemented: column \"${c.name}\" holds ${c.why}, which cannot be read; name the other columns instead of using *") }
-    if c.tree.len() > 0 { return q.load_nested(file, group, c)? }
+    if c.tree.len() > 0 { return q.load_nested(file, spans, group, c)? }
     let none = Levels {}
-    let x = read_pages(c, q.spans[group][col], file, q.groups[group].len, mut none)?
+    let x = read_pages(c, spans[col], file, q.groups[group].len, mut none)?
     x
 }
 

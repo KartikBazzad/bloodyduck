@@ -36,11 +36,16 @@ pub fn save_or_end(mut db: Db, s: Stmt) -> bool needs { std.sys.Fs, std.tasks.Ta
 pub fn time_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.div_floor(1000) }
 
 /// A database that knows the time zone of this computer.
+priv fn env(a: str, b: str) -> str needs { std.sys.Env } { std.sys.Env.var(a) ?? (std.sys.Env.var(b) ?? "") }
+
 pub fn new_db() -> Db needs { std.sys.Fs, std.sys.Env, Files } {
     let db = Db.new()
     let link = std.sys.Fs.read_link("/etc/localtime") catch { std.sys.IoError { .. } => "" }
     db.home = system_zone(std.sys.Env.var("TZ") ?? "", link)
     db.zone = db.home.clone()
+    db.cloud.around = Secret { key: env("AWS_ACCESS_KEY_ID", ""), word: env("AWS_SECRET_ACCESS_KEY", ""), token: env("AWS_SESSION_TOKEN", ""), area: env("AWS_REGION", "AWS_DEFAULT_REGION"), server: env("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL") }
+    db.cloud.home = env("HOME", "")
+    db.cloud.profile = env("AWS_PROFILE", "")
     db
 }
 

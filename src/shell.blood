@@ -58,7 +58,7 @@ pub fn Console.open() -> Option<Console> needs { std.sys.Env, std.sys.Fs, std.sy
 pub fn Console.read(mut c: Console, db: Db) -> Typed needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if !enter_raw() { return .Unusable }
     let got = c.type_statement(db)
-    if got is .Text(t) { if c.edit.remember(t) { c.save_last() } }
+    if got is .Text(t) { if c.edit.remember(t) && !has_secret(t) { c.save_last() } }
     got
 }
 

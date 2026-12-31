@@ -42,6 +42,7 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "random json": [PY, "tests/fuzz.py", "250", "52", "json"],
     "json, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "150", "53", "json"],
     "parquet": [PY, "tests/parquet.py"],
+    "web files": [PY, "tests/remote.py"],
     "nested parquet": [PY, "tests/parquet_nested.py"],
     "partition": [PY, "tests/partition.py", "60", "700"],
     "sql": [PY, "tests/compare.py", "sql"],

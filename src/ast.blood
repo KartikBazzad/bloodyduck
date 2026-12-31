@@ -166,7 +166,7 @@ pub struct Select {
 pub fn Select.is_cut(s: Select) -> bool { s.limit.is_some() || s.percent.is_some() || s.offset > 0 || s.limit_by.len() > 0 || s.offset_by.len() > 0 }
 
 @derive(Copy, Eq)
-pub enum StmtKind { Query, Explain, CreateTable, CreateView, Alter, Insert, Drop, CopyFrom, CopyTo, Delete, Update, Merge, CreateIndex, DropIndex, ShowTables, Checkpoint, Begin, Commit, Rollback, Savepoint, RollbackTo, Release, Set }
+pub enum StmtKind { Query, Explain, CreateTable, CreateView, Alter, Insert, Drop, CopyFrom, CopyTo, Delete, Update, Merge, CreateIndex, DropIndex, ShowTables, Checkpoint, Begin, Commit, Rollback, Savepoint, RollbackTo, Release, Set, CreateSecret, DropSecret }
 
 /// `default` is what follows DEFAULT, as text.
 pub struct ColDef { pub name: str, pub ty: Type, pub not_null: bool = false, pub default: str = "" }

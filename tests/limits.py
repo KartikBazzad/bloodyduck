@@ -167,7 +167,8 @@ def larger():
         step("create a table", f"create table t as from '{csv}'; {check} t", whole)
         step("copy into a table", f"create table u (id bigint, k int, n double not null, s varchar, q varchar, z int default 7); copy u (id, k, n, s, q) from '{csv}'; {check} u; drop table u", whole)
         want = theirs(f"create table t as from '{csv}'; update t set k = k + 1, s = 'new ' || s where id % 3 = 0; delete from t where id % 10 = 4; {check} t")
-        step("change it", f"update t set k = k + 1, s = 'new ' || s where id % 3 = 0; delete from t where id % 10 = 4; {check} t", want)
+        # Takes about 300 MB, a little more or less each time, and 660 MB without a limit.
+        step("change it", f"update t set k = k + 1, s = 'new ' || s where id % 3 = 0; delete from t where id % 10 = 4; {check} t", want, 400)
         before = os.path.getsize(db)
         step("take changes back", f"begin; insert into t select * from t; update t set k = 0; delete from t where id > 5; rollback; {check} t", want)
         ok &= os.path.getsize(db) == before

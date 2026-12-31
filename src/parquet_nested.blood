@@ -96,13 +96,13 @@ priv fn without_repeats(all: Vec<Node>, mut i: u64, mut leaf: u64, d: [u8], def:
 priv struct Leaf { lv: Levels, vals: Column, max: u8 }
 
 /// One nested column of a row group.
-fn Parquet.load_nested(q: Parquet, file: [u8], group: u64, c: PqCol) -> Column fails { Error } {
+fn Parquet.load_nested(q: Parquet, file: [u8], spans: [Span], group: u64, c: PqCol) -> Column fails { Error } {
     let t = c.tree[0]
     let len = q.groups[group].len
     let ls: Vec<Leaf> = []
     for k in t.from..t.to {
         let x = q.leaves[k]
-        let sp = q.spans[group][q.cols.len() + k]
+        let sp = spans[q.cols.len() + k]
         let lv = Levels {}
         let vals = read_pages(x, sp, file, sp.n, mut lv)?
         // A leaf that cannot be missing has no levels in the file.

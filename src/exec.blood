@@ -85,6 +85,10 @@ pub struct Pipe {
     work: Vec<std.sync.Atomic<u64>> = []
     tags: Vec<u64> = []
     trace: view Trace
+    /// What to fetch from the web for the chunks. See `far.blood`.
+    pulls: Vec<Pull> = []
+    remotes: [Remote]
+    cloud: view Cloud
 }
 
 /// What becomes of the rows that leave a pipeline.
@@ -284,12 +288,20 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     let from: Vec<(u64, u64)> = []
     if linked {
         let set = db.sets[cur.link]
+        // LIMIT may say how many rows are wanted, if none of them can get lost on the way.
+        let all = stages.all({ s => s.kind == .Project })
+        let sofar: u64 = 0
+        let enough = goal.stop == 0
         for k in 0..set.parts.len() {
             if set.rules_out(k, cur.cols, conds) { continue }
             let groups: [Chunk] = links[set.parts[k].link].pq.groups
+            if enough { break }
             for g in 0..groups.len() {
                 own.push(Chunk { len: groups[g].len, cols: [], stats: [set.stat(links, k, g, c) for c in cur.cols] })
                 from.push((k, g))
+                sofar += groups[g].len
+                enough = goal.stop != NONE && sofar >= goal.stop && all
+                if enough { break }
             }
         }
     }
@@ -298,7 +310,7 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     let types: Vec<Type> = if linked { [] } else if !ready && cur.kind == .Scan { [if c == PLACE_COL { Type.Int } else { db.tables[cur.table].cols[c].ty.clone() } for c in cols] } else { [f.ty.clone() for f in cur.fields] }
     let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
     if left != NONE { width = std.num.min(width, std.num.max(left / 8 / (GROUP_ROWS * 8 * (cols.len() + 1)), 2)) }
-    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, csvs: db.csvs, texts: db.texts.view_linear(), from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: (ready && !found) || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace }
+    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, csvs: db.csvs, texts: db.texts.view_linear(), from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: (ready && !found) || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace, remotes: db.remotes, cloud: db.cloud }
     if db.trace.is_on() {
         let top = if pipe.goal.agg is .Some(a) { a.tag } else if pipe.goal.top is .Some(t) { t.tag } else { NONE }
         pipe.tags = [cur.tag]
@@ -308,6 +320,7 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     }
     if !ready && !linked && cur.kind == .Scan { pipe.place_at = pipe.cols.find_index({ c => c == PLACE_COL }) ?? NONE }
     let t0 = if db.trace.is_on() { std.perf.now_ns() } else { 0 }
+    if linked { pipe.pulls = pipe.find_pulls(db)? }
     pipe.parts = split_last(pipe)
     if pipe.parts.len() > 0 && left == NONE { pipe.width = std.num.min(std.tasks.Tasks.width(), pipe.parts.len()) }
     if pipe.parts.len() == 0 { pipe.ready = unpack_early(pipe) }
@@ -401,7 +414,9 @@ priv fn launch(pipe: Pipe, next: std.sync.Atomic<u64>) -> Vec<Sink> needs { std.
     let got = std.sync.Atomic.new(0u64)
     let ids: Vec<u64> = Vec.from_fn(pipe.width, { i => i })
     let sinks: Vec<Sink> = if pipe.width == 1 { [work(pipe, next, got)] } else { std.tasks.par_map(ids, { _ => work(pipe, next, got) }) }
-    for s in sinks { if s.error is .Some(m) { fail Error.new(m.clone()) } }
+    let none = false
+    for s in sinks { if s.error is .Some(m) { if m.len() > 0 { fail Error.new(m.clone()) }; none = true } }
+    if none { fail Error.new("IO Error: a file from the web could not be read") }
     sinks
 }
 
@@ -411,6 +426,24 @@ priv fn Pipe.load(p: Pipe, c: Chunk, i: u64, mut out: Column) needs { Spill } fa
     if c.is_made() { c.make_into(mut out); return }
     if c.is_given() { out = Spill.given(c.places[0].at, p.cols[i], c.places[0].size, c.len, p.types[i])?; return }
     c.load_into(mut out, p.file, p.checked, p.cols[i], p.types[i])?
+}
+
+/// What has to be fetched for the chunks that will be read, unless that has been done.
+priv fn Pipe.find_pulls(p: Pipe, db: Db) -> Vec<Pull> needs { std.tasks.Tasks, Spill } fails { Error } {
+    let each: Vec<Pull> = []
+    let q = p.set ?? return each
+    if !q.parts.any({ x => p.links[x.link].far != NONE }) { return each }
+    let all = p.stages.all({ s => s.kind == .Project })
+    for at in 0..p.chunks.len() {
+        let c = p.chunks[at]
+        let x = q.parts[p.from[at].0]
+        let l = p.links[x.link]
+        if l.far == NONE || can_skip(p, c) || (p.hints.len() > 0 && c.stats.len() > 0 && hints_skip(p, c)) { continue }
+        let one = Pull { at }
+        for k in p.set_cols { if x.cols[k] < FIXED && l.pq.cols[x.cols[k]].why.len() == 0 { one.want(p.remotes, l.far, l.pq, p.from[at].1, x.cols[k]) } }
+        if !one.is_empty() { each.push(move one) }
+    }
+    plan_pulls(p.remotes, p.cloud, move each, p.goal.stop == NONE || all)?
 }
 
 /// Rows in a part of a chunk.
@@ -507,7 +540,9 @@ priv fn work(p: Pipe, next: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>) -> 
             let stored = c.cols.len() == 0
             let len = c.len
             if early {}
-            else if p.set is .Some(q) { held.clear(); for k in p.set_cols { held.push(q.load(p.links, p.from[at].0, p.from[at].1, k)?) } }
+            else if p.set is .Some(q) {
+                if p.pulls.len() > 0 { bring_chunk(p.pulls, p.remotes, p.cloud, at, if stop == NONE { p.width } else { 0 })? }
+                held.clear(); for k in p.set_cols { held.push(q.load(p.links, p.remotes, p.from[at].0, p.from[at].1, k)?) } }
             else if c.is_text() {
                 let x = p.csvs[c.places[0].at].read(p.texts, c.places[0].size, p.cols)?
                 len = x.len

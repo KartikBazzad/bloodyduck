@@ -74,6 +74,8 @@ pub fn analyze(mut db: Db, q: Select) -> Vec<str> needs { std.tasks.Tasks, Files
     let lines: Vec<str> = []
     describe_plan(p, db, 0, trace, mut lines)
     lines.push("Total: ${show_ms(t2 - t1)}, after ${show_ms(t1 - t0)} of planning")
+    let (asked, came) = Spill.fetched()
+    if asked > 0 { lines.push("From the web: ${show_size(came)} in $asked request${if asked == 1 { "" } else { "s" }}") }
     if Spill.used() > 0 { lines.push("Temporary file: ${show_size(Spill.used())}") }
     lines
 }

@@ -1,0 +1,403 @@
+namespace bloodyduck
+
+// Files in Amazon's S3 and in what works like it: who may read them, where they are, and which there are.
+
+/// The keys for some buckets, from CREATE SECRET, from SET or from the environment. Empty texts are not given.
+pub struct Secret {
+    pub name: str = ""
+    pub key: str = ""
+    pub word: str = ""
+    pub token: str = ""
+    pub area: str = ""
+    pub server: str = ""
+    /// "path" puts the bucket after the name of the server, "vhost" in front of it.
+    pub style: str = ""
+    pub ssl: Option<bool> = .None
+    /// It is only for paths that begin like one of these.
+    pub scope: Vec<str> = []
+    pub provider: str = "config"
+}
+
+/// What is known about reaching S3. `settings` come from SET, and `around` from the environment.
+pub struct Cloud {
+    pub secrets: Vec<Secret> = []
+    pub settings: Secret = Secret {}
+    pub around: Secret = Secret {}
+    pub home: str = ""
+    pub profile: str = ""
+    /// Seconds since 1970 when the statement began, and `std.perf.now_ns` soon after.
+    pub wall: i64 = 0
+    pub tick: u64 = 0
+    /// Buckets that turned out to be in another region than the settings say.
+    places: Vec<(str, str)> = []
+}
+
+/// The region of the bucket of `path`, if a server has said it.
+pub fn Cloud.known(c: Cloud, path: str) -> str {
+    if !is_s3(path) || c.places.len() == 0 { return "" }
+    let b = split_s3(path).0
+    if c.places.find_index({ p => p.0 == b }) is .Some(i) { c.places[i].1.clone() } else { "" }
+}
+
+pub fn Cloud.remember(mut c: Cloud, bucket: str, area: str) {
+    if c.places.find_index({ p => p.0 == bucket }) is .Some(i) { c.places[i].1 = area.clone() } else { c.places.push((bucket.clone(), area.clone())) }
+}
+
+/// A bucket or a file in it, as a server knows it. `path` is encoded.
+pub struct S3Spot { base: str, host: str, path: str, area: str, keys: Secret }
+
+/// What is shown instead of a secret.
+pub fn hidden(s: str) -> str { if s.len() > 0 { "redacted" } else { "" } }
+
+priv fn or_else(a: str, b: str) -> str { if a.len() > 0 { a.clone() } else { b.clone() } }
+
+/// The keys for a path: those of the secret whose scope says most about it, or else what the settings and the environment say.
+pub fn Cloud.keys_for(c: Cloud, path: str) -> Secret {
+    let best = NONE
+    let most: u64 = 0
+    for i in 0..c.secrets.len() {
+        for s in c.secrets[i].scope { if path.starts_with(s) && (best == NONE || s.len() > most) { best = i; most = s.len() } }
+    }
+    let a = c.settings
+    let b = c.around
+    if best != NONE {
+        let k = c.secrets[best].clone()
+        // It may leave open where the server is. Its keys must not go to another one than all else does.
+        if k.server.len() == 0 {
+            k.server = or_else(a.server, b.server)
+            if k.style.len() == 0 { k.style = or_else(a.style, b.style) }
+            if k.ssl.is_none() { k.ssl = if a.ssl.is_some() { a.ssl } else { b.ssl } }
+        }
+        k.area = or_else(k.area, or_else(a.area, b.area))
+        return k
+    }
+    let own = a.key.len() > 0
+    Secret { key: or_else(a.key, b.key), word: or_else(a.word, if own { "" } else { b.word }), token: or_else(a.token, if own { "" } else { b.token }), area: or_else(a.area, b.area), server: or_else(a.server, b.server), style: or_else(a.style, b.style), ssl: if a.ssl.is_some() { a.ssl } else { b.ssl } }
+}
+
+/// The bucket and the rest of an address such as s3://bucket/folder/file.
+pub fn split_s3(path: str) -> (str, str) {
+    let rest = path[5..].clone()
+    let i = place_in(rest, "/") ?? rest.len()
+    (rest[0..i].clone(), rest[std.num.min(i + 1, rest.len())..].clone())
+}
+
+/// The encoding that signatures are made of: everything but letters, digits and four signs.
+fn s3_encode(text: str, slash: bool) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' || (b == '/' && slash) { out.push_byte(b); continue }
+        let one = [b]
+        out.push("%")
+        out.push(std.enc.hex_str_in(one, .Upper))
+    }
+    out
+}
+
+/// Where a file is. `area` is the region that the server has named, if it has.
+pub fn Cloud.spot(c: Cloud, path: str, area: str) -> S3Spot { spot_with(c.keys_for(path), path, area) }
+
+priv fn spot_with(k: Secret, path: str, area: str) -> S3Spot {
+    let (bucket, key) = split_s3(path)
+    let place = or_else(area, or_else(k.area, "us-east-1"))
+    let ssl = k.ssl ?? true
+    let host = k.server.clone()
+    if host.lower().starts_with("http://") { ssl = false; host = host[7..].clone() } else if host.lower().starts_with("https://") { ssl = true; host = host[8..].clone() }
+    while host.ends_with("/") { host = host[0..host.len() - 1].clone() }
+    let own = host.len() > 0
+    if !own { host = "s3.$place.amazonaws.com" }
+    // A certificate is good for one name in front of the server's. A server of one's own rarely has one for each bucket.
+    let after = if k.style.len() > 0 { same(k.style, "path") } else { own || bucket.contains(".") }
+    let p = "/${if after { "${s3_encode(bucket, false)}/" } else { "" }}${s3_encode(key, true)}"
+    if !after { host = "$bucket.$host" }
+    S3Spot { base: "${if ssl { "https" } else { "http" }}://$host", host, path: p, area: place, keys: k.clone() }
+}
+
+// ---------------------------------------------------------------- signatures
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// 20130524T000000Z
+fn amazon_time(secs: i64) -> str {
+    let d = civil_from_days(secs.div_floor(86400))
+    let s = secs - secs.div_floor(86400) * 86400
+    "${d.y}${two(d.m)}${two(d.d)}T${two(s / 3600)}${two(s / 60 % 60)}${two(s % 60)}Z"
+}
+
+/// The headers that a GET needs, among them a signature if there is a key for it.
+fn S3Spot.sign(p: S3Spot, query: str, range: str, secs: i64) -> Vec<str> {
+    if p.keys.key.len() == 0 { return [] }
+    let time = amazon_time(secs)
+    let day = time[0..8].clone()
+    // There is no body.
+    let none = std.enc.hex_str(std.crypto.sha256(b""))
+    let list: Vec<(str, str)> = [("host", p.host.clone())]
+    if range.len() > 0 { list.push(("range", range.clone())) }
+    list.push(("x-amz-content-sha256", none.clone()))
+    list.push(("x-amz-date", time.clone()))
+    if p.keys.token.len() > 0 { list.push(("x-amz-security-token", p.keys.token.clone())) }
+    let names = std.text.join([h.0.clone() for h in list], ";")
+    let all = "GET\n${p.path}\n$query\n"
+    for h in list { all.push("${h.0}:${h.1}\n") }
+    all.push("\n$names\n$none")
+    let scope = "$day/${p.area}/s3/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$time\n$scope\n${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(all)))}"
+    let k = std.crypto.hmac_sha256("AWS4${p.keys.word}", day)
+    k = std.crypto.hmac_sha256(k, p.area)
+    k = std.crypto.hmac_sha256(k, "s3")
+    k = std.crypto.hmac_sha256(k, "aws4_request")
+    let out = ["Authorization: AWS4-HMAC-SHA256 Credential=${p.keys.key}/$scope,SignedHeaders=$names,Signature=${std.enc.hex_str(std.crypto.hmac_sha256(k, text))}"]
+    // curl sends the other two by itself.
+    for h in list { if h.0.starts_with("x-") { out.push("${h.0}: ${h.1}") } }
+    out
+}
+
+pub fn Cloud.seconds(c: Cloud) -> i64 { c.wall + (std.perf.now_ns().saturating_sub(c.tick) / 1000000000).to_i64() }
+
+/// A request for a part of a file, see `Ask`.
+pub fn Cloud.ask(c: Cloud, path: str, area: str, from: u64, to: u64, fd: i32, tag: str) -> Ask {
+    if !is_s3(path) { return Ask { url: clean_url(path), from, to, fd, tag: tag.clone() } }
+    let p = c.spot(path, area)
+    let range = if from != NONE { "bytes=$from-${to - 1}" } else { "bytes=-$to" }
+    Ask { url: "${p.base}${p.path}", headers: p.sign("", range, c.seconds()), follow: false, from, to, fd, tag: tag.clone() }
+}
+
+// ---------------------------------------------------------------- lists
+
+/// The texts of all elements with a name in XML that has nothing unusual in it.
+pub fn elements(xml: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = "<$name>"
+    let close = "</$name>"
+    let at: u64 = 0
+    loop {
+        let a = place_in(xml[at..], open) ?? break
+        let from = at + a + open.len()
+        let n = place_in(xml[from..], close) ?? break
+        out.push(xml[from..from + n].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&#34;", "\"").replace("&amp;", "&"))
+        at = from + n + close.len()
+    }
+    out
+}
+
+priv fn parts_match(p: [str], s: [str]) -> bool {
+    if p.len() == 0 { return s.len() == 0 }
+    if p[0] == "**" {
+        if p.len() == 1 { return s.len() > 0 }
+        for k in 0..s.len() { if parts_match(p[1..], s[k..]) { return true } }
+        return false
+    }
+    s.len() > 0 && name_matches(p[0], s[0]) && parts_match(p[1..], s[1..])
+}
+
+/// Whether a name with folders matches a pattern, as with files on the disk.
+pub fn path_matches(pattern: str, name: str) -> bool {
+    let p: Vec<str> = [x.clone() for x in pattern.split("/")]
+    let s: Vec<str> = [x.clone() for x in name.split("/")]
+    parts_match(p, s)
+}
+
+/// The files in a bucket whose names match, in order.
+pub fn Cloud.list(mut c: Cloud, pattern: str) -> Vec<str> needs { Files, Spill } fails { Error } {
+    Files.reach(pattern)?
+    let (bucket, want) = split_s3(pattern)
+    if is_pattern(bucket) { fail Error.new("IO Error: \"$pattern\": the name of a bucket cannot be a pattern") }
+    // Only what is certain about the names can be asked for.
+    let sure = want.len()
+    for i in 0..want.len() { let b = want.byte(i); if b == '*' || b == '?' || b == '[' { sure = i; break } }
+    let out: Vec<str> = []
+    let more = ""
+    let area = c.known(pattern)
+    let moves: u64 = 2
+    loop {
+        Spill.check()?
+        let p = spot_with(c.keys_for(pattern), "s3://$bucket/", area)
+        let q = "${if more.len() > 0 { "continuation-token=${s3_encode(more, false)}&" } else { "" }}encoding-type=url&list-type=2&prefix=${s3_encode(want[0..sure], false)}"
+        let got = Spill.fetch([Ask { url: "${p.base}${p.path}?$q", headers: p.sign(q, "", c.seconds()), follow: false }])?
+        let r = got[0]
+        if r.status != 200 && moves > 0 && r.place().len() > 0 && r.place() != p.area { moves -= 1; area = r.place(); c.remember(bucket, area); continue }
+        if r.status != 200 { fail web_error(pattern, r) }
+        let xml = std.text.from_utf8_lossy(r.body)
+        if !xml.contains("<ListBucketResult") { fail Error.new("IO Error: \"$pattern\": the server does not answer like S3") }
+        for k in elements(xml, "Key") {
+            let name = ""
+            std.enc.push_percent_decode_form_lossy(mut name, k)
+            if !name.ends_with("/") && (name == want || path_matches(want, name)) { out.push("s3://$bucket/$name") }
+        }
+        let next = elements(xml, "NextContinuationToken")
+        if next.len() == 0 || next[0] == more { break }
+        more = next[0].clone()
+    }
+    out.sort()
+    out
+}
+
+/// Why a server did not give a file.
+pub fn web_error(path: str, r: Reply) -> Error {
+    let p = shown_path(path)
+    let said = elements(std.text.from_utf8_lossy(r.body), "Message")
+    let why = if said.len() > 0 { ": ${if said[0].ends_with(".") { said[0][0..said[0].len() - 1].clone() } else { said[0].clone() }}" } else { "" }
+    Error.new(match r.status {
+        404 => "IO Error: \"$p\" does not exist (HTTP 404)$why"
+        401 | 403 => "IO Error: no access to \"$p\" (HTTP ${r.status})$why${if is_s3(path) { "; CREATE SECRET takes the keys for S3" } else { "" }}"
+        _ => "IO Error: cannot read \"$p\" (HTTP ${r.status})$why"
+    })
+}
+
+// ---------------------------------------------------------------- secrets
+
+/// Changes one property. False if there is none with this name.
+fn Secret.set(mut k: Secret, name: str, value: str) -> bool fails { Error } {
+    match name.lower() {
+        "key_id" | "access_key_id" => k.key = value.clone()
+        "secret" | "secret_access_key" => k.word = value.clone()
+        "session_token" => k.token = value.clone()
+        "region" => k.area = value.clone()
+        "endpoint" => k.server = value.clone()
+        "url_style" => {
+            if value.len() > 0 && !same(value, "path") && !same(value, "vhost") { fail Error.new("Invalid Input Error: the URL style is path or vhost, not \"$value\"") }
+            k.style = value.lower()
+        }
+        "use_ssl" => k.ssl = if value.len() == 0 { .None } else if one_of(value.lower(), ["true", "1", "on"]) { .Some(true) } else if one_of(value.lower(), ["false", "0", "off"]) { .Some(false) } else { fail Error.new("Invalid Input Error: use_ssl is true or false, not \"$value\"") }
+        _ => return false
+    }
+    true
+}
+
+pub const S3_SETTINGS: [str; 7] = ["s3_access_key_id", "s3_secret_access_key", "s3_session_token", "s3_region", "s3_endpoint", "s3_url_style", "s3_use_ssl"]
+
+/// SET s3_region = ... Secrets are not repeated.
+pub fn Cloud.change(mut c: Cloud, name: str, value: str) -> str fails { Error } {
+    let v = if same(value, "default") { "" } else { value.clone() }
+    let _ = c.settings.set(match name { "s3_access_key_id" => "key_id", "s3_secret_access_key" => "secret", _ => name[3..].clone() }, v)?
+    let n = name.lower()
+    if one_of(n, ["s3_secret_access_key", "s3_session_token"]) { "$n is ${if v.len() > 0 { "set" } else { "empty" }}" } else { "$n is \"$v\"" }
+}
+
+pub fn Cloud.setting(c: Cloud, name: str) -> str {
+    let k = c.keys_for("s3://")
+    match name.lower() {
+        "s3_access_key_id" => k.key.clone()
+        "s3_secret_access_key" => hidden(k.word)
+        "s3_session_token" => hidden(k.token)
+        "s3_region" => k.area.clone()
+        "s3_endpoint" => k.server.clone()
+        "s3_url_style" => k.style.clone()
+        _ => "${k.ssl ?? true}"
+    }
+}
+
+/// The part `[name]` of a file with settings, as pairs.
+priv fn ini_part(text: str, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let inside = false
+    for l in text.split("\n") {
+        let t = l.trim()
+        if t.starts_with("[") { inside = t[1..].trim_end().replace("]", "").trim() == name; continue }
+        if !inside || t.starts_with("#") || t.starts_with(";") { continue }
+        if place_in(t, "=") is .Some(i) { out.push((t[0..i].trim().lower(), t[i + 1..].trim().clone())) }
+    }
+    out
+}
+
+/// The keys of this computer: those in the environment, or else those in the files of Amazon's tools.
+priv fn Cloud.found(c: Cloud) -> Secret needs { Files } fails { Error } {
+    let k = c.around.clone()
+    let who = or_else(c.profile, "default")
+    Files.reach("s3://")?
+    if k.key.len() == 0 && c.home.len() > 0 {
+        let a = Files.read("${c.home}/.aws/credentials") catch { Error { .. } => [] }
+        for x in ini_part(std.text.from_utf8_lossy(a), who) { match x.0 { "aws_access_key_id" => k.key = x.1.clone(), "aws_secret_access_key" => k.word = x.1.clone(), "aws_session_token" => k.token = x.1.clone(), _ => {} } }
+    }
+    if k.area.len() == 0 && c.home.len() > 0 {
+        let b = Files.read("${c.home}/.aws/config") catch { Error { .. } => [] }
+        for x in ini_part(std.text.from_utf8_lossy(b), if who == "default" { "default" } else { "profile $who" }) { if x.0 == "region" { k.area = x.1.clone() } }
+    }
+    if k.key.len() == 0 { fail Error.new("Invalid Input Error: there are no keys for S3 on this computer, neither in AWS_ACCESS_KEY_ID nor for \"$who\" in ~/.aws/credentials") }
+    k
+}
+
+/// CREATE SECRET. The names of `s` say what its values are.
+pub fn Cloud.create(mut c: Cloud, s: Stmt) -> str needs { Files } fails { Error } {
+    let name = or_else(s.name, "__default_s3").lower()
+    let old = c.secrets.find_index({ k => k.name == name })
+    if old.is_some() && s.if_exists { return "the secret \"$name\" is there already" }
+    if old.is_some() && !s.replace { fail Error.new("Catalog Error: the secret \"$name\" is there already; CREATE OR REPLACE SECRET changes it") }
+    let k = Secret {}
+    let kind = ""
+    for i in 0..s.names.len() {
+        let n = s.names[i]
+        let v = s.exprs[i].text
+        if n == "scope" {
+            if !is_s3(v) { fail Error.new("Invalid Input Error: the scope of a secret begins with s3://") }
+            k.scope.push(v.clone())
+            continue
+        }
+        if s.names[0..i].any({ x => x == n }) { fail Error.new("Invalid Input Error: $n is given twice") }
+        if n == "type" { kind = v.lower(); continue }
+        if n == "provider" { k.provider = v.lower(); continue }
+        if !k.set(n, v)? { fail Error.new("Invalid Input Error: a secret has no $n; there are type, provider, key_id, secret, session_token, region, endpoint, url_style, use_ssl and scope") }
+    }
+    if kind != "s3" { fail Error.new(if kind.len() == 0 { "Invalid Input Error: a secret needs a type, such as TYPE s3" } else { "Not implemented: secrets of type $kind; there is s3" }) }
+    if k.provider == "credential_chain" {
+        let f = c.found()?
+        if k.key.len() == 0 { k.key = f.key.clone(); k.word = f.word.clone(); k.token = f.token.clone() }
+        k.area = or_else(k.area, f.area)
+        k.server = or_else(k.server, f.server)
+    } else if k.provider != "config" { fail Error.new("Not implemented: the provider ${k.provider}; there are config and credential_chain") }
+    if k.scope.len() == 0 { k.scope.push("s3://") }
+    k.name = name.clone()
+    if old is .Some(i) { c.secrets[i] = move k } else { c.secrets.push(move k) }
+    "created the secret \"$name\""
+}
+
+/// DROP SECRET. False if there was none.
+pub fn Cloud.drop(mut c: Cloud, name: str) -> bool {
+    let n = name.lower()
+    let at = c.secrets.find_index({ k => k.name == n }) ?? return false
+    let _ = c.secrets.remove(at) catch { std.NotFound { .. } => return false }
+    true
+}
+
+/// Whether a statement has a secret in it, so that it should not be written down anywhere.
+pub fn has_secret(sql: str) -> bool {
+    let t = sql.lower()
+    t.contains("s3_secret_access_key") || t.contains("s3_session_token") || (t.contains("create") && t.contains("secret") && t.contains("type"))
+}
+
+// ---------------------------------------------------------------- tests
+
+test "signatures are those that Amazon documents" {
+    let k = Secret { key: "AKIAIOSFODNN7EXAMPLE", word: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+    let c = Cloud { settings: k, wall: 1369353600 }
+    let p = c.spot("s3://examplebucket/test.txt", "")
+    p.host = "examplebucket.s3.amazonaws.com"
+    assert amazon_time(1369353600) == "20130524T000000Z" && p.path == "/test.txt"
+    assert p.sign("", "bytes=0-9", 1369353600)[0].ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+    p.path = "/"
+    assert p.sign("max-keys=2&prefix=J", "", 1369353600)[0].ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+}
+
+test "where buckets are" {
+    let c = Cloud {}
+    let p = c.spot("s3://b/a b/ü+=.csv", "")
+    assert p.base == "https://b.s3.us-east-1.amazonaws.com" && p.path == "/a%20b/%C3%BC%2B%3D.csv"
+    assert c.spot("s3://a.b/k", "eu-west-1").base == "https://s3.eu-west-1.amazonaws.com" && c.spot("s3://a.b/k", "").path == "/a.b/k"
+    c.settings.server = "http://localhost:9000/"
+    assert c.spot("s3://b/k", "").base == "http://localhost:9000" && c.spot("s3://b/k", "").path == "/b/k"
+    c.secrets.push(Secret { name: "x", key: "K", scope: ["s3://b"] })
+    c.secrets.push(Secret { name: "y", key: "L", scope: ["s3://b/deep"] })
+    assert c.spot("s3://b/k", "").base == "http://localhost:9000"
+    assert c.keys_for("s3://b/k").key == "K" && c.keys_for("s3://b/deep/k").key == "L" && c.keys_for("s3://c/k").key == ""
+}
+
+test "names in buckets match patterns like files do" {
+    for x in [("a/*.x", "a/b.x"), ("**/b.x", "b.x"), ("**/b.x", "a/c/b.x"), ("a/**", "a/b/c"), ("a/**/c", "a/c"), ("y=*/m=[12]/*", "y=1/m=2/f")] { assert path_matches(x.0, x.1) }
+    for x in [("a/*.x", "a/c/b.x"), ("a/*", "a"), ("a/**", "b/c"), ("*", "a/b"), ("a/**/c", "a/b")] { assert !path_matches(x.0, x.1) }
+    assert elements("<a><Key>x&amp;y</Key><Key>2</Key><Key>", "Key") == ["x&y", "2"]
+    assert ini_part("[default]\nregion = a\n# x=y\n[ other ]\nregion=b\n", "other") == [("region", "b")]
+}
+
+test "statements with secrets are known" {
+    assert has_secret("CREATE SECRET (TYPE s3, KEY_ID 'a')") && has_secret("set S3_Secret_Access_Key = 'x'") && !has_secret("select 'secret'")
+}

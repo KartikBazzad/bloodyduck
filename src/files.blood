@@ -140,18 +140,6 @@ priv fn find_in(base: str, parts: Vec<str>, at: u64, mut out: Vec<str>) needs { 
     }
 }
 
-/// The files that `paths` stand for, in the order they are written.
-pub fn all_files(paths: Vec<str>) -> Vec<str> needs { Files } fails { Error } {
-    let out: Vec<str> = []
-    for p in paths {
-        if !is_pattern(p) { out.push(p.clone()); continue }
-        let got = Files.find(p)?
-        if got.len() == 0 { fail Error.new("IO Error: no files found that match the pattern \"$p\"") }
-        out.append_move(move got)
-    }
-    out
-}
-
 // ---------------------------------------------------------------- folders with values
 
 /// The `key=value` folders of a path.
@@ -216,7 +204,7 @@ pub fn unite(key: FileArgs, heads: Vec<Head>, folders: Folders, widen: bool, vir
         if key.union { for j in 0..h.len() { if !at.contains(j) { at.push(j); cols.push(SetCol { name: h[j].name.clone(), ty: h[j].ty.clone() }) } } }
         for i in 0..cols.len() {
             if at[i] == NONE {
-                if !key.union { fail Error.new("Invalid Input Error: column \"${cols[i].name}\" is in \"${heads[0].path}\" but not in \"${heads[k].path}\"; use union_by_name=true to fill it with NULL") }
+                if !key.union { fail Error.new("Invalid Input Error: column \"${cols[i].name}\" is in \"${shown_path(heads[0].path)}\" but not in \"${shown_path(heads[k].path)}\"; use union_by_name=true to fill it with NULL") }
             } else if widen || key.union {
                 let t = h[at[i]].ty
                 // The words true and false in CSV files are not numbers.
@@ -266,7 +254,7 @@ pub fn folders_of(key: FileArgs, paths: Vec<str>) -> Folders fails { Error } {
     for k in 1..found.len() {
         let fits = found[k].len() == n && for i in 0..n { if found[k][i].0 != found[0][i].0 { break false } } else { true }
         if fits { continue }
-        if key.hive == .Some(true) { fail bad("the folders of \"${paths[0]}\" and \"${paths[k]}\" do not have the same keys") }
+        if key.hive == .Some(true) { fail bad("the folders of \"${shown_path(paths[0])}\" and \"${shown_path(paths[k])}\" do not have the same keys") }
         return out
     }
     for i in 0..n {
@@ -294,7 +282,7 @@ pub fn fixed_column(e: Expr, n: u64) -> Column {
 }
 
 /// Reads column `col` of the set from a row group.
-pub fn FileSet.load(s: FileSet, links: [Link], part: u64, group: u64, col: u64) -> Column fails { Error } {
+pub fn FileSet.load(s: FileSet, links: [Link], remotes: [Remote], part: u64, group: u64, col: u64) -> Column needs { Spill } fails { Error } {
     let p = s.parts[part]
     let l = links[p.link]
     let from = p.cols[col]
@@ -303,11 +291,11 @@ pub fn FileSet.load(s: FileSet, links: [Link], part: u64, group: u64, col: u64) 
     if from == NONE { return Column.nulls(ty, n) }
     if from >= FIXED { return fixed_column(p.fixed[from - FIXED], n) }
     try {
-        let c = l.pq.load(l.map.view_of(), group, from)?
+        let c = if l.far == NONE { l.pq.load(l.map.view_of(), group, from)? } else { l.pq.load_far(remotes[l.far].fd, group, from)? }
         if c.ty == ty { return c }
         c.ty = c.ty.in_zone(s.zone)
         cast(c.arg(), ty.in_zone(s.zone), false)?
-    } catch { Error { msg } => fail Error.new(if s.parts.len() == 1 { msg } else { "$msg (column \"${s.cols[col].name}\" of \"${l.path}\")" }) }
+    } catch { Error { msg } => fail Error.new(if s.parts.len() == 1 { msg } else { "$msg (column \"${s.cols[col].name}\" of \"${shown_path(l.path)}\")" }) }
 }
 
 /// The range of values of a column of the set in a row group.

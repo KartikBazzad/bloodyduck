@@ -92,10 +92,11 @@ priv fn change_setting(mut db: Db, name: str, value: str) -> str needs { Files, 
         db.patience = x.us / 1000
         return "lock_timeout is ${db.patience.to_f64() / 1000.0} s"
     }
+    if one_of(name.lower(), S3_SETTINGS) { return db.cloud.change(name.lower(), value)? }
     fail no_setting(name)
 }
 
-priv fn no_setting(name: str) -> Error { Error.new("Catalog Error: there is no setting \"$name\"; the settings are lock_timeout, memory_limit, temp_directory and TimeZone") }
+priv fn no_setting(name: str) -> Error { Error.new("Catalog Error: there is no setting \"$name\"; the settings are lock_timeout, memory_limit, temp_directory, TimeZone and those for S3: ${std.text.join([x.clone() for x in S3_SETTINGS], ", ")}") }
 
 /// What current_setting() says.
 pub fn setting(db: Db, name: str) -> str needs { Spill } fails { Error } {
@@ -103,6 +104,7 @@ pub fn setting(db: Db, name: str) -> str needs { Spill } fails { Error } {
     if same(name, "memory_limit") || same(name, "max_memory") { return if Spill.limit() == NONE { "none" } else { show_size(Spill.limit()) } }
     if same(name, "temp_directory") { return Spill.folder() }
     if same(name, "lock_timeout") { return "${db.patience.to_f64() / 1000.0} s" }
+    if one_of(name.lower(), S3_SETTINGS) { return db.cloud.setting(name) }
     if db.user.len() > 0 {
         for k in db.knobs { if same(k.0, name) { return k.1.clone() } }
         if knob(name.lower()) is .Some(v) { return v.clone() }
@@ -159,8 +161,12 @@ priv fn run_linking(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, boo
     try {
         for f in found {
             let key = file_args(db, f.from)?
+            if same(f.from.name, "glob") {
+                for p in key.paths { if is_web(p) { db.lists.push((p.clone(), find_paths(mut db, p)?)) } }
+                continue
+            }
             if !reads_parquet(f.from.name) { db.open_texts(f, key, [], f.from.at, reads_json(f.from.name))?; continue }
-            let paths = all_files(key.paths)?
+            let paths = all_files(mut db, key.paths)?
             let folders = folders_of(key, paths)?
             let first = db.open_files([paths[0].clone()], paths.len() > 1, key.as_text)?
             let keep = wanted_files(db, f, key, paths, folders, [c.name.clone() for c in db.links.view_linear()[first[0]].pq.cols])
@@ -197,7 +203,7 @@ priv fn files_of(q: Select, mut out: Vec<FileUse>, mut named: bool) {
 }
 
 priv fn files_from(f: From, conds: Vec<Expr>, alone: bool, mut out: Vec<FileUse>, mut named: bool) {
-    if f.kind == .Func && (reads_parquet(f.name) || reads_csv(f.name) || reads_json(f.name)) { out.push(FileUse { from: f.clone(), conds: conds.clone(), alone }) }
+    if f.kind == .Func && (reads_parquet(f.name) || reads_csv(f.name) || reads_json(f.name) || same(f.name, "glob")) { out.push(FileUse { from: f.clone(), conds: conds.clone(), alone }) }
     for c in f.using_cols { if same(c, "filename") { named = true } }
     // Conditions on `(select * from f)`, which is what most views of files are, are conditions on f.
     if f.kind == .Sub && f.cols.len() == 0 && plain_table(f.sub[0]) is .Some(x) && x.kind == .Func && x.pivot.len() == 0 {
@@ -233,9 +239,9 @@ priv fn files_in(e: Expr, mut out: Vec<FileUse>, mut named: bool) {
 priv fn copy_source(s: Stmt) -> From { From { kind: .Func, name: "read_parquet", args: [Expr.str_const(s.path.clone())], opts: [("hive_partitioning", Expr.bool_const(false))] } }
 
 /// COPY goes by the format it names, or else by the file name.
-pub fn Stmt.is_parquet(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format, "parquet") } else { s.path.lower().ends_with(".parquet") } }
+pub fn Stmt.is_parquet(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format, "parquet") } else { bare_path(s.path).lower().ends_with(".parquet") } }
 
-pub fn Stmt.is_json(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format, "json") } else { is_json_name(s.path) } }
+pub fn Stmt.is_json(s: Stmt) -> bool { if s.format.len() > 0 { same(s.format, "json") } else { is_json_name(bare_path(s.path)) } }
 
 priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool) -> Result<(), Error>) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if db.asking { ask(mut db, s)?; return Outcome {} }
@@ -318,6 +324,7 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             add_rows(mut db, at, s, defs, move p)?
         }
         .CopyTo => {
+            if is_web(s.path) { fail Error.new("Not implemented: writing files to the web; write \"${shown_path(s.path)}\" to the disk first") }
             let q = if s.query.len() > 0 { s.query[0].clone() } else { all_of(s.name) }
             if s.split.by.len() > 0 {
                 return Outcome { changed: .Some(copy_split(db, q, s)?) }
@@ -351,6 +358,11 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         }
         .Checkpoint => Outcome { note: "checkpoint", dirty: true }
         .Set => Outcome { note: change_setting(mut db, s.name, s.value)? }
+        .CreateSecret => Outcome { note: db.cloud.create(s)? }
+        .DropSecret => {
+            if !db.cloud.drop(s.name) && !s.if_exists { fail Error.new("Catalog Error: there is no secret \"${s.name}\"") }
+            Outcome { note: "dropped the secret \"${s.name}\"" }
+        }
         .Begin | .Commit | .Rollback | .Savepoint | .RollbackTo | .Release => Outcome {}
     }
 }
@@ -362,9 +374,9 @@ priv fn check_twice(t: Table) fails { Error } {
 pub fn all_of(name: str) -> Select { Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Table, name: name.clone() }] } }
 
 priv fn show_files(s: FileSet) -> str {
-    let named = std.text.join(s.key.paths, ", ")
+    let named = std.text.join([shown_path(x) for x in s.key.paths], ", ")
     if s.key.paths.len() == s.total && s.parts.len() == s.total && s.total < 4 { return named }
-    let short = if s.key.paths.len() < 4 { named } else { "${s.key.paths[0]}, ..." }
+    let short = if s.key.paths.len() < 4 { named } else { "${shown_path(s.key.paths[0])}, ..." }
     "$short (${if s.parts.len() < s.total { "${s.parts.len()} of " } else { "" }}${s.total} file${if s.total == 1 { "" } else { "s" }})"
 }
 

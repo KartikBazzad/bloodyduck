@@ -1264,7 +1264,7 @@ priv fn set_ndv(db: Db, s: FileSet, col: u64, rows: f64) -> f64 {
             let (p, g) = at[k * at.len() / tries]
             let l = links[s.parts[p].link]
             let from = s.parts[p].cols[col]
-            let n = if from == NONE { 0 } else { l.pq.dict_len(l.map.view_of(), g, from) }
+            let n = if from == NONE || l.far != NONE { 0 } else { l.pq.dict_len(l.map.view_of(), g, from) }
             if n == 0 { known = 0; break }
             known = std.num.max(known, n)
         }
@@ -1297,7 +1297,7 @@ priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Ta
     }
     if same(name, "glob") {
         let c1 = Column { ty: .Str }
-        for x in file_args(db, f)?.paths { for y in Files.find(x)? { c1.push_text(std.bytes.of_str(y)); c1.len += 1 } }
+        for x in file_args(db, f)?.paths { for y in if db.lists.find_index({ l => l.0 == x }) is .Some(i) { db.lists[i].1.clone() } else if is_web(x) { [] } else { Files.find(x)? } { c1.push_text(std.bytes.of_str(y)); c1.len += 1 } }
         let p = Plan { kind: .Rows, fields: [Field { id: c.id(), name: "file", ty: .Str }], est: std.num.max(c1.len, 1).to_f64() }
         if c1.len > 0 { p.rows.push(Chunk { len: c1.len, cols: [move c1] }) }
         return p

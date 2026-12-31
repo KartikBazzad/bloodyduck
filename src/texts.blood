@@ -36,15 +36,17 @@ pub struct TextSet {
 /// Opens the files of `u` for the running statement. With `want`, the columns get those names and
 /// types. Otherwise they are guessed.
 pub fn Db.open_texts(mut db: Db, u: FileUse, key: FileArgs, want: Vec<ColDef>, at: u64, json: bool) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let paths = all_files(key.paths)?
+    let paths = all_files(mut db, key.paths)?
     let folders = folders_of(key, paths)?
     // Of files whose rows nobody can want only the start is read, as every file has a say in the names
     // and types of the columns.
     let keep = Vec.filled<bool>(paths.len(), true)
-    if u.conds.len() > 0 && paths.len() > 1 { keep = wanted_files(db, u, key, paths, folders, first_names(paths[0], key, json)?) }
+    if u.conds.len() > 0 && paths.len() > 1 { keep = wanted_files(db, u, key, paths, folders, db.first_names(paths[0], key, json)?) }
+    db.bring_files([paths[i].clone() for i in 0..paths.len() if keep[i]], true)?
+    db.bring_files([paths[i].clone() for i in 0..paths.len() if !keep[i]], false)?
     let first = db.texts.len()
     for i in 0..paths.len() {
-        let map = if !keep[i] { std.ReadMap.from_vec(text_start(paths[i], key, json)?) } else {
+        let map = if !keep[i] { std.ReadMap.from_vec(db.text_start(paths[i], key, json)?) } else if is_web(paths[i]) { db.view_file(paths[i])? } else {
             let kind: Result<Option<std.sys.FileKind>, Error> = try Files.kind(paths[i])
             if kind is .Ok(.Some(.Other)) { std.ReadMap.from_vec(Files.read(paths[i])?) } else { Files.map(paths[i])? }
         }
@@ -56,21 +58,26 @@ pub fn Db.open_texts(mut db: Db, u: FileUse, key: FileArgs, want: Vec<ColDef>, a
     db.csvs.push(move s)
 }
 
-priv fn first_names(path: str, key: FileArgs, json: bool) -> Vec<str> needs { Files } fails { Error } {
-    let d = text_start(path, key, json)?
+priv fn Db.first_names(mut db: Db, path: str, key: FileArgs, json: bool) -> Vec<str> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let d = db.text_start(path, key, json)?
     if json { json_names(d, key.json)? } else { look(d, key.header, key.delim, [])?.first }
 }
 
 /// The start of a file: as much as `look` looks at.
-priv fn text_start(path: str, key: FileArgs, json: bool) -> Vec<u8> needs { Files } fails { Error } {
-    let map = Files.map(path)?
+priv fn Db.text_start(mut db: Db, path: str, key: FileArgs, json: bool) -> Vec<u8> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    db.bring_files([path.clone()], false)?
+    let part = db.remote(path) is .Some(i) && db.remotes[i].upto < db.remotes[i].size
+    let map = db.view_file(path)?
     let d: [u8] = map.view_of()
     let got: Result<Vec<u8>, Error> = try { if json { json_start(d, key.json)? } else { d[0..look(d, key.header, key.delim, [])?.end].to_vec() } }
     map.close() catch { std.os.Errno { .. } => {} }
-    match move got { .Ok(v) => v, .Err(e) => { let Error { msg } = move e; fail Error.new("$msg (\"$path\")") } }
+    // It is not enough if that reached the end of what is there, as the last record may be cut off.
+    let short = match got { .Ok(v) => v.len() >= db.start_of(path), .Err(_) => true }
+    if part && short { db.bring_files([path.clone()], true)?; return db.text_start(path, key, json)? }
+    match move got { .Ok(v) => v, .Err(e) => { let Error { msg } = move e; fail Error.new("$msg (\"${shown_path(path)}\")") } }
 }
 
-fn in_file(m: str, files: [TextFile], at: u64) -> Error { Error.new(if files.len() == 1 { m.clone() } else { "$m (\"${files[at].path}\")" }) }
+fn in_file(m: str, files: [TextFile], at: u64) -> Error { Error.new(if files.len() == 1 { m.clone() } else { "$m (\"${shown_path(files[at].path)}\")" }) }
 
 /// Finds out about the columns of files, which are in `Db.texts` from `first` on, and cuts them.
 priv fn text_set(files: [TextFile], first: u64, keep: Vec<bool>, folders: Folders, key: FileArgs, want: Vec<ColDef>, virt: bool, zone: Vec<u8>) -> TextSet needs { std.tasks.Tasks, Spill } fails { Error } {
@@ -152,7 +159,7 @@ pub fn TextSet.read(s: TextSet, files: [TextFile], part: u64, cols: Vec<u64>) ->
         }
     } catch { Error { msg } => {
         let hint = if s.guessed { "; name the column types with CREATE TABLE and COPY if the guess was wrong" } else { "" }
-        fail Error.new(if s.files.len() == 1 { "$msg$hint" } else { "$msg$hint (\"${files[s.files[x.file]].path}\")" })
+        fail Error.new(if s.files.len() == 1 { "$msg$hint" } else { "$msg$hint (\"${shown_path(files[s.files[x.file]].path)}\")" })
     } }
     // The columns that are not in the file.
     for i in 0..cols.len() {

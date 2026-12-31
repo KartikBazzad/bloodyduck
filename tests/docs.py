@@ -20,6 +20,8 @@ for name in ("docs/GUIDE.md", "docs/SQL.md"):
         last = ""
         for b in blocks:
             kind, body = b.groups()
+            # What is on the web is made up. remote.py tests such queries.
+            if kind == "sql" and re.search(r"from '(https|s3)://", body): continue
             if kind in ("sql", "bash"):
                 p = run([DUCK, "docs.bdb"], tmp, body) if kind == "sql" else run(body.replace("bin/bloodyduck birds.bdb", f"{DUCK} docs.bdb"), tmp)
                 done += 1

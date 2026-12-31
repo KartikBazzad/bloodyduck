@@ -8,7 +8,7 @@ every core. This document explains how it works inside. To use it, read the [gui
 - [Layers](#layers) · [Where things are](#where-things-are)
 - [Storage](#storage) · [Transactions](#transactions) · [Larger than memory](#larger-than-memory)
 - [Subqueries](#subqueries) · [Recursion and ASOF joins](#recursion-and-asof-joins) · [Regular expressions](#regular-expressions) · [Views and defaults](#views-and-defaults)
-- [Parquet](#parquet) · [Many files as one table](#many-files-as-one-table)
+- [Parquet](#parquet) · [Many files as one table](#many-files-as-one-table) · [Files from the web](#files-from-the-web)
 - [Shell](#shell) · [The library](#the-library) · [How it is tested](#how-it-is-tested) · [Known weak spots](#known-weak-spots)
 - [Measurements that started it](#measurements-that-started-it)
 
@@ -108,6 +108,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `load` | Rows on their way into a table, and out of memory |
 | `parquet` `parquet_nested` `csv` `texts` `files` | Reading other files, one or many |
 | `json` `json_files` `json_funcs` | [JSON](#json): values, files and functions |
+| `far` `remote` `s3` | [Files from the web](#files-from-the-web): what to fetch, how, and with which keys |
 | `export` `parquet_write` `partition` | Writing files, and folders of them |
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
 | `keys` `merge` | [Indexes and keys](#indexes-and-keys); ON CONFLICT and MERGE |
@@ -302,6 +303,36 @@ every statement stands alone. The code is in `src/txn.blood`.
   transaction or to go back to a savepoint. Without a savepoint `COMMIT` rolls back as well. A syntax error does no harm. `CHECKPOINT` is
   refused after a change. A transaction still open when the program ends is rolled back.
 - **A statement by itself** is a small transaction in the interactive shell and in the library, so a failed save takes it back. A script saves once, at its end.
+
+## Files from the web
+
+`FROM 'https://…'` and `s3://` go through the same readers as files on the disk. A file from the web is a temporary file
+without a name that has the size of the real one and is empty at first. What a query needs is written into it at the place
+where it belongs, and the readers take it from there.
+
+- **curl does the talking.** Every macOS and almost every Linux has it. It brings TLS that people have looked at closely, the
+  certificates and the proxies of the system. Blood has TLS of its own, but its authors say that nobody has checked it yet.
+  Each worker starts one curl, gives it a list of requests on its standard input, where other programs cannot see them, and
+  reads the answers from its standard output. All requests of one curl go over the same connection.
+  So there are as many connections as the computer has cores, and with one core one request is made after the other.
+- **Parquet:** the last 64 KB of a file come first. They say how large the file is, and nearly always hold all of the
+  footer. The scan then fetches the columns that the query reads, only of row groups that statistics and join keys do not rule out.
+  Neighbouring pieces with less than 64 KB between them are one request.
+- **Order:** a worker that gets to a row group which is not there yet fetches it together with some that follow. One that
+  finds that somebody else is fetching its row group fetches later ones in the meantime. With few row groups they are cut
+  into pieces, and all workers fetch those before the scan starts. With `LIMIT`, nothing is fetched ahead.
+- **CSV and JSON** need the whole file. It comes in pieces of 8 MB on several connections, if the server can do that.
+- **A server without ranges** sends the whole file, and that is then used. A file that changes while a query reads it has
+  another `ETag`, and the query fails instead of mixing the two.
+- **S3:** requests are signed with version 4 of Amazon's signatures (`s3.blood`). Patterns such as `s3://bucket/year=*/*.parquet`
+  list the bucket from the part before the first `*` on. A bucket in another region says which one it is, and the request is
+  made again there. A secret without a server of its own uses the one that the settings name, so that no key goes to another one.
+- **Secrets** live in memory, and never in the database file, the history of the shell, an error message or the arguments of a program.
+- **Trying again:** connections that break, and the answers 429, 500, 502, 503 and 504, are tried four times with longer and
+  longer breaks. Ctrl-C and `statement_timeout` work while waiting.
+- **Between statements** nothing is kept, so the next one sees the file as it is then.
+- **Not through a map:** on macOS a file that is mapped into memory goes on showing what it had when it was mapped. The footer is
+  mapped after it has come, and columns are read from the temporary file instead.
 
 ## Indexes and keys
 
@@ -532,6 +563,7 @@ kinds of processor.
 | `tests/parquet.py` | Files from DuckDB in every codec and page version; our files, read here and by DuckDB; hand-made files for encodings DuckDB does not write; and files damaged at random, which must give an answer or an error, never a crash. |
 | `tests/parquet_nested.py` | The same for lists and structs. The hand-made files have random types, nested up to four deep, in the layouts that other programs use, with rows that go on in the next page. The values that went in must come out, also after a copy. |
 | `tests/json_files.py` | JSON files in every layout, with odd white space, texts full of quotes and brackets, and types that differ from row to row, compared with DuckDB. Also options, files written here and there, files larger than the memory limit, and files damaged at random, which must be refused when DuckDB does. |
+| `tests/remote.py` | Files from the web and from S3 against the same files on the disk. Its servers know no ranges, send you elsewhere, break off, are busy or slow, or give a file that changes; its S3 checks every signature and answers in pages. Also which bytes a query asks for, that it asks for none twice, that keys show up nowhere, Ctrl-C, and the same queries in DuckDB. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
 | `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 2,877 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |

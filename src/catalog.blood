@@ -77,12 +77,19 @@ pub linear struct Db {
     pub knobs: Vec<(str, str)> = []
     /// For EXPLAIN ANALYZE.
     pub trace: Trace = Trace {}
+    /// Files from the web that the running statement reads, and how to get at them.
+    pub remotes: Vec<Remote> = []
+    pub cloud: Cloud = Cloud {}
+    /// What `glob()` of the statement finds there.
+    pub lists: Vec<(str, Vec<str>)> = []
 }
 
 /// Sets the time for the next statement. In a transaction it stays the time when that began.
 pub fn Db.set_clock(mut db: Db, now: i64) {
     db.seed = mix_bits(db.seed ^ (now.to_u64()))
     if db.txn.is_none() || db.now == 0 { db.now = now }
+    db.cloud.wall = now.div_floor(1000000)
+    db.cloud.tick = std.perf.now_ns()
 }
 
 /// Drops the temporary tables, outside of transactions.
@@ -104,22 +111,27 @@ pub fn Db.close(move db: Db) {
 
 /// Opens Parquet files, unless they are open already, and says where they are in `links`. They stay
 /// open until `unlink`.
-pub fn Db.open_files(mut db: Db, paths: Vec<str>, many: bool, as_text: bool) -> Vec<u64> needs { Files } fails { Error } {
+pub fn Db.open_files(mut db: Db, paths: Vec<str>, many: bool, as_text: bool) -> Vec<u64> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let seen: Map<str, u64> = Map.new()
     let k: u64 = 0
     for l in db.links.view_linear() { if l.as_text == as_text { let _ = seen.insert(l.path.clone(), k) }; k += 1 }
     let out: Vec<u64> = []
+    db.bring_footers([p.clone() for p in paths if is_web(p) && !seen.contains(p)])?
     for path in paths {
         if seen.get_cloned(path) is .Some(i) { out.push(i); continue }
         out.push(db.links.len())
         let _ = seen.insert(path.clone(), db.links.len())
-        let map = Files.map(path)?
+        let far = db.remote(path) ?? NONE
+        let map = db.view_file(path)?
         try {
-            let pq = read_footer(map.view_of(), path, as_text)?
-            db.links.push_linear(Link { path: path.clone(), as_text, map, pq })
+            let pq = read_footer(map.view_of(), shown_path(path), as_text, far != NONE)?
+            if far != NONE { db.remotes[far].prepare(pq) }
+            // What will be written to the temporary file would not show up in the map.
+            if far != NONE { map.close() catch { std.os.Errno { .. } => {} }; map = std.ReadMap.empty() }
+            db.links.push_linear(Link { path: path.clone(), as_text, map, pq, far })
         } catch { Error { msg } => {
             map.close() catch { std.os.Errno { .. } => {} }
-            fail Error.new(if !many || msg.contains(path) { msg } else { "$msg (\"$path\")" })
+            fail Error.new(if !many || msg.contains(shown_path(path)) { msg } else { "$msg (\"${shown_path(path)}\")" })
         } }
     }
     out
@@ -127,7 +139,7 @@ pub fn Db.open_files(mut db: Db, paths: Vec<str>, many: bool, as_text: bool) -> 
 
 /// Opens the files of a function call as one table, but only those that `keep` says. The first file
 /// is opened in any case, because it says what the columns are.
-pub fn Db.link(mut db: Db, key: FileArgs, at: u64, paths: Vec<str>, folders: Folders, keep: Vec<bool>) needs { Files } fails { Error } {
+pub fn Db.link(mut db: Db, key: FileArgs, at: u64, paths: Vec<str>, folders: Folders, keep: Vec<bool>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let used: Vec<u64> = [i for i in 0..paths.len() if i == 0 || keep[i]]
     let from = db.open_files([paths[i].clone() for i in used], paths.len() > 1, key.as_text)?
     let all = db.links.view_linear()
@@ -146,6 +158,8 @@ pub fn Db.file_set(db: Db, at: u64) -> Option<u64> { db.sets.find_index({ s => s
 pub fn Db.unlink(mut db: Db) {
     db.sets.clear()
     db.csvs.clear()
+    db.remotes.clear()
+    db.lists.clear()
     let old = std.mem.replace(mut db.links, Vec.new_linear())
     old.drain_with({ move k => k.close() })
     let old = std.mem.replace(mut db.texts, Vec.new_linear())
@@ -173,6 +187,8 @@ pub shareable service Files {
     fn kind(path: str) -> Option<std.sys.FileKind> fails { Error }
     /// The names in a folder.
     fn names(path: str) -> Vec<str> fails { Error }
+    /// Fails if files from the web may not be read.
+    fn reach(path: str) fails { Error } {}
     /// Makes a folder. Says whether it is new.
     fn make_dir(path: str) -> bool fails { Error }
     /// Writes a file, which has either its old or its new contents at any time. Says whether it is new.
@@ -238,6 +254,7 @@ priv fn why(k: std.sys.IoKind) -> str {
 const NO_FILES: str = "IO Error: COPY TO writes files, which a web page cannot do"
 
 pub layer Files.None: Files {
+    fn reach(path: str) fails { Error } { fail Error.new("IO Error: \"${shown_path(path)}\" cannot be opened: files are not available here") }
     fn read(path: str) -> Vec<u8> fails { Error } { fail Error.new("IO Error: \"$path\" cannot be opened: files are not available here") }
     fn map(path: str) -> std.ReadMap fails { Error } { fail Error.new("IO Error: \"$path\" cannot be opened: files are not available here") }
     fn find(pattern: str) -> Vec<str> fails { Error } { fail Error.new("IO Error: \"$pattern\" cannot be opened: files are not available here") }
