@@ -492,7 +492,11 @@ def interrupted():
     # Its many lines go past the picture of the screen, which would take minutes to draw them.
     show = s.screen.feed
     s.screen.feed = lambda text: None
-    s.until(lambda: b"1000050" in s.raw); s.keys("\x03"); s.until(lambda: b"Interrupted\r\n" in s.raw)
+    # pump() and keys() read for as long as more comes, which can be all of it. The program waits if nobody reads on.
+    while b"1000050" not in s.raw:
+        assert select.select([s.fd], [], [], 8)[0], "no long result"
+        s.raw += os.read(s.fd, 4096)
+    os.write(s.fd, b"\x03"); s.until(lambda: b"Interrupted\r\n" in s.raw)
     s.until(lambda: s.raw.endswith(b"duck> \r\x1b[6C")); assert b"2999999" not in s.raw
     s.screen.feed = show
     s.keys("\x04"); s.ended()
