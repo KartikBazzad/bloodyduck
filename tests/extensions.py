@@ -133,6 +133,9 @@ def fails(words, q, load=None, **how):
 
 
 def together(jobs):
+    """Runs them at once. The programs they start are written before: Linux does not run a file that is open for writing,
+    and a process that another thread starts at that moment has it open for a while too."""
+    jobs = list(jobs)
     with ThreadPoolExecutor(8) as pool: [f.result() for f in [pool.submit(*j) for j in jobs]]
 
 # ---------------------------------------------------------------- answers
@@ -329,9 +332,7 @@ def broken():
         'hear(); say(101, hello(f(ty="HAT")))': '"HAT"', 'hear(); say(101, hello(f(params=[("a", "HAT", None)])))': '"HAT"', 'hear(); say(101, hello(f(params=[("a", "BIGINT", "1 +")])))': "default of a is 1 +", 'hear(); say(101, hello(f(params=[("a", "BIGINT", None), ("A", "BIGINT", None)])))': 'two parameters called "a"',
         'hear(); say(101, hello(f(flags=8, params=[])))': "any number of nothing", 'hear(); say(101, hello(f("r", 1, "", ends=[".csv"])))': '".csv"', 'hear(); say(101, hello(f("r", 1, "", ends=["."])))': '"."',
     }
-    def meet(i, body, words):
-        if words: fails(words, "select 1", load=program(f"h{i}.py", RAW + body + "\n"))
-    together([(meet, i, b, w) for i, (b, w) in enumerate(hello.items())])
+    together([(fails, w, "select 1", program(f"h{i}.py", RAW + b + "\n")) for i, (b, w) in enumerate(hello.items()) if w])
     calls = {
         "answer(102, n(1) + ints(5))": None, "answer(102, n(2) + ints(5, 6))": "got 1 rows and gave 2", "answer(102, n(1))": "not complete", "answer(102, n(1) + ints())": "not complete", 'answer(102, n(1) + ints(5, kind=3))': "something else", "answer(102, n(1) + ints(5, nulls=1))": "not complete",
         'answer(102, n(1) + t("VARCHAR") + n(4) + n(0) + n(0) + n(2) + b"ab" + bytes(6))': "something else", "answer(103, b'')": "something else", "hear(); say(101, hello(f())); hear(); say(102, n(1) + ints(5)); time.sleep(60)": None,
@@ -340,18 +341,17 @@ def broken():
         'answer(102, n(1) + t("") + n(4) + n(0) + n(0) + n(2) + b"\\xff\\xfe" + bytes(6), [f(ty="VARCHAR")])': "not UTF-8", 'answer(102, n(1) + t("") + n(4) + n(0) + n(1) + n(2) + b"ab" + bytes(6), [f(ty="VARCHAR")])': "not complete", 'answer(102, n(1) + t("") + n(4) + n(0) + n(0) + n(1 << 40), [f(ty="VARCHAR")])': "not complete",
         'answer(102, n(1) + t("") + n(4) + n(0) + n(0) + n(3) + b"abc" + bytes(5), [f(ty="DECIMAL(5,2)")])': "DECIMAL(5,2)", 'answer(102, n(1) + t("") + n(4) + n(0) + n(0) + n(3) + b"[1," + bytes(5), [f(ty="BIGINT[]")])': "JSON", 'answer(102, n(1) + t("") + n(2) + n(0) + n(1 << 50), [f(ty="TIME")])': "between 00:00 and 24:00",
     }
-    def call(i, body, words):
-        p = program(f"c{i}.py", RAW + body + "\n")
+    def call(p, body, words):
         if words: fails(words, "select f(1)", load=p)
         else: got = rows("select f(1)", load=p); check(got == [["5"]], f"{body}: {got}")
-    together([(call, i, b, w) for i, (b, w) in enumerate(calls.items())])
+    together([(call, program(f"c{i}.py", RAW + b + "\n"), b, w) for i, (b, w) in enumerate(calls.items())])
     T_ = 'funcs = [f("r", 1, "", ())]\n'
     reads = {
         "answer(103, n(1) + t('a') + t('BIGINT') + n(0), funcs)": "something else", "answer(103, n(0) + n(0), funcs)": "without columns", "answer(103, n(1 << 40), funcs)": "not complete",
         "hear(); say(101, hello(*funcs)); hear(); say(103, n(1) + t('a') + t('BIGINT') + n(0)); hear(); say(104, n(3) + ints(1, 2))": "not complete", "hear(); say(101, hello(*funcs)); hear(); say(103, n(1) + t('a') + t('BIGINT') + n(0)); hear(); say(104, n(1 << 60))": "was asked for",
         "hear(); say(101, hello(*funcs)); hear(); say(103, n(1) + t('a') + t('BIGINT') + n(0)); hear(); say(104, n(3) + ints(1, 2, 3)); sys.exit(2)": "ended with error 2",
     }
-    together([(lambda i, b, w: fails(w, "select a from r()", load=program(f"r{i}.py", RAW + T_ + b + "\n")), i, b, w) for i, (b, w) in enumerate(reads.items())])
+    together([(fails, w, "select a from r()", program(f"r{i}.py", RAW + T_ + b + "\n")) for i, (b, w) in enumerate(reads.items())])
     # Two columns of one name, and a table whose columns change between the two times that it is opened.
     p = program("twice.py", RAW + T_ + "k = 0\nwhile True:\n  m, b = hear()\n  if m == 1: say(101, hello(*funcs))\n  elif m == 3: say(103, n(2) + t('a') + t('BIGINT') + t('A') + t('BIGINT') + n(0)); k = 0\n  elif m == 4: k += 1; say(104, n(2) + ints(1, 2) + ints(3, 4) if k == 1 else n(0))\n  else: say(105, b'')\n")
     got = shell("select * from r()", load=p)
