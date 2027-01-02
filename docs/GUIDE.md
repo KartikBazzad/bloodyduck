@@ -23,17 +23,14 @@ the order it is written. For the details of the language, see the [SQL reference
 
 ## Running SQL
 
-The examples start the program as `bin/bloodyduck`, which is where a build puts it. If you installed it,
-type `bloodyduck`.
-
-There are three ways:
+If you have not got it yet, [install it](INSTALL.md) with one line. There are three ways to use it:
 
 ```bash
-bin/bloodyduck birds.bdb -c "select 40 + 2 as answer"
-echo "select 40 + 2 as answer" | bin/bloodyduck birds.bdb
+bloodyduck birds.bdb -c "select 40 + 2 as answer"
+echo "select 40 + 2 as answer" | bloodyduck birds.bdb
 ```
 
-or `bin/bloodyduck birds.bdb` for the shell. The file is created when there is something to save. Without a
+or `bloodyduck birds.bdb` for the shell. The file is created when there is something to save. Without a
 file name the database lives in memory and is gone afterwards.
 
 Any number of programs can have the same file open. Each statement sees everything that was saved before it, and nobody waits to read.
@@ -565,6 +562,8 @@ What SQL cannot do, a program can: an [extension](EXTENSIONS.md) adds functions 
 
 ## Finding and replacing single rows
 
+*Comes with the next release. 0.7 does not have it yet.*
+
 A table knows nothing about its rows unless you say so. With a primary key it refuses a row that is there already, and finds one row
 among many at once:
 
@@ -598,6 +597,8 @@ from ringed order by ring;
 The [reference](SQL.md#keys-and-indexes) has the rest, and `MERGE`.
 
 ## Keeping mistakes out
+
+*Comes with the next release. 0.7 does not have it yet.*
 
 A table can also number its rows, and refuse values that cannot be right:
 
@@ -661,6 +662,8 @@ checkpoint;
 ```
 
 ## Several databases at once
+
+*Comes with the next release. 0.7 does not have it yet.*
 
 A season can have a file of its own. `attach` opens it next to the one you have, and its name goes in front of its tables:
 
@@ -738,8 +741,8 @@ explain select species, sum(birds) from 'years/*/*.parquet' where year = 2024 gr
 ## Using it from a script
 
 ```bash
-bin/bloodyduck birds.bdb -readonly -csv -c "select species, count(*) as n from sightings group by species order by species"
-bin/bloodyduck birds.bdb -readonly -json -c "select max(day) as last from sightings"
+bloodyduck birds.bdb -readonly -csv -c "select species, count(*) as n from sightings group by species order by species"
+bloodyduck birds.bdb -readonly -json -c "select max(day) as last from sightings"
 ```
 
 The program ends with a status other than 0 when a statement fails, and writes the message to standard

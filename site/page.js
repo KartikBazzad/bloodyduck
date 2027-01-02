@@ -235,6 +235,36 @@ presets($("data-presets"), DATA_QUERIES);
   await submit();
 })();
 
+// ---------------------------------------------------------------- the examples of what it does
+
+const tabs = [...document.querySelectorAll('.pick [role="tab"]')];
+function pick(tab) {
+  for (const t of tabs) {
+    const on = t === tab;
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+    $(t.getAttribute("aria-controls")).hidden = !on;
+  }
+}
+tabs.forEach((t, i) => {
+  t.onclick = () => pick(t);
+  t.onkeydown = (e) => {
+    const to = { ArrowDown: i + 1, ArrowRight: i + 1, ArrowUp: i - 1, ArrowLeft: i - 1, Home: 0, End: -1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    const next = tabs.at(to % tabs.length);
+    pick(next);
+    next.focus();
+  };
+});
+pick(tabs[0]);
+
+for (const c of document.querySelectorAll("[data-copy]")) c.onclick = async () => {
+  try { await navigator.clipboard.writeText($(c.dataset.copy).textContent); c.textContent = "Copied"; }
+  catch { c.textContent = "Not allowed"; }
+  setTimeout(() => { c.textContent = "Copy"; }, 1500);
+};
+
 // ---------------------------------------------------------------- benchmark chart
 
 const ms = (v) => v < 10 ? v.toFixed(1) : String(Math.round(v));
@@ -283,7 +313,7 @@ const ratio = Math.exp(data.reduce((s, d) => s + Math.log(d.bloodyduck_ms / d.du
 const wins = data.filter((d) => d.duckdb_ms - d.bloodyduck_ms > .5).length;
 const worst = data.reduce((a, d) => d.bloodyduck_ms / d.duckdb_ms > a.bloodyduck_ms / a.duckdb_ms ? d : a);
 $("speed-lead").textContent = `On the 22 TPC-H queries, BloodyDuck takes ${Math.abs(ratio - 1) < .005 ? "as long" : `${ratio.toFixed(2)} times as long`} as DuckDB on average (geometric mean). It is clearly faster on ${wins} of them, and furthest behind on Q${+worst.query.slice(1)}, where it takes ${(worst.bloodyduck_ms / worst.duckdb_ms).toFixed(1)} times as long.`;
-const table = $("numbers"), head = table.createTHead().insertRow();
+const table = $("timings"), head = table.createTHead().insertRow();
 for (const h of ["Query", "BloodyDuck, ms", "DuckDB, ms", "Ratio"]) { const c = cell("th", h); c.scope = "col"; head.append(c); }
 const body = table.createTBody();
 for (const d of data) {

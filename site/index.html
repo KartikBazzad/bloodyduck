@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BloodyDuck, an analytical SQL database written in Blood</title>
-<meta name="description" content="A columnar, vectorized SQL database written in Blood. Run it in this page, or build it from source.">
+<meta name="description" content="An analytical SQL database in one program: Parquet, CSV and JSON files, Python, a PostgreSQL server, and DuckDB’s dialect. Try it in this page.">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 <script type="module" src="page.js"></script>
@@ -14,13 +14,12 @@
 <header class="top">
   <a class="name" href="#top">BloodyDuck</a>
   <nav aria-label="Sections">
+    <a href="docs/index.html">Docs</a>
+    <a href="#uses">What it does</a>
     <a href="#speed">Speed</a>
     <a href="#inside">How it works</a>
-    <a href="#files">Files</a>
-    <a href="#sql-support">SQL</a>
     <a href="#roadmap">Roadmap</a>
-    <a href="#install">Install</a>
-    <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">Docs</a>
+    <a href="https://github.com/KartikBazzad/bloodyduck">GitHub</a>
     <button type="button" id="motion">Pause animations</button>
   </nav>
 </header>
@@ -29,8 +28,8 @@
   <section class="sky">
     <div class="pitch">
       <h1>The duck is a query result</h1>
-      <p>BloodyDuck is an analytical SQL database written in Blood. The whole engine is running in this tab, and it draws this duck from a table, one query per frame. Change the SQL and the duck changes. For your own data, <a href="#install">install it</a>.</p>
-      <div class="poke"><button type="button" id="poke">Poke the duck</button><p id="frames"></p></div>
+      <p>BloodyDuck is an analytical SQL database written in Blood. It reads Parquet, CSV and JSON where they are, keeps tables in one file, and speaks DuckDB’s dialect. The whole engine also runs in this tab, where it draws this duck from a table, one query per frame.</p>
+      <div class="poke"><a class="button" href="#install">Install it</a><a class="button light" href="docs/index.html">Read the docs</a><button type="button" id="poke">Poke the duck</button><p id="frames"></p></div>
       <details><summary>Show the query behind a frame</summary><pre id="frame-sql" tabindex="0"></pre></details>
     </div>
     <svg id="duck" viewBox="0 0 118 78" role="img" aria-label="A ruddy duck drawn from vertical bars, one group per column of the duck table"></svg>
@@ -58,6 +57,147 @@
     </div>
   </section>
 
+  <section class="page" id="uses">
+    <h2>What you can do with it</h2>
+    <div class="uses">
+      <div class="pick" role="tablist" aria-label="Examples" aria-orientation="vertical">
+        <button type="button" role="tab" id="t-files" aria-controls="u-files" aria-selected="true">Query files where they are</button>
+        <button type="button" role="tab" id="t-web" aria-controls="u-web">Read from S3 and the web</button>
+        <button type="button" role="tab" id="t-python" aria-controls="u-python">Work in Python</button>
+        <button type="button" role="tab" id="t-server" aria-controls="u-server">Connect with PostgreSQL tools</button>
+        <button type="button" role="tab" id="t-keep" aria-controls="u-keep">Keep a clean table</button>
+        <button type="button" role="tab" id="t-several" aria-controls="u-several">Join several databases</button>
+        <button type="button" role="tab" id="t-own" aria-controls="u-own">Add your own functions</button>
+      </div>
+      <div class="shown">
+        <div role="tabpanel" id="u-files" aria-labelledby="t-files">
+          <pre tabindex="0"><code>select year, species, sum(birds) as birds
+from 'sightings/*/*.parquet'
+where year = 2024
+group by all;</code></pre>
+          <p>A file name in quotes is a table, and a pattern is one table made of many files. Folders named like <code>year=2024</code> are columns, and rule files out before any is opened: one month out of 2,406 files takes 29 ms. CSV and JSON work the same way, and <code>copy</code> writes all three.</p>
+          <p><a href="docs/files.html">Files and folders</a></p>
+        </div>
+        <div role="tabpanel" id="u-web" aria-labelledby="t-web">
+          <pre tabindex="0"><code>select species, sum(birds)
+from 's3://my-birds/year=*/*.parquet'
+where year = 2024
+group by all;</code></pre>
+          <p>Only the columns and row groups that a query needs are fetched. Keys come from a secret, from the environment or from <code>~/.aws</code>, and public files need none.</p>
+          <p class="soon">Comes with the next release.</p>
+          <p><a href="docs/reading-and-writing.html#files-from-the-web-and-from-s3">Files from the web and from S3</a></p>
+        </div>
+        <div role="tabpanel" id="u-python" aria-labelledby="t-python">
+          <pre tabindex="0"><code>import bloodyduck, pandas as pd
+
+lakes = pd.read_excel("lakes.xlsx")
+con = bloodyduck.connect("birds.bdb")
+df = con.execute("""
+    select region, sum(birds) as birds
+    from sightings join lakes using (lake)
+    group by all
+""").df()</code></pre>
+          <p>The database runs inside your program. A query reads a pandas, Arrow or polars table by the name of its variable, without a copy, and hands its result back as one.</p>
+          <p><a href="docs/python.html">Python</a> and the <a href="docs/c.html">C library</a></p>
+        </div>
+        <div role="tabpanel" id="u-server" aria-labelledby="t-server">
+          <pre tabindex="0"><code>bloodyduck serve birds.bdb
+
+psql -h 127.0.0.1 -c "select count(*) from sightings"</code></pre>
+          <p>The server speaks PostgreSQL’s protocol, so <code>psql</code>, the drivers of most languages and many chart tools can use a database, with a hundred connections at a time. Other programs can use the file meanwhile: reading never waits, and writers take turns.</p>
+          <p><a href="docs/server.html">Server</a></p>
+        </div>
+        <div role="tabpanel" id="u-keep" aria-labelledby="t-keep">
+          <pre tabindex="0"><code>create table ringed (
+  ring varchar primary key,
+  species varchar references species (name),
+  weight int check (weight &gt; 0)
+);
+insert into ringed from 'today.csv'
+on conflict do update set weight = excluded.weight;</code></pre>
+          <p>Keys refuse duplicates, and find one row among 60 million in less than a millisecond. Checks and foreign keys refuse what cannot be right, and <code>serial</code> numbers the rows.</p>
+          <p class="soon">Comes with the next release.</p>
+          <p><a href="docs/tables.html">Tables, keys and rules</a></p>
+        </div>
+        <div role="tabpanel" id="u-several" aria-labelledby="t-several">
+          <pre tabindex="0"><code>attach 'last_year.bdb';
+
+select species, now.birds, old.birds as last_year
+from sightings as now
+join last_year.sightings as old using (species);</code></pre>
+          <p>Each database is one file, and a query can use several. Inside of one, schemas keep tables in groups.</p>
+          <p class="soon">Comes with the next release.</p>
+          <p><a href="docs/databases.html">Schemas and databases</a></p>
+        </div>
+        <div role="tabpanel" id="u-own" aria-labelledby="t-own">
+          <pre tabindex="0"><code>create function per_day(n, days := 30) as round(n / days, 2);
+select species, per_day(sum(birds)) from sightings group by all;
+
+load 'birdcalls.py';
+select species, call(species) from sightings;</code></pre>
+          <p>Functions written in SQL stay in the database. An extension in Python, C or any other language adds what SQL cannot do, also new file formats.</p>
+          <p class="soon">Comes with the next release.</p>
+          <p><a href="docs/using-functions.html#functions-of-your-own">Functions of your own</a> and <a href="docs/extensions.html">extensions</a></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="page" id="features">
+    <h2>Everything that is in it</h2>
+    <div class="all">
+      <article><h3><a href="docs/queries.html">Queries</a></h3><ul>
+        <li>Every kind of join, also ASOF, for the nearest time</li>
+        <li>Window functions with ROWS, RANGE and GROUPS frames</li>
+        <li>Recursion, and subqueries anywhere</li>
+        <li>GROUP BY ALL, ROLLUP, PIVOT, QUALIFY, and FROM first</li>
+        <li>SUMMARIZE, for a first look at any table or file</li>
+      </ul></article>
+      <article><h3><a href="docs/functions.html">Functions</a></h3><ul>
+        <li>Some 350, each with an example in the docs</li>
+        <li>Medians, quantiles, string_agg and arg_max, with FILTER, DISTINCT and ORDER BY</li>
+        <li>Regular expressions, and no pattern that can make them hang</li>
+        <li>Lambdas over lists</li>
+        <li>Your own, in SQL or as extensions</li>
+      </ul></article>
+      <article><h3><a href="docs/types.html">Types</a></h3><ul>
+        <li>Exact DECIMAL with up to 38 digits</li>
+        <li>Dates, times, intervals, and timestamps in every time zone</li>
+        <li>Lists, structs and maps, also inside each other</li>
+        <li>JSON in a column, with -&gt; and -&gt;&gt;</li>
+        <li>BIGINT, DOUBLE, VARCHAR, BOOLEAN and BLOB</li>
+      </ul></article>
+      <article><h3><a href="docs/reading-and-writing.html">Files</a></h3><ul>
+        <li>Parquet, CSV and JSON, read and written</li>
+        <li>Folders of thousands of files as one table</li>
+        <li>PARTITION_BY, to write such folders</li>
+        <li>Files from the web and from S3</li>
+      </ul></article>
+      <article><h3><a href="docs/tables.html">Tables</a></h3><ul>
+        <li>Primary keys, UNIQUE and indexes</li>
+        <li>CHECK, foreign keys with CASCADE, SERIAL and IDENTITY</li>
+        <li>ON CONFLICT, MERGE, UPDATE with FROM, and RETURNING</li>
+        <li>Views, ALTER TABLE and temporary tables</li>
+        <li>Schemas, and ATTACH for several databases</li>
+      </ul></article>
+      <article><h3><a href="docs/changing.html#changing-data-safely">Safety</a></h3><ul>
+        <li>Transactions over any number of statements, with savepoints</li>
+        <li>Saves that survive a crash or a power cut</li>
+        <li>Several programs on one file at the same time</li>
+        <li><a href="docs/large-and-fast.html">Imports, sorts, joins and results larger than memory</a></li>
+      </ul></article>
+      <article><h3><a href="docs/python.html">Programs</a></h3><ul>
+        <li>A Python package, with pandas, Arrow and polars tables</li>
+        <li>A C library, with parameters and Arrow results</li>
+        <li>A server for psql and PostgreSQL’s drivers</li>
+        <li>A shell with history and Tab completion</li>
+      </ul></article>
+      <article class="missing"><h3><a href="docs/duckdb.html#not-supported">Not yet</a></h3><ul>
+        <li>PREPARE and EXECUTE, samples, and generated columns</li>
+      </ul></article>
+    </div>
+  </section>
+
   <section class="page" id="speed">
     <h2>Close to DuckDB, and we know where it isn’t</h2>
     <p class="lead" id="speed-lead"></p>
@@ -68,7 +208,7 @@
       </figcaption>
       <div class="legend"><span class="key ours">BloodyDuck 0.7</span><span class="key theirs">DuckDB 2.0</span><button type="button" class="plain" id="race">Race again, 60 times slower</button></div>
       <div id="chart"></div>
-      <details><summary>Show the numbers as a table</summary><div class="scroll"><table id="numbers"></table></div></details>
+      <details><summary>Show the numbers as a table</summary><div class="scroll"><table id="timings"></table></div></details>
     </figure>
     <figure>
       <figcaption>
@@ -95,7 +235,7 @@
     </figure>
     <div class="notes">
       <p>Money columns are DECIMAL(15,2) in both databases. DuckDB’s timer reports whole milliseconds, so ratios on the shortest queries are rough.</p>
-      <p>All 22 answers match DuckDB’s to the last digit. So do 2,877 edge-case queries, and more than 10,000 random ones.</p>
+      <p>All 22 answers match DuckDB’s to the last digit. So do 3,499 edge-case queries, and more than 10,000 random ones.</p>
     </div>
   </section>
 
@@ -129,72 +269,9 @@
     </div>
   </section>
 
-  <section class="page" id="files">
-    <h2>A folder is a table</h2>
-    <p class="lead">Name a file in quotes and query it, with nothing to import. A pattern reads as many files as it matches. This works in the program you build, as a web page cannot see your files.</p>
-    <pre><code>select year, species, sum(birds) as birds
-from 'sightings/*/*.parquet'
-where year = 2024
-group by all</code></pre>
-    <div class="notes">
-      <p>Folders named like <code>year=2024</code> are columns. A condition on them picks the files before any is opened: one month out of 2,406 files takes 29 ms, against 46 ms for DuckDB.</p>
-      <p>Columns go by name, so files may order them differently. With <code>union_by_name=true</code> they may also have different ones, and <code>filename</code> says where each row came from.</p>
-      <p>Parquet, CSV and JSON work alike. <code>copy … to</code> writes them too, and with <code>partition_by</code> a folder for each value: five million rows into 12 folders in 0.18 s, against 0.52 s. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md#many-files-as-one-table">guide</a> has examples to follow.</p>
-    </div>
-  </section>
-
-  <section class="page" id="sql-support">
-    <h2>What SQL it speaks</h2>
-    <p class="lead">DuckDB’s dialect, as far as it goes. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/SQL.md">SQL reference</a> has every statement, type and function.</p>
-    <div class="support">
-      <div>
-        <h3>Works today</h3>
-        <ul>
-          <li>Every kind of join, also ASOF, for the nearest time</li>
-          <li>GROUP BY ALL, ROLLUP, PIVOT, QUALIFY, and FROM first</li>
-          <li>Window functions with ROWS, RANGE and GROUPS frames</li>
-          <li>Common table expressions, also recursive ones, and subqueries anywhere</li>
-          <li>Medians, quantiles, string_agg and arg_max, each with FILTER, DISTINCT and ORDER BY</li>
-          <li>Some 350 functions, from dates to correlations</li>
-          <li>Exact DECIMAL with up to 38 digits, next to BIGINT, DOUBLE, VARCHAR, BLOB and BOOLEAN</li>
-          <li>Dates, times, intervals, and timestamps with and without a time zone, in every zone your computer knows</li>
-          <li>Maps, with keys and values of any type</li>
-          <li>Lists, with unnest, lambdas and some 60 functions</li>
-          <li>Structs, for values that belong together, also inside lists</li>
-          <li>Regular expressions with DuckDB’s syntax, and no pattern that can make them hang</li>
-          <li>Views, ALTER TABLE, temporary tables and RETURNING</li>
-          <li>SUMMARIZE, for a first look at any table or file</li>
-          <li>Parquet, CSV and JSON files, read and written, with lists, structs and maps in them</li>
-          <li>Files from the web and from S3, fetching only the columns and row groups that a query needs</li>
-          <li>JSON inside a column, with -&gt;, -&gt;&gt; and some 25 functions</li>
-          <li>Transactions, over any number of statements, with savepoints</li>
-          <li>Several programs on one file at the same time: all of them can read, and they take turns to write</li>
-          <li>Schemas, to keep tables in groups, and ATTACH, to use several database files in one query</li>
-          <li>A <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/SERVER.md">server</a> for psql and other programs made for PostgreSQL, with a hundred connections at a time</li>
-          <li>Primary keys, UNIQUE and indexes: find one row among millions at once, and refuse duplicates</li>
-          <li>CHECK, foreign keys with CASCADE, and sequences, to refuse wrong rows and to number the right ones with SERIAL or IDENTITY</li>
-          <li>INSERT with ON CONFLICT, MERGE, UPDATE with FROM and DELETE with USING</li>
-          <li>Imports, results, sorts, joins, groups and windows larger than memory, outside the browser</li>
-          <li>Functions of your own, written in SQL and kept in the database</li>
-          <li><a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/EXTENSIONS.md">Extensions</a> in Python, C or any other language, which add functions and file formats</li>
-          <li>A shell with line editing, history and Tab completion</li>
-          <li>A <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/PYTHON.md">Python package</a>, with results as pandas, Arrow or polars tables</li>
-          <li>DataFrames as tables: a query in Python reads a pandas, Arrow or polars table by its name, without a copy</li>
-          <li>A <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/C.md">C library</a>, with parameters and Arrow results</li>
-        </ul>
-      </div>
-      <div>
-        <h3>Not yet</h3>
-        <ul>
-          <li>PREPARE and EXECUTE, samples, and generated columns</li>
-        </ul>
-      </div>
-    </div>
-  </section>
-
   <section class="page" id="roadmap">
     <h2>What is done, and what comes next</h2>
-    <p class="lead">One step at a time, each checked against DuckDB before the next one starts. The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/ROADMAP.md">full roadmap</a> gives the reasons for the order.</p>
+    <p class="lead">Each step is checked against DuckDB before the next one starts. <a href="docs/whats-new.html">What’s new</a> has the details, and the <a href="docs/roadmap.html">roadmap</a> the reasons.</p>
     <div class="road">
       <ol class="steps">
         <li class="done"><span>0.1</span><div><h3>A database in one file</h3><p>All 22 TPC-H queries, transactions, and folders of Parquet and CSV files as tables.</p></div></li>
@@ -203,24 +280,16 @@ group by all</code></pre>
         <li class="done"><span>0.4</span><div><h3>Lists</h3><p>With unnest, lambdas and list functions.</p></div></li>
         <li class="done"><span>0.5</span><div><h3>Structs</h3><p>Named fields in one value, also inside lists.</p></div></li>
         <li class="done"><span>0.6</span><div><h3>JSON and nested Parquet</h3><p>JSON files as tables, JSON in a column, and lists and structs in Parquet files.</p></div></li>
-        <li class="done"><span>0.7</span><div><h3>C and Python</h3><p>Open a database from your own program, and get results as Arrow or pandas tables.</p></div></li>
-        <li class="done"><span>0.7</span><div><h3>DataFrames as tables</h3><p>Query a pandas, Arrow or polars table from Python without a file in between.</p></div></li>
-        <li class="done"><span>0.7</span><div><h3>DECIMAL with 38 digits</h3><p>Exact sums and products of large numbers, in tables, files, C and Python.</p></div></li>
-        <li class="done"><span>0.7</span><div><h3>Faster grouping</h3><p>GROUP BY is about as fast as in DuckDB, for a handful of groups and for millions.</p></div></li>
-        <li class="done"><span>0.7</span><div><h3>The missing types</h3><p>Maps, binary data, times, intervals and time zones, in tables, files, C and Python.</p></div></li>
-        <li class="done"><span>0.7</span><div><h3>Several programs, one file</h3><p>Import in one program while others query. Nobody waits to read, and no change gets lost.</p></div></li>
-        <li class="done"><span>0.7</span><div><h3>A server</h3><p>Reach a database from other computers, with the tools and drivers of PostgreSQL.</p></div></li>
-        <li class="done"><span>Ready</span><div><h3>Indexes and primary keys</h3><p>Find one row among millions at once, refuse duplicates, and update what is there already with ON CONFLICT and MERGE.</p></div></li>
-        <li class="done"><span>Ready</span><div><h3>Files from the web and S3</h3><p>Query a Parquet file on S3 without downloading it. Only the parts that a query needs are fetched.</p></div></li>
-        <li class="done"><span>Ready</span><div><h3>Extensions</h3><p>Add functions and file formats of your own, in SQL, Python, C or any other language.</p></div></li>
-        <li class="done"><span>Ready</span><div><h3>Rules for tables</h3><p>CHECK, foreign keys, and columns that number their rows, also for tools that make their own tables.</p></div></li>
-        <li class="done"><span>Ready</span><div><h3>Schemas and ATTACH</h3><p>Keep tables in groups, and use several database files in one query.</p></div></li>
+        <li class="done"><span>0.7</span><div><h3>Python, C and a server</h3><p>DataFrames in queries, several programs on one file, maps and time zones, 38 digits, and faster grouping.</p></div></li>
+        <li class="done"><span>Ready</span><div><h3>Keys, rules, S3, schemas and extensions</h3><p>Built and tested. They come with the next release. All but S3 and extensions work on this page already.</p></div></li>
         <li><span>Next</span><div><h3>The last gaps in the SQL</h3><p>PREPARE, samples, generated columns, and functions such as json_each and uuid.</p></div></li>
       </ol>
       <div>
         <h3>Later, in no fixed order</h3>
         <ul>
           <li>The Python package on PyPI</li>
+          <li>Writing files to S3</li>
+          <li>Encryption for the server</li>
           <li>Tests of this page in Safari, Firefox and on phones</li>
         </ul>
       </div>
@@ -230,15 +299,19 @@ group by all</code></pre>
   <section class="page" id="install">
     <h2>Install it</h2>
     <p class="lead">One 4.9 MB program with nothing to install beside it, for macOS 15 or newer on Apple silicon, and for Linux on x86-64 and arm64.</p>
-    <pre><code>curl -fsSL https://kartikbazzad.github.io/bloodyduck/install.sh | sh</code></pre>
-    <p>The <a href="install.sh">script</a> checks the download and puts it in <code>~/.local/bin</code>. You can also get the <a href="https://github.com/KartikBazzad/bloodyduck/releases">files</a> or the <a href="https://github.com/KartikBazzad/bloodyduck#work-on-it">source</a>. Then:</p>
-    <pre><code>bloodyduck birds.bdb -c "create table t as from 'sightings.csv'"
-bloodyduck birds.bdb -c "select species, count(*) from t group by species"</code></pre>
-    <p>The <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/GUIDE.md">guide</a> takes it from there.</p>
-    <p>There is also a package for <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/PYTHON.md">Python</a> and a library for <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/C.md">C</a>. They are among the files of each <a href="https://github.com/KartikBazzad/bloodyduck/releases">release</a>.</p>
+    <div class="get"><code id="line">curl -fsSL https://kartikbazzad.github.io/bloodyduck/install.sh | sh</code><button type="button" class="copy" data-copy="line">Copy</button></div>
+    <p class="caution">Then take the <a href="docs/first-steps.html">first steps</a>. <a href="docs/install.html">Install</a> also says how to update, and where to get the packages for Python and C.</p>
     <p class="caution">This is version 0.7, and Blood itself is still pre-alpha. Use it to explore data, and keep the originals.</p>
   </section>
 </main>
+<footer>
+  <a href="docs/index.html">Documentation</a>
+  <a href="docs/functions.html">All functions</a>
+  <a href="docs/whats-new.html">What’s new</a>
+  <a href="https://github.com/KartikBazzad/bloodyduck/releases">Releases</a>
+  <a href="https://github.com/KartikBazzad/bloodyduck">Source</a>
+  <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/LICENSE">MIT licence</a>
+</footer>
 <noscript><p class="page">The console and the duck need JavaScript and WebAssembly.</p></noscript>
 </body>
 </html>

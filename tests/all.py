@@ -60,6 +60,7 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "shell": [PY, "tests/shell.py"],
     "tpch": [PY, "tests/compare.py", "tpch"],
     "docs": [PY, "tests/docs.py"],
+    "site": [PY, "tests/site.py"],
 }
 
 def run(name):

@@ -89,6 +89,8 @@ create view named as select * from flock where species is not null;
 
 ## Keys and indexes
 
+*Comes with the next release. 0.7 does not have it yet.*
+
 ```sql
 create table spots (id int primary key, name varchar, hides int, area int);
 insert into spots values (1, 'north pond', 2, 12), (2, 'reed bed', 1, 3);
@@ -116,7 +118,7 @@ A key has an index of its own. `EXPLAIN` shows `BY INDEX` where one is used.
 
 ### Rows that are there already
 
-`ON CONFLICT` says what to do with a new row whose key is taken. `excluded` is the new row:
+`ON CONFLICT` says what to do with a new row whose key is taken, which is also known as an upsert. `excluded` is the new row:
 
 ```sql
 insert into spots values (2, 'reed bed', 4, 3), (3, 'jetty', 1, 1)
@@ -144,6 +146,8 @@ The first `WHEN` that fits a row decides. There are also `WHEN NOT MATCHED BY SO
 the others lack, `DO NOTHING` and `ERROR`, and `USING (id)` instead of `ON`. `UPDATE` and `INSERT` alone take all columns in their order, or by their names with `BY NAME`.
 
 ## Rules and numbers
+
+*Comes with the next release. 0.7 does not have it yet.*
 
 A table can refuse rows that make no sense, and rows that refer to something that is not there:
 
@@ -221,6 +225,8 @@ A query that calls `nextval()` runs on one core, as its rows get their numbers i
 
 ## Schemas
 
+*Comes with the next release. 0.7 does not have it yet.*
+
 A schema is a group of tables with a name. Each can have a table `birds` of its own:
 
 ```sql
@@ -240,6 +246,8 @@ what you create goes to `raw`. Views, sequences and functions can be in a schema
 - **`USE` lasts** until the program or connection ends. `SET schema = 'raw'` and `SET search_path = 'raw'` do the same.
 
 ## Several database files
+
+*Comes with the next release. 0.7 does not have it yet.*
 
 `ATTACH` opens another database next to the one you started with. Its name goes in front of its tables:
 
@@ -735,6 +743,8 @@ compression. Nested columns become [lists](#lists), [structs](#structs) and [map
 
 ### Files from the web and from S3
 
+*Comes with the next release. 0.7 does not have it yet.*
+
 ```sql
 from 'https://example.com/birds.parquet';
 select species, sum(seen) from 's3://my-birds/year=*/*.parquet' where year = 2024 group by all;
@@ -828,31 +838,7 @@ digits and `-_.~` become `%2F` and the like. If anything goes wrong, the new fil
 
 ## Functions
 
-| Group | Functions |
-|---|---|
-| Numbers | `abs` `sign` `round` `trunc` `floor` `ceil` (`ceiling`) `even` `greatest` `least` `gcd` (`greatest_common_divisor`) `lcm` (`least_common_multiple`) `factorial` `fmod` `fdiv` `nextafter` `add` `subtract` `multiply` `divide` `mod` |
-| Powers and logs | `sqrt` `cbrt` `pow` (`power`) `exp` `ln` `log` `log2` `log10` `gamma` `lgamma` |
-| Angles | `sin` `cos` `tan` `cot` `asin` `acos` `atan` `atan2` `sinh` `cosh` `tanh` `asinh` `acosh` `atanh` `degrees` `radians` `pi` |
-| Tests | `isnan` `isinf` `isfinite` `signbit` |
-| Bits and bases | `xor` `bit_count` `hex` (`to_hex`) `bin` (`to_binary`) `to_base` |
-| Binary data | `encode` (text to BLOB) `decode` `to_base64` (`base64`) `from_base64` `hex` `unhex` (`from_hex`) `octet_length` `md5` `sha256`, and `repeat`, `array_slice` and `\|\|` |
-| Text | `length` (`len`, `char_length`, `character_length`) `strlen` `bit_length` `lower` (`lcase`) `upper` (`ucase`) `trim` `ltrim` `rtrim` `lpad` `rpad` `left` `right` `substr` (`substring`) `split_part` `replace` `translate` `repeat` `reverse` `concat` `concat_ws` |
-| Searching text | `contains` `starts_with` (`prefix`) `ends_with` (`suffix`) `strpos` (`instr`) `levenshtein` (`editdist3`) `hamming` (`mismatches`) `jaccard` |
-| [Lists](#lists), [maps](#maps) | See there |
-| [JSON](#json) | See there |
-| [Regular expressions](#regular-expressions) | `regexp_matches` `regexp_full_match` `regexp_extract` `regexp_replace` `regexp_escape` |
-| Characters and hashes | `chr` `ascii` `unicode` (`ord`) `md5` `sha1` `sha256` |
-| NULL and choice | `coalesce` (`ifnull`) `nullif` `if` `typeof` |
-| Parts of a date | `date_part` (`datepart`) `extract(year from x)` `year` `quarter` `month` `week` `day` `hour` `minute` `second` `dayname` `monthname` `epoch` and the like |
-| Date arithmetic | `date_trunc` (`datetrunc`) `date_diff` (`datediff`) `date_sub` (`datesub`) `date_add` `last_day` `time_bucket` |
-| Now | `now` (`current_timestamp`, `transaction_timestamp`, `get_current_timestamp`) with time zone, `current_localtimestamp` (`localtimestamp`) without, `current_date` (`today`), `current_time` (`localtime`, `current_localtime`, `get_current_time`), the same in the whole statement |
-| Making and showing dates | `make_date` `make_timestamp` `make_timestamp_ms` `make_timestamptz` `make_time` `to_timestamp` `epoch_ms` `epoch_us` `epoch_ns` `strftime` `strptime` (`try_strptime`) |
-| Intervals | `to_years` `to_quarters` `to_months` `to_weeks` `to_days` `to_hours` `to_minutes` `to_seconds` `to_milliseconds` `to_microseconds` `to_decades` `to_centuries` `to_millennia` `age` `normalized_interval` |
-| Time zones | `timezone(zone, t)`, the same as `t AT TIME ZONE zone`, `timezone(t)` `timezone_hour` `timezone_minute` |
-| Settings | `current_setting('timezone')`, also `memory_limit` and `temp_directory` |
-| Chance | `random` |
-| [Sequences](#numbers-that-count-up) | `nextval` `currval` `lastval` `setval` |
-| Rows from nothing | `range(n)` `range(from, to, step)` `generate_series(from, to)`, in `FROM` |
+There are some 350. [All functions](FUNCTIONS.md) lists them, each with an example and its result.
 
 ```sql
 select upper(species) as loud, strftime(day, '%d %B %Y') as nice, time_bucket(interval 7 day, day) as week, day + interval 1 month as later
@@ -863,15 +849,8 @@ from birds order by id limit 2;
 
 ## Aggregates
 
-| Group | Functions |
-|---|---|
-| Totals | `count` `count_if` (`countif`) `sum` `avg` (`mean`) `min` `max` `product` `bool_and` `bool_or` `fsum` (`kahan_sum`, `sumkahan`) `favg` `geomean` (`geometric_mean`) |
-| Spread | `stddev` (`stddev_samp`) `stddev_pop` `variance` (`var_samp`) `var_pop` `sem` `mad` `skewness` `kurtosis` `kurtosis_pop` `entropy` |
-| Middle | `median` `quantile` (`quantile_disc`) `quantile_cont` `approx_quantile` `mode` |
-| Two columns | `corr` `covar_pop` `covar_samp` `regr_slope` `regr_intercept` `regr_r2` `regr_count` `regr_avgx` `regr_avgy` `regr_sxx` `regr_syy` `regr_sxy` |
-| Bits and counting | `bit_and` `bit_or` `bit_xor` `approx_count_distinct` |
-| Picking a row | `first` (`arbitrary`) `last` `any_value` `arg_min` (`argmin`, `min_by`) `arg_max` (`argmax`, `max_by`) |
-| Text, lists and JSON | `string_agg` (`group_concat`, `listagg`) `list` (`array_agg`) `json_group_array` `json_group_object` |
+Besides `count`, `sum`, `avg`, `min` and `max` there are medians and quantiles, statistics over one or two columns, `arg_max` to pick a
+row, and `list` and `string_agg` to keep everything. They are all in [the list](FUNCTIONS.md#aggregates).
 
 They take `DISTINCT`, `ORDER BY` inside the parentheses, and `FILTER (WHERE ...)`. Only `covar_pop` and those made
 from it have no `DISTINCT`.
@@ -886,7 +865,7 @@ Without an `ORDER BY`, `string_agg`, `list` and `first` go by the order of the i
 
 ## Window functions
 
-`row_number` `rank` `dense_rank` `percent_rank` `cume_dist` `ntile` `lag` `lead` `first_value` `last_value`
+[They](FUNCTIONS.md#window-functions) are `row_number` `rank` `dense_rank` `percent_rank` `cume_dist` `ntile` `lag` `lead` `first_value` `last_value`
 `nth_value`, and the aggregates except `approx_count_distinct`, `entropy` and `mad`.
 
 ```sql
@@ -903,6 +882,8 @@ Frames can be `ROWS`, `RANGE` or `GROUPS`, with any combination of `UNBOUNDED`, 
 which may be columns. `QUALIFY` filters by the result.
 
 ## Functions of your own
+
+*Comes with the next release. 0.7 does not have it yet.*
 
 ```sql
 create function per_day(n, days := 30) as round(n / days, 2);

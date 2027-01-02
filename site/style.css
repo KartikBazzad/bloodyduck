@@ -36,9 +36,13 @@ h1 { font-size: clamp(2.75rem, 5.6vw, 5.25rem); }
 .pitch p { margin-top: 1.5rem; max-width: 33rem; font-size: 1.1875rem; }
 #duck { width: 100%; height: auto; max-height: 66vh; display: block; overflow: visible; margin-bottom: -4.5%; position: relative; z-index: 1; pointer-events: none; }
 .sky { cursor: pointer; } .pitch { cursor: auto; }
-.poke { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.25rem; margin-top: 1.5rem; }
-#poke, #go { font: inherit; font-weight: 700; color: #fff; background: var(--blood); border: 0; border-radius: 6px; padding: .65rem 1.4rem; cursor: pointer; }
-#poke:hover, #go:hover { background: #c81e35; }
+.poke { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-top: 1.5rem; }
+.button, #poke, #go { font: inherit; font-weight: 700; color: #fff; background: var(--blood); border: 0; border-radius: 6px; padding: .65rem 1.4rem; cursor: pointer; text-decoration: none; }
+.button:hover, #go:hover { background: #c81e35; } #poke, .button.light { color: var(--ink); background: #fff; } #poke:hover, .button.light:hover { background: #f3f9fc; }
+.get { display: flex; align-items: center; gap: 1rem; background: #fff; border-radius: 6px; padding: .6rem .6rem .6rem 1rem; margin-top: 1.5rem; max-width: 46rem; }
+.get code { font: .875rem/1.6 var(--mono); flex: 1; overflow-wrap: anywhere; }
+.copy { font: 600 .9375rem var(--sans); color: inherit; background: var(--mist); border: 0; border-radius: 5px; padding: .35rem .85rem; cursor: pointer; } .copy:hover { background: #c8dde9; }
+.page .get { background: var(--mist); } .page .get .copy { background: #fff; }
 .pitch .poke p { margin: 0; font-size: 1rem; font-variant-numeric: tabular-nums; }
 .pitch pre { background: #fff; margin-top: .75rem; max-height: 14rem; overflow: auto; font-size: .8125rem; padding: 1rem; }
 .tail, .cap { fill: var(--ink); } .body { fill: var(--blood); } .wing { fill: var(--wing); }
@@ -77,6 +81,7 @@ kbd { font: .8125rem var(--mono); background: rgb(255 255 255 / .16); border-rad
 
 .page { padding: clamp(4rem, 9vw, 7.5rem) var(--edge) 0; }
 .page:last-of-type { padding-bottom: 6rem; }
+footer { display: flex; flex-wrap: wrap; gap: .5rem 2rem; background: var(--mist); padding: 2rem var(--edge); } footer a { text-decoration: none; } footer a:hover { text-decoration: underline; text-underline-offset: .25em; }
 .page pre + p { margin-top: 1.25rem; }
 h2 { font-size: clamp(2rem, 4vw, 3.25rem); max-width: 22ch; }
 .lead { font-size: 1.1875rem; max-width: 40rem; margin-top: 1.25rem; }
@@ -95,9 +100,9 @@ figcaption { display: grid; } figcaption span { color: var(--soft); }
 .tip strong { display: block; }
 summary { cursor: pointer; margin-top: 1rem; width: fit-content; }
 .scroll { overflow-x: auto; }
-#numbers { border-collapse: collapse; margin-top: 1rem; font-variant-numeric: tabular-nums; }
-#numbers th, #numbers td { padding: .35rem 1.5rem .35rem 0; text-align: right; border-bottom: 1px solid var(--line); font-weight: 400; }
-#numbers thead th { font-weight: 700; } #numbers th:first-child { text-align: left; }
+#timings { border-collapse: collapse; margin-top: 1rem; font-variant-numeric: tabular-nums; }
+#timings th, #timings td { padding: .35rem 1.5rem .35rem 0; text-align: right; border-bottom: 1px solid var(--line); font-weight: 400; }
+#timings thead th { font-weight: 700; } #timings th:first-child { text-align: left; }
 .versus { border-collapse: collapse; width: 100%; margin-top: 1.25rem; font-variant-numeric: tabular-nums; }
 .versus th, .versus td { padding: .6rem 0 .6rem 2rem; text-align: right; border-bottom: 1px solid var(--line); font-weight: 400; white-space: nowrap; }
 .versus th:first-child { padding-left: 0; text-align: left; white-space: normal; min-width: 10rem; } .versus thead th { color: var(--soft); }
@@ -115,9 +120,17 @@ summary { cursor: pointer; margin-top: 1rem; width: fit-content; }
 .choice button:hover { background: #c8dde9; } .choice button[aria-pressed="true"] { background: var(--water); color: #fff; }
 .plain { color: var(--blood); }
 h3 { font-weight: 700; font-size: 1.3125rem; line-height: 1.3; letter-spacing: -.01em; }
-.support { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2.5rem 4rem; margin-top: 2.5rem; }
-.support ul { padding-left: 1.15rem; margin-top: .75rem; max-width: 34rem; } .support li { padding: .2rem 0; } .support li::marker { color: var(--blood); }
-.support div + div li::marker { color: var(--bill); }
+/* Seven things to do with it, one at a time. Without JavaScript all of them show. */
+.uses { display: grid; grid-template-columns: 18rem minmax(0, 1fr); gap: 2rem 4rem; margin-top: 2.5rem; align-items: start; }
+.pick { display: grid; gap: .25rem; }
+.pick button { font: inherit; font-size: 1.125rem; text-align: left; color: inherit; background: none; border: 0; border-radius: 6px; padding: .6rem 1rem; cursor: pointer; }
+.pick button:hover { background: var(--mist); } .pick [aria-selected="true"], .pick [aria-selected="true"]:hover { background: var(--water); color: #fff; font-weight: 600; }
+.shown { min-height: 27rem; } .shown pre { margin-top: 0; } .shown [role="tabpanel"] + [role="tabpanel"]:not([hidden]) { margin-top: 0; }
+.shown p { margin-top: 1rem; max-width: 42rem; } .shown a { text-underline-offset: .2em; }
+.soon { color: var(--soft); border-left: 4px solid var(--bill); padding-left: .9rem; }
+#features .all { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 2.75rem 3.5rem; margin-top: 2.5rem; }
+.all ul { padding-left: 1.15rem; margin-top: .5rem; } .all li { padding: .2rem 0; } .all li::marker { color: var(--blood); } .all .missing li::marker { color: var(--bill); }
+#features a { text-underline-offset: .2em; text-decoration-thickness: .08em; }
 .road { display: grid; grid-template-columns: 3fr 2fr; gap: 2.5rem 4rem; margin-top: 2.75rem; }
 .road ul { padding-left: 1.15rem; margin: .75rem 0 2.25rem; } .road li { padding: .2rem 0; } .road ul li::marker { color: var(--bill); }
 /* The line is solid as far as the work has come, and dashed from there. */
@@ -132,7 +145,8 @@ p code { font: .92em var(--mono); }
 .caution { margin-top: 1.5rem; max-width: 40rem; }
 
 @media (max-width: 60rem) {
-  .sky, .bench, .parts, .support, .road { grid-template-columns: 1fr; }
+  .sky, .bench, .parts, .uses, .road { grid-template-columns: minmax(0, 1fr); }
+  .pick { display: flex; flex-wrap: wrap; } .pick button { font-size: 1rem; padding: .4rem .8rem; background: var(--mist); } .shown { min-height: 0; }
   .sky { gap: 0; } .pitch { padding: 1rem 0 2rem; }
   .bench > .answer { height: 15rem; } textarea { height: 13rem; }
 }

@@ -5,7 +5,8 @@ An analytical SQL database in the style of DuckDB, written in
 it, and a database is one file.
 
 [Try it in your browser](https://kartikbazzad.github.io/bloodyduck/) ·
-[Guide](docs/GUIDE.md) · [SQL reference](docs/SQL.md) · [Python](docs/PYTHON.md) · [C](docs/C.md) · [Extensions](docs/EXTENSIONS.md) · [How it works](docs/DESIGN.md)
+[Documentation](https://kartikbazzad.github.io/bloodyduck/docs/) ·
+[Guide](docs/GUIDE.md) · [SQL reference](docs/SQL.md) · [All functions](docs/FUNCTIONS.md) · [Python](docs/PYTHON.md) · [C](docs/C.md) · [Extensions](docs/EXTENSIONS.md) · [How it works](docs/DESIGN.md)
 
 ```sql
 select year, species, count(*) as sightings, median(birds) as typical
@@ -122,7 +123,7 @@ Linux, name the `.so` and `linux-x64` or `linux-arm64`.
 |---|---|
 | `python3 tests/all.py` | All of these |
 | `blood test` | Units, storage formats and simulated power cuts |
-| `python3 tests/compare.py sql` | 3,124 edge cases of SQL against DuckDB |
+| `python3 tests/compare.py sql` | 3,499 edge cases of SQL against DuckDB |
 | `python3 tests/compare.py stored` | Those that change nothing, on tables in a database file |
 | `python3 tests/compare.py tpch` | The 22 TPC-H answers |
 | `python3 tests/fuzz.py 1500 1` | Random queries; add `windows`, `sorts`, `wider`, `lists`, `structs` or `json` for more of those |
@@ -139,12 +140,15 @@ Linux, name the `.so` and `linux-x64` or `linux-arm64`.
 | `python3 tests/library.py` | The C library and the Python package, also with pandas and pyarrow if they are there |
 | `python3 tests/extensions.py` | Extensions, also those that fail, hang or send nonsense |
 | `python3 tests/docs.py` | Every example in these documents |
+| `python3 tests/site.py` | The links of the website, and its examples in the web engine, with node |
 
 Most of them compare with the `duckdb` command, so it has to be installed.
 
-`site/` is the web page. A push to `main` that changes it publishes it. To see it locally:
+`site/` is the website. Its documentation pages are made out of `docs/`, and a push to `main` that changes either publishes them. A new
+section in the guide or the SQL reference needs a place in the list at the top of `tools/build-site.py`. To see it locally:
 
 ```bash
+python3 tools/build-site.py
 python3 -m http.server 4173 -d site
 ```
 

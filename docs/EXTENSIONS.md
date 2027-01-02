@@ -1,5 +1,7 @@
 # Extensions
 
+*Comes with the next release. 0.7 does not have it yet.*
+
 An extension adds functions and file formats to BloodyDuck. It is a program of its own, in any language, and
 `LOAD` starts it. From then on its functions are used like all others.
 
