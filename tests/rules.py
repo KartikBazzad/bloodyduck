@@ -235,20 +235,26 @@ def schema():
         assert a.replace("one", "") == b.replace("one", ""), f"{a}\n{b}"
 
 def fast():
-    """Changes of single rows do not look at whole tables, if the columns that refer have an index."""
+    """Changes of single rows cost little more with rules than without. Both take turns, so that a busy machine slows both down."""
     with tempfile.TemporaryDirectory() as d:
-        s = Ours(d + "/t.bdb")
-        for q in ("create table p (id int primary key, n int)", "create table c (id int primary key, p int references p on delete cascade, n int check (n >= 0))", "create index by_p on c (p)", "insert into p select range, 0 from range(1000000)", "insert into c select range, range % 900000, 1 from range(2000000)", "begin"): says(s, q, [])
-        since = time.time()
-        for i in range(300):
-            says(s, f"insert into c values ({3000000 + i}, {i}, 1)", [])
-            says(s, f"delete from p where id = {900000 + i}", [])
-            says(s, f"update c set n = n + 1 where id = {i}", [])
-        says(s, "delete from p where id = 1000 returning id", ["1000"])
-        took = time.time() - since
-        says(s, "commit", []); says(s, "select count(*), sum(n) from c", ["2000297,2000597"])
+        s, rounds, took = Ours(d + "/t.bdb"), 40, {"with": 0, "without": 0}
+        for k in took:
+            rules = k == "with"
+            for q in (f"create table p_{k} (id int primary key, n int)", f"create table c_{k} (id int primary key, p int{f' references p_{k} on delete cascade' if rules else ''}, n int{' check (n >= 0)' if rules else ''})", f"create index by_p_{k} on c_{k} (p)",
+                      f"insert into p_{k} select range, 0 from range(1000000)", f"insert into c_{k} select range, range % 900000, 1 from range(2000000)"): says(s, q, [])
+        says(s, "begin", [])
+        for i in range(rounds):
+            for k in took:
+                since = time.time()
+                says(s, f"insert into c_{k} values ({3000000 + i}, {i}, 1)", [])
+                says(s, f"delete from p_{k} where id = {900000 + i}", [])
+                says(s, f"update c_{k} set n = n + 1 where id = {i}", [])
+                took[k] += time.time() - since
+        says(s, "delete from p_with where id = 1000 returning id", ["1000"])
+        says(s, "commit", []); says(s, "select count(*), sum(n) from c_with", [f"{2000000 + rounds - 3},{2000000 + 2 * rounds - 3}"])
         s.leave()
-        assert took < 60, f"{took:.1f} s for 901 changes"
+        assert took["with"] < 4 * took["without"], f"{rounds} rounds: {took}"
+        return f" ({took['with'] / took['without']:.1f} times as long with rules)"
 
 def several():
     """Programs that share a file never get the same number, whatever happens to them."""
@@ -425,7 +431,7 @@ def changes(scripts=40, seed=1):
 PARTS = [checks, keys, numbers, schema, fast, several, files]
 if ARGS[:1] == ["random"]: print(changes(*map(int, ARGS[1:])))
 else:
-    def timed(p): t = time.time(); p(); return f"{p.__name__} {time.time() - t:.1f} s"
+    def timed(p): t = time.time(); more = p(); return f"{p.__name__} {time.time() - t:.1f} s{more or ''}"
     wanted = [p for p in PARTS if not ARGS or p.__name__ in ARGS]
     assert len(wanted) == (len(ARGS) or len(PARTS)), f"parts: {', '.join(p.__name__ for p in PARTS)}"
     with ThreadPoolExecutor(4) as pool: print(", ".join(pool.map(timed, wanted)))
