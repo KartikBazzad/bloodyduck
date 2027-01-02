@@ -169,6 +169,7 @@ group by all</code></pre>
           <li>JSON inside a column, with -&gt;, -&gt;&gt; and some 25 functions</li>
           <li>Transactions, over any number of statements, with savepoints</li>
           <li>Several programs on one file at the same time: all of them can read, and they take turns to write</li>
+          <li>Schemas, to keep tables in groups, and ATTACH, to use several database files in one query</li>
           <li>A <a href="https://github.com/KartikBazzad/bloodyduck/blob/main/docs/SERVER.md">server</a> for psql and other programs made for PostgreSQL, with a hundred connections at a time</li>
           <li>Primary keys, UNIQUE and indexes: find one row among millions at once, and refuse duplicates</li>
           <li>CHECK, foreign keys with CASCADE, and sequences, to refuse wrong rows and to number the right ones with SERIAL or IDENTITY</li>
@@ -185,7 +186,7 @@ group by all</code></pre>
       <div>
         <h3>Not yet</h3>
         <ul>
-          <li>Schemas, and several database files in one query</li>
+          <li>PREPARE and EXECUTE, samples, and generated columns</li>
         </ul>
       </div>
     </div>
@@ -213,7 +214,8 @@ group by all</code></pre>
         <li class="done"><span>Ready</span><div><h3>Files from the web and S3</h3><p>Query a Parquet file on S3 without downloading it. Only the parts that a query needs are fetched.</p></div></li>
         <li class="done"><span>Ready</span><div><h3>Extensions</h3><p>Add functions and file formats of your own, in SQL, Python, C or any other language.</p></div></li>
         <li class="done"><span>Ready</span><div><h3>Rules for tables</h3><p>CHECK, foreign keys, and columns that number their rows, also for tools that make their own tables.</p></div></li>
-        <li><span>Next</span><div><h3>Schemas and ATTACH</h3><p>Keep tables in groups, and use several database files in one query.</p></div></li>
+        <li class="done"><span>Ready</span><div><h3>Schemas and ATTACH</h3><p>Keep tables in groups, and use several database files in one query.</p></div></li>
+        <li><span>Next</span><div><h3>The last gaps in the SQL</h3><p>PREPARE, samples, generated columns, and functions such as json_each and uuid.</p></div></li>
       </ol>
       <div>
         <h3>Later, in no fixed order</h3>

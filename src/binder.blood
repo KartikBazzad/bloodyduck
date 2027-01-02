@@ -30,12 +30,40 @@ priv fn find_field(fields: [Field], qual: str, name: str) -> Option<Field> fails
         if !same(f.name, name) || f.virt != virt { continue }
         if qual.len() > 0 { if !same(f.qual, qual) { continue } } else if f.hidden { continue }
         if hit != NONE && fields[hit].id != f.id {
-            fail bad("column \"$name\" is ambiguous: it could be ${fields[hit].qual}.$name or ${f.qual}.$name")
+            let far = same(fields[hit].qual, f.qual)
+            fail bad("column \"$name\" is ambiguous: it could be ${far_name(fields[hit], far)}.$name or ${far_name(f, far)}.$name")
         }
         hit = i
     }
     if hit == NONE { for f in fields { if f.also.len() > 0 && !f.hidden && same(f.also, name) && (qual.len() == 0 || same(f.qual, qual)) { return .Some(f.clone()) } } }
     if hit == NONE { .None } else { .Some(fields[hit].clone()) }
+}
+
+/// What tells the table of a field from others, also from one of the same name in another schema if `far`.
+priv fn far_name(f: Field, far: bool) -> str {
+    if !far || f.of.len() == 0 { return f.qual.clone() }
+    if full(f.of) == label_of(f.of) { "main.${f.qual}" } else { full(f.of) }
+}
+
+/// The names in `raw.birds.size`, if `e` is such a path.
+priv fn path_of(e: Expr) -> Vec<str> {
+    if e.op == .Name { return if e.qual.len() > 0 { [e.qual.clone(), e.text.clone()] } else { [e.text.clone()] } }
+    if e.op != .Call || e.text != FIELD { return [] }
+    let out = path_of(e.args[0])
+    if out.len() > 0 { out.push(e.qual.clone()) }
+    out
+}
+
+/// The column that a path with a schema or a database in it names, if there is one.
+priv fn find_far(db: Db, fields: [Field], path: Vec<str>) -> Option<Field> {
+    let n = path.len()
+    if n < 3 || n > 4 { return .None }
+    for f in fields {
+        if f.of.len() == 0 || !same(f.name, path[n - 1]) || !same(label_of(f.of), path[n - 2]) { continue }
+        let (base, schema) = (db.base_title(f.of), schema_of(f.of))
+        if if n == 4 { same(base, path[0]) && same(schema, path[1]) } else { same(schema, path[0]) || (same(base, path[0]) && same(schema, MAIN)) } { return .Some(f.clone()) }
+    }
+    .None
 }
 
 pub fn null_const(ty: Type) -> Expr { Expr { op: .Const, ty: ty.clone(), flag: ty != .Null } }
@@ -557,6 +585,9 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     if folded_name(e.text) is .Some(name) { let args = bind_all(mut c, db, e.args, s)?; return bind_fold(e.text, name, mut c, db, args)? }
     if e.text == FIELD {
         // `main.t.a` is column `a` of table `t`.
+        let path = path_of(e)
+        if find_far(db, s.fields, path) is .Some(f) { return f.col() }
+        for k in 0..c.outer.len() { if find_far(db, c.outer[c.outer.len() - 1 - k], path) is .Some(f) { return f.col() } }
         if e.args[0].op == .Name && same(e.args[0].qual, "main") && find_field(s.fields, e.args[0].text, e.qual)? is .Some(f) { return f.col() }
         return field_of(bind(mut c, db, e.args[0], s)?, e.qual)?
     }
@@ -590,7 +621,7 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     if !special_name && found.is_none() {
         if db.find_extra(e.text, false) is .Some(at) { return bind_extension(mut c, db, e, at, s)? }
         if db.find_extra(e.text, true).is_some() { fail bad("${e.text}() gives a table, so it has to be in FROM") }
-        fail Error.new("Catalog Error: function \"${e.text}\" does not exist")
+        fail if e.text.contains(SEP) { db.not_there("function", e.text) } else { Error.new("Catalog Error: function \"${e.text}\" does not exist") }
     }
     if !special_name && found is .Some(x) { check_count(e, x)? }
     // Bound once: each binding of nested calls would double the work.
@@ -1081,7 +1112,14 @@ priv fn wrap_project(mut c: Ctx, move p: Plan) -> Plan {
 }
 
 priv fn plan_table(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let alias = if f.alias.len() > 0 { f.alias.clone() } else { f.name.clone() }
+    let p = plan_named(mut c, db, f, if f.alias.len() > 0 { f.alias.clone() } else { label_of(f.name) })?
+    // Without an alias, the columns can also be named with the schema in front.
+    let key = if f.alias.len() > 0 { "" } else if f.kind == .Sub { if f.name.contains(SEP) { f.name.clone() } else { "" } } else if f.kind == .Table && p.kind == .Scan { db.tables[p.table].key.clone() } else if name_parts(f.name).len() == 3 { f.name.clone() } else { "" }
+    if key.len() > 0 { for x in mut p.fields { x.of = key.clone() } }
+    p
+}
+
+priv fn plan_named(mut c: Ctx, db: Db, f: From, alias: str) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     match f.kind {
         .Sub => {
             if f.args.len() > 0 {
@@ -1642,7 +1680,7 @@ pub fn show_expr(e: Expr) -> str {
             let e = if e.frame.own == NONE { e.clone() } else { let x = e.clone(); x.args.truncate(e.frame.own); x }
             e.args = call_parts(e.args).args
             let a = if e.text == "count" && e.args.len() == 1 && e.args[0].op == .Star { "" } else { show_list(e.args) }
-            let n = if e.text == "count" && a.len() == 0 { "count_star" } else { e.text.clone() }
+            let n = if e.text == "count" && a.len() == 0 { "count_star" } else { full(e.text) }
             "$n($d$a)${if e.op == .Window { " OVER (...)" } else { "" }}"
         }
         .Agg => if e.agg == .CountStar { "count_star()" } else { "${if e.agg == .StrAgg && e.ty.is_list() { "list" } else { agg_name(e.agg) }}(${if e.flag { "DISTINCT " } else { "" }}${show_list(e.args)})" }

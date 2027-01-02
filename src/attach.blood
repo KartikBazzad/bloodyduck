@@ -1,0 +1,132 @@
+namespace bloodyduck
+
+// ATTACH: several database files at once, which one statement can read together.
+//
+// Each file keeps what one alone has: its own map, its own lock and its own versions. Only one of them is in front at a
+// time, see `Db.aim`, and everything that writes works on that one. A statement or a transaction changes at most one
+// file, as in DuckDB, because there is no moment at which two files are saved: a power cut between them would leave a
+// change half done. So the file that a transaction has changed stays in front until it ends.
+
+/// Opens the file of the database that was started with.
+pub fn open_main(mut db: Db, path: str, readonly: bool) needs { std.sys.Fs } fails { Error } {
+    let d = open_disk(path, readonly, mut db)?
+    match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+    db.known[0].name = name_of_file(path)
+    db.known[0].path = whole_path(path)
+    db.known[0].readonly = readonly
+}
+
+/// What a database is called if nothing else is said: the name of its file up to the first dot.
+priv fn name_of_file(path: str) -> str {
+    let n = stem(path)
+    if n.len() == 0 { "memory" } else if is_taken(n) { "${n}_db" } else { n }
+}
+
+/// Names that mean something else.
+priv fn is_taken(name: str) -> bool { one_of(name.lower(), [MAIN, TEMP_BASE, "system"]) }
+
+priv fn whole_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() } }
+
+/// Closes all files.
+pub fn close_files(mut db: Db) needs { std.sys.Fs } {
+    match move std.mem.replace(mut db.disk, .None) { .Some(d) => d.close(), .None => {} }
+    for i in 0..db.bases.len_linear() { match move std.mem.replace(mut db.bases[i].disk, .None) { .Some(d) => d.close(), .None => {} } }
+}
+
+/// Whether two open files are the same one.
+priv fn same_file(a: Disk, b: Disk) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_fd(a.fd) catch { std.sys.IoError { .. } => return false }
+    let y = std.sys.Fs.stat_fd(b.fd) catch { std.sys.IoError { .. } => return false }
+    x.inode == y.inode && x.inode_hi == y.inode_hi && x.dev == y.dev
+}
+
+/// The name of the database that the file in front is open as already.
+priv fn Db.open_twice(db: Db) -> Option<str> needs { std.sys.Fs } {
+    let .Some(d) = db.disk else { return .None }
+    let all = db.bases.view_linear()
+    for i in 0..all.len() { if all[i].disk is .Some(o) && same_file(d, o) { return .Some(db.base_title(key_of(all[i].name, MAIN, ""))) } }
+    .None
+}
+
+/// ATTACH and DETACH where there are files.
+pub fn change_attached(mut db: Db, s: Stmt) -> Outcome needs { std.sys.Fs } fails { Error } {
+    if s.kind == .Detach || s.path.len() == 0 || s.path == ":memory:" {
+        if s.kind == .Attach { return attach_memory(mut db, s)? }
+        match move db.detach(s)? { .Some(b) => shut_base(move b), .None => { return Outcome {} } }
+        return Outcome { note: "detached \"${s.name}\"" }
+    }
+    if is_web(s.path) { fail Error.new("Not implemented: ATTACH for a database on the web; download \"${shown_path(s.path)}\" first") }
+    let named = if s.name.len() > 0 { s.name.clone() } else { name_of_file(s.path) }
+    if s.replace && db.base_called(named).is_some() { match move db.detach(Stmt { kind: .Detach, name: named.clone() })? { .Some(b) => shut_base(move b), .None => {} } }
+    let .Some(name) = db.name_base(s, named)? else { return Outcome { note: "\"$named\" is attached already" } }
+    db.add_base(Base { name: name.clone(), file: std.ReadMap.empty(), disk: .None, checked: [] }, Known { key: name.clone(), name: name.clone(), path: s.path.clone(), readonly: s.readonly })
+    let was = db.focus.clone()
+    db.aim(name)
+    let problem = ""
+    try {
+        let d = open_disk(s.path, s.readonly, mut db)?
+        match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+        if db.open_twice() is .Some(other) { fail bad("Unique file handle conflict: Cannot attach \"$name\" - the database file \"${s.path}\" is already attached by database \"$other\"") }
+    } catch { Error { msg } => { problem = msg } }
+    if problem.len() > 0 {
+        match move db.drop_base(name) { .Some(b) => shut_base(move b), .None => {} }
+        db.aim(was)
+        fail Error.new(problem)
+    }
+    db.known[db.known.len() - 1].path = whole_path(s.path)
+    db.aim(was)
+    Outcome { note: "attached \"$name\"" }
+}
+
+priv fn shut_base(move b: Base) needs { std.sys.Fs } {
+    match move std.mem.replace(mut b.disk, .None) { .Some(d) => d.close(), .None => {} }
+    b.close()
+}
+
+/// What a statement is called in an error.
+priv fn Stmt.title(s: Stmt) -> str {
+    match s.kind { .Insert | .CopyFrom => "INSERT", .Update => "UPDATE", .Delete => "DELETE", .Merge => "MERGE", .Alter | .AlterSequence => "ALTER", .Drop | .DropIndex | .DropFunction | .DropSequence | .DropSchema => "DROP", .Checkpoint => "CHECKPOINT", .Query | .CopyTo | .Explain => "SELECT", _ => "CREATE" }
+}
+
+/// The databases that a statement changes something in that is saved.
+priv fn Db.touched(db: Db, s: Stmt) -> Vec<str> fails { Error } {
+    let out = drawn_from(db, s)
+    let at: Option<u64> = .None
+    let new = false
+    match s.kind {
+        .Checkpoint => { out.push(if s.name.len() == 0 { db.at_base.clone() } else { db.base_called(s.name) ?? fail Error.new("Catalog Error: there is no database \"${s.name}\"") }) }
+        .CreateSchema | .DropSchema => out.push(db.schema_base(s.name)?)
+        .CreateTable | .CreateView | .CreateFunction | .CreateSequence => new = true
+        .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge | .Drop | .CreateIndex => at = db.find(s.name)
+        .DropIndex => at = db.find_index(s.name)
+        .DropFunction => at = db.find_recipe(s.name)
+        .DropSequence | .AlterSequence => at = db.find_sequence(s.name)
+        _ => {}
+    }
+    if new && !s.temp { out.push(base_of(db.place(s.name, false)?)) }
+    if at is .Some(i) {
+        if !db.tables[i].temp { out.push(base_of(db.tables[i].key)) }
+        // The DEFAULT of a temporary table can use a sequence that is saved.
+        else if db.has_sequences() { for d in db.tables[i].cols { if default_base(db, db.tables[i].near(), d)? is .Some(b) { out.push(b) } } }
+    }
+    out
+}
+
+/// The database that a statement changes, if it changes one. Fails if it may not.
+pub fn Db.target(db: Db, s: Stmt) -> Option<str> fails { Error } {
+    let all = [b.clone() for b in db.touched(s)? if b != TEMP_BASE]
+    if all.len() == 0 { return .None }
+    let to = all[0].clone()
+    let title = db.base_title(key_of(to, MAIN, ""))
+    let other = if all.find_index({ b => b != to }) is .Some(i) { Option<str>.Some(all[i].clone()) } else { db.changed_elsewhere(to) }
+    if other is .Some(o) { fail txn_error("Attempting to write to database \"$title\" in a transaction that has already modified database \"${db.base_title(key_of(o, MAIN, ""))}\" - a single transaction can only write to a single attached database.") }
+    for k in db.known { if k.key == to && k.readonly && to.len() > 0 { fail Error.new("Invalid Input Error: Cannot execute statement of type \"${s.title()}\" on database \"$title\" which is attached in read-only mode!") } }
+    .Some(to)
+}
+
+/// Whether a statement needs another database in front than the one that is there now.
+pub fn Db.turns(db: Db, s: Stmt) -> bool {
+    if s.kind == .Detach { return true }
+    let to: Result<Option<str>, Error> = try db.target(s)
+    to is .Ok(x) && x is .Some(b) && b != db.focus
+}

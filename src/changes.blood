@@ -19,7 +19,7 @@ pub fn pick_columns(t: Table, names: Vec<str>) -> Vec<u64> fails { Error } {
     if names.len() == 0 { return Vec.from_fn(t.cols.len(), { i => i }) }
     let out: Vec<u64> = []
     for n in names {
-        let at = t.find_column(n) ?? fail bad("table \"${t.name}\" has no column \"$n\"")
+        let at = t.find_column(n) ?? fail bad("table \"${full(t.key)}\" has no column \"$n\"")
         if out.contains(at) { fail bad("column \"$n\" is listed twice") }
         out.push(at)
     }
@@ -41,40 +41,41 @@ priv fn can_store(from: Type, to: Type) -> bool {
     from == to || from is .Null | .Str | .Json || (from is .Int | .Float | .Bool | .Dec { .. } && to is .Int | .Float | .Bool | .Dec { .. }) || (from is .Date | .Time | .Zoned { .. } && to is .Date | .Time | .Zoned { .. }) || (from == .Time && to == .Clock) || to is .Str | .Json
 }
 
-/// What DEFAULT says, or NULL.
-priv fn default_expr(db: Db, d: ColDef) -> Expr fails { Error } {
+/// What DEFAULT says, or NULL. Names in it are meant from where the table is, which is `near`.
+priv fn default_expr(db: Db, near: str, d: ColDef) -> Expr fails { Error } {
     if d.default.len() == 0 { return null_const(.Null) }
     let p = Parser { toks: lex(d.default)?, src: d.default.clone() }
     let e = p.other()?
-    let o = Opening {}
+    let o = Opening { near: near.clone() }
     open_expr(mut e, db, mut o)?
     e
 }
 
-/// The table with a column whose DEFAULT calls the function.
-pub fn Db.default_with(db: Db, name: str) -> Option<str> fails { Error } {
+/// The table with a column whose DEFAULT calls the function with this key.
+pub fn Db.default_with(db: Db, key: str) -> Option<str> fails { Error } {
     for t in db.tables { for d in t.cols {
         if d.default.len() == 0 { continue }
         let p = Parser { toks: lex(d.default)?, src: d.default.clone() }
-        if calls_name(p.other()?, name) { return .Some(t.name.clone()) }
+        if db.calls(t.near(), p.other()?, key) { return .Some(full(t.key)) }
     } }
     .None
 }
 
-/// Whether a function is called, by this name.
-priv fn calls_name(e: Expr, name: str) -> bool { (e.op == .Call && same(e.text, name)) || e.args.any({ a => calls_name(a, name) }) }
+/// Whether the function is called, by a name that is meant from `near`.
+pub fn Db.calls(db: Db, near: str, e: Expr, key: str) -> bool { (e.op == .Call && db.find_recipe_from(near, e.text) is .Some(i) && same(db.tables[i].key, key)) || e.args.any({ a => db.calls(near, a, key) }) }
 
-priv fn bind_default(mut c: Ctx, db: Db, d: ColDef) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let e = bind_alone(mut c, db, default_expr(db, d)?)?
+priv fn bind_default(mut c: Ctx, db: Db, near: str, d: ColDef) -> Expr needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let e = bind_alone(mut c, db, default_expr(db, near, d)?)?
     if contains_op(e, .Agg) || contains_op(e, .Window) { fail bad("the DEFAULT of \"${d.name}\" cannot have aggregates or window functions") }
     if !can_store(e.ty, d.ty) { fail bad("column \"${d.name}\" is ${d.ty.name()} but its DEFAULT is ${e.ty.name()}; add an explicit CAST") }
     e
 }
 
 /// Fails if the DEFAULT of a new column can never work.
-pub fn check_default(db: Db, d: ColDef) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+pub fn check_default(db: Db, key: str, d: ColDef) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let c = Ctx {}
-    let _ = bind_default(mut c, db, d)?
+    if default_base(db, near_of(key), d)? is .Some(b) && b != base_of(key) && base_of(key) != TEMP_BASE { fail bad("the DEFAULT of \"${d.name}\" uses a sequence of another database") }
+    let _ = bind_default(mut c, db, near_of(key), d)?
 }
 
 /// Whether a value in VALUES or SET is the word DEFAULT.
@@ -111,7 +112,7 @@ pub fn insert(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Sp
         let to = pick_columns(t, s.names)?
         let q = s.query[0].clone()
         for r in mut q.rows { for i in 0..r.len() {
-            if i < to.len() && is_default(r[i]) { r[i] = Expr { op: .Cast, ty: t.cols[to[i]].ty.clone(), args: [default_expr(db, t.cols[to[i]])?] } }
+            if i < to.len() && is_default(r[i]) { r[i] = Expr { op: .Cast, ty: t.cols[to[i]].ty.clone(), args: [default_expr(db, t.near(), t.cols[to[i]])?] } }
         } }
         let p = planned(db, q)?
         return add_rows(mut db, at, s, to, move p)?
@@ -140,7 +141,7 @@ pub fn add_rows(mut db: Db, at: u64, s: Stmt, to: Vec<u64>, move p: Plan) -> Out
         let Rel { chunks, .. } = execute(move p, db)?
         return add_chunks(mut db, at, s, fit, move chunks)?
     }
-    let t = Table { name: db.tables[at].name.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp }
+    let t = Table { key: db.tables[at].key.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp }
     let rows = load(mut db, move p, t, to)?
     let n = rows.rows
     add_loaded(mut db, at, move rows)?
@@ -180,7 +181,7 @@ priv fn returned(db: Db, at: u64, s: Stmt, move chunks: Vec<Chunk>) -> Rel needs
 /// The same for rows that have `more` columns behind those of the table.
 pub fn returned_more(db: Db, at: u64, s: Stmt, move chunks: Vec<Chunk>, more: Vec<Field>) -> Rel needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let c = Ctx {}
-    let name = if s.alias.len() > 0 { s.alias.clone() } else { db.tables[at].name.clone() }
+    let name = if s.alias.len() > 0 { s.alias.clone() } else { db.tables[at].key.clone() }
     let fields: Vec<Field> = []
     for d in db.tables[at].cols { fields.push(Field { id: c.id(), name: d.name.clone(), ty: d.ty.clone() }) }
     for m in more { let f = m.clone(); f.id = c.id(); fields.push(move f) }
@@ -228,7 +229,7 @@ priv fn rows_of(db: Db, q: Select) -> (Vec<Field>, Vec<Chunk>) needs { std.tasks
 }
 
 /// The name that a statement calls its table.
-priv fn own_name(s: Stmt) -> str { if s.alias.len() > 0 { s.alias.clone() } else { s.name.clone() } }
+priv fn own_name(s: Stmt) -> str { if s.alias.len() > 0 { s.alias.clone() } else { label_of(s.name) } }
 
 /// What UPDATE and DELETE read: their table, what is in FROM or USING, and their conditions.
 priv fn rows_to_change(s: Stmt) -> Select {
@@ -240,7 +241,7 @@ priv fn rows_to_change(s: Stmt) -> Select {
 
 /// What a value in SET is for column `c`, whose type it gets.
 priv fn value_for(db: Db, t: Table, c: u64, e: Expr) -> Expr fails { Error } {
-    Expr { op: .Cast, ty: t.cols[c].ty.clone(), args: [if is_default(e) && t.find_column("default").is_none() { default_expr(db, t.cols[c])? } else { e.clone() }] }
+    Expr { op: .Cast, ty: t.cols[c].ty.clone(), args: [if is_default(e) && t.find_column("default").is_none() { default_expr(db, t.near(), t.cols[c])? } else { e.clone() }] }
 }
 
 pub fn delete(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
@@ -250,7 +251,7 @@ pub fn delete(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Sp
     if s.filter.len() == 0 && s.query.len() == 0 && s.returning.len() == 0 {
         let n = e.t.rows()
         out.changed = .Some(n)
-        if s.restart { db.restart_sequences(s.name) }
+        if s.restart { db.restart_sequences(e.t.key) }
         if n == 0 { out.dirty = out.dirty && s.restart; return out }
         e.clear(db)?
         e.finish(mut db)?
@@ -301,7 +302,7 @@ pub fn update(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Sp
 }
 
 /// A table like `t`, with some of its columns and no rows.
-priv fn only_columns(t: Table, cols: Vec<u64>) -> Table { Table { name: t.name.clone(), cols: [t.cols[c].clone() for c in cols], temp: t.temp } }
+priv fn only_columns(t: Table, cols: Vec<u64>) -> Table { Table { key: t.key.clone(), cols: [t.cols[c].clone() for c in cols], temp: t.temp } }
 
 /// Sets columns to new values. The first column of `chunks` says for which rows. If one is there more than once, the last
 /// counts. Returns which rows these were, in order.
@@ -335,23 +336,23 @@ priv fn has_nulls(db: Db, table: str, col: str) -> bool needs { std.tasks.Tasks,
 pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let .Some(at) = db.find(s.name) else {
         if s.if_exists { return Outcome {} }
-        fail Error.new("Catalog Error: ${if s.view { "view" } else { "table" }} \"${s.name}\" does not exist")
+        fail db.not_there(if s.view { "view" } else { "table" }, s.name)
     }
     let is_view = db.tables[at].view.len() > 0
-    if s.view && !is_view { fail Error.new("Catalog Error: \"${s.name}\" is a table, not a view") }
+    if s.view && !is_view { fail Error.new("Catalog Error: \"${full(s.name)}\" is a table, not a view") }
     if s.alter != .Rename { let _ = db.need(s.name)? }
-    let done = Outcome { note: "changed \"${s.name}\"", dirty: !db.tables[at].temp }
+    let done = Outcome { note: "changed \"${full(s.name)}\"", dirty: !db.tables[at].temp }
     if s.alter == .Rename {
-        let to = s.names[0]
-        if db.find(to) is .Some(i) && i != at { fail Error.new("Catalog Error: \"$to\" already exists") }
-        let was = db.tables[at].name.clone()
+        let was = db.tables[at].key.clone()
+        let to = beside(was, s.names[0])
+        if db.find(to) is .Some(i) && i != at { fail Error.new("Catalog Error: \"${full(to)}\" already exists") }
         let checks = checks_for_table(db, db.tables[at], to)?
-        for i in db.indexes_of(db.tables[at].name) {
+        for i in db.indexes_of(was) {
             db.will_change(i)
             if db.tables[i].index is .Some(x) { let own = x.clone(); own.of = to.clone(); db.tables[i].index = .Some(move own) }
         }
         db.will_change(at)
-        db.tables[at].name = to.clone()
+        db.tables[at].key = to.clone()
         db.tables[at].checks = move checks
         db.move_sequences(was, { c => (to.clone(), c) })
         for x in db.refs_to(was) {
@@ -360,19 +361,20 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
         }
         return done
     }
-    let name = db.tables[at].name.clone()
+    let key = db.tables[at].key.clone()
+    let name = full(key)
     if s.alter == .AddColumn {
         let d = s.cols[0].clone()
         if db.tables[at].find_column(d.name).is_some() {
             if s.if_column { return Outcome {} }
             fail Error.new("Catalog Error: table \"$name\" already has a column \"${d.name}\"")
         }
-        db.number_column(name, db.tables[at].temp, mut d, db.tables[at].cols.len(), s.seqs)?
+        db.number_column(key, db.tables[at].temp, mut d, db.tables[at].cols.len(), s.seqs)?
         if d.auto != .No { db.lend() }
-        check_default(db, d)?
+        check_default(db, key, d)?
         let c = Ctx {}
         let ty = d.ty.in_zone(db.zone)
-        let fill = if d.default.len() == 0 { null_const(ty) } else { coerce(bind_default(mut c, db, d)?, ty)? }
+        let fill = if d.default.len() == 0 { null_const(ty) } else { coerce(bind_default(mut c, db, near_of(key), d)?, ty)? }
         let e = db.edit(at)
         e.widen(mut db, d, fill)?
         e.finish(mut db)?
@@ -389,20 +391,20 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
     match s.alter {
         .DropColumn => {
             if db.tables[at].cols.len() == 1 { fail Error.new("Catalog Error: \"${d.name}\" is the only column of \"$name\"; use DROP TABLE") }
-            for x in db.indexes_of(name) { if db.tables[x].index is .Some(own) && own.cols.contains(i) { fail Error.new("Dependency Error: \"${d.name}\" is in ${if own.primary { "the primary key" } else if own.made { "the index \"${db.tables[x].name}\"" } else { "a UNIQUE key" }} of \"$name\", so it cannot be dropped") } }
-            for x in db.indexes_of(name) {
+            for x in db.indexes_of(key) { if db.tables[x].index is .Some(own) && own.cols.contains(i) { fail Error.new("Dependency Error: \"${d.name}\" is in ${if own.primary { "the primary key" } else if own.made { "the index \"${db.tables[x].label()}\"" } else { "a UNIQUE key" }} of \"$name\", so it cannot be dropped") } }
+            for x in db.indexes_of(key) {
                 db.will_change(x)
                 if db.tables[x].index is .Some(own) { let new = own.clone(); for c in mut new.cols { if c > i { c -= 1 } }; db.tables[x].index = .Some(move new) }
             }
             let checks = checks_without(db.tables[at], i)?
             for r in db.tables[at].refs { if r.cols.contains(i) && !s.cascade { fail Error.new("Dependency Error: the foreign key \"${r.name}\" of \"$name\" uses \"${d.name}\"; DROP COLUMN ... CASCADE drops it too") } }
-            for x in db.refs_to(name) {
+            for x in db.refs_to(key) {
                 db.will_change(x.0)
-                for r in mut db.tables[x.0].refs { if same(r.of, name) { for c in mut r.to { if c > i { c -= 1 } } } }
+                for r in mut db.tables[x.0].refs { if same(r.of, key) { for c in mut r.to { if c > i { c -= 1 } } } }
             }
-            db.drop_sequences(name, .Some(i), s.cascade)?
-            db.move_sequences(name, { c => (name.clone(), if c > i { c - 1 } else { c }) })
-            at = db.need(name)?
+            db.drop_sequences(key, .Some(i), s.cascade)?
+            db.move_sequences(key, { c => (key.clone(), if c > i { c - 1 } else { c }) })
+            at = db.need(key)?
             db.will_change(at)
             db.tables[at].checks = move checks
             db.tables[at].refs = [r.clone() for r in db.tables[at].refs if !r.cols.contains(i)]
@@ -424,25 +426,25 @@ pub fn alter(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
             db.will_change(at)
             db.tables[at].checks = move checks
         }
-        .SetDefault => { d.default = s.text.clone(); d.auto = .No; check_default(db, d)? }
+        .SetDefault => { d.default = s.text.clone(); d.auto = .No; check_default(db, key, d)? }
         .DropDefault => { d.default = ""; d.auto = .No }
         .DropNotNull => {
-            if db.indexes_of(name).any({ x => db.tables[x].index is .Some(own) && own.primary && own.cols.contains(i) }) { fail Error.new("Catalog Error: \"${d.name}\" is in the primary key of \"$name\", so it cannot be NULL") }
+            if db.indexes_of(key).any({ x => db.tables[x].index is .Some(own) && own.primary && own.cols.contains(i) }) { fail Error.new("Catalog Error: \"${d.name}\" is in the primary key of \"$name\", so it cannot be NULL") }
             d.not_null = false
         }
         .SetNotNull => {
-            if has_nulls(db, name, d.name)? { fail Error.new("Constraint Error: column \"${d.name}\" of \"$name\" has nulls") }
+            if has_nulls(db, key, d.name)? { fail Error.new("Constraint Error: column \"${d.name}\" of \"$name\" has nulls") }
             d.not_null = true
         }
         _ => {
             d.ty = s.cols[0].ty.clone()
             if d.ty != .Int { d.auto = .No }
-            if db.tables[at].refs.any({ r => r.cols.contains(i) }) || db.refs_to(name).any({ x => x.1.to.contains(i) }) { fail Error.new("Dependency Error: a foreign key uses \"${d.name}\", so its type cannot be changed; drop the constraint first") }
-            let t = Table { name: name.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp, checks: db.tables[at].checks.clone(), refs: db.tables[at].refs.clone() }
+            if db.tables[at].refs.any({ r => r.cols.contains(i) }) || db.refs_to(key).any({ x => x.1.to.contains(i) }) { fail Error.new("Dependency Error: a foreign key uses \"${d.name}\", so its type cannot be changed; drop the constraint first") }
+            let t = Table { key: key.clone(), cols: db.tables[at].cols.clone(), temp: db.tables[at].temp, checks: db.tables[at].checks.clone(), refs: db.tables[at].refs.clone() }
             t.cols[i] = d.clone()
             for k in t.checks { let _ = ready_check(db, t, k.text)? }
-            if db.indexes_of(name).any({ x => db.tables[x].index is .Some(own) && own.cols.contains(i) }) { let _ = key_columns(t, KeyDef { cols: [d.name.clone()] })? }
-            let q = Select { from: [From { kind: .Table, name: name.clone() }] }
+            if db.indexes_of(key).any({ x => db.tables[x].index is .Some(own) && own.cols.contains(i) }) { let _ = key_columns(t, KeyDef { cols: [d.name.clone()] })? }
+            let q = Select { from: [From { kind: .Table, name: key.clone() }] }
             for k in 0..t.cols.len() {
                 let e = Expr.name("", t.cols[k].name.clone())
                 if k == i { e = Expr { op: .Cast, ty: d.ty.clone(), args: [if s.exprs.len() > 0 { s.exprs[0].clone() } else { move e }] } }

@@ -77,7 +77,7 @@ priv fn back_to_mark(before: str, after: str) -> bool needs { std.tasks.Tasks, F
 priv fn picture(mut db: Db) -> str needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let out = ""
     if mistakes(db)? > 0 { fail Error.new("an index is wrong") }
-    for name in [t.name.clone() for t in db.tables if t.index.is_none() && t.seq.is_none()] { out = "$out $name ${run_all(mut db, "select * from $name")?}" }
+    for name in [t.label() for t in db.tables if t.index.is_none() && t.seq.is_none()] { out = "$out $name ${run_all(mut db, "select * from $name")?}" }
     out
 }
 

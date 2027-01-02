@@ -73,7 +73,7 @@ psql -h 127.0.0.1 -c "\copy birds from 'birds.csv' csv header"
   use a tunnel, such as `ssh -L 5432:127.0.0.1:5432 the.server`.
 - **On the same computer** every program can connect, whoever runs it, unless there is a password.
 - **Files** of the server cannot be read or written by statements such as `FROM 'x.csv'` or `COPY t TO 'x.csv'`,
-  unless it runs with `-files`. Then everyone who can connect can read whatever the server can, also on the web, in its own network and with the keys for S3 in its environment.
+  unless it runs with `-files`. Then everyone who can connect can read whatever the server can, also on the web, in its own network and with the keys for S3 in its environment. The same goes for `ATTACH`, which opens another database file for one connection.
 - **Extensions** come with `-load`, for all connections. Clients cannot use `LOAD`. What an [extension](EXTENSIONS.md) does, the server does, so one that
   reads files lets clients read files.
 - **Everyone who can connect can change everything**, unless it runs with `-readonly`.
@@ -116,5 +116,6 @@ They go over the wire as text or in binary, as the client asks.
 - **`COPY`** from and to the client, as text, CSV or binary.
 - **Looking around:** `\d`, `\dt`, `\l`, `\dn` and `\du` in `psql`, and the tables of `pg_catalog` and `information_schema`
   that tools read, with keys, indexes, checks, foreign keys and sequences. Tables are in the schema `main`, and `public.birds` finds them too.
+- **Schemas**, as many tools want them for their tables. `SET search_path TO raw, public` works, but with only one schema besides `public`.
 - **Not there:** TLS, users with different rights, `LISTEN` and `NOTIFY`, `DEFERRABLE`, functions in PL/pgSQL, and
   advisory locks. A tool that needs one of them gets an error.

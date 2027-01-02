@@ -317,7 +317,7 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     let types: Vec<Type> = if linked { [] } else if !ready && cur.kind == .Scan { [if c == PLACE_COL { Type.Int } else { db.tables[cur.table].cols[c].ty.clone() } for c in cols] } else { [f.ty.clone() for f in cur.fields] }
     let width = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks.len()), 1)
     if left != NONE { width = std.num.min(width, std.num.max(left / 8 / (GROUP_ROWS * 8 * (cols.len() + 1)), 2)) }
-    let pipe = Pipe { chunks, hints: known, file: db.file.view_of(), checked: db.checked, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, csvs: db.csvs, texts: db.texts.view_linear(), from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: (ready && !found) || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace, remotes: db.remotes, cloud: db.cloud }
+    let pipe = Pipe { chunks, hints: known, file: if cur.kind == .Scan && cur.link == NONE { db.bytes_of(db.tables[cur.table]) } else { db.file.view_of() }, checked: if cur.kind == .Scan && cur.link == NONE { db.flags_of(db.tables[cur.table]) } else { db.checked }, ready: [], set: if linked { .Some(db.sets[cur.link]) } else { .None }, links, csvs: db.csvs, texts: db.texts.view_linear(), from, set_cols: cur.cols.clone(), types, cols, stages, joins, goal, once: (ready && !found) || cur.once, held: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(0u32), width, trace: db.trace, remotes: db.remotes, cloud: db.cloud }
     if db.trace.is_on() {
         let top = if pipe.goal.agg is .Some(a) { a.tag } else if pipe.goal.top is .Some(t) { t.tag } else { NONE }
         pipe.tags = [cur.tag]

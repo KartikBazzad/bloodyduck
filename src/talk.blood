@@ -62,6 +62,7 @@ layer Files.Fenced(open: bool, move own: str): Files needs { Files } {
     fn names(path: str) -> Vec<str> fails { Error } { if !path.starts_with("/usr/share/") && !path.starts_with("/var/db/timezone/") { fence(open)? }; Files.names(path)? }
     fn reach(path: str) fails { Error } { fence(open)?; Files.reach(path)? }
     fn make_dir(path: str) -> bool fails { Error } { fence(open)?; Files.make_dir(path)? }
+    fn attach(mut db: Db, s: Stmt) -> Outcome fails { Error } { if s.kind == .Attach && s.path != ":memory:" { fence(open)? }; Files.attach(mut db, s)? }
     fn write(path: str, bytes: Vec<u8>) -> bool fails { Error } { fence(open)?; Files.write(path, bytes)? }
     fn create(path: str) -> OutFile fails { Error } { fence(open || path.starts_with(own))?; Files.create(path)? }
     ..
@@ -132,8 +133,7 @@ priv fn talk(c: Caller, o: Serving, own: str, extras: Vec<Extension>) needs { st
         if hello is .Some(params) {
             if c.full { fail Error.new("Too Many Connections: the server has ${o.most} connections already, which is its limit") }
             if o.password.len() > 0 { t.w.login(o.password)? }
-            let d = open_disk(o.path, o.readonly, mut t.db)?
-            match move std.mem.replace(mut t.db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} }
+            open_main(mut t.db, o.path, o.readonly)?
             if !o.readonly { keep_near(o.path) }
             t.start(c, params)?
             t.w.until = NONE
@@ -146,7 +146,7 @@ priv fn talk(c: Caller, o: Serving, own: str, extras: Vec<Extension>) needs { st
     if problem.len() > 0 && problem != HUNG_UP { t.w.problem(true, problem, ""); t.w.until = std.perf.now_ns() + 5000000000; t.w.flush() catch { Error { .. } => {} } }
     t.db.take_back()
     t.db.trim()
-    match move std.mem.replace(mut t.db.disk, .None) { .Some(d) => d.close(), .None => {} }
+    close_files(mut t.db)
     let Talk { db, .. } = move t
     db.close()
     std.os.close(std.os.from_raw(c.fd)) catch { std.os.Errno { .. } => {} }
@@ -185,6 +185,7 @@ priv fn Talk.knob(t: Talk, name: str) -> str needs { Spill } fails { Error } {
         "lock_timeout" => return show_wait(t.db.patience.to_u64())
         "statement_timeout" => return show_wait(t.timeout)
         "transaction_read_only" => return if t.db.txn is .Some(x) && x.readonly { "on" } else { "off" }
+        "search_path" => return std.text.join([quoted(x) for x in t.db.used() if x.len() > 0], ".")
         _ => {}
     }
     for k in t.db.knobs { if k.0 == name { return k.1.clone() } }
@@ -218,6 +219,7 @@ priv fn Talk.set(mut t: Talk, name: str, value: str, soft: bool) needs { Files, 
         "timezone" => t.db.zone = if same(value, "default") || same(value, "local") { t.db.home.clone() } else { find_zone(value, t.db.home)? }
         "lock_timeout" => t.db.patience = parse_ms(name, v)?.to_i64()
         "statement_timeout" => t.timeout = parse_ms(name, v)?
+        "search_path" => if same(value, "default") { t.db.use_home() } else { t.search_in(v) catch { Error { msg } => if !soft { fail Error.new(msg) } } }
         "client_encoding" => if !one_of(v.lower().replace("-", "").replace("'", ""), ["utf8", "unicode", "sql_ascii"]) { fail Error.new("Not implemented: the encoding \"$v\"; everything is UTF-8") }
         _ => {
             let at = t.db.knobs.find_index({ k => k.0 == name })
@@ -225,6 +227,22 @@ priv fn Talk.set(mut t: Talk, name: str, value: str, soft: bool) needs { Files, 
         }
     }
     for x in TOLD { if x.lower() == name && !soft { let now = t.knob(name)?; t.w.setting(x, now) } }
+}
+
+/// Uses the first schema of a list that there is. Names are only looked for in one and in main, so nothing else can follow it.
+priv fn Talk.search_in(mut t: Talk, list: str) fails { Error } {
+    let names: Vec<str> = []
+    for x in list.split(",") {
+        let n = x.trim()
+        if n.len() > 0 && !(n is "$$user" | "pg_catalog" | "\"$$user\"") { names.push(if n == "public" { MAIN.clone() } else { n.clone() }) }
+    }
+    for i in 0..names.len() {
+        let got: Result<(), Error> = try use_place(mut t.db, Stmt { kind: .Use, name: name_in(names[i]) })
+        if got.is_err() && i + 1 < names.len() { continue }
+        passed(move got)?
+        if names[i + 1..].any({ x => !same(x, MAIN) }) { fail Error.new("Not implemented: a search_path with several schemas; names are looked for in the first one that exists, and then in main") }
+        return
+    }
 }
 
 // ---------------------------------------------------------------- the messages
@@ -582,7 +600,7 @@ priv fn Talk.run(mut t: Talk, mut d: Door, most: u64) needs { std.os.Libc, Procs
         .Reset => t.set(w.name, "default", false)?
         .ResetAll | .Discard => {
             t.db.knobs = [k.clone() for k in t.db.knobs if k.0 == "session_authorization"]
-            for name in ["timezone", "lock_timeout", "statement_timeout"] { t.set(name, "default", false)? }
+            for name in ["timezone", "lock_timeout", "statement_timeout", "search_path"] { t.set(name, "default", false)? }
             if w.kind == .Discard { t.ready.clear(); t.doors.clear(); t.cursors.clear(); if t.db.txn.is_none() { t.db.drop_temp() } }
         }
         .Forget => t.ready = [r.clone() for r in t.ready if w.name.len() > 0 && r.name != w.name]

@@ -26,7 +26,7 @@ pub fn OnChange.text(a: OnChange) -> str { match a { .Nothing => "NO ACTION", .R
 
 /// What a foreign key is called if the statement does not say.
 pub fn Refers.usual_name(r: Refers, db: Db, t: Table) -> str {
-    let out = t.name.clone()
+    let out = t.label()
     for c in r.cols { out.push("_${t.cols[c].name}") }
     if db.find(r.of) is .Some(p) { for c in r.to { out.push("_${db.tables[p].cols[c].name}") } }
     "${out}_fkey"
@@ -55,20 +55,21 @@ priv fn unique_index(db: Db, table: str, cols: Vec<u64>) -> Option<u64> {
 priv fn add_ref(mut db: Db, at: u64, k: KeyDef) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let t = db.tables[at].clone()
     let cols = key_columns(t, k)?
-    let p = db.need(k.of)?
+    let p = db.seek(t.near(), k.of, { x => x.is_seen() && x.view.len() == 0 }) ?? db.need(k.of)?
     let of = db.tables[p].clone()
-    if of.temp != t.temp { fail bad("\"${t.name}\" is ${if t.temp { "temporary" } else { "not temporary" }} and \"${of.name}\" is${if t.temp { " not" } else { "" }}, so one cannot refer to the other") }
+    if t.near() != of.near() && t.temp == of.temp { fail bad("Creating foreign keys across different schemas or catalogs is not supported") }
+    if of.temp != t.temp { fail bad("\"${full(t.key)}\" is ${if t.temp { "temporary" } else { "not temporary" }} and \"${full(of.key)}\" is${if t.temp { " not" } else { "" }}, so one cannot refer to the other") }
     let to: Vec<u64> = []
     if k.to.len() > 0 { to = key_columns(of, KeyDef { cols: k.to.clone() })? } else {
-        for i in db.indexes_of(of.name) { if db.tables[i].index is .Some(x) && x.primary { to = x.cols.clone() } }
-        if to.len() == 0 { fail bad("Failed to create foreign key: there is no primary key for referenced table \"${of.name}\"") }
+        for i in db.indexes_of(of.key) { if db.tables[i].index is .Some(x) && x.primary { to = x.cols.clone() } }
+        if to.len() == 0 { fail bad("Failed to create foreign key: there is no primary key for referenced table \"${full(of.key)}\"") }
     }
     if to.len() != cols.len() { fail bad("Failed to create foreign key: number of referencing (${cols.len()}) and referenced columns (${to.len()}) differ") }
-    if unique_index(db, of.name, to).is_none() { fail bad("Failed to create foreign key: there is no primary key or unique constraint for referenced table \"${of.name}\" on ${std.text.join([quoted(of.cols[c].name) for c in to], ", ")}") }
+    if unique_index(db, of.key, to).is_none() { fail bad("Failed to create foreign key: there is no primary key or unique constraint for referenced table \"${full(of.key)}\" on ${std.text.join([quoted(of.cols[c].name) for c in to], ", ")}") }
     for i in 0..to.len() {
         if t.cols[cols[i]].ty != of.cols[to[i]].ty { fail bad("Failed to create foreign key: incompatible types between column \"${t.cols[cols[i]].name}\" (${t.cols[cols[i]].ty.name()}) and column \"${of.cols[to[i]].name}\" (${of.cols[to[i]].ty.name()})") }
     }
-    let r = Refers { name: k.name.clone(), cols, of: of.name.clone(), to, on_delete: k.on_delete, on_update: k.on_update }
+    let r = Refers { name: k.name.clone(), cols, of: of.key.clone(), to, on_delete: k.on_delete, on_update: k.on_update }
     if r.name.len() == 0 { r.name = free_rule(db, t, r.usual_name(db, t)) }
     if t.groups.len() > 0 {
         t.number()
@@ -84,8 +85,8 @@ priv fn add_ref(mut db: Db, at: u64, k: KeyDef) needs { std.tasks.Tasks, Files, 
 pub fn Db.drop_refs(mut db: Db, name: str, needs_it: Refers -> bool, cascade: bool, what: str) fails { Error } {
     for x in db.refs_to(name) {
         if !needs_it(x.1) { continue }
-        let t = db.tables[x.0].name.clone()
-        if !cascade { fail Error.new("Dependency Error: $what of \"$name\" cannot be dropped, as the foreign key \"${x.1.name}\" of \"$t\" refers to it; CASCADE drops that too") }
+        let t = full(db.tables[x.0].key)
+        if !cascade { fail Error.new("Dependency Error: $what of \"${full(name)}\" cannot be dropped, as the foreign key \"${x.1.name}\" of \"$t\" refers to it; CASCADE drops that too") }
         db.will_change(x.0)
         db.tables[x.0].refs = [r.clone() for r in db.tables[x.0].refs if r.name != x.1.name]
     }
@@ -93,10 +94,10 @@ pub fn Db.drop_refs(mut db: Db, name: str, needs_it: Refers -> bool, cascade: bo
 
 /// Before a table goes: the same for foreign keys of other tables.
 pub fn Db.free_table(mut db: Db, at: u64, cascade: bool) fails { Error } {
-    let name = db.tables[at].name.clone()
+    let name = db.tables[at].key.clone()
     for x in db.refs_to(name) {
         if x.0 == at { continue }
-        if !cascade { fail Error.new("Catalog Error: Could not drop the table because this table is main key table of the table \"${db.tables[x.0].name}\"; DROP TABLE ... CASCADE drops that foreign key too") }
+        if !cascade { fail Error.new("Catalog Error: Could not drop the table because this table is main key table of the table \"${full(db.tables[x.0].key)}\"; DROP TABLE ... CASCADE drops that foreign key too") }
         db.will_change(x.0)
         db.tables[x.0].refs = [r.clone() for r in db.tables[x.0].refs if r.name != x.1.name]
     }
@@ -109,7 +110,7 @@ pub fn Db.free_table(mut db: Db, at: u64, cascade: bool) fails { Error } {
 priv fn missing_keys(db: Db, r: Refers, keys: Chunk) -> Vec<u32> needs { std.tasks.Tasks } fails { Error } {
     let of = db.need(r.of)?
     let t = db.tables[of]
-    let i = unique_index(db, r.of, r.to) ?? fail Error.new("Catalog Error: the key of \"${r.of}\" that \"${r.name}\" refers to is gone")
+    let i = unique_index(db, r.of, r.to) ?? fail Error.new("Catalog Error: the key of \"${full(r.of)}\" that \"${r.name}\" refers to is gone")
     let .Some(x) = db.tables[i].index else { return [] }
     let own: Vec<Column> = [keys.cols[r.to.find_index({ c => c == k }) ?? 0].clone() for k in x.cols]
     let args = args_of(own)
@@ -181,7 +182,7 @@ priv fn rows_with(db: Db, at: u64, r: Refers, keys: Chunk) -> (Vec<u64>, Vec<u32
     for i in 0..r.to.len() { all.cols[i].ty = fields[i].ty.clone() }
     all.cols.push(Column { ty: .Int, len: keys.len, ints: Vec.from_fn(keys.len, { i => i.to_i64() }) })
     c.ctes.push(Cte { name: KEYS.clone(), cols: [], sel: Select {}, uses: 2, done: [plan_of_rows(fields, [move all])] })
-    let q = Select { items: [Item { expr: Expr.name(CHILD.clone(), PLACE.clone()) }, Item { expr: Expr.name(KEYS.clone(), "n") }], from: [From { kind: .Table, name: db.tables[at].name.clone(), alias: CHILD.clone() }, From { kind: .Table, name: KEYS.clone() }] }
+    let q = Select { items: [Item { expr: Expr.name(CHILD.clone(), PLACE.clone()) }, Item { expr: Expr.name(KEYS.clone(), "n") }], from: [From { kind: .Table, name: db.tables[at].key.clone(), alias: CHILD.clone() }, From { kind: .Table, name: KEYS.clone() }] }
     for i in 0..r.to.len() { q.filter.push(Expr.bin(.Eq, Expr.name(CHILD.clone(), db.tables[at].cols[r.cols[i]].name.clone()), Expr.name(KEYS.clone(), "k$i"))) }
     let Rel { chunks, .. } = execute(plan_select(mut c, db, q)?, db)?
     for x in chunks { for v in x.cols[0].ints { places.push(v.to_u64()) }; for v in x.cols[1].ints { which.push(v.to_u32()) } }
@@ -193,7 +194,7 @@ priv fn rows_with(db: Db, at: u64, r: Refers, keys: Chunk) -> (Vec<u64>, Vec<u32
 priv fn broken_ref(db: Db, d: Doubt, i: u64) -> Error {
     let names = if d.back { [db.tables[d.at].cols[c].name.clone() for c in d.ref.cols] } else { [if db.find(d.ref.of) is .Some(p) { db.tables[p].cols[c].name.clone() } else { "" } for c in d.ref.to] }
     let key = shown_key(names, d.keys.cols, i)
-    Error.new("Constraint Error: Violates foreign key constraint because key \"$key\" ${if d.back { "is still referenced by a foreign key in table \"${db.tables[d.at].name}\"" } else { "does not exist in the referenced table \"${d.ref.of}\"" }}")
+    Error.new("Constraint Error: Violates foreign key constraint because key \"$key\" ${if d.back { "is still referenced by a foreign key in table \"${full(db.tables[d.at].key)}\"" } else { "does not exist in the referenced table \"${full(d.ref.of)}\"" }}")
 }
 
 // ---------------------------------------------------------------- after a change
@@ -212,8 +213,8 @@ priv fn settle(mut db: Db, move x: Changed) needs { std.tasks.Tasks, Files, Spil
     let rounds: u64 = 0
     while todo.len() > 0 && todo.try_remove(0) is .Some(now) {
         rounds += 1
-        if rounds > 10000 { fail Error.new("Constraint Error: the foreign keys of \"${db.tables[now.at].name}\" change each other without end") }
-        let refs = db.refs_to(db.tables[now.at].name)
+        if rounds > 10000 { fail Error.new("Constraint Error: the foreign keys of \"${full(db.tables[now.at].key)}\" change each other without end") }
+        let refs = db.refs_to(db.tables[now.at].key)
         for c in now.changes { for x in refs {
             let (at, r) = (x.0, x.1.clone())
             if r.to != c.cols { continue }
@@ -264,7 +265,7 @@ priv fn settle(mut db: Db, move x: Changed) needs { std.tasks.Tasks, Files, Spil
 /// What DEFAULT gives for `n` rows.
 priv fn default_values(db: Db, d: ColDef, n: u64) -> Column needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     if d.default.len() == 0 { return Column.nulls(d.ty, n) }
-    let t = Table { name: "", cols: [d.clone()] }
+    let t = Table { key: "", cols: [d.clone()] }
     let got = fitting(db, t, [], [])?.all([Chunk { len: n, cols: [] }])?
     got[0].cols[0].clone()
 }

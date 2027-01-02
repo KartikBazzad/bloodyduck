@@ -23,6 +23,9 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "rules": [PY, "tests/rules.py"],
     "rules, random": [PY, "tests/rules.py", "random", "150", "1"],
     "several programs": [PY, "tests/several.py", "20", "1"],
+    "attach": [PY, "tests/attach.py"],
+    "attach, random": [PY, "tests/attach.py", "random", "100", "1"],
+    "attach, several programs": [PY, "tests/attach.py", "crowd", "20"],
     "random": [PY, "tests/fuzz.py", "250", "44"],
     "random, 300 KB": ["env", "MEMORY=300KB", PY, "tests/fuzz.py", "250", "41"],
     "random windows": [PY, "tests/fuzz.py", "150", "43", "windows"],
@@ -48,7 +51,7 @@ SUITES = {  # The longest first, so that none is left running alone at the end.
     "nested parquet": [PY, "tests/parquet_nested.py"],
     "partition": [PY, "tests/partition.py", "60", "700"],
     "sql": [PY, "tests/compare.py", "sql"],
-    "stored": [PY, "tests/compare.py", "stored", *(f"tests/sql/{n}.sql" for n in ("grouping_many", "grouping", "aggregates", "joins", "decimal", "text", "dates", "blobs", "clocks", "intervals", "zones", "maps", "keys", "conflicts", "merge", "checks", "foreign_keys", "sequences"))],
+    "stored": [PY, "tests/compare.py", "stored", *(f"tests/sql/{n}.sql" for n in ("grouping_many", "grouping", "aggregates", "joins", "decimal", "text", "dates", "blobs", "clocks", "intervals", "zones", "maps", "keys", "conflicts", "merge", "checks", "foreign_keys", "sequences", "schemas"))],
     "library": [PY, "tests/library.py", "c", "package", "values", "tables"],
     "library, sql": [PY, "tests/library.py", "sql"],
     "library, tables": [PY, "tests/library.py", "outside"],
@@ -70,7 +73,7 @@ def run(name):
 args = sys.argv[1:]
 jobs = int(args.pop(0)) if args and args[0].isdigit() else 4
 built = list((ROOT / "bin").glob("libbloodyduck.*"))
-names = args or [n for n in SUITES if (n != "tpch" or (ROOT / "data/tpch/tpch.bdb").exists()) and (n[:7] not in ("library", "several") or built)]
+names = args or [n for n in SUITES if (n != "tpch" or (ROOT / "data/tpch/tpch.bdb").exists()) and (n[:7] not in ("library", "several") and n not in ("attach", "attach, several programs") or built)]
 if "tpch" not in names and not args: print("skipped: tpch, because bench/tpch_data.sh has not made the data")
 if "library" not in names and not args: print("skipped: library, because tools/build-lib.sh has not built it")
 with concurrent.futures.ThreadPoolExecutor(jobs) as pool: done = list(pool.map(run, names))

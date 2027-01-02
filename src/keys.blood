@@ -56,10 +56,7 @@ pub fn Db.indexes_of(db: Db, name: str) -> Vec<u64> {
     out
 }
 
-pub fn Db.find_index(db: Db, name: str) -> Option<u64> {
-    for i in 0..db.tables.len() { if db.tables[i].index is .Some(x) && x.made && same(db.tables[i].name, name) { return .Some(i) } }
-    .None
-}
+pub fn Db.find_index(db: Db, name: str) -> Option<u64> { db.seek("", name, { t => t.index is .Some(x) && x.made }) }
 
 /// A key or an index, as lists of them show it.
 pub struct KeyInfo { pub name: str, pub of: str, pub cols: Vec<u64>, pub names: Vec<str>, pub types: Vec<Type>, pub unique: bool, pub primary: bool, pub made: bool, pub temp: bool }
@@ -72,7 +69,7 @@ pub fn Db.keys(db: Db, of: Option<str>) -> Vec<KeyInfo> {
         if of is .Some(name) { if !same(name, x.of) { continue } }
         let .Some(i) = db.find(x.of) else { continue }
         let on = db.tables[i]
-        out.push(KeyInfo { name: t.name.clone(), of: on.name.clone(), cols: x.cols.clone(), names: [on.cols[c].name.clone() for c in x.cols], types: key_types(on, x), unique: x.unique, primary: x.primary, made: x.made, temp: t.temp })
+        out.push(KeyInfo { name: t.label(), of: on.key.clone(), cols: x.cols.clone(), names: [on.cols[c].name.clone() for c in x.cols], types: key_types(on, x), unique: x.unique, primary: x.primary, made: x.made, temp: t.temp })
     }
     out
 }
@@ -82,12 +79,12 @@ pub fn KeyInfo.columns(k: KeyInfo) -> str { std.text.join([quoted(n) for n in k.
 pub fn KeyInfo.kind(k: KeyInfo) -> str { if k.primary { "PRIMARY KEY" } else { "UNIQUE" } }
 
 /// The statement that makes an index.
-pub fn KeyInfo.text(k: KeyInfo) -> str { "CREATE ${if k.unique { "UNIQUE " } else { "" }}INDEX ${quoted(k.name)} ON ${quoted(k.of)}(${k.columns()});" }
+pub fn KeyInfo.text(k: KeyInfo) -> str { "CREATE ${if k.unique { "UNIQUE " } else { "" }}INDEX ${quoted(k.name)} ON ${in_schema(k.of)}(${k.columns()});" }
 
 /// What a key is called if the statement does not say.
 priv fn usual_name(table: str, cols: Vec<str>, primary: bool) -> str { "${table}_${std.text.join(cols, "_")}_${if primary { "pkey" } else { "key" }}" }
 
-pub fn KeyInfo.has_own_name(k: KeyInfo) -> bool { k.name != usual_name(k.of, k.names, k.primary) }
+pub fn KeyInfo.has_own_name(k: KeyInfo) -> bool { k.name != usual_name(label_of(k.of), k.names, k.primary) }
 
 // ---------------------------------------------------------------- codes
 
@@ -136,7 +133,7 @@ test "codes stay what they are, as they are in files" {
 /// Columns of a row group, read from the file if they are not in memory.
 priv fn read_cols(db: Db, t: Table, g: Chunk, cols: Vec<u64>) -> Vec<Column> fails { Error } {
     let out: Vec<Column> = []
-    for c in cols { out.push(if g.cols.len() > 0 { g.cols[c].clone() } else { g.load(db.file.view_of(), db.checked, c, t.cols[c].ty)? }) }
+    for c in cols { out.push(if g.cols.len() > 0 { g.cols[c].clone() } else { g.load(db.bytes_of(t), db.flags_of(t), c, t.cols[c].ty)? }) }
     out
 }
 
@@ -263,17 +260,17 @@ pub fn rows_at(db: Db, t: Table, cols: Vec<u64>, places: Vec<u64>) -> Chunk need
 priv fn pick_places(db: Db, t: Table, col: u64, part: (u64, u64, u64), places: Vec<u64>) -> Column fails { Error } {
     let (g, a, b) = part
     if col == PLACE_COL { return Column { ty: .Int, len: b - a, ints: [places[i].to_i64() for i in a..b] } }
-    pick_rows(db, t.groups[g], col, t.cols[col].ty, [(places[i] & OFFSET).to_u32() for i in a..b])?
+    pick_rows(db, t, t.groups[g], col, t.cols[col].ty, [(places[i] & OFFSET).to_u32() for i in a..b])?
 }
 
 /// Some rows, in order, of one column of a row group. If there are only a few, the rest of a block
 /// that can be read in pieces is left alone.
-priv fn pick_rows(db: Db, g: Chunk, col: u64, ty: Type, rows: Vec<u32>) -> Column fails { Error } {
+priv fn pick_rows(db: Db, t: Table, g: Chunk, col: u64, ty: Type, rows: Vec<u32>) -> Column fails { Error } {
     if g.cols.len() > 0 { return gather(g.cols[col].arg(), rows) }
-    let file = db.file.view_of()
+    let file = db.bytes_of(t)
     if rows.len() <= 8 && g.len > SLICE_ROWS {
         let piece = Column.new(ty)
-        let r = start_reader(file, g.block(file, db.checked, col)?, mut piece, ty, g.len)?
+        let r = start_reader(file, g.block(file, db.flags_of(t), col)?, mut piece, ty, g.len)?
         if !r.whole {
             let out = Column.new(ty)
             let have = NONE
@@ -285,7 +282,7 @@ priv fn pick_rows(db: Db, g: Chunk, col: u64, ty: Type, rows: Vec<u32>) -> Colum
             return out
         }
     }
-    let all = g.load(file, db.checked, col, ty)?
+    let all = g.load(file, db.flags_of(t), col, ty)?
     gather(all.arg(), rows)
 }
 
@@ -300,7 +297,7 @@ pub struct Lookup { pub index: u64, vals: Vec<Column> }
 pub fn Db.lookups(db: Db, t: Table, cols: Vec<u64>, conds: [Expr], hints: Vec<Hint>) -> Vec<Lookup> {
     let out: Vec<Lookup> = []
     if db.tables.all({ x => x.index.is_none() }) { return out }
-    for i in db.indexes_of(t.name) {
+    for i in db.indexes_of(t.key) {
         let .Some(x) = db.tables[i].index else { continue }
         let l = Lookup { index: i, vals: [] }
         let n: u64 = 1
@@ -496,7 +493,7 @@ priv fn merge_runs(mut db: Db, mut t: Table, at: Map<u64, u64>) needs { std.task
     if own.runs.len() - first < 2 { return }
     // A row group stays as it is if no other one has codes like its own.
     let big: u64 = GROUP_ROWS / 2
-    let out = Table { name: t.name.clone(), cols: t.cols.clone(), temp: t.temp }
+    let out = Table { key: t.key.clone(), cols: t.cols.clone(), temp: t.temp }
     let order: Vec<u64> = []
     for g in start..t.groups.len() { let s = t.groups[g].stats[0]; if s.lo == s.hi && t.groups[g].len >= big { out.groups.push(t.groups[g].clone()) } else { order.push(g) } }
     order.sort_by { a, b => t.groups[a].stats[0].lo.cmp(t.groups[b].stats[0].lo) }
@@ -619,10 +616,10 @@ priv fn Db.store_groups(mut db: Db, mut t: Table, groups: Vec<u64>) needs { std.
     let todo: Vec<(u64, u64)> = [(0, g) for g in groups if t.groups[g].places.len() == 0]
     if todo.len() == 0 { return }
     let .Some(d) = std.mem.replace(mut db.disk, .None) else { return }
-    let own: Vec<Table> = [std.mem.replace(mut t, Table { name: "", cols: [] })]
+    let own: Vec<Table> = [std.mem.replace(mut t, Table { key: "", cols: [] })]
     let r: Result<(), Error> = try Files.store(mut d, mut own, todo)
     match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.forget(), .None => {} }
-    t = own.try_pop() ?? Table { name: "", cols: [] }
+    t = own.try_pop() ?? Table { key: "", cols: [] }
     passed(move r)?
     know(mut db.checked, mut t.groups)
     db.see_file()?
@@ -646,12 +643,12 @@ pub struct Edit {
 }
 
 /// Whether new rows of table `at` have to be looked at.
-pub fn Db.is_watched(db: Db, at: u64) -> bool { let t = db.tables[at]; t.checks.len() > 0 || t.refs.len() > 0 || db.indexes_of(t.name).len() > 0 }
+pub fn Db.is_watched(db: Db, at: u64) -> bool { let t = db.tables[at]; t.checks.len() > 0 || t.refs.len() > 0 || db.indexes_of(t.key).len() > 0 }
 
 pub fn Db.edit(db: Db, at: u64) -> Edit {
-    let e = Edit { at, t: db.tables[at].clone(), indexes: db.indexes_of(db.tables[at].name), watched: db.is_watched(at) }
+    let e = Edit { at, t: db.tables[at].clone(), indexes: db.indexes_of(db.tables[at].key), watched: db.is_watched(at) }
     if e.watched { e.t.number() }
-    for x in db.refs_to(e.t.name) { if db.tables[x.0].groups.len() > 0 && !e.targets.any({ k => k == x.1.to }) { e.targets.push(x.1.to.clone()) } }
+    for x in db.refs_to(e.t.key) { if db.tables[x.0].groups.len() > 0 && !e.targets.any({ k => k == x.1.to }) { e.targets.push(x.1.to.clone()) } }
     e
 }
 
@@ -670,7 +667,7 @@ priv fn groups_at_once() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.widt
 
 /// Gives columns of the rows at `places`, which are in order and all different, new values.
 pub fn Edit.set(mut e: Edit, mut db: Db, places: Vec<u64>, cols: Vec<u64>, vals: Vec<Column>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    for c in 0..cols.len() { check_nulls(e.t.name, e.t.cols[cols[c]], vals[c].valid)? }
+    for c in 0..cols.len() { check_nulls(full(e.t.key), e.t.cols[cols[c]], vals[c].valid)? }
     let groups = by_group(places)
     let first = e.changes.len()
     for k in e.targets { if k.any({ c => cols.contains(c) }) { e.changes.push(KeyChange { cols: k.clone(), old: rows_at(db, e.t, k, places)? }) } }
@@ -695,7 +692,7 @@ pub fn Edit.set(mut e: Edit, mut db: Db, places: Vec<u64>, cols: Vec<u64>, vals:
             gather(old.arg(), sel)
         } })
         // Row groups that are in the file get new blocks for these columns, and keep the others.
-        let w = Table { name: e.t.name.clone(), cols: [e.t.cols[c].clone() for c in cols] }
+        let w = Table { key: e.t.key.clone(), cols: [e.t.cols[c].clone() for c in cols] }
         let to: Vec<u64> = []
         let k: u64 = 0
         let part: Vec<Column> = []
@@ -795,8 +792,8 @@ pub fn Edit.widen(mut e: Edit, mut db: Db, d: ColDef, fill: Expr) needs { std.ta
         let now = Vec.from_fn(std.num.min(groups_at_once(), e.t.groups.len() - from), { i => from + i })
         from += now.len()
         let t: view Table = e.t
-        let made: Vec<Result<Chunk, Error>> = if asks_sequence(fill) { [try filled(t.name, d, fill, t.groups[g].len) for g in now] } else { std.tasks.par_map_dynamic(now, 1, { g => try filled(t.name, d, fill, t.groups[g].len) }) }
-        let w = Table { name: e.t.name.clone(), cols: [d.clone()] }
+        let made: Vec<Result<Chunk, Error>> = if asks_sequence(fill) { [try filled(full(t.key), d, fill, t.groups[g].len) for g in now] } else { std.tasks.par_map_dynamic(now, 1, { g => try filled(full(t.key), d, fill, t.groups[g].len) }) }
+        let w = Table { key: e.t.key.clone(), cols: [d.clone()] }
         let to: Vec<u64> = []
         let k: u64 = 0
         for r in move made {
@@ -861,7 +858,7 @@ pub fn Edit.place(move e: Edit, mut db: Db) -> Changed needs { std.tasks.Tasks, 
 
 /// Puts `t`, which has other row groups than before, in the place of table `at`, and makes its indexes anew.
 pub fn Db.remake(mut db: Db, at: u64, move t: Table) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let indexes = db.indexes_of(db.tables[at].name)
+    let indexes = db.indexes_of(db.tables[at].key)
     let made: Vec<Table> = []
     if indexes.len() > 0 {
         t.next_id = db.tables[at].next_id
@@ -876,7 +873,7 @@ pub fn Db.remake(mut db: Db, at: u64, move t: Table) needs { std.tasks.Tasks, Fi
 
 /// The index `was` with entries for all rows of `t`, whose row groups have numbers.
 pub fn new_index(mut db: Db, t: Table, was: Table) -> Table needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let x = Table { name: was.name.clone(), cols: was.cols.clone(), temp: t.temp }
+    let x = Table { key: was.key.clone(), cols: was.cols.clone(), temp: t.temp }
     let .Some(own) = was.index else { return x }
     x.index = .Some(Index { of: own.of.clone(), cols: own.cols.clone(), unique: own.unique, primary: own.primary, made: own.made })
     enter_rows(mut db, t, mut x, [KeyPart { id: g.id, to: g.len } for g in t.groups])?
@@ -890,7 +887,7 @@ pub fn check_key_defs(mut t: Table, keys: Vec<KeyDef>) fails { Error } {
     let first = true
     for k in keys {
         if k.rule != .Key { continue }
-        if k.primary { if !first { fail Error.new("Parser Error: table \"${t.name}\" has more than one primary key") }; first = false }
+        if k.primary { if !first { fail Error.new("Parser Error: table \"${full(t.key)}\" has more than one primary key") }; first = false }
         for i in key_columns(t, k)? { if k.primary { t.cols[i].not_null = true } }
     }
 }
@@ -898,7 +895,7 @@ pub fn check_key_defs(mut t: Table, keys: Vec<KeyDef>) fails { Error } {
 priv fn key_columns(t: Table, k: KeyDef) -> Vec<u64> fails { Error } {
     let cols: Vec<u64> = []
     for n in k.cols {
-        let i = t.cols.find_index({ c => same(c.name, n) }) ?? fail Error.new("Catalog Error: table \"${t.name}\" does not have a column named \"$n\"")
+        let i = t.cols.find_index({ c => same(c.name, n) }) ?? fail Error.new("Catalog Error: table \"${full(t.key)}\" does not have a column named \"$n\"")
         if cols.contains(i) { fail Error.new("Parser Error: column \"$n\" appears twice in the key") }
         if t.cols[i].ty is .List { .. } | .Map { .. } | .Struct { .. } | .Span | .Null { fail Error.new("Invalid Type Error: \"$n\" is ${t.cols[i].ty.name()}, which cannot be in a key or an index") }
         cols.push(i)
@@ -913,25 +910,27 @@ priv fn add_index(mut db: Db, at: u64, k: KeyDef, unique: bool, made: bool) need
     let t = db.tables[at].clone()
     let cols = key_columns(t, k)?
     let name = k.name.clone()
-    if name.len() == 0 { name = usual_name(t.name, [t.cols[c].name.clone() for c in cols], k.primary) }
-    if db.indexes_of(t.name).len() == 0 { for g in mut t.groups { g.id = 0 } }
+    if name.len() == 0 { name = usual_name(t.label(), [t.cols[c].name.clone() for c in cols], k.primary) }
+    if db.indexes_of(t.key).len() == 0 { for g in mut t.groups { g.id = 0 } }
     t.number()
-    let x = Table { name, cols: [ColDef { name: "code", ty: .Int, not_null: true }, ColDef { name: "row", ty: .Int, not_null: true }], temp: t.temp, index: .Some(Index { of: t.name.clone(), cols, unique, primary: k.primary, made }) }
+    let x = Table { key: beside(t.key, name), cols: [ColDef { name: "code", ty: .Int, not_null: true }, ColDef { name: "row", ty: .Int, not_null: true }], temp: t.temp, index: .Some(Index { of: t.key.clone(), cols, unique, primary: k.primary, made }) }
     let full = new_index(mut db, t, x)?
     if t.groups.len() > 0 { db.put_table(at, move t) }
     db.add_table(move full)
 }
 
 pub fn create_index(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    if db.find_index(s.text).is_some() {
-        if s.if_exists { return Outcome { note: "\"${s.text}\" already exists" } }
-        fail Error.new("Catalog Error: Index with name \"${s.text}\" already exists!")
-    }
     let at = db.need(s.name)?
+    // An index is where its table is.
+    let name = label_of(s.text)
+    if db.find_index(beside(db.tables[at].key, name)).is_some() {
+        if s.if_exists { return Outcome { note: "\"$name\" already exists" } }
+        fail Error.new("Catalog Error: Index with name \"$name\" already exists!")
+    }
     let k = s.keys[0].clone()
-    k.name = s.text.clone()
+    k.name = name.clone()
     add_index(mut db, at, k, s.readonly, true)?
-    Outcome { note: "created \"${s.text}\"", dirty: !db.tables[at].temp }
+    Outcome { note: "created \"$name\"", dirty: !db.tables[at].temp }
 }
 
 /// Drops the indexes of a table that is gone or replaced.
@@ -952,7 +951,7 @@ pub fn check_indexes(db: Db) -> Vec<(str, u64)> needs { std.tasks.Tasks } fails 
         let x = db.tables[n]
         let .Some(own) = x.index else { continue }
         let bad: u64 = 0
-        let .Some(of) = db.find(own.of) else { out.push((x.name.clone(), 1)); continue }
+        let .Some(of) = db.find(own.of) else { out.push((x.label(), 1)); continue }
         let t = db.tables[of]
         let at = t.groups_by_id()
         if at.len() != t.groups.len() || t.groups.any({ g => g.id == 0 || g.id > t.next_id }) { bad += 1 }
@@ -982,8 +981,8 @@ pub fn check_indexes(db: Db) -> Vec<(str, u64)> needs { std.tasks.Tasks } fails 
                 i += 1
             }
         }
-        if own.unique { check_unique(db, t, at, own, Table { name: "", cols: [] }, want) catch { Error { .. } => bad += 1 } }
-        out.push((x.name.clone(), bad))
+        if own.unique { check_unique(db, t, at, own, Table { key: "", cols: [] }, want) catch { Error { .. } => bad += 1 } }
+        out.push((x.label(), bad))
     }
     out
 }

@@ -660,6 +660,27 @@ when you ask:
 checkpoint;
 ```
 
+## Several databases at once
+
+A season can have a file of its own. `attach` opens it next to the one you have, and its name goes in front of its tables:
+
+```sql
+attach 'season_2023.bdb' as last;
+create or replace table last.sightings as select * from sightings where day < date '2024-01-01';
+select count(*) as all_of_them, (select count(*) from last.sightings) as in_2023 from sightings;
+detach last;
+```
+
+Within a file, a schema keeps tables together, such as those that came in from somewhere and are not clean yet:
+
+```sql
+create schema if not exists raw;
+create or replace table raw.sightings as select 'Teal' as species, '4' as birds;
+select lower(species) as species, birds::int as birds from raw.sightings;
+```
+
+The reference has more about [schemas](SQL.md#schemas) and [several files](SQL.md#several-database-files).
+
 ## Data larger than memory
 
 The tables of a database can be much larger than memory, because only the parts a query needs are loaded.

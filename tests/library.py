@@ -478,7 +478,8 @@ def query_outside(job):
     name, setup, q = job
     a, b = bloodyduck.connect(), bloodyduck.connect()
     try:
-        if not same_outside(q): return None, 0
+        # A table from outside has only a name, and is in no schema.
+        if not same_outside(q) or re.search(r"^\s*(create schema|attach)\b", setup + "\n" + q, re.I | re.M): return None, 0
         r = random.Random(name)
         try:
             a.execute(setup)

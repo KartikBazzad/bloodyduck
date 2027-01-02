@@ -9,7 +9,6 @@ the savepoint once more."""
 import os, pathlib, pty, random, subprocess, sys, tempfile, tty
 from concurrent.futures import ThreadPoolExecutor
 DUCK = os.environ.get("BLOODYDUCK") or str(pathlib.Path(__file__).resolve().parent.parent / "bin/bloodyduck")
-SCRIPTS, SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 100, int(sys.argv[2]) if len(sys.argv) > 2 else 1
 FAILED = "Error"
 
 class Ours:
@@ -142,6 +141,7 @@ def script(seed):
     return True, got.count(FAILED), sum(q.startswith(("commit", "end", "rollback", "abort")) and g != FAILED for q, g in zip(qs, got)), sum(len(x) > 0 for x in instead.values())
 
 if __name__ == "__main__":
+    SCRIPTS, SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 100, int(sys.argv[2]) if len(sys.argv) > 2 else 1
     with ThreadPoolExecutor(4) as pool: done = list(pool.map(script, range(SEED * 10000, SEED * 10000 + SCRIPTS)))
     ok = sum(d[0] for d in done)
     print(f"{ok} of {SCRIPTS} scripts match DuckDB, with {sum(d[2] for d in done)} transactions ended, {sum(d[3] for d in done)} ways back to a savepoint and {sum(d[1] for d in done)} statements refused")

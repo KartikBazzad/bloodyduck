@@ -28,9 +28,14 @@ const MOST_DEEP: u64 = 600
 pub fn Table.is_recipe(t: Table) -> bool { t.view.starts_with(RECIPE) }
 
 /// Whether it is a table or a view, not something else that is kept among them.
-pub fn Table.is_seen(t: Table) -> bool { t.index.is_none() && t.seq.is_none() && !t.is_recipe() }
+pub fn Table.is_seen(t: Table) -> bool { t.index.is_none() && t.seq.is_none() && !t.is_recipe() && !t.is_schema() }
 
-pub fn Db.find_recipe(db: Db, name: str) -> Option<u64> { db.tables.find_index({ t => same(t.name, name) && t.is_recipe() }) }
+/// Whether a function gives a table rather than a value.
+pub fn Table.gives_table(t: Table) -> bool fails { Error } { read_recipes(t.view)?[0].query.len() > 0 }
+
+pub fn Db.find_recipe(db: Db, name: str) -> Option<u64> { db.find_recipe_from("", name) }
+
+pub fn Db.find_recipe_from(db: Db, near: str, name: str) -> Option<u64> { if db.tables.any({ t => t.is_recipe() }) { db.seek(near, name, { t => t.is_recipe() }) } else { .None } }
 
 // ---------------------------------------------------------------- parsing
 
@@ -83,7 +88,7 @@ pub fn Parser.create_recipe(mut p: Parser, move s: Stmt) -> Stmt fails { Error }
     let from = p.i
     s.view = p.recipes()?[0].query.len() > 0
     p.no_open(from)?
-    s.text = "$RECIPE${quoted(s.name)}${p.text_since(from)}"
+    s.text = "$RECIPE${quoted(label_of(s.name))}${p.text_since(from)}"
     s
 }
 
@@ -209,15 +214,16 @@ pub fn show_recipe(name: str, r: Recipe) -> str {
 }
 
 priv fn Opening.enter(mut o: Opening, name: str) fails { Error } {
-    if o.within.any({ v => v == "$name()" }) { fail bad("the function $name() calls itself") }
+    if o.within.any({ v => v == "$name()" }) { fail bad("the function ${full(name)}() calls itself") }
     o.calls += 1
     if o.calls > MOST_CALLS { fail bad("the functions of this statement call each other more than $MOST_CALLS times") }
 }
 
 /// Replaces a call by the body of its function. The arguments are open already.
 pub fn open_call(mut e: Expr, db: Db, at: u64, mut o: Opening) fails { Error } {
-    let name = db.tables[at].name.clone()
-    o.enter(name)?
+    let key = db.tables[at].key.clone()
+    let name = full(key)
+    o.enter(key)?
     let all = read_recipes(db.tables[at].view)?
     if all[0].query.len() > 0 { fail bad("$name() gives a table, so it has to be in FROM") }
     let many = if e.frame.own != NONE { e.frame.own } else { e.args.len() }
@@ -242,8 +248,10 @@ pub fn open_call(mut e: Expr, db: Db, at: u64, mut o: Opening) fails { Error } {
         }
         let held = std.mem.replace(mut o.shift, id << 32)
         let ctes = std.mem.take(mut o.ctes)
-        o.within.push("$name()")
+        o.within.push("$key()")
+        let also = std.mem.replace(mut o.also, near_of(key))
         open_expr(mut body, db, mut o)?
+        o.also = move also
         let _ = o.within.try_pop()
         o.ctes = move ctes
         o.shift = held
@@ -307,8 +315,9 @@ priv fn depth(e: Expr) -> u64 {
 
 /// The same for a function in FROM, which becomes a subquery.
 pub fn open_table_call(mut f: From, db: Db, at: u64, mut o: Opening) fails { Error } {
-    let name = db.tables[at].name.clone()
-    o.enter(name)?
+    let key = db.tables[at].key.clone()
+    let name = full(key)
+    o.enter(key)?
     let all = read_recipes(db.tables[at].view)?
     if all[0].query.len() == 0 { fail bad("$name() gives one value and no table; use SELECT ${show_recipe(name, all[0])}") }
     if f.counted { fail Error.new("Not implemented: WITH ORDINALITY after $name()") }
@@ -323,8 +332,10 @@ pub fn open_table_call(mut f: From, db: Db, at: u64, mut o: Opening) fails { Err
     let q = r.recipe.query[0].clone()
     let held = std.mem.replace(mut o.shift, id << 32)
     let ctes = std.mem.take(mut o.ctes)
-    o.within.push("$name()")
+    o.within.push("$key()")
+    let also = std.mem.replace(mut o.also, near_of(key))
     open_select(mut q, db, mut o)?
+    o.also = move also
     let _ = o.within.try_pop()
     o.ctes = move ctes
     o.shift = held
@@ -420,9 +431,9 @@ pub fn plan_recipe(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Tasks,
 // ---------------------------------------------------------------- statements
 
 /// Refuses functions that read what is not there. The parameters are NULL for this, so other errors say nothing yet.
-priv fn check_recipe(db: Db, s: Stmt) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+priv fn check_recipe(db: Db, key: str, s: Stmt) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     for r in read_recipes(s.text)? {
-        let o = Opening { within: ["${s.name}()"] }
+        let o = Opening { within: ["$key()"], near: near_of(key) }
         let values: Vec<Expr> = []
         for k in 0..r.params.len() { values.push(if r.kinds[k].len() > 0 { coerce(Expr.leaf(.Const), r.kinds[k][0])? } else { Expr.leaf(.Const) }) }
         let f = Filling { id: 0, names: r.params.clone(), values, late: Vec.filled<bool>(r.params.len(), false) }
@@ -446,30 +457,34 @@ priv fn refuse_unknown(e: Error) fails { Error } {
 }
 
 pub fn create_recipe(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    if !(s.if_exists && db.find_recipe(s.name).is_some()) { check_recipe(db, s)? }
-    let t = Table { name: s.name.clone(), cols: [], view: s.text.clone(), temp: s.temp }
-    if db.find_recipe(s.name) is .Some(i) {
-        if s.if_exists { return Outcome { note: "${s.name}() already exists" } }
-        if !s.replace { fail Error.new("Catalog Error: the function ${s.name}() already exists; CREATE OR REPLACE FUNCTION changes it") }
+    let key = db.place(s.name, s.temp)?
+    let name = full(key)
+    let old = db.find_recipe(key)
+    if !(s.if_exists && old.is_some()) { check_recipe(db, key, s)? }
+    let t = Table { key, cols: [], view: s.text.clone(), temp: s.temp }
+    if old is .Some(i) {
+        if s.if_exists { return Outcome { note: "$name() already exists" } }
+        if !s.replace { fail Error.new("Catalog Error: the function $name() already exists; CREATE OR REPLACE FUNCTION changes it") }
         let dirty = !s.temp || !db.tables[i].temp
         db.put_table(i, move t)
-        return Outcome { note: "created ${s.name}()", dirty }
+        return Outcome { note: "created $name()", dirty }
     }
     db.add_table(move t)
-    Outcome { note: "created ${s.name}()", dirty: !s.temp }
+    Outcome { note: "created $name()", dirty: !s.temp }
 }
 
 pub fn drop_recipe(mut db: Db, s: Stmt) -> Outcome fails { Error } {
+    let name = full(s.name)
     let .Some(i) = db.find_recipe(s.name) else {
         if s.if_exists { return Outcome {} }
-        fail Error.new("Catalog Error: there is no function ${s.name}() that was made with CREATE FUNCTION")
+        fail Error.new("Catalog Error: there is no function $name() that was made with CREATE FUNCTION")
     }
-    if s.view && read_recipes(db.tables[i].view)?[0].query.len() == 0 { fail Error.new("Catalog Error: ${s.name}() does not give a table; use DROP FUNCTION ${quoted(s.name)}") }
-    if db.default_with(s.name)? is .Some(t) { fail Error.new("Dependency Error: the DEFAULT of a column of \"$t\" uses ${s.name}(), so it cannot be dropped") }
-    if db.check_with(s.name)? is .Some(t) { fail Error.new("Dependency Error: a CHECK of \"$t\" uses ${s.name}(), so it cannot be dropped") }
+    if s.view && read_recipes(db.tables[i].view)?[0].query.len() == 0 { fail Error.new("Catalog Error: $name() does not give a table; use DROP FUNCTION ${written(s.name)}") }
+    if db.default_with(db.tables[i].key)? is .Some(t) { fail Error.new("Dependency Error: the DEFAULT of a column of \"$t\" uses $name(), so it cannot be dropped") }
+    if db.check_with(db.tables[i].key)? is .Some(t) { fail Error.new("Dependency Error: a CHECK of \"$t\" uses $name(), so it cannot be dropped") }
     let dirty = !db.tables[i].temp
     db.drop_table(i)
-    Outcome { note: "dropped ${s.name}()", dirty }
+    Outcome { note: "dropped $name()", dirty }
 }
 
 /// The functions that were added, for duckdb_functions(): the name, the kind, the parameters and what it is.
@@ -479,11 +494,11 @@ pub fn recipe_rows(db: Db) -> Vec<Vec<Option<str>>> fails { Error } {
         if !t.is_recipe() { continue }
         for r in read_recipes(t.view)? {
             let table = r.query.len() > 0
-            out.push([.Some("main"), .Some(t.name.clone()), .Some(if table { "table_macro" } else { "macro" }), .Some("[${std.text.join([in_quotes(p) for p in r.params], ", ")}]"), .None, .Some(recipe_text(t)), .Some("${t.temp}"), .None])
+            out.push([.Some(db.base_title(t.key)), .Some(schema_of(t.key)), .Some(t.label()), .Some(if table { "table_macro" } else { "macro" }), .Some("[${std.text.join([in_quotes(p) for p in r.params], ", ")}]"), .None, .Some(recipe_text(t)), .Some("${t.temp}"), .None])
         }
     }
     out
 }
 
 /// The statement that makes the function.
-pub fn recipe_text(t: Table) -> str { "CREATE ${if t.temp { "TEMP " } else { "" }}${t.view[7..]};" }
+pub fn recipe_text(t: Table) -> str { "CREATE ${if t.temp { "TEMP " } else { "" }}FUNCTION ${written(t.key)}${t.view[RECIPE.len() + quoted(t.label()).len()..]};" }

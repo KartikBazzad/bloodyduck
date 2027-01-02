@@ -65,7 +65,7 @@ pub fn works(sql: str) -> Vec<Work> fails { Error } {
     out
 }
 
-/// Without the schemas that PostgreSQL has and we do not, and without COLLATE and OPERATOR().
+/// With the names that schemas have here, and without COLLATE and OPERATOR().
 priv fn without_schemas(toks: Vec<Tok>) -> Vec<Tok> {
     let out: Vec<Tok> = []
     let i: u64 = 0
@@ -79,10 +79,13 @@ priv fn without_schemas(toks: Vec<Tok>) -> Vec<Tok> {
         }
         if word(toks, i, "collate") && tok_name(toks, i + 1) { i += if sym(toks, i + 2, ".") { 4 } else { 2 }; continue }
         if tok_name(toks, i) && sym(toks, i + 1, ".") && tok_name(toks, i + 2) {
-            if t.text == "public" { i += 2; continue }
+            // Where tables are that nobody has put anywhere else.
+            if t.text == "public" && !(out.len() > 0 && out[out.len() - 1].text == ".") { out.push(Tok { kind: .Word, text: MAIN, at: t.at }); i += 1; continue }
             // Tables of the catalog keep it.
             if same(t.text, "pg_catalog") && (sym(toks, i + 3, "(") || sym(toks, i + 3, ".") || (out.len() > 0 && (out[out.len() - 1].text == "::" || same(out[out.len() - 1].text, "as")))) { i += 2; continue }
         }
+        // CREATE SCHEMA IF NOT EXISTS public, as in the output of pg_dump.
+        if t.text == "public" && out.any({ x => same(x.text, "schema") }) { out.push(Tok { kind: .Word, text: MAIN, at: t.at }); i += 1; continue }
         out.push(t.clone())
         i += 1
     }
@@ -117,6 +120,7 @@ priv fn work_of(move toks: Vec<Tok>) -> Work fails { Error } {
             if word(toks, i, "transaction") || word(toks, i, "session") || word(toks, i, "role") || word(toks, i, "constraints") { return Work { kind: .Nothing, tag: "SET" } }
             if word(toks, i, "time") && word(toks, i + 1, "zone") { return Work { kind: .Set, name: "timezone", value: value_text(toks, i + 2), tag: "SET" } }
             if word(toks, i, "names") { return Work { kind: .Set, name: "client_encoding", value: value_text(toks, i + 1), tag: "SET" } }
+            if word(toks, i, "schema") { return Work { kind: .Set, name: "search_path", value: value_text(toks, if sym(toks, i + 1, "=") || word(toks, i + 1, "to") { i + 2 } else { i + 1 }), tag: "SET" } }
             // Names with a point belong to extensions.
             if sym(toks, i + 1, ".") && tok_name(toks, i + 2) { return Work { kind: .Nothing, tag: "SET" } }
             if !(sym(toks, i + 1, "=") || word(toks, i + 1, "to")) || i + 2 >= n { fail Error.new("Parser Error: SET is written as SET name = value") }
@@ -237,13 +241,13 @@ priv fn tag_of(toks: Vec<Tok>) -> str {
     if toks[i].kind != .Word { return "SELECT" }
     match w {
         "CREATE" | "DROP" | "ALTER" => {
-            for t in toks[i + 1..] { if t.kind == .Word && one_of(t.text.lower(), ["table", "view", "index", "sequence", "secret", "function", "macro"]) { return "$w ${if same(t.text, "macro") { "FUNCTION" } else { t.text.upper() }}" } }
+            for t in toks[i + 1..] { if t.kind == .Word && one_of(t.text.lower(), ["table", "view", "index", "sequence", "secret", "function", "macro", "schema"]) { return "$w ${if same(t.text, "macro") { "FUNCTION" } else { t.text.upper() }}" } }
             w
         }
         "END" => "COMMIT"
         "ABORT" => "ROLLBACK"
         "TRUNCATE" => "TRUNCATE TABLE"
-        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "EXPLAIN" | "COMMIT" | "ROLLBACK" | "CHECKPOINT" | "VACUUM" | "SAVEPOINT" | "RELEASE" => w
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "EXPLAIN" | "COMMIT" | "ROLLBACK" | "CHECKPOINT" | "VACUUM" | "SAVEPOINT" | "RELEASE" | "ATTACH" | "DETACH" | "USE" => w
         "WITH" => {
             // What follows the queries with names.
             let deep = 0i64

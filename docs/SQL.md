@@ -3,7 +3,7 @@
 BloodyDuck follows DuckDB's dialect. What works, works the same, unless
 [this list](#where-answers-differ) says otherwise. New here? Start with the [guide](GUIDE.md).
 
-- [Statements](#statements) · [Changing tables](#changing-tables) · [Keys and indexes](#keys-and-indexes) · [Looking around](#looking-around)
+- [Statements](#statements) · [Changing tables](#changing-tables) · [Keys and indexes](#keys-and-indexes) · [Schemas](#schemas) · [Several database files](#several-database-files) · [Looking around](#looking-around)
 - [Queries](#queries) · [Joins](#joins) · [Subqueries and recursion](#subqueries-and-recursion) · [Totals and pivots](#totals-and-pivots)
 - [Types](#types) · [Operators](#operators) · [Times and time zones](#times-and-time-zones) · [Lists](#lists) · [Structs](#structs) · [Maps](#maps) · [JSON](#json) · [Regular expressions](#regular-expressions)
 - [Reading files](#reading-files) · [Writing files](#writing-files)
@@ -39,7 +39,10 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | `COPY t FROM 'file'`, `COPY t TO 'file'`, `COPY (SELECT ...) TO 'file'` | See [reading](#reading-files) and [writing](#writing-files) files |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Also around `CREATE` and `DROP` |
 | `SAVEPOINT a`, `ROLLBACK TO a`, `RELEASE a` | Takes back a part of a transaction. DuckDB does not have these |
-| `CHECKPOINT` or `VACUUM` | Rewrites the file without its gaps |
+| `CHECKPOINT [database]` or `VACUUM` | Rewrites the file without its gaps |
+| `CREATE SCHEMA [IF NOT EXISTS] s`, `DROP SCHEMA [IF EXISTS] s [CASCADE]` | See [Schemas](#schemas) |
+| `ATTACH [IF NOT EXISTS] 'file' [AS name] [(READ_ONLY)]`, `DETACH name` | See [Several database files](#several-database-files) |
+| `USE name` | Where names without anything in front are looked for: a schema, a database, or `database.schema` |
 | `SUMMARIZE`, `DESCRIBE`, `SHOW TABLES`, `EXPLAIN [ANALYZE]` | See [Looking around](#looking-around) |
 | `SET memory_limit = '2GB'`, `SET temp_directory = '...'` | `'none'` turns the limit off |
 | `SET lock_timeout = '1 minute'` | How long to wait for [another program](#several-programs) that writes to the same file. 10 seconds otherwise |
@@ -62,7 +65,7 @@ A transaction sees one version of the database from its first query on. If anoth
 the transaction can still read, but its first change fails with `run the transaction again`. Then `ROLLBACK`, and start from its `BEGIN`.
 This cannot happen to a transaction that starts with a change.
 
-A script, as with `-c` or from a file, saves all its changes at its end, and others wait from the first of them until then.
+A script, as with `-c` or from a file, saves all its changes at its end, or before it turns to another [database file](#several-database-files), and others wait from the first of them until then.
 
 ## Changing tables
 
@@ -216,6 +219,49 @@ select nextval('ticket'), currval('ticket'), lastval();
 
 A query that calls `nextval()` runs on one core, as its rows get their numbers in order.
 
+## Schemas
+
+A schema is a group of tables with a name. Each can have a table `birds` of its own:
+
+```sql
+create schema raw;
+create table raw.birds as select 'TEAL ' as species, '2024-03-01' as day;
+select trim(lower(species)) as species, day::date as day from raw.birds;
+use raw;
+from birds;
+use main;
+```
+
+Everything that has no schema in front is in `main`, which is always there. After `USE raw`, a name is looked for in `raw` first and then in `main`, and
+what you create goes to `raw`. Views, sequences and functions can be in a schema too; indexes are in that of their table.
+
+- **`DROP SCHEMA`** refuses while something is in it. `CASCADE` drops that too.
+- **Names inside of a view**, a `DEFAULT` or a `CHECK` are looked for from where the view or table is, whatever you `USE`.
+- **`USE` lasts** until the program or connection ends. `SET schema = 'raw'` and `SET search_path = 'raw'` do the same.
+
+## Several database files
+
+`ATTACH` opens another database next to the one you started with. Its name goes in front of its tables:
+
+```sql
+attach 'last_year.bdb';
+create table last_year.birds as select * from birds where seen > 2;
+select species, now.seen, old.seen as last_year from birds as now join last_year.birds as old using (species, day);
+create table copied as from last_year.birds;
+detach last_year;
+```
+
+The name is that of the file up to the first dot, or what `AS` says. A file that is not there yet is made. `ATTACH ':memory:' AS scratch` gives a database that is gone at the end.
+With a schema, a full name is `last_year.raw.birds`.
+
+- **`USE last_year`** looks there first. `USE last_year.raw` goes to a schema in it.
+- **`(READ_ONLY)`** refuses changes, and never makes a file.
+- **Other programs** can read and write a file while you have it attached, [as they can with your own](#several-programs).
+- **A transaction changes one file**, and can read all of them. A second one gives an error, as in DuckDB, because no two files can be saved at the same
+  moment: after a power cut, one could have the change and the other not. Change them in two transactions.
+- **Attached files** are for one session. Next time, `ATTACH` them again. A view that reads from one works only while it is attached.
+- Only files of BloodyDuck can be attached, not those of DuckDB, SQLite or PostgreSQL. To get tables from DuckDB, write them to Parquet there with `EXPORT DATABASE` or `COPY`.
+
 ## Looking around
 
 ```sql
@@ -229,10 +275,11 @@ select table_name, data_type from information_schema.columns where column_name =
 |---|---|
 | `SUMMARIZE t`, `SUMMARIZE SELECT ...` | Range, spread, quartiles and share of NULLs of each column |
 | `DESCRIBE t`, `DESCRIBE SELECT ...`, `PRAGMA table_info('t')` | Columns and their types |
-| `SHOW TABLES`, `information_schema.tables`, `.columns`, `.views`, `.sequences`, `.table_constraints` and the like | What is in the database |
+| `SHOW TABLES [FROM name]`, `SHOW ALL TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES` | The tables of the schema in use or of another one, all there are, and the schemas and databases |
+| `information_schema.tables`, `.columns`, `.views`, `.sequences`, `.table_constraints` and the like | What is in the database |
 | `pg_catalog`, as in `pg_class` and `pg_attribute`, `format_type(oid, n)`, `'birds'::regclass` | The same, for tools made for PostgreSQL. See [Server](SERVER.md) |
 | `version()`, `current_database()`, `current_schema()`, `current_user` | Where a query runs |
-| `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`, `duckdb_indexes()`, `duckdb_constraints()`, `duckdb_sequences()` | The same, with the SQL that makes each one |
+| `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`, `duckdb_indexes()`, `duckdb_constraints()`, `duckdb_sequences()`, `duckdb_schemas()`, `duckdb_databases()` | The same, in all databases, with the SQL that makes each one |
 | `duckdb_functions()` | [Functions of your own](#functions-of-your-own), and those of extensions |
 | `duckdb_extensions()` | The [extensions](EXTENSIONS.md) that are loaded |
 | `duckdb_secrets()` | The [keys for S3](#files-from-the-web-and-from-s3), without what is secret in them |
@@ -942,6 +989,10 @@ For what SQL cannot do, or for another file format, write an [extension](EXTENSI
 - **A real column called `filename`** goes before the one that is made up. DuckDB calls it ambiguous.
 - **Order:** as in DuckDB, rows without an `ORDER BY` can come in any order.
 
+- **A view in another schema or database** finds only what can be found from there. DuckDB also looks where you are when you create it. Write the
+  full name. If a temporary table has the name of a saved one, a saved view reads the saved one.
+- **`DETACH`** in a transaction that has changed something is refused, also if that was another database.
+
 ## Not supported
 
 **Types.** No `histogram` and no `list_zip`. No structs without fields, as in `{}`. No lists of quantiles, and no `arg_min(x, y, n)`. No lists of
@@ -949,7 +1000,7 @@ a fixed size, as in `INT[3]`. No UUID, ENUM, UNION or BIT, and no TIME with a ti
 
 **Time zones.** `AT TIME ZONE` takes a constant, not a column. A timestamp as text can have an offset, `Z` or `UTC`, but no other name of a zone.
 
-**Statements.** No schemas, `ATTACH`, `PREPARE` or `EXECUTE`. No index on an expression or on some of the rows. No generated columns other than
+**Statements.** No `PREPARE` or `EXECUTE`, and no `COPY FROM DATABASE`. No temporary schemas. `ATTACH` opens no other kinds of databases and nothing on the web. No index on an expression or on some of the rows. No generated columns other than
 `IDENTITY`, no `MATCH FULL`, and no rules that wait for the end of a transaction (`DEFERRABLE`).
 
 **Queries.**

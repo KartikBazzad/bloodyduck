@@ -43,7 +43,7 @@ priv fn conflicts(db: Db, t: Table, index: Table, new: Chunk, mut twin: Vec<u64>
 
 /// The unique indexes that ON CONFLICT is about.
 priv fn keys_for(db: Db, t: Table, c: Conflict) -> Vec<u64> fails { Error } {
-    let all = [i for i in db.indexes_of(t.name) if db.tables[i].index is .Some(x) && x.unique]
+    let all = [i for i in db.indexes_of(t.key) if db.tables[i].index is .Some(x) && x.unique]
     if c.cols.len() > 0 {
         let cols = pick_columns(t, c.cols)?
         for i in all { if db.tables[i].index is .Some(x) && x.cols.len() == cols.len() && x.cols.all({ k => cols.contains(k) }) { return [i] } }
@@ -113,7 +113,7 @@ priv fn set_from(mut db: Db, mut e: Edit, s: Stmt, how: Conflict, to: Vec<u64>, 
     let old = rows_at(db, e.t, Vec.from_fn(e.t.cols.len(), { i => i }), places)?
     let fields: Vec<Field> = []
     let both = Chunk { len: places.len(), cols: [] }
-    for i in 0..e.t.cols.len() { fields.push(Field { id: c.id(), name: e.t.cols[i].name.clone(), qual: own_name(s), ty: old.cols[i].ty.clone() }); both.cols.push(old.cols[i].clone()) }
+    for i in 0..e.t.cols.len() { fields.push(Field { id: c.id(), name: e.t.cols[i].name.clone(), qual: own_name(s), of: if s.alias.len() > 0 { "" } else { e.t.key.clone() }, ty: old.cols[i].ty.clone() }); both.cols.push(old.cols[i].clone()) }
     for i in 0..e.t.cols.len() { fields.push(Field { id: c.id(), name: e.t.cols[i].name.clone(), qual: EXCLUDED.clone(), ty: new.cols[i].ty.clone(), hidden: true }); both.cols.push(new.cols[i].clone()) }
     fields.push(Field { id: c.id(), name: PLACE.clone(), ty: .Int, hidden: true })
     both.cols.push(Column { ty: .Int, len: places.len(), ints: Vec.from_fn(places.len(), { i => i.to_i64() }) })
@@ -159,7 +159,7 @@ pub fn merge(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
     let own = own_name(s)
     // The source, with a column that is true in each of its rows.
     let src = s.query[0].from[0].clone()
-    let named = if src.alias.len() > 0 { src.alias.clone() } else { src.name.clone() }
+    let named = if src.alias.len() > 0 { src.alias.clone() } else { label_of(src.name) }
     if named.len() == 0 { named = "source" }
     let q = Select { items: [Item { expr: Expr.leaf(.Star) }, Item { expr: Expr.bool_const(true), alias: FROM_SOURCE.clone() }], from: [move src], ctes: s.query[0].ctes.clone() }
     let by_table = s.whens.any({ w => !w.matched && !w.source })
@@ -192,12 +192,12 @@ pub fn merge(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
                 if !w.by_name { from = [f.clone() for f in given if !f.hidden || s.names.any({ n => same(n, f.name) })] }
                 to = if w.by_name { pick_columns(t, [f.name.clone() for f in from])? } else { pick_columns(t, [])? }
                 t.refuse_given(to, { _ => true }, w.act == .Update)?
-                if to.len() != from.len() { fail bad("table \"${s.name}\" has ${to.len()} columns but the source has ${from.len()}") }
+                if to.len() != from.len() { fail bad("table \"${full(s.name)}\" has ${to.len()} columns but the source has ${from.len()}") }
                 for k in 0..to.len() { made.push(coerce_to(from[k].col(), t.cols[to[k]])?) }
             } else {
                 to = if w.act == .Insert && w.exprs.len() == 0 { [] } else { pick_columns(t, w.names)? }
                 t.refuse_given(to, { k => !(k < w.exprs.len() && is_default(w.exprs[k])) }, w.act == .Update)?
-                if to.len() != w.exprs.len() { fail bad("table \"${s.name}\" needs ${to.len()} values but ${w.exprs.len()} were given") }
+                if to.len() != w.exprs.len() { fail bad("table \"${full(s.name)}\" needs ${to.len()} values but ${w.exprs.len()} were given") }
                 for k in 0..to.len() { made.push(bind(mut c, db, value_for(db, t, to[k], w.exprs[k])?, scope)?) }
             }
         }

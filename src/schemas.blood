@@ -1,0 +1,159 @@
+namespace bloodyduck
+
+// Schemas, and what is the same everywhere about databases that are open at once. Files are opened in `attach.blood`.
+
+const SYSTEM_SCHEMAS: [str; 2] = ["information_schema", "pg_catalog"]
+
+/// The schema that CREATE SCHEMA and DROP SCHEMA mean: the database in keys, and the name.
+priv fn Db.schema_named(db: Db, name: str) -> (str, str) fails { Error } {
+    let p = name_parts(name)
+    if p.len() == 1 { return (db.at_base.clone(), name.clone()) }
+    if p.len() > 2 { fail bad("a schema has at most the name of a database in front, as in db.raw") }
+    let b = if p[0].len() == 0 { "" } else { db.base_called(p[0]) ?? fail Error.new("Catalog Error: there is no database \"${p[0]}\"") }
+    if b == TEMP_BASE { fail bad("Temporary schemas are not supported") }
+    (b, p[1].clone())
+}
+
+/// The database that a statement about a schema changes.
+pub fn Db.schema_base(db: Db, name: str) -> str fails { Error } { db.schema_named(name)?.0 }
+
+priv fn create_schema(mut db: Db, s: Stmt) -> Outcome fails { Error } {
+    let (base, name) = db.schema_named(s.name)?
+    let key = key_of(base, name, "")
+    if db.has_schema(base, name) || one_of(name.lower(), SYSTEM_SCHEMAS) {
+        if s.if_exists { return Outcome { note: "\"${full(s.name)}\" already exists" } }
+        fail Error.new("Catalog Error: Schema with name \"$name\" already exists!")
+    }
+    db.add_table(Table { key, cols: [] })
+    Outcome { note: "created the schema \"${full(s.name)}\"", dirty: true }
+}
+
+/// Drops a schema, and with CASCADE everything in it.
+priv fn drop_schema(mut db: Db, s: Stmt) -> Outcome fails { Error } {
+    let (base, name) = db.schema_named(s.name)?
+    if same(name, MAIN) { fail Error.new("Catalog Error: the schema \"main\" is always there, so it cannot be dropped") }
+    let own = key_of(base, name, "")
+    let .Some(at) = db.tables.find_index({ t => same(t.key, own) }) else {
+        if s.if_exists { return Outcome {} }
+        fail Error.new("Catalog Error: Schema with name $name does not exist!")
+    }
+    let near = near_of(db.tables[at].key)
+    if db.tables.find_index({ t => t.near() == near && !t.is_schema() }) is .Some(i) {
+        if !s.cascade { fail Error.new("Dependency Error: the schema \"${full(s.name)}\" cannot be dropped, as \"${db.tables[i].label()}\" is in it; CASCADE drops everything in it") }
+    }
+    // Tables first, as they use the sequences and functions.
+    while db.tables.find_index({ t => t.near() == near && t.is_seen() }) is .Some(i) {
+        let key = db.tables[i].key.clone()
+        db.free_table(i, true)?
+        db.drop_table(i)
+        drop_indexes(mut db, key)
+        db.drop_sequences(key, .None, true)?
+    }
+    while db.tables.find_index({ t => t.near() == near && !t.is_schema() }) is .Some(i) {
+        let d = Stmt { kind: .DropSequence, name: db.tables[i].key.clone(), cascade: true }
+        let _ = if db.tables[i].seq.is_some() { drop_sequence(mut db, d)? } else {
+            d.view = db.tables[i].gives_table()?
+            drop_recipe(mut db, d)?
+        }
+    }
+    if db.tables.find_index({ t => t.key == own || same(t.key, own) }) is .Some(i) { db.drop_table(i) }
+    if db.at_base == base && same(db.at_schema, name) { db.at_schema = MAIN.clone() }
+    Outcome { note: "dropped the schema \"${full(s.name)}\"", dirty: true }
+}
+
+/// USE: a schema, a database, or both.
+priv fn use_place(mut db: Db, s: Stmt) fails { Error } {
+    let p = name_parts(s.name)
+    let found: Option<(str, str)> = .None
+    let schema_only = p.len() == 1 && db.has_schema(db.at_base, p[0])
+    if p.len() == 1 {
+        let of = db.base_called(p[0])
+        if schema_only {
+            found = .Some((db.at_base.clone(), p[0].clone()))
+        } else if of is .Some(b) { found = .Some((b, MAIN.clone())) }
+    } else if p.len() == 2 && db.base_called(p[0]) is .Some(b) && db.has_schema(b, p[1]) { found = .Some((b, p[1].clone())) }
+    let .Some(to) = found else { fail Error.new("Catalog Error: SET schema: No catalog + schema named \"${full(s.name)}\" found.") }
+    if to.0 == TEMP_BASE { fail Error.new("Catalog Error: temporary tables are always found, so \"temp\" cannot be used as the database") }
+    db.at_base = to.0.clone()
+    if p.len() == 2 || !schema_only { db.at_both = true }
+    db.at_schema = to.1.clone()
+    // As it was written when it was made.
+    for t in db.tables { if t.is_schema() && same(t.key, key_of(to.0, to.1, "")) { db.at_schema = schema_of(t.key) } }
+}
+
+/// Goes back to where a session starts.
+pub fn Db.use_home(mut db: Db) {
+    db.at_base = ""
+    db.at_schema = MAIN.clone()
+}
+
+/// The database and the schema that are used, without the name of the first one.
+pub fn Db.used(db: Db) -> Vec<str> { if db.at_base.len() == 0 { [db.at_schema.clone()] } else { [db.at_base.clone(), db.at_schema.clone()] } }
+
+/// Where SHOW TABLES looks: in the schema that is used and among the temporary tables, or in the one it names.
+pub fn Db.listed(db: Db, name: str) -> Vec<str> fails { Error } {
+    if name.len() == 0 { return [near_of(key_of(db.at_base, db.at_schema, "")), near_of(key_of(TEMP_BASE, MAIN, ""))] }
+    let p = name_parts(name)
+    let (base, schema) = if p.len() == 2 { (db.base_called(p[0]), p[1].clone()) }
+        else if db.has_schema(db.at_base, name) { (Option<str>.Some(db.at_base.clone()), name.clone()) }
+        else { (db.base_called(name), MAIN.clone()) }
+    let .Some(b) = base else { fail Error.new("Catalog Error: SHOW TABLES FROM: No catalog + schema named \"${full(name)}\" found.") }
+    if !db.has_schema(b, schema) { fail Error.new("Catalog Error: SHOW TABLES FROM: No catalog + schema named \"${full(name)}\" found.") }
+    for t in db.tables { if t.is_schema() && same(t.key, key_of(b, schema, "")) { return [t.near()] } }
+    [near_of(key_of(b, schema.lower(), ""))]
+}
+
+/// Closes a database that was attached, which has no changes of its own. Its tables are gone from then on.
+pub fn Db.detach(mut db: Db, s: Stmt) -> Option<Base> fails { Error } {
+    let .Some(base) = db.base_called(s.name) else {
+        if s.if_exists { return .None }
+        fail bad("Failed to detach database with name \"${s.name}\": database not found")
+    }
+    if base == TEMP_BASE { fail bad("the temporary tables cannot be detached") }
+    if base.len() == 0 { fail bad("\"${s.name}\" is the database that the program was started with, so it cannot be detached") }
+    if base == db.at_base { fail bad("Cannot detach database \"${s.name}\" because it is the default database. Select a different database using `USE` to allow detaching this database") }
+    if !db.is_untouched() { fail txn_error("Cannot detach database \"${s.name}\" while the transaction has made changes; COMMIT or ROLLBACK first") }
+    db.drop_base(base)
+}
+
+/// Forgets a database, and gives back its file.
+pub fn Db.drop_base(mut db: Db, base: str) -> Option<Base> {
+    if db.focus == base { db.aim("") }
+    let kept: Vec<Table> = []
+    for t in std.mem.take(mut db.tables) { if base_of(t.key) != base { kept.push(t.clone()) } }
+    db.tables = move kept
+    db.drawn = [d.clone() for d in db.drawn if base_of(d.0) != base]
+    db.known = [k.clone() for k in db.known if k.key != base]
+    for i in 0..db.bases.len_linear() { if db.bases.view_linear()[i].name == base { return db.bases.try_remove(i) } }
+    .None
+}
+
+/// Checks the name for a new database. `.None` if it is there already and that is fine.
+pub fn Db.name_base(db: Db, s: Stmt, name: str) -> Option<str> fails { Error } {
+    if db.base_called(name).is_some() {
+        if s.if_exists {
+            for k in db.known { if same(k.name, name) && s.readonly && !k.readonly { fail bad("Database \"$name\" is already attached in READ_WRITE mode, cannot re-attach in READ_ONLY mode") } }
+            return .None
+        }
+        fail bad("Failed to attach database: database with name \"$name\" already exists")
+    }
+    if one_of(name.lower(), [MAIN, "system"]) { fail bad("Attached database name \"$name\" cannot be used because it is a reserved name") }
+    .Some(name.clone())
+}
+
+/// ATTACH and DETACH for databases that are only in memory, which is all there is where files cannot be opened.
+pub fn attach_memory(mut db: Db, s: Stmt) -> Outcome fails { Error } {
+    if s.kind == .Detach {
+        match move db.detach(s)? { .Some(b) => b.close(), .None => { return Outcome {} } }
+        return Outcome { note: "detached \"${s.name}\"" }
+    }
+    if s.path.len() > 0 && s.path != ":memory:" { fail Error.new("IO Error: \"${s.path}\" cannot be attached: files are not available here; ':memory:' works") }
+    let .Some(name) = db.name_base(s, if s.name.len() > 0 { s.name } else { "memory" })? else { return Outcome { note: "\"${s.name}\" is attached already" } }
+    db.add_base(Base { name: name.clone(), file: std.ReadMap.empty(), disk: .None, checked: [] }, Known { key: name.clone(), name: name.clone(), readonly: s.readonly })
+    Outcome { note: "attached \"$name\"" }
+}
+
+pub fn Db.add_base(mut db: Db, move b: Base, k: Known) {
+    db.bases.push_linear(move b)
+    db.known.push(k.clone())
+}

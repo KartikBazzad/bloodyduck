@@ -113,6 +113,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
 | `keys` `merge` | [Indexes and keys](#indexes-and-keys); ON CONFLICT and MERGE |
 | `rules` `refs` `sequences` | [Rules](#rules): CHECK, foreign keys, and sequences with SERIAL and IDENTITY |
+| `names` `schemas` `attach` | [Schemas and databases](#schemas-and-databases): what a name means, and several files at once |
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
 | `recipes` `extend` `crew` | [Functions of your own](#functions-of-your-own): written in SQL, those of extensions, and the programs that these are |
 | `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
@@ -128,8 +129,8 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 
 A database is one file, at format version `BDUCK002`, or `BDUCK003` if it has views or defaults, `BDUCK004` with
 lists, `BDUCK005` with structs, `BDUCK006` with JSON, `BDUCK007` with DECIMALs of more than 18 digits, `BDUCK008` with a BLOB, TIME,
-INTERVAL, MAP or TIMESTAMP WITH TIME ZONE, `BDUCK009` with an index, and `BDUCK00A`
-with a check, a foreign key or a sequence. An older program that wrote to such a file would not keep to its rules, so it must not open it:
+INTERVAL, MAP or TIMESTAMP WITH TIME ZONE, `BDUCK009` with an index, `BDUCK00A`
+with a check, a foreign key or a sequence, and `BDUCK00B` with something in a schema other than `main`. An older program that wrote to such a file would not keep to its rules, so it must not open it:
 
 ```text
 header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | catalog
@@ -388,6 +389,19 @@ Every change of a table goes through an `Edit`, which notes the rows that are ne
   even if it fails. `ROLLBACK` does not touch them. Programs that share a file draw numbers while they hold the lock for writing, so no number comes twice.
 - **SERIAL and IDENTITY** are a sequence that belongs to the column, and a `DEFAULT` that asks it.
 
+## Schemas and databases
+
+- **One key for everything.** Each table, view, index, sequence and function has a key with its database, its schema and its name, and only keys are compared. What a
+  statement says is turned into a key in one place, `names.blood`, which depends on what is in use and, for names inside of a view or a rule, on where that is. The file
+  says nothing about its own name, so it can be renamed and attached under any.
+- **One file is in front.** Each open file has its own map, lock, version and list of verified blocks, and everything that writes works on the one in front. Before
+  a statement that changes something, its file is brought there. Scans ask for the bytes of the file that their table is in, so a query can read all of them.
+- **One file for each transaction.** Saving is atomic for one file, because it ends with one header. Two headers cannot be written at the same moment, and a journal for both
+  would have to live in one of them, where the other is not found without it. So a transaction that has changed one file is refused a second, as in DuckDB. A script, which
+  saves at its end, also saves before it turns to another file.
+- **Other programs** are looked at for every file before each statement, and a transaction keeps the version that it has of each. It takes the lock of a file only when it changes it, so
+  never two, and two programs cannot wait for each other.
+
 ## Several programs
 
 Any number of programs can have a database file open, and the file itself is all they share. The code is in `src/share.blood`.
@@ -584,11 +598,12 @@ kinds of processor.
 
 | Check | What it covers |
 |---|---|
-| `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a commit, a compaction, a large import and the upgrade of an old file, 16 ways each. Failed writes and syncs too, two in a row, followed by a power cut. |
+| `blood test` | Units; every block encoding with extremes, random round trips and damaged blocks; and power loss: a simulated disk is cut before and after every write, sync and rename of a first save, a save, a commit, a compaction, a large import, a change of two attached files and the upgrade of an old file, 16 ways each. Failed writes and syncs too, two in a row, followed by a power cut. |
 | `tests/compare.py sql` | Edge cases of the SQL dialect, compared with DuckDB. `stored` reads the tables from a database file instead of memory. |
 | `tests/compare.py tpch` | The 22 TPC-H answers, compared with DuckDB digit for digit. |
 | `tests/fuzz.py` | Random queries over most functions, aggregates and joins, compared with DuckDB. At the end of the command, `windows` runs only random window frames, `sorts` full sorts compared row by row, `lists` list columns, their functions, lambdas and `unnest`, `structs` and `json` the same for those, and `wider` linked subqueries, `LATERAL`, `ASOF`, recursion, grouping sets, statistics and `PIVOT`. |
 | `tests/several.py` | Writers that move money between accounts, readers, and programs that compact the file, all on one file at the same time. Every now and then one is killed. Nothing that was committed may be lost, the money must add up, and nobody may see half a change or go back to an earlier version. |
+| `tests/attach.py` | Several files at once: random scripts over three files with schemas, compared with DuckDB after each statement and after opening the files again in another order; many programs that change two files which they attach either way round, some of them killed; and files that are moved, replaced, read-only, or attached twice. |
 | `tests/server.py` | A client written for it says all that a driver could, and much that none would: logins, values of every type as text and in binary, transactions, `COPY`, cursors, stopping, broken messages. 100 connections move money while some are killed. Every edge case of SQL, asked through the server, must give what the shell gives. And what `psql`, SQLAlchemy and others ask about the catalog must have an answer. |
 | `tests/drivers.py` | The server with `psql`, psycopg, asyncpg and SQLAlchemy, a hundred connections at a time. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. DuckDB has no savepoints, so it starts over and repeats what came before them. |

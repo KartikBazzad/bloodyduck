@@ -58,7 +58,7 @@ pub fn run_showing(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         db.allow(s)?
         if s.kind is .Savepoint | .RollbackTo | .Release { return Outcome { note: db.savepoint(s)? } }
         if s.kind == .Begin { db.begin(s.readonly)?; return Outcome { note: "transaction started" } }
-        let own: Vec<Stmt> = if db.has_views() { [s.clone()] } else { [] }
+        let own: Vec<Stmt> = if db.has_views() || s.kind is .CreateView | .CreateFunction { [s.clone()] } else { [] }
         for x in mut own { open_views(mut x, db)? }
         if alone { db.begin(false)? }
         let o = run_linking(mut db, if own.len() > 0 { own[0] } else { s }, show)?
@@ -106,6 +106,7 @@ priv fn no_setting(name: str) -> Error { Error.new("Catalog Error: there is no s
 /// What current_setting() says.
 pub fn setting(db: Db, name: str) -> str needs { Spill } fails { Error } {
     if same(name, "timezone") { return zone_name(db.zone) }
+    if same(name, "schema") || same(name, "search_path") { return if db.at_base.len() == 0 { db.at_schema.clone() } else { "${db.at_base}.${db.at_schema}" } }
     if same(name, "memory_limit") || same(name, "max_memory") { return if Spill.limit() == NONE { "none" } else { show_size(Spill.limit()) } }
     if same(name, "temp_directory") { return Spill.folder() }
     if same(name, "lock_timeout") { return "${db.patience.to_f64() / 1000.0} s" }
@@ -218,7 +219,7 @@ priv fn files_from(f: From, conds: Vec<Expr>, alone: bool, mut out: Vec<FileUse>
     // Conditions on `(select * from f)`, which is what most views of files are, are conditions on f.
     if f.kind == .Sub && f.cols.len() == 0 && plain_table(f.sub[0]) is .Some(x) && x.kind == .Func && x.pivot.len() == 0 {
         x.alias = f.alias.clone()
-        if x.alias.len() == 0 { x.alias = f.name.clone() }
+        if x.alias.len() == 0 { x.alias = label_of(f.name) }
         files_from(x, conds, alone, mut out, mut named)
         return
     }
@@ -276,19 +277,19 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         }
         .CreateTable | .CreateView => {
             let what = if s.kind == .CreateView { "view" } else { "table" }
-            let at = db.find(s.name)
+            let key = db.place(s.name, s.temp)?
+            let at = db.find(key)
             if db.find_given(s.name) is .Some(k) && db.given[k].stays { fail Error.new("Catalog Error: \"${s.name}\" already exists: it is a table of your program") }
             if at is .Some(i) {
                 let old = db.tables[i]
-                if s.if_exists { return Outcome { note: "\"${s.name}\" already exists" } }
-                if !s.replace { fail Error.new("Catalog Error: \"${s.name}\" already exists") }
-                if (old.view.len() > 0) != (s.kind == .CreateView) { fail Error.new("Catalog Error: \"${s.name}\" is a ${if old.view.len() > 0 { "view" } else { "table" }}, so it cannot be replaced by a $what") }
-                if old.temp != s.temp { fail Error.new("Catalog Error: \"${s.name}\" is ${if old.temp { "temporary, and the new one would not be" } else { "not temporary, but the new one would be" }}; drop it first") }
+                if s.if_exists { return Outcome { note: "\"${full(key)}\" already exists" } }
+                if !s.replace { fail Error.new("Catalog Error: \"${full(key)}\" already exists") }
+                if (old.view.len() > 0) != (s.kind == .CreateView) { fail Error.new("Catalog Error: \"${full(key)}\" is a ${if old.view.len() > 0 { "view" } else { "table" }}, so it cannot be replaced by a $what") }
             }
-            let t = Table { name: s.name.clone(), cols: s.cols.clone(), temp: s.temp }
+            let t = Table { key: key.clone(), cols: s.cols.clone(), temp: s.temp }
             if s.kind == .CreateView {
                 let c = Ctx {}
-                t = view_of(s, plan_select(mut c, db, s.query[0])?.fields)?
+                t = view_of(key, s, plan_select(mut c, db, s.query[0])?.fields)?
             } else if s.query.len() > 0 {
                 let q = s.query[0].clone()
                 if s.empty { q = Select { items: [Item { expr: Expr.leaf(.Star) }], from: [From { kind: .Sub, sub: [move q] }], limit: .Some(0) } }
@@ -302,28 +303,33 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             }
             check_twice(t)?
             check_key_defs(mut t, s.keys)?
-            if at is .Some(i) { db.free_table(i, false)?; drop_indexes(mut db, s.name); db.drop_sequences(s.name, .None, false)? }
-            for k in 0..t.cols.len() { db.number_column(s.name, s.temp, mut t.cols[k], k, s.seqs)? }
-            for d in t.cols { check_default(db, d)? }
-            if at is .Some(i) { db.put_table(db.find(s.name) ?? i, move t) } else { db.add_table(move t) }
-            if s.keys.len() > 0 { add_rules(mut db, db.need(s.name)?, s.keys)? }
-            Outcome { note: "created \"${s.name}\"", dirty: !s.temp }
+            if at is .Some(i) { db.free_table(i, false)?; drop_indexes(mut db, key); db.drop_sequences(key, .None, false)? }
+            for k in 0..t.cols.len() { db.number_column(key, s.temp, mut t.cols[k], k, s.seqs)? }
+            for d in t.cols { check_default(db, key, d)? }
+            if at is .Some(i) { db.put_table(db.find(key) ?? i, move t) } else { db.add_table(move t) }
+            if s.keys.len() > 0 { add_rules(mut db, db.need(key)?, s.keys)? }
+            Outcome { note: "created \"${full(key)}\"", dirty: !s.temp }
         }
         .Alter => alter(mut db, s)?
         .Drop => {
             let .Some(i) = db.find(s.name) else {
                 if s.if_exists { return Outcome {} }
                 if db.find_given(s.name).is_some() { fail Error.new("Catalog Error: \"${s.name}\" is a table of your program, which has to take it back itself, with unregister()") }
-                fail Error.new("Catalog Error: ${if s.view { "view" } else { "table" }} \"${s.name}\" does not exist")
+                fail db.not_there(if s.view { "view" } else { "table" }, s.name)
             }
-            if s.view != (db.tables[i].view.len() > 0) { fail Error.new("Catalog Error: \"${s.name}\" is a ${if s.view { "table, not a view" } else { "view, not a table; use DROP VIEW" }}") }
+            let key = db.tables[i].key.clone()
+            if s.view != (db.tables[i].view.len() > 0) { fail Error.new("Catalog Error: \"${full(key)}\" is a ${if s.view { "table, not a view" } else { "view, not a table; use DROP VIEW" }}") }
             let dirty = !db.tables[i].temp
             db.free_table(i, s.cascade)?
             db.drop_table(i)
-            drop_indexes(mut db, s.name)
-            db.drop_sequences(s.name, .None, s.cascade)?
-            Outcome { note: "dropped \"${s.name}\"", dirty }
+            drop_indexes(mut db, key)
+            db.drop_sequences(key, .None, s.cascade)?
+            Outcome { note: "dropped \"${full(key)}\"", dirty }
         }
+        .CreateSchema => create_schema(mut db, s)?
+        .DropSchema => drop_schema(mut db, s)?
+        .Use => { use_place(mut db, s)?; Outcome { note: "using ${full(near_of(key_of(db.at_base, db.at_schema, "")))}" } }
+        .Attach | .Detach => Files.attach(mut db, s)?
         .Insert => insert(mut db, s)?
         .CopyFrom => {
             let at = db.need(s.name)?
@@ -355,17 +361,19 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         .DropIndex => {
             let .Some(i) = db.find_index(s.name) else {
                 if s.if_exists { return Outcome {} }
-                fail Error.new("Catalog Error: Index with name ${s.name} does not exist!")
+                fail Error.new("Catalog Error: Index with name ${full(s.name)} does not exist!")
             }
             let dirty = !db.tables[i].temp
             db.drop_table(i)
-            Outcome { note: "dropped \"${s.name}\"", dirty }
+            Outcome { note: "dropped \"${full(s.name)}\"", dirty }
         }
         .ShowTables => {
-            let names: Vec<str> = [t.name.clone() for t in db.tables if t.is_seen()]
+            let near = db.listed(s.name)?
+            let names: Vec<str> = [t.label() for t in db.tables if t.is_seen() && near.contains(t.near())]
             let rows = Column.new(.Int)
-            for t in db.tables { if t.is_seen() { rows.append(if t.view.len() > 0 { Column.nulls(.Int, 1).arg() } else { splat(Expr.int_const(t.rows().to_i64()), 1).arg() }) } }
+            for t in db.tables { if t.is_seen() && near.contains(t.near()) { rows.append(if t.view.len() > 0 { Column.nulls(.Int, 1).arg() } else { splat(Expr.int_const(t.rows().to_i64()), 1).arg() }) } }
             for t in db.given {
+                if s.name.len() > 0 { break }
                 let n: u64 = 0
                 for c in t.chunks { n += c.len }
                 names.push(t.name.clone())
@@ -405,7 +413,7 @@ priv fn by_index(p: Plan, db: Db) -> str {
     let s = p.kids[0]
     if s.kind != .Scan || s.link != NONE { return "" }
     let all = db.lookups(db.tables[s.table], s.cols, p.exprs, [])
-    if all.len() > 0 { " BY INDEX ${db.tables[all[0].index].name}" } else { "" }
+    if all.len() > 0 { " BY INDEX ${db.tables[all[0].index].label()}" } else { "" }
 }
 
 pub fn describe_plan(p: Plan, db: Db, depth: u64, trace: Trace, mut out: Vec<str>) {
@@ -416,7 +424,7 @@ pub fn describe_plan(p: Plan, db: Db, depth: u64, trace: Trace, mut out: Vec<str
     let named = [p.fields[i].name.clone() for i in 0..p.fields.len()]
     let exprs = [show_expr(e) for e in p.exprs]
     let what = match p.kind {
-        .Scan => "SCAN ${if p.link == NONE { db.tables[p.table].name.clone() } else { show_files(db.sets[p.link]) }} [${std.text.join(named, ", ")}]"
+        .Scan => "SCAN ${if p.link == NONE { full(db.tables[p.table].key) } else { show_files(db.sets[p.link]) }} [${std.text.join(named, ", ")}]"
         .Rows if p.rows.len() > 0 && p.rows[0].is_text() => "SCAN ${show_files(db.csvs[p.rows[0].places[0].at].set)} [${std.text.join(named, ", ")}]"
         .Rows if p.rows.len() > 0 && p.rows[0].is_given() => "SCAN ${db.given_name(p.rows[0])} [${std.text.join(named, ", ")}]"
         .Rows => "ROWS"

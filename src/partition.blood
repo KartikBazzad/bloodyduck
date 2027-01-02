@@ -222,7 +222,7 @@ priv fn write_jobs(r: Rel, jobs: Vec<FileJob>, kept: Vec<u64>, s: Stmt, format: 
         }
         let ids: Vec<u64> = Vec.from_fn(to - from, { i => from + i })
         let done: Vec<Result<bool, Error>> = std.tasks.par_map_dynamic(ids, 1, { i =>
-            let t = Table { name: "", cols: [ColDef { name: r.fields[k].name.clone(), ty: r.fields[k].ty.stored() } for k in kept] }
+            let t = Table { key: "", cols: [ColDef { name: r.fields[k].name.clone(), ty: r.fields[k].ty.stored() } for k in kept] }
             for x in jobs[i].rows {
                 let c = if r.chunks[x.chunk].in_temp() { held[loaded.get_cloned(x.chunk) ?? 0] } else { r.chunks[x.chunk] }
                 t.append_rows(c, kept, x.from, x.to)

@@ -189,10 +189,23 @@ pub fn Parser.names(mut p: Parser) -> Vec<str> fails { Error } {
     out
 }
 
-/// The name of a table, which can have `main.` in front.
+/// The name of a table, which can have a schema and a database in front. Its parts are kept apart as in `names.blood`.
 pub fn Parser.table_name(mut p: Parser) -> str fails { Error } {
-    if p.is("main") && p.is_at(1, ".") { p.i += 2 }
-    p.ident()?
+    let out = p.name_part()?
+    let n: u64 = 1
+    while p.is(".") {
+        p.i += 1
+        n += 1
+        if n > 3 { fail Error.new("Parser Error: a name has a database, a schema and a table at most, as in db.main.birds") }
+        out = "$out$SEP${p.name_part()?}"
+    }
+    out
+}
+
+priv fn Parser.name_part(mut p: Parser) -> str fails { Error } {
+    let s = p.ident()?
+    if s.len() == 0 || s.contains(SEP) { fail Error.new("Parser Error: a name cannot be empty") }
+    s
 }
 
 /// The text from token `from` up to the current one.
@@ -335,7 +348,24 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         let _ = p.eat("restrict")
         return s
     }
-    if p.eat2("show", "tables") { return Stmt { kind: .ShowTables } }
+    if p.eat2("show", "tables") { let s = Stmt { kind: .ShowTables }; if p.eat("from") { s.name = p.table_name()? }; return s }
+    if p.is("show") && p.is_at(1, "all") && p.is_at(2, "tables") { p.i += 3; return listing("select database_name as database, schema_name as schema, table_name as name, list(column_name order by column_index) as column_names, list(data_type order by column_index) as column_types, database_name = 'temp' as temporary from duckdb_columns() group by all order by all")? }
+    if p.eat2("show", "databases") { return listing("select database_name from duckdb_databases() where not internal order by all")? }
+    if p.eat2("show", "schemas") { return listing("select database_name, schema_name, database_name = current_database() and schema_name = current_schema() as current from duckdb_schemas() where database_name not in ('system', 'temp') order by all")? }
+    if p.eat("attach") { return p.attach()? }
+    if p.eat("detach") {
+        let _ = p.eat("database")
+        let if_exists = p.eat2("if", "exists")
+        return Stmt { kind: .Detach, name: p.name_part()?, if_exists }
+    }
+    if p.eat("use") { let s = Stmt { kind: .Use, name: p.name_part()? }; if p.eat(".") { s.name = "${s.name}$SEP${p.name_part()?}" }; return s }
+    if p.eat2("drop", "schema") {
+        let if_exists = p.eat2("if", "exists")
+        let s = Stmt { kind: .DropSchema, name: p.table_name()?, if_exists }
+        s.cascade = p.end_drop()
+        return s
+    }
+    if p.is("alter") && p.is_at(1, "schema") { fail Error.new("Not implemented: ALTER SCHEMA; make a new schema, and copy the tables into it") }
     // SHOW t is DESCRIBE t.
     if p.eat("show") { return Stmt { kind: .Query, query: [p.about("describe")?] } }
     if p.eat("pragma") {
@@ -346,7 +376,8 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         p.need(")")?
         return Stmt { kind: .Query, query: [Select { items: [Item { expr: Expr.leaf(.Star) }], from: [move f] }] }
     }
-    if p.eat("checkpoint") || p.eat("vacuum") { return Stmt { kind: .Checkpoint } }
+    if p.eat("force") { if !p.is("checkpoint") { fail p.unexpected("CHECKPOINT") } }
+    if p.eat("checkpoint") || p.eat("vacuum") { let s = Stmt { kind: .Checkpoint }; if p.toks[p.i].kind is .Word | .Quoted { s.name = p.name_part()? }; return s }
     if p.eat("begin") || p.eat2("start", "transaction") {
         p.txn_word()
         let readonly = p.eat2("read", "only")
@@ -366,6 +397,12 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         let zone = p.eat2("time", "zone")
         let s = Stmt { kind: .Set, name: if zone { "timezone" } else { p.ident()? } }
         if !zone && !p.eat("to") { p.need("=")? }
+        // Both are other ways to say USE.
+        if one_of(s.name.lower(), ["schema", "search_path"]) && !(p.is("default")) {
+            let to = name_in(if p.toks[p.i].kind == .Text { p.text()? } else { p.table_name()? })
+            if p.is(",") || to.contains(",") { fail Error.new("Not implemented: a search_path with several schemas; names are looked for in the one of USE, and then in main") }
+            return Stmt { kind: .Use, name: move to, format: "set" }
+        }
         let t = p.toks[p.i]
         if t.kind is .End || p.is(";") { fail p.unexpected("a value") }
         s.value = if p.eat("-") { "-${p.toks[p.i].text}" } else { t.text.clone() }
@@ -373,6 +410,31 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         return s
     }
     fail p.unexpected("a statement such as SELECT, CREATE, INSERT or COPY")
+}
+
+/// A statement that is short for a query.
+priv fn listing(sql: str) -> Stmt fails { Error } { parse(sql)?[0].clone() }
+
+/// ATTACH [OR REPLACE] [DATABASE] [IF NOT EXISTS] 'file' [AS name] [(READ_ONLY, TYPE duckdb)].
+priv fn Parser.attach(mut p: Parser) -> Stmt fails { Error } {
+    let s = Stmt { kind: .Attach, replace: p.eat2("or", "replace") }
+    let _ = p.eat("database")
+    if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
+    s.path = p.text()?
+    if p.eat("as") { s.name = p.name_part()? }
+    if p.eat("(") {
+        loop {
+            let what = p.ident()?.lower()
+            if what == "read_only" || what == "read_write" { s.readonly = p.on_or_off() == (what == "read_only") }
+            else if what == "type" {
+                let of = if p.is_text() { p.text()? } else { p.ident()? }
+                if !one_of(of.lower(), ["duckdb", "bloodyduck"]) { fail Error.new("Not implemented: ATTACH for databases of ${of}; it opens files of BloodyDuck") }
+            } else { fail bad("Unrecognized option for attach \"$what\"; there are READ_ONLY and TYPE") }
+            if !p.eat(",") { break }
+        }
+        p.need(")")?
+    }
+    s
 }
 
 /// The word that may follow BEGIN, COMMIT and ROLLBACK, and means nothing.
@@ -394,7 +456,7 @@ priv fn Parser.sets(mut p: Parser, mut names: Vec<str>, mut exprs: Vec<Expr>) fa
         } else {
             let name = p.ident()?
             // Also `t.a = 1`.
-            if p.eat(".") { name = p.ident()? }
+            while p.eat(".") { name = p.ident()? }
             names.push(move name)
             p.need("=")?
             exprs.push(p.expr()?)
@@ -562,7 +624,13 @@ priv fn Parser.seq_options(mut p: Parser, change: bool) -> SeqDef fails { Error 
         else if change && p.eat("restart") { d.restart = true; if p.eat("with") || p.toks[p.i].kind == .Number || p.is("-") { d.restart_at = .Some(p.whole()?) } }
         else if p.eat("owned") {
             p.need("by")?
-            if p.eat("none") { d.owner = .Some([]) } else { let t = p.table_name()?; p.need(".")?; d.owner = .Some([move t, p.ident()?]) }
+            if p.eat("none") { d.owner = .Some([]) } else {
+                let own: Vec<str> = [p.ident()?]
+                while p.eat(".") { own.push(p.ident()?) }
+                let col = own.try_pop() ?? ""
+                if own.len() == 0 { fail p.unexpected("a table and a column, as in OWNED BY birds.id") }
+                d.owner = .Some([std.text.join(own, SEP), move col])
+            }
         }
         else { return d }
     }
@@ -583,6 +651,13 @@ priv fn Parser.alter_sequence(mut p: Parser) -> Stmt fails { Error } {
 pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
     if p.is("index") || (p.is("unique") && p.is_at(1, "index")) { return p.create_index()? }
     let s = Stmt { kind: .CreateTable, replace: p.eat2("or", "replace"), temp: p.eat("temp") || p.eat("temporary") }
+    if !s.temp && p.eat("schema") {
+        if s.replace { fail Error.new("Not implemented: CREATE OR REPLACE SCHEMA; use DROP SCHEMA ... CASCADE first") }
+        s.kind = .CreateSchema
+        if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
+        s.name = p.table_name()?
+        return s
+    }
     if p.is("secret") || (p.is("persistent") && p.is_at(1, "secret")) { return p.secret(move s)? }
     if p.eat("function") || p.eat("macro") { return p.create_recipe(move s)? }
     if p.eat("view") { s.kind = .CreateView } else if p.eat("sequence") { s.kind = .CreateSequence } else { p.need("table")? }
@@ -753,7 +828,7 @@ pub fn Parser.copy_stmt(mut p: Parser) -> Stmt fails { Error } {
     } else {
         s.name = p.table_name()?
         if p.is("(") { s.names = p.names()? }
-        if p.eat("to") { s.kind = .CopyTo; p.reads.push(s.name.clone()) } else { p.need("from")? }
+        if p.eat("to") { s.kind = .CopyTo; if !s.name.contains(SEP) { p.reads.push(s.name.clone()) } } else { p.need("from")? }
     }
     s.path = p.text()?
     let _ = p.eat("with")
@@ -1218,10 +1293,13 @@ pub fn Parser.table(mut p: Parser) -> From fails { Error } {
         f.at = p.i + 1
         f.name = p.ident()?
         if p.eat(".") {
-            let schema = f.name.lower()
-            if !one_of(schema, ["main", "information_schema", "pg_catalog"]) { fail Error.new("Catalog Error: there is no schema \"${f.name}\"; tables are in main") }
-            f.name = p.ident()?
-            if schema != "main" { f.schema = schema }
+            let parts: Vec<str> = [f.name.clone(), p.name_part()?]
+            if p.eat(".") { parts.push(p.name_part()?) }
+            let schema = parts[parts.len() - 2].lower()
+            if schema is "information_schema" | "pg_catalog" { f.schema = schema; f.name = parts[parts.len() - 1].clone() }
+            // Functions that are built in are in main.
+            else if p.is("(") && schema == MAIN { f.name = parts[parts.len() - 1].clone(); f.in_main = true }
+            else { f.name = std.text.join(parts, SEP) }
         }
         if p.eat("(") {
             f.kind = .Func
@@ -1229,7 +1307,7 @@ pub fn Parser.table(mut p: Parser) -> From fails { Error } {
             p.need(")")?
             f.counted = p.eat2("with", "ordinality")
         }
-        if f.kind == .Table && f.schema.len() == 0 { p.reads.push(f.name.clone()) }
+        if f.kind == .Table && f.schema.len() == 0 && !f.name.contains(SEP) { p.reads.push(f.name.clone()) }
     }
     p.alias(mut f)?
     if f.alias.len() == 0 { f.alias = move file }
@@ -1268,7 +1346,7 @@ pub fn Parser.arguments(mut p: Parser, mut f: From) fails { Error } {
 }
 
 /// The name of a file up to its first dot, which stands for the table read from it.
-priv fn stem(path: str) -> str {
+pub fn stem(path: str) -> str {
     let from: u64 = 0
     for i in 0..path.len() { if path.byte(i) == 47 { from = i + 1 } }
     let to = from
@@ -1738,7 +1816,16 @@ pub fn Parser.primary(mut p: Parser) -> Expr fails { Error } {
     if p.is("(") { return p.call(move name)? }
     if p.eat(".") {
         if p.eat("*") { return p.star(name)? }
-        return Expr.name(move name, p.ident()?)
+        let next = p.ident()?
+        // A function in a schema. Those that are built in are in main.
+        if p.is("(") && one_of(name.lower(), [MAIN, "system", "pg_catalog"]) {
+            let e = p.call(move next)?
+            if e.op == .Call && e.qual.len() == 0 && same(name, MAIN) { e.qual = MAIN.clone() }
+            return e
+        }
+        if p.is("(") { return p.call("$name$SEP$next")? }
+        if p.is(".") && p.toks[p.i + 1].kind is .Word | .Quoted && p.is_at(2, "(") { p.i += 1; return p.call("$name$SEP$next$SEP${p.ident()?}")? }
+        return Expr.name(move name, move next)
     }
     Expr.name("", move name)
 }

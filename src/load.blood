@@ -16,15 +16,15 @@ pub struct Fit {
 
 /// Rows with the columns `fields` as rows of `t`, where they are values for the columns `to`.
 pub fn fitting(db: Db, t: Table, to: Vec<u64>, fields: Vec<Field>) -> Fit needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    if fields.len() != to.len() { fail bad("table \"${t.name}\" needs ${to.len()} values but ${fields.len()} were given") }
+    if fields.len() != to.len() { fail bad("table \"${full(t.key)}\" needs ${to.len()} values but ${fields.len()} were given") }
     for i in 0..to.len() {
         let ty = t.cols[to[i]].ty.clone()
         if !can_store(fields[i].ty, ty) { fail bad("column \"${t.cols[to[i]].name}\" is ${ty.name()} but the value is ${fields[i].ty.name()}; add an explicit CAST") }
     }
-    let f = Fit { name: t.name.clone(), cols: t.cols.clone(), from: [to.find_index({ x => x == i }) for i in 0..t.cols.len()], fill: [] }
+    let f = Fit { name: full(t.key), cols: t.cols.clone(), from: [to.find_index({ x => x == i }) for i in 0..t.cols.len()], fill: [] }
     for c in mut f.cols { c.ty = c.ty.in_zone(db.zone) }
     let c = Ctx {}
-    for i in 0..t.cols.len() { f.fill.push(if f.from[i].is_some() || t.cols[i].default.len() == 0 { null_const(f.cols[i].ty) } else { coerce(bind_default(mut c, db, t.cols[i])?, f.cols[i].ty)? }) }
+    for i in 0..t.cols.len() { f.fill.push(if f.from[i].is_some() || t.cols[i].default.len() == 0 { null_const(f.cols[i].ty) } else { coerce(bind_default(mut c, db, t.near(), t.cols[i])?, f.cols[i].ty)? }) }
     f
 }
 
@@ -101,7 +101,7 @@ pub struct Loaded { pub rows: u64 = 0, groups: Vec<Chunk> = [], loose: Vec<Chunk
 /// Runs `p`, and makes its rows rows of `t`, where they are values for the columns `to`.
 pub fn load(mut db: Db, move p: Plan, t: Table, to: Vec<u64>) -> Loaded needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let fit = fitting(db, t, to, p.fields)?
-    let own: Vec<Table> = [Table { name: t.name.clone(), cols: t.cols.clone(), temp: t.temp }]
+    let own: Vec<Table> = [Table { key: t.key.clone(), cols: t.cols.clone(), temp: t.temp }]
     let out = Loaded {}
     resolve(mut p, [f.id for f in p.fields])?
     let disk = std.mem.replace(mut db.disk, .None)
@@ -111,7 +111,7 @@ pub fn load(mut db: Db, move p: Plan, t: Table, to: Vec<u64>) -> Loaded needs { 
         if !more && own[0].groups.len() == 0 { out.loose = move ready }
         else {
             load_chunks(mut own[0], move ready)
-            if !own[0].temp { put_away(mut disk, mut own)?; drop_saved(mut own) }
+            if !own[0].temp { put_away(mut disk, mut own)?; drop_saved(mut own, db.focus) }
         }
     } })
     match move std.mem.replace(mut db.disk, move disk) { .Some(d) => d.forget(), .None => {} }
@@ -121,12 +121,12 @@ pub fn load(mut db: Db, move p: Plan, t: Table, to: Vec<u64>) -> Loaded needs { 
     out
 }
 
-/// Row groups that are complete, and in memory. A last one that is part-filled stays there, so that
+/// Row groups of the tables in one database that are complete, and in memory. A last one that is part-filled stays there, so that
 /// more rows can be added to it.
-priv fn full_groups(tables: Vec<Table>) -> Vec<(u64, u64)> {
+priv fn full_groups(tables: Vec<Table>, base: str) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     for t in 0..tables.len() {
-        if tables[t].temp { continue }
+        if tables[t].temp || base_of(tables[t].key) != base { continue }
         let n = tables[t].groups.len()
         for g in 0..n { if tables[t].groups[g].cols.len() > 0 && (g + 1 < n || tables[t].groups[g].len >= GROUP_ROWS) { out.push((t, g)) } }
     }
@@ -138,7 +138,7 @@ priv fn put_away(mut disk: Option<Disk>, mut tables: Vec<Table>) needs { std.tas
     match move std.mem.replace(mut disk, .None) {
         .None => {}
         .Some(d) => {
-            let todo = [x for x in full_groups(tables) if tables[x.0].groups[x.1].places.len() == 0]
+            let todo = [x for x in full_groups(tables, d.base) if tables[x.0].groups[x.1].places.len() == 0]
             let r: Result<(), Error> = if d.readonly || todo.len() == 0 { Result.Ok(()) } else { try Files.store(mut d, mut tables, todo) }
             match move std.mem.replace(mut disk, .Some(move d)) { .Some(old) => old.forget(), .None => {} }
             passed(move r)?
@@ -172,7 +172,7 @@ pub fn Loaded.into(move r: Loaded, mut t: Table) {
 pub fn Db.release(mut db: Db) needs { std.tasks.Tasks, Files, Spill } {
     if Spill.limit() == NONE || db.disk.is_none() || (db.disk is .Some(d) && d.readonly) { return }
     let size: u64 = 0
-    for t in db.tables { if !t.temp { for g in t.groups { for c in g.cols { size += c.size() } } } }
+    for t in db.tables { if db.is_own(t) { for g in t.groups { for c in g.cols { size += c.size() } } } }
     if size <= Spill.limit() / 4 { return }
     let disk = std.mem.replace(mut db.disk, .None)
     let tables = std.mem.take(mut db.tables)
@@ -181,11 +181,12 @@ pub fn Db.release(mut db: Db) needs { std.tasks.Tasks, Files, Spill } {
     match move std.mem.replace(mut db.disk, move disk) { .Some(d) => d.forget(), .None => {} }
     db.know_blocks()
     db.see_file() catch { Error { .. } => return }
-    drop_saved(mut db.tables)
+    let base = db.focus.clone()
+    drop_saved(mut db.tables, base)
 }
 
 /// Drops complete row groups from memory if they are in the database file.
-priv fn drop_saved(mut tables: Vec<Table>) { for x in full_groups(tables) { if tables[x.0].groups[x.1].places.len() > 0 { tables[x.0].groups[x.1].cols = [] } } }
+priv fn drop_saved(mut tables: Vec<Table>, base: str) { for x in full_groups(tables, base) { if tables[x.0].groups[x.1].places.len() > 0 { tables[x.0].groups[x.1].cols = [] } } }
 
 /// After a statement or transaction that did not work out: takes back what it wrote.
 pub fn Db.trim(mut db: Db) needs { Files } {

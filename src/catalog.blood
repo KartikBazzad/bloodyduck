@@ -24,7 +24,8 @@ pub struct Chunk {
 }
 
 pub struct Table {
-    pub name: str
+    /// Its database, schema and name. See `names.blood`.
+    pub key: str
     pub cols: Vec<ColDef>
     pub groups: Vec<Chunk> = []
     /// Not empty for a view, which has no rows: its query. `cols` are what that returned at first.
@@ -50,6 +51,16 @@ pub linear struct Db {
     pub disk: Option<Disk> = .None
     /// One flag per stored block: 1 once its checksum has been verified.
     pub checked: Vec<std.sync.Atomic<u32>> = []
+    /// Which database `file`, `disk` and `checked` are of, and the others. See `names.blood`.
+    pub focus: str = ""
+    pub bases: Vec<Base>
+    /// All databases: first the one that the program was started with, and then those of ATTACH.
+    pub known: Vec<Known> = [Known {}]
+    /// USE: where names are looked for first, and where new tables go.
+    pub at_base: str = ""
+    pub at_schema: str = MAIN
+    /// Whether USE has ever named a database. See `base_schema`.
+    pub at_both: bool = false
     /// Parquet files the running statement reads.
     pub links: Vec<Link>
     /// What each `read_parquet()` of the statement reads.
@@ -115,10 +126,11 @@ pub fn Db.drop_temp(mut db: Db) {
     db.tables = move kept
 }
 
-pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty(), links: Vec.new_linear(), texts: Vec.new_linear() } }
+pub fn Db.new() -> Db { Db { tables: [], file: std.ReadMap.empty(), bases: Vec.new_linear(), links: Vec.new_linear(), texts: Vec.new_linear() } }
 
 pub fn Db.close(move db: Db) {
-    let Db { file, links, texts, disk, .. } = move db
+    let Db { file, links, texts, disk, bases, .. } = move db
+    bases.drain_with({ move b => b.close() })
     match move disk { .Some(d) => d.forget(), .None => {} }
     links.drain_with({ move k => k.close() })
     texts.drain_with({ move f => f.close() })
@@ -222,6 +234,8 @@ pub shareable service Files {
     fn map_disk(d: Disk) -> std.ReadMap from {} fails { Error }
     /// Takes back row groups in the database file that no table has. See `Disk.trim`.
     fn trim(mut d: Disk, tables: Vec<Table>)
+    /// ATTACH and DETACH. See `attach.blood`.
+    fn attach(mut db: Db, s: Stmt) -> Outcome fails { Error }
 }
 
 pub layer Files.Disk: Files needs { std.sys.Fs, std.tasks.Tasks } {
@@ -256,6 +270,7 @@ pub layer Files.Disk: Files needs { std.sys.Fs, std.tasks.Tasks } {
     fn store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) fails { Error } { d.store(mut tables, todo)? }
     fn map_disk(d: Disk) -> std.ReadMap fails { Error } { d.map()? }
     fn trim(mut d: Disk, tables: Vec<Table>) { d.trim(tables) }
+    fn attach(mut db: Db, s: Stmt) -> Outcome fails { Error } { change_attached(mut db, s)? }
 }
 
 priv fn why(k: std.sys.IoKind) -> str {
@@ -286,6 +301,7 @@ pub layer Files.None: Files {
     fn store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) fails { Error } { fail Error.new(NO_FILES.clone()) }
     fn map_disk(d: Disk) -> std.ReadMap fails { Error } { fail Error.new(NO_FILES.clone()) }
     fn trim(mut d: Disk, tables: Vec<Table>) {}
+    fn attach(mut db: Db, s: Stmt) -> Outcome fails { Error } { attach_memory(mut db, s)? }
 }
 
 pub fn Table.rows(t: Table) -> u64 {
@@ -294,16 +310,15 @@ pub fn Table.rows(t: Table) -> u64 {
     n
 }
 
-pub fn Db.find(db: Db, name: str) -> Option<u64> {
-    for i in 0..db.tables.len() { if same(db.tables[i].name, name) && db.tables[i].is_seen() { return .Some(i) } }
-    .None
-}
+/// The table or view that a statement means by `name`. A key finds exactly that one.
+pub fn Db.find(db: Db, name: str) -> Option<u64> { db.seek("", name, { t => t.is_seen() }) }
 
 /// The place of a table that can be changed, so not of a view.
 pub fn Db.need(db: Db, name: str) -> u64 fails { Error } {
-    if db.find(name) is .Some(i) && db.tables[i].view.len() > 0 { fail Error.new("Catalog Error: \"$name\" is a view, not a table") }
-    if db.find(name).is_none() && db.find_given(name).is_some() { fail Error.new("Catalog Error: \"$name\" is a table of your program, which SQL cannot change; CREATE TABLE copy AS FROM ${quoted(name)} makes one that it can") }
-    db.find(name) ?? fail Error.new("Catalog Error: table \"$name\" does not exist")
+    if db.find(name) is .Some(i) && db.tables[i].view.len() > 0 { fail Error.new("Catalog Error: \"${full(name)}\" is a view, not a table") }
+    if db.find(name).is_none() && db.find_given(name).is_some() { fail Error.new("Catalog Error: \"$name\" is a table of your program, which SQL cannot change; CREATE TABLE copy AS FROM ${written(name)} makes one that it can") }
+    db.clear_name(name)?
+    db.find(name) ?? fail db.not_there("table", name)
 }
 
 /// Distinct texts in a sample of `c`, or 0 when most of the sample is distinct.

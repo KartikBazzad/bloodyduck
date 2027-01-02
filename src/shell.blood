@@ -128,10 +128,12 @@ priv fn Console.lines_up(c: Console, rows: u64, cols: u64) -> u64 {
 priv fn Console.offer(mut c: Console, db: Db) needs { std.os.Libc, std.sys.Stdio } {
     let names: Vec<str> = []
     for t in db.tables {
-        if t.index is .Some(x) { if x.made { names.push(t.name.clone()) }; continue }
-        names.push(t.name.clone())
+        if t.index is .Some(x) { if x.made { names.push(t.label()) }; continue }
+        if t.is_schema() { names.push(schema_of(t.key)); continue }
+        names.push(t.label())
         for col in t.cols { names.push(col.name.clone()) }
     }
+    for k in db.known { if k.key.len() > 0 { names.push(k.name.clone()) } }
     // Names that need quotes would not work as they are.
     names.retain({ w => is_plain_name(w) })
     let choices = c.edit.complete(names)

@@ -39,11 +39,13 @@ priv fn run_all(mut db: Db, sql: str) -> str needs { std.tasks.Tasks, Files, Spi
 }
 
 /// The answer to a query as text, or the error that prevented it.
-priv fn answer(sql: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn answer(sql: str) -> str needs { std.sys.Fs, std.tasks.Tasks } { answer_in(FILE, sql) }
+
+priv fn answer_in(path: str, sql: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let db = Db.new()
     let out = ""
     try {
-        let d = open_disk(FILE, false, mut db)?
+        let d = open_disk(path, false, mut db)?
         try { provide { Files.None, Spill.None } { out = run_all(mut db, sql)? } } catch { Error { msg } => out = msg }
         d.close()
     } catch { Error { msg } => out = msg }
@@ -333,6 +335,54 @@ test "a failed write is reported and leaves a version that still works" {
         }
         dbg(failures)
         assert failures > 3
+    }
+}
+
+// ---------------------------------------------------------------- two files at once
+
+priv const OTHER: str = "data/other.bdb"
+
+/// Runs statements with a second file attached, as the shell does when somebody types them.
+priv fn attached(sql: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let db = Db.new()
+    let r: Result<(), Error> = try {
+        provide { Files.Disk, Spill.None } {
+            open_main(mut db, FILE, false)?
+            for s in parse("attach '$OTHER' as other; $sql")? {
+                if db.target(s)? is .Some(to) { db.aim(to) }
+                if s.kind == .Commit { write_db(mut db, .Commit)? } else { let _ = run_stmt(mut db, s)? }
+            }
+        }
+    }
+    close_files(mut db)
+    db.close()
+    passed(move r)?
+}
+
+priv const TWO_COMMITS: str = "begin; insert into other.t select id + 3000, 'new' from t where id < 2000; create table other.u as select 1 as one; commit; begin; insert into t select range + 3000, 'new' from range(2000); create table u as select 1 as one; commit"
+
+layer TwoFiles: std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(""))?
+        before(.Change) catch { Error { msg } => fail as_io(Error { msg }) }
+        attached("begin; create table other.t as from t; commit") catch { Error { msg } => fail as_io(Error { msg }) }
+    }
+    fn run() fails { std.sys.IoError } { attached(TWO_COMMITS) catch { Error { msg } => fail as_io(Error { msg }) } }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let first = answer_in(OTHER, COUNT_SQL)
+        let whole = (first == NEW && answer_in(OTHER, "select * from u") == "[\"1\"]") || (first == OLD && answer_in(OTHER, "select * from u") == "Catalog Error: table \"u\" does not exist")
+        // Each file has all or nothing, and the second one only changes when the first one is safe.
+        intact(.Change) && whole && (first == NEW || answer(COUNT_SQL) == OLD)
+    }
+}
+
+test "a power cut while one of two files is saved leaves each as it was or as it should be" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        provide { TwoFiles } {
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.passed() && s.edges() > 6
+        }
     }
 }
 

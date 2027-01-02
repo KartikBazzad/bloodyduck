@@ -111,7 +111,7 @@ def main():
             name, setup, q = j
             if not stored: return check(name, setup + q, may_fail="error" in name)
             # Those that change something get a copy of the file to do it in.
-            db, change = files[setup], re.search(r"^\s*(create|insert|update|delete|merge|with|truncate|alter|drop|begin|start|copy|set)\b|nextval", q, re.I | re.M)
+            db, change = files[setup], re.search(r"^\s*(create|insert|update|delete|merge|with|truncate|alter|drop|begin|start|copy|set|use)\b|nextval", q, re.I | re.M)
             if change: db = shutil.copy(db, f"{db}.{name}")
             try: return check(name, setup + q, db, may_fail="error" in name, ours_sql="".join(re.findall(r"^set .*\n", setup, re.M)) + q, write=bool(change))
             finally:

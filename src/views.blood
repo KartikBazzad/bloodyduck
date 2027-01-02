@@ -14,8 +14,24 @@ pub struct Opening {
     next: u64 = 0
     /// How many calls of functions were opened, see `recipes.blood`.
     calls: u64 = 0
-    /// Something asks a sequence for a number.
-    draws: bool = false
+    /// The databases with sequences that something asks for a number.
+    draws: Vec<str> = []
+    /// Where the names are meant from, as in `Db.places`: inside of a view it is where that is.
+    near: str = ""
+    /// Where else they are looked for: inside of a function it is where that is. Like in DuckDB, names in a function are first
+    /// those that whoever calls it would mean.
+    also: str = ""
+}
+
+/// What a name means at this place in a statement.
+pub fn Db.seek_from(db: Db, o: Opening, name: str, f: Table -> bool) -> Option<u64> {
+    let at = db.seek(o.near, name, f)
+    if at.is_none() && o.also.len() > 0 { db.seek(o.also, name, f) } else { at }
+}
+
+/// The function that a call in a statement means, if it is one that was made with SQL.
+priv fn Db.recipe_from(db: Db, o: Opening, name: str, in_main: bool) -> Option<u64> {
+    if db.tables.any({ t => t.is_recipe() }) { db.seek_from(o, if in_main { "$MAIN$SEP$name" } else { name }, { t => t.is_recipe() }) } else { .None }
 }
 
 /// Whether there are views or functions written in SQL.
@@ -24,6 +40,7 @@ pub fn Db.has_views(db: Db) -> bool { db.extras.len() > 0 || db.tables.any({ t =
 /// Puts the queries of views in the place of their names.
 pub fn open_views(mut s: Stmt, db: Db) fails { Error } {
     let o = Opening {}
+    if s.kind is .CreateView | .CreateFunction { o.near = near_of(db.place(s.name, s.temp)?) }
     open_all(mut s, db, mut o)?
 }
 
@@ -34,7 +51,7 @@ pub fn open_all(mut s: Stmt, db: Db, mut o: Opening) fails { Error } {
     for i in mut s.returning { open_expr(mut i.expr, db, mut o)? }
     for c in mut s.conflict { for e in mut c.exprs { open_expr(mut e, db, mut o)? }; for e in mut c.filter { open_expr(mut e, db, mut o)? } }
     for w in mut s.whens { for e in mut w.cond { open_expr(mut e, db, mut o)? }; for e in mut w.exprs { open_expr(mut e, db, mut o)? } }
-    if s.kind == .CreateView && o.seen.any({ v => same(v, s.name) }) { fail bad("the view \"${s.name}\" would read itself") }
+    if s.kind == .CreateView { let key = db.place(s.name, s.temp)?; if o.seen.any({ v => same(v, key) }) { fail bad("the view \"${full(key)}\" would read itself") } }
 }
 
 pub fn open_select(mut q: Select, db: Db, mut o: Opening) fails { Error } {
@@ -65,8 +82,8 @@ pub fn open_expr(mut e: Expr, db: Db, mut o: Opening) fails { Error } {
     for a in mut e.args { open_expr(mut a, db, mut o)? }
     for a in mut e.part { open_expr(mut a, db, mut o)? }
     for x in mut e.order { open_expr(mut x.expr, db, mut o)? }
-    if e.op == .Call && (e.text == "nextval" || e.text == "setval") { o.draws = true }
-    if e.op is .Call | .Window && db.find_recipe(e.text) is .Some(at) { open_call(mut e, db, at, mut o)? }
+    if e.op == .Call && one_of(e.text, SEQ_CALLS) { open_sequence(mut e, db, mut o)? }
+    if e.op is .Call | .Window && db.recipe_from(o, e.text, e.op == .Call && e.qual == MAIN) is .Some(at) { open_call(mut e, db, at, mut o)? }
 }
 
 priv fn open_from(mut f: From, db: Db, mut o: Opening) fails { Error } {
@@ -78,18 +95,31 @@ priv fn open_from(mut f: From, db: Db, mut o: Opening) fails { Error } {
     for e in mut f.args { open_expr(mut e, db, mut o)? }
     for x in mut f.opts { open_expr(mut x.1, db, mut o)? }
     if f.bare && db.reader_of(f.args[0].text) is .Some(n) { f.name = n.clone() }
-    if f.kind == .Func && f.schema.len() == 0 && db.find_recipe(f.name) is .Some(at) { open_table_call(mut f, db, at, mut o)?; return }
+    if f.kind == .Func && f.schema.len() == 0 && db.recipe_from(o, f.name, f.in_main) is .Some(at) { open_table_call(mut f, db, at, mut o)?; return }
     if f.kind != .Table || f.schema.len() > 0 || o.ctes.any({ n => same(n, f.name) }) { return }
-    let .Some(at) = db.find(f.name) else { return }
+    if o.near.len() == 0 { db.clear_name(f.name)? }
+    let inside = o.near.len() > 0 && !o.near.starts_with(TEMP_BASE)
+    let .Some(at) = db.seek_from(o, f.name, { t => t.is_seen() }) else {
+        // Whoever uses the view may have another table of this name.
+        if inside && db.find(f.name).is_some() { f.name = if f.name.contains(SEP) { "${name_parts(o.near)[0]}$SEP${f.name}" } else { "${o.near}$SEP${f.name}" } }
+        return
+    }
+    let key = db.tables[at].key.clone()
+    if inside || (o.also.len() > 0 && db.find(f.name) != .Some(at)) { f.name = key.clone() }
     if db.tables[at].view.len() == 0 { return }
-    if o.within.any({ v => same(v, f.name) }) { fail bad("the view \"${f.name}\" reads itself") }
+    f.name = key.clone()
+    if o.within.any({ v => same(v, key) }) { fail bad("the view \"${full(key)}\" reads itself") }
     let q = parse(db.tables[at].view)?[0].query[0].clone()
     o.next += 1
     let shift = std.mem.replace(mut o.shift, o.next << 32)
     let ctes = std.mem.take(mut o.ctes)
-    o.within.push(f.name.clone())
-    o.seen.push(f.name.clone())
+    o.within.push(key.clone())
+    o.seen.push(key)
+    let near = std.mem.replace(mut o.near, db.tables[at].near())
+    let also = std.mem.take(mut o.also)
     open_select(mut q, db, mut o)?
+    o.near = move near
+    o.also = move also
     let _ = o.within.try_pop()
     o.ctes = move ctes
     o.shift = shift
@@ -99,12 +129,12 @@ priv fn open_from(mut f: From, db: Db, mut o: Opening) fails { Error } {
 }
 
 /// A new view. `fields` are what its query returns.
-pub fn view_of(s: Stmt, fields: Vec<Field>) -> Table fails { Error } {
+pub fn view_of(key: str, s: Stmt, fields: Vec<Field>) -> Table fails { Error } {
     let shown = [f.clone() for f in fields if !f.virt]
-    if s.names.len() > shown.len() { fail bad("the view \"${s.name}\" has ${shown.len()} columns but ${s.names.len()} names were given") }
-    let t = Table { name: s.name.clone(), cols: columns_of(shown), view: s.text.clone(), temp: s.temp }
+    if s.names.len() > shown.len() { fail bad("the view \"${full(key)}\" has ${shown.len()} columns but ${s.names.len()} names were given") }
+    let t = Table { key: key.clone(), cols: columns_of(shown), view: s.text.clone(), temp: s.temp }
     if s.names.len() > 0 {
-        t.view = "SELECT * FROM (${s.text}) AS ${quoted(s.name)}(${std.text.join([quoted(n) for n in s.names], ", ")})"
+        t.view = "SELECT * FROM (${s.text}) AS ${quoted(label_of(key))}(${std.text.join([quoted(n) for n in s.names], ", ")})"
         for i in 0..s.names.len() { t.cols[i].name = s.names[i].clone() }
     }
     t

@@ -1,0 +1,228 @@
+namespace bloodyduck
+
+// Databases and schemas: which table a name means.
+//
+// Every table has a key, which is its database, its schema and its name. Only keys are compared, so that tables of the same
+// name in two places are never mixed up, and only the last part is shown. A statement gives a name with up to two things
+// in front of it, and `keys_for` says which keys that can mean, the first one that exists first.
+//
+// The database that the program was started with has no name in a key, as its name is that of its file, which can change.
+// Temporary tables are in a database of their own.
+
+/// What stands between the parts of a key. Names cannot have it.
+pub const SEP: str = "\u{1f}"
+pub const TEMP_BASE: str = "temp"
+pub const MAIN: str = "main"
+
+/// Another database than the one that `db.file`, `db.disk` and `db.checked` are of at the moment. See `Db.aim`.
+pub linear struct Base { name: str, file: std.ReadMap, disk: Option<Disk>, checked: Vec<std.sync.Atomic<u32>> }
+
+/// For one that nobody can use any more.
+pub fn Base.close(move b: Base) {
+    let Base { file, disk, .. } = move b
+    match move disk { .Some(d) => d.forget(), .None => {} }
+    file.close() catch { std.os.Errno { .. } => {} }
+}
+
+/// What is known about a database. `key` is its name in keys.
+pub struct Known { pub key: str = "", pub name: str = "memory", pub path: str = "", pub readonly: bool = false }
+
+pub fn key_of(base: str, schema: str, name: str) -> str { "$base$SEP$schema$SEP$name" }
+
+/// A name as a statement has it, in its parts.
+pub fn name_parts(name: str) -> Vec<str> { [x.clone() for x in name.split(SEP)] }
+
+/// Only the name of a table, without what is in front.
+pub fn label_of(key: str) -> str { let p = name_parts(key); p[p.len() - 1].clone() }
+
+pub fn base_of(key: str) -> str { let p = name_parts(key); if p.len() == 3 { p[0].clone() } else { "" } }
+
+pub fn schema_of(key: str) -> str { let p = name_parts(key); if p.len() > 1 { p[p.len() - 2].clone() } else { MAIN } }
+
+/// The key of something else that is next to it.
+pub fn beside(key: str, name: str) -> str { key_of(base_of(key), schema_of(key), name) }
+
+/// Where a table is, for names that are meant from there: the key without the name.
+pub fn near_of(key: str) -> str { "${base_of(key)}$SEP${schema_of(key)}" }
+
+pub fn Table.label(t: Table) -> str { label_of(t.key) }
+
+pub fn Table.near(t: Table) -> str { near_of(t.key) }
+
+/// An entry that only says that a schema is there. Every other table in it has one before it, unless the schema is main.
+pub fn Table.is_schema(t: Table) -> bool { t.key.ends_with(SEP) }
+
+/// A name for a message, with what one needs to know about where it is.
+pub fn full(name: str) -> str {
+    let p = name_parts(name)
+    if p.len() == 3 && (p[0].len() == 0 || p[0] == TEMP_BASE) { let _ = p.try_remove(0); if p[0] == MAIN { let _ = p.try_remove(0) } }
+    else if p.len() == 3 && p[1] == MAIN { let _ = p.try_remove(1) }
+    std.text.join([x.clone() for x in p if x.len() > 0], ".")
+}
+
+/// The same as SQL needs it.
+pub fn written(name: str) -> str { std.text.join([quoted(x) for x in shown_parts(name)], ".") }
+
+/// The name as SQL needs it inside of the database where it is.
+pub fn in_schema(key: str) -> str { if same(schema_of(key), MAIN) { quoted(label_of(key)) } else { "${quoted(schema_of(key))}.${quoted(label_of(key))}" } }
+
+priv fn shown_parts(name: str) -> Vec<str> {
+    let p = name_parts(name)
+    if p.len() == 3 && (p[0].len() == 0 || p[0] == TEMP_BASE || p[1] == MAIN) {
+        if p[1] == MAIN { let _ = p.try_remove(1) }
+        if p[0].len() == 0 || p[0] == TEMP_BASE { let _ = p.try_remove(0) }
+    }
+    p
+}
+
+/// A name that is given as a text, such as 'raw.birds' or '"My table"'.
+pub fn name_in(text: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(text.trim())
+    let own: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '"' {
+            i += 1
+            while i < b.len() && !(b[i] == '"' && !(i + 1 < b.len() && b[i + 1] == '"')) { if b[i] == '"' { i += 1 }; own.push(b[i]); i += 1 }
+        } else if b[i] == '.' { out.push(std.text.from_utf8_lossy(own)); out.push(SEP); own.clear() } else { own.push(b[i]) }
+        i += 1
+    }
+    out.push(std.text.from_utf8_lossy(own))
+    out
+}
+
+test "names in texts" {
+    assert name_in("raw.birds") == "raw${SEP}birds" && name_in("\"a.b\".\"c\"\"d\"") == "a.b${SEP}c\"d" && name_in(" t ") == "t"
+    assert full(key_of("", "main", "t")) == "t" && full(key_of("", "raw", "t")) == "raw.t" && full(key_of("two", "main", "t")) == "two.t"
+    assert full(key_of("two", "raw", "t")) == "two.raw.t" && full("raw${SEP}t") == "raw.t" && written(key_of("", "my raw", "T")) == "\"my raw\".\"T\""
+}
+
+// ---------------------------------------------------------------- what a name means
+
+/// The key of a database with this name.
+pub fn Db.base_called(db: Db, name: str) -> Option<str> {
+    for k in db.known { if same(k.name, name) { return .Some(k.key.clone()) } }
+    if same(name, TEMP_BASE) { .Some(TEMP_BASE) } else { .None }
+}
+
+/// The name of the database that a key is in.
+pub fn Db.base_title(db: Db, key: str) -> str {
+    let b = base_of(key)
+    for k in db.known { if k.key == b { return k.name.clone() } }
+    b
+}
+
+pub fn Db.has_schema(db: Db, base: str, schema: str) -> bool {
+    let key = key_of(base, schema, "")
+    same(schema, MAIN) || db.tables.any({ t => same(t.key, key) })
+}
+
+/// Where a name without anything in front of it is looked for, if it is said in `near`, or by the user if that is empty.
+pub fn Db.places(db: Db, near: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let own = if near.len() > 0 && !near.starts_with(TEMP_BASE) { near.clone() } else { out.push("$TEMP_BASE$SEP$MAIN"); "${db.at_base}$SEP${db.at_schema}" }
+    let main = "${name_parts(own)[0]}$SEP$MAIN"
+    out.push(own.clone())
+    if own != main { out.push(move main) }
+    // A view that is saved can be of a temporary table, as long as that is there.
+    if out[0] != "$TEMP_BASE$SEP$MAIN" { out.push("$TEMP_BASE$SEP$MAIN") }
+    out
+}
+
+/// The schema that a name with only the database that is used in front means. Like DuckDB, this is main
+/// until a USE has named a database, and the schema that is used from then on.
+priv fn Db.base_schema(db: Db) -> str { if db.at_both { db.at_schema.clone() } else { MAIN } }
+
+/// The keys that a name can mean.
+priv fn Db.keys_for(db: Db, near: str, name: str) -> Vec<str> {
+    let p = name_parts(name)
+    if p.len() > 3 { return [] }
+    if p.len() == 3 { return if p[0].len() == 0 { [name.clone()] } else if db.base_called(p[0]) is .Some(b) { [key_of(b, p[1], p[2])] } else { [name.clone()] } }
+    if p.len() == 1 { return ["$x$SEP$name" for x in db.places(near)] }
+    let out: Vec<str> = []
+    let own = near.len() > 0 && !near.starts_with(TEMP_BASE)
+    let (here, schema) = if own { let n = name_parts(near); (n[0].clone(), n[1].clone()) } else { (db.at_base.clone(), db.base_schema()) }
+    if db.has_schema(here, p[0]) { out.push(key_of(here, p[0], p[1])) }
+    if db.base_called(p[0]) is .Some(b) {
+        if b == here && schema != MAIN { out.push(key_of(b, schema, p[1])) }
+        if b != here || schema == MAIN || own { out.push(key_of(b, MAIN, p[1])) }
+    }
+    out
+}
+
+/// The place in `tables` of the first one that `name` can mean and that `f` takes.
+pub fn Db.seek(db: Db, near: str, name: str, f: Table -> bool) -> Option<u64> {
+    for k in db.keys_for(near, name) { for i in 0..db.tables.len() { if same(db.tables[i].key, k) && f(db.tables[i]) { return .Some(i) } } }
+    .None
+}
+
+/// Fails if the first part of `name` is both a schema and a database.
+pub fn Db.clear_name(db: Db, name: str) fails { Error } {
+    let p = name_parts(name)
+    if p.len() == 2 && db.has_schema(db.at_base, p[0]) && db.base_called(p[0]) is .Some(b) && !(same(p[0], MAIN)) {
+        fail bad("Ambiguous reference to catalog or schema \"${p[0]}\" - use a fully qualified path like '${quoted(db.base_title(key_of(db.at_base, MAIN, "")))}.${quoted(p[0])}' or '${quoted(db.base_title(key_of(b, MAIN, "")))}.main'")
+    }
+}
+
+/// Why nothing is called `name`: what is in front of it may not exist either. `what` is a table, a view and so on.
+pub fn Db.not_there(db: Db, what: str, name: str) -> Error {
+    let p = name_parts(name)
+    if p.len() == 2 && db.keys_for("", name).len() == 0 { return Error.new("Catalog Error: $what \"${full(name)}\" does not exist, because there is no schema or database \"${p[0]}\"") }
+    if p.len() == 3 {
+        let b = if p[0].len() == 0 { Option<str>.Some("") } else { db.base_called(p[0]) }
+        let .Some(own) = b else { return Error.new("Catalog Error: $what \"${full(name)}\" does not exist, because there is no database \"${p[0]}\"") }
+        if !db.has_schema(own, p[1]) { return Error.new("Catalog Error: $what \"${full(name)}\" does not exist, because there is no schema \"${p[1]}\" in it") }
+    }
+    Error.new("Catalog Error: $what \"${full(name)}\" does not exist")
+}
+
+/// The key that something new with this name gets.
+pub fn Db.place(db: Db, name: str, temp: bool) -> str fails { Error } {
+    let p = name_parts(name)
+    db.clear_name(name)?
+    let key = if p.len() == 1 { key_of(if temp { TEMP_BASE } else { db.at_base }, if temp { MAIN } else { db.at_schema }, name) } else if p.len() == 3 {
+        let b = if p[0].len() == 0 { Option<str>.Some("") } else { db.base_called(p[0]) }
+        key_of(b ?? fail Error.new("Catalog Error: there is no database \"${p[0]}\""), p[1], p[2])
+    } else if db.has_schema(if temp { TEMP_BASE } else { db.at_base }, p[0]) { key_of(if temp { TEMP_BASE } else { db.at_base }, p[0], p[1]) }
+    else if db.base_called(p[0]) is .Some(b) { key_of(b, if b == db.at_base && !temp { db.base_schema() } else { MAIN }, p[1]) }
+    else { fail Error.new("Catalog Error: Schema with name ${p[0]} does not exist!") }
+    let (base, schema) = (base_of(key), schema_of(key))
+    if !db.has_schema(base, schema) { fail Error.new("Catalog Error: Schema with name $schema does not exist!") }
+    if temp && base != TEMP_BASE { fail Error.new("Catalog Error: temporary tables are not in a schema; leave out \"${full(near_of(key))}\"") }
+    if !temp && base == TEMP_BASE { fail Error.new("Catalog Error: only CREATE TEMP makes something in \"temp\"") }
+    // As the schema was written when it was made.
+    for t in db.tables { if t.is_schema() && same(t.key, key_of(base, schema, "")) { return key_of(base, schema_of(t.key), label_of(key)) } }
+    if same(schema, MAIN) { key_of(base, MAIN, label_of(key)) } else { key }
+}
+
+// ---------------------------------------------------------------- several files
+
+/// Brings a database to the front: `db.file`, `db.disk` and `db.checked` are its own from now on. Everything that writes
+/// works on these, as only one database changes at a time.
+pub fn Db.aim(mut db: Db, base: str) {
+    if base == db.focus || base == TEMP_BASE { return }
+    let i = NONE
+    for k in 0..db.bases.len_linear() { if db.bases.view_linear()[k].name == base { i = k } }
+    if i == NONE { return }
+    std.mem.swap(mut db.file, mut db.bases[i].file)
+    std.mem.swap(mut db.disk, mut db.bases[i].disk)
+    std.mem.swap(mut db.checked, mut db.bases[i].checked)
+    db.bases[i].name = std.mem.replace(mut db.focus, base.clone())
+}
+
+/// Whether a table is saved in the file that is in front.
+pub fn Db.is_own(db: Db, t: Table) -> bool { !t.temp && base_of(t.key) == db.focus }
+
+/// The bytes of the file that the rows of `t` are in, and which of its blocks were checked.
+pub fn Db.bytes_of(db: Db, t: Table) -> [u8] {
+    let b = base_of(t.key)
+    if b != db.focus { let all = db.bases.view_linear(); for i in 0..all.len() { if all[i].name == b { return all[i].file.view_of() } } }
+    db.file.view_of()
+}
+
+pub fn Db.flags_of(db: Db, t: Table) -> [std.sync.Atomic<u32>] {
+    let b = base_of(t.key)
+    if b != db.focus { let all = db.bases.view_linear(); for i in 0..all.len() { if all[i].name == b { return all[i].checked } } }
+    db.checked
+}

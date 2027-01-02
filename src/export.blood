@@ -79,7 +79,7 @@ pub fn copy_to(db: Db, q: Select, s: Stmt) -> u64 needs { std.tasks.Tasks, Files
     let delim = s.delim ?? ','
     let rows: u64 = 0
     // Rows for Parquet wait here until there are enough for a row group.
-    let t = Table { name: "", cols: [ColDef { name: f.name.clone(), ty: f.ty.stored() } for f in fields] }
+    let t = Table { key: "", cols: [ColDef { name: f.name.clone(), ty: f.ty.stored() } for f in fields] }
     let pq = PqFile { cols: t.cols.clone() }
     let most = at_once()
     let out: Option<OutFile> = .None

@@ -17,6 +17,8 @@ const MORE_MAGIC: u64 = 4048789164816417858
 const KEY_MAGIC: u64 = 4120846758854345794
 /// "BDUCK00A", with a CHECK, a foreign key or a sequence in it. An older program would not keep to them.
 const RULE_MAGIC: u64 = 4697307511157769282
+/// "BDUCK00B", with something in a schema other than main.
+const SPACE_MAGIC: u64 = 4769365105195697218
 const OLD_MAGIC: u64 = 3544386006550922306
 const SLOT: u64 = 4096
 /// Where the blocks begin, after the two header slots.
@@ -29,6 +31,8 @@ const FRESH: u64 = NONE - 2
 /// See `share.blood`.
 pub linear struct Disk {
     path: str
+    /// The name of its database in keys. See `names.blood`.
+    base: str = ""
     fd: std.os.Fd
     version: u64
     end: u64
@@ -54,7 +58,7 @@ priv fn io_error(path: str, what: str) -> Error { Error.new("IO Error: cannot $w
 /// Read-only files must exist already.
 pub fn open_disk(path: str, readonly: bool, mut db: Db) -> Disk needs { std.sys.Fs } fails { Error } {
     let fd = open_disk_file(path, readonly)?
-    let disk = Disk { path: path.clone(), fd, version: 0, end: START, readonly }
+    let disk = Disk { path: path.clone(), base: db.focus.clone(), fd, version: 0, end: START, readonly }
     try { let _ = disk.look(mut db)? } catch { Error { msg } => { disk.close(); fail Error { msg } } }
     disk
 }
@@ -105,6 +109,9 @@ pub fn Disk.newest(d: Disk) -> Option<Newest> needs { std.sys.Fs } fails { Error
     .Some(newest_head(tops, d.path)?)
 }
 
+/// Whether the rows of `t` are in this file.
+pub fn Disk.owns(d: Disk, t: Table) -> bool { !t.temp && base_of(t.key) == d.base }
+
 /// Gives back rows of a statement that never ended. Only whoever holds the lock may do that.
 pub fn Disk.tidy(d: Disk) needs { std.sys.Fs } {
     let size = std.sys.Fs.size(d.fd) catch { std.sys.IoError { .. } => return }
@@ -118,7 +125,7 @@ priv fn Disk.cut(d: Disk) needs { std.sys.Fs } { std.sys.Fs.truncate(d.fd, d.end
 pub fn Disk.trim(mut d: Disk, tables: Vec<Table>) needs { std.sys.Fs } {
     if d.end <= d.fixed { return }
     let end = d.fixed
-    for t in tables { for g in t.groups { for p in g.places { end = std.num.max(end, p.at + p.size) } } }
+    for t in tables { if d.owns(t) { for g in t.groups { for p in g.places { end = std.num.max(end, p.at + p.size) } } } }
     if end < d.end { d.end = end; d.cut() }
 }
 
@@ -147,7 +154,7 @@ priv fn newest_head(tops: Vec<Vec<u8>>, name: str) -> Newest fails { Error } {
     for h in tops {
         let magic = std.bytes.load_u64_le(h, 0)
         // The last character counts up with the format.
-        let known = [MAGIC, NEW_MAGIC, LIST_MAGIC, STRUCT_MAGIC, JSON_MAGIC, LONG_MAGIC, MORE_MAGIC, KEY_MAGIC, RULE_MAGIC, OLD_MAGIC].any({ m => m == magic })
+        let known = [MAGIC, NEW_MAGIC, LIST_MAGIC, STRUCT_MAGIC, JSON_MAGIC, LONG_MAGIC, MORE_MAGIC, KEY_MAGIC, RULE_MAGIC, SPACE_MAGIC, OLD_MAGIC].any({ m => m == magic })
         // "BDUCK" and another number.
         if !known && magic & 0xffffffffff == MAGIC & 0xffffffffff { newer = true }
         if !known || std.bytes.load_u64_le(h, 40) != std.hash.crc32c(h[0..40]).to_u64() { continue }
@@ -167,17 +174,17 @@ priv fn newest_head(tops: Vec<Vec<u8>>, name: str) -> Newest fails { Error } {
     Newest { version, at, len, crc, old, more, keyed, ruled }
 }
 
-/// Loads the catalog that `h` points at. Temporary tables stay. If the tables come from an earlier version of the
+/// Loads the catalog that `h` points at, of the database in front. Everything else stays. If the tables come from an earlier version of the
 /// `same` file, blocks that were checked and rows that were decoded are not looked at again.
 priv fn Db.read_catalog(mut db: Db, h: Newest, same: bool, name: str) fails { Error } {
     let file = db.file.view_of()
     let Newest { at, len, crc, more, keyed, ruled, .. } = h
     if at > file.len() || len > file.len() - at || std.hash.crc32c(file[at..at + len]).to_u64() != crc { fail broken() }
     let blocks: u64 = 0
-    let tables = parse_catalog(file[at..at + len], more, keyed, ruled, mut blocks)?
+    let tables = parse_catalog(file[at..at + len], db.focus, more, keyed, ruled, mut blocks)?
     let was: Map<u64, (u32, u32)> = Map.new()
     let loose: Map<u64, (Vec<Place>, Vec<Column>)> = Map.new()
-    if same { for t in db.tables { if !t.temp { for g in t.groups {
+    if same { for t in db.tables { if db.is_own(t) { for g in t.groups {
         for p in g.places { if p.id < db.checked.len() && db.checked[p.id].load(.Relaxed) == 1 { let _ = was.insert(p.at, (p.size.to_u32(), p.crc)) } }
         if g.places.len() > 0 && g.cols.len() == g.places.len() { let _ = loose.insert(g.places[0].at, (g.places.clone(), g.cols.clone())) }
     } } } }
@@ -194,15 +201,20 @@ priv fn Db.read_catalog(mut db: Db, h: Newest, same: bool, name: str) fails { Er
         for i in 0..t.cols.len() { cols.push(t.groups[n - 1].load(file, db.checked, i, t.cols[i].ty)?.arg().to_column()) }
         t.groups[n - 1].cols = move cols
     }
-    for t in std.mem.take(mut db.tables) { if t.temp { tables.push(t.clone()) } }
-    db.tables = move tables
+    // They take the place of what was there.
+    let old = std.mem.take(mut db.tables)
+    let first = old.find_index({ t => db.is_own(t) }) ?? (if db.focus.len() == 0 { 0 } else { old.len() })
+    for i in 0..first { db.tables.push(old[i].clone()) }
+    db.tables.append_move(move tables)
+    for i in first..old.len() { if !db.is_own(old[i]) { db.tables.push(old[i].clone()) } }
 }
 
 /// The whole database as the bytes of a fresh file.
 pub fn Db.to_image(mut db: Db) -> Vec<u8> {
+    db.aim("")
     let out = Vec.filled<u8>(START, 0)
     for t in 0..db.tables.len() {
-        if db.tables[t].temp { continue }
+        if !db.is_own(db.tables[t]) { continue }
         for g in 0..db.tables[t].groups.len() {
             let c = db.tables[t].groups[g].clone()
             let places: Vec<Place> = []
@@ -231,7 +243,7 @@ pub fn Db.to_image(mut db: Db) -> Vec<u8> {
 /// Writes everything that is not on disk yet, then switches the header to the new catalog.
 pub fn Disk.save(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let live: u64 = 0
-    for t in db.tables { for g in t.groups { for p in g.places { live += p.size } } }
+    for t in db.tables { if db.is_own(t) { for g in t.groups { for p in g.places { live += p.size } } } }
     if d.old && !d.readonly { d.compact(mut db)?; return }
     if !d.readonly && d.end > 33554432 && live * 2 < d.end { d.compact(mut db)?; return }
     if d.version == 0 { d.create(mut db)?; return }
@@ -270,7 +282,7 @@ priv fn Disk.create(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
         d.fixed = START
         d.sure = START
         d.doubt = NONE
-        for t in mut db.tables { for g in mut t.groups { g.places = [] } }
+        for t in mut db.tables { if d.owns(t) { for g in mut t.groups { g.places = [] } } }
         fail Error { msg }
     } }
     close_fd(move empty)
@@ -289,7 +301,7 @@ priv fn Disk.write_all(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Ta
     let todo: Vec<(u64, u64)> = []
     let before: Vec<Vec<Place>> = []
     for t in 0..db.tables.len() {
-        if db.tables[t].temp { continue }
+        if !db.is_own(db.tables[t]) { continue }
         for g in 0..db.tables[t].groups.len() {
             let places = db.tables[t].groups[g].places
             if places.len() == 0 || places.any({ p => p.at >= d.doubt }) { todo.push((t, g)); before.push(places.clone()) }
@@ -309,7 +321,7 @@ priv fn Disk.write_all(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Ta
 }
 
 /// Gives every block that was written since the last time a flag that says whether it was checked.
-pub fn Db.know_blocks(mut db: Db) { for t in mut db.tables { know(mut db.checked, mut t.groups) } }
+pub fn Db.know_blocks(mut db: Db) { for t in mut db.tables { if !t.temp && base_of(t.key) == db.focus { know(mut db.checked, mut t.groups) } } }
 
 pub fn know(mut checked: Vec<std.sync.Atomic<u32>>, mut groups: Vec<Chunk>) {
     for g in mut groups { for p in mut g.places { if p.id == FRESH {
@@ -324,6 +336,7 @@ pub fn Disk.store(mut d: Disk, mut tables: Vec<Table>, todo: Vec<(u64, u64)>) ne
     if d.version == 0 {
         // A new file has to be one that can be opened, whatever happens next.
         let none = Db.new()
+        none.focus = d.base.clone()
         let r = try d.create(mut none)
         none.close()
         passed(move r)?
@@ -453,19 +466,19 @@ pub fn Disk.compact(mut d: Disk, mut db: Db) needs { std.sys.Fs, std.tasks.Tasks
     db.set_file(d.map()?)
     let temp = "${d.path}.tmp"
     let fd = std.sys.Fs.open(temp, .ReadWriteCreateTrunc) catch { std.sys.IoError { .. } => fail io_error(temp, "create") }
-    let next = Disk { path: temp.clone(), fd, version: 0, end: START, doubt: d.doubt }
+    let next = Disk { path: temp.clone(), base: d.base.clone(), fd, version: 0, end: START, doubt: d.doubt }
     let before: Vec<Vec<Place>> = []
-    for t in db.tables { for g in t.groups { before.push(g.places.clone()) } }
+    for t in db.tables { if d.owns(t) { for g in t.groups { before.push(g.places.clone()) } } }
     try {
         next.lock()?
         let todo: Vec<(u64, u64)> = []
-        for t in 0..db.tables.len() { if !db.tables[t].temp { for g in 0..db.tables[t].groups.len() { todo.push((t, g)) } } }
+        for t in 0..db.tables.len() { if d.owns(db.tables[t]) { for g in 0..db.tables[t].groups.len() { todo.push((t, g)) } } }
         next.put_groups(mut db.tables, db.file.view_of(), todo)?
         next.commit(db)?
         std.sys.Fs.rename(temp, d.path) catch { std.sys.IoError { .. } => fail io_error(d.path, "replace") }
     } catch { Error { msg } => {
         let k: u64 = 0
-        for t in mut db.tables { for g in mut t.groups { g.places = before[k].clone(); k += 1 } }
+        for t in mut db.tables { if d.owns(t) { for g in mut t.groups { g.places = before[k].clone(); k += 1 } } }
         next.close()
         remove_temp(temp)
         fail Error { msg }
@@ -550,39 +563,47 @@ priv fn next_type(d: [u8], mut at: u64) -> Type fails { Error } {
 }
 
 /// Whether a column to save has something in its type that `f` looks for.
-priv fn Db.saves(db: Db, f: Type -> bool) -> bool { db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.holds(f) }) }) }
+priv fn Db.saves(db: Db, f: Type -> bool) -> bool { db.tables.any({ t => db.is_own(t) && t.cols.any({ c => c.ty.holds(f) }) }) }
 
 /// The oldest format that can hold what is in the file, so that older versions can still open the rest.
 priv fn Db.magic(db: Db) -> u64 {
+    if db.tables.any({ t => db.is_own(t) && schema_of(t.key) != MAIN }) { return SPACE_MAGIC }
     if db.has_rules() { return RULE_MAGIC }
     if db.has_keys() { return KEY_MAGIC }
     if db.saves({ x => x is .Blob | .Clock | .Zoned { .. } | .Span | .Map { .. } }) { return MORE_MAGIC }
     if db.saves({ x => x.is_big() }) { return LONG_MAGIC }
     if db.saves({ x => x == .Json }) { return JSON_MAGIC }
     if db.saves({ x => x.is_struct() }) { return STRUCT_MAGIC }
-    if db.tables.any({ t => !t.temp && t.cols.any({ c => c.ty.is_list() }) }) { return LIST_MAGIC }
+    if db.tables.any({ t => db.is_own(t) && t.cols.any({ c => c.ty.is_list() }) }) { return LIST_MAGIC }
     if db.has_extras() { NEW_MAGIC } else { MAGIC }
 }
 
 /// Whether the file needs the part of the catalog that came with "BDUCK003".
-priv fn Db.has_extras(db: Db) -> bool { db.tables.any({ t => !t.temp && (t.view.len() > 0 || t.cols.any({ c => c.default.len() > 0 })) }) }
+priv fn Db.has_extras(db: Db) -> bool { db.tables.any({ t => db.is_own(t) && (t.view.len() > 0 || t.cols.any({ c => c.default.len() > 0 })) }) }
 
 /// Whether the file needs the part that came with "BDUCK009".
-priv fn Db.has_keys(db: Db) -> bool { db.tables.any({ t => !t.temp && (t.index.is_some() || t.is_recipe()) }) }
+priv fn Db.has_keys(db: Db) -> bool { db.tables.any({ t => db.is_own(t) && (t.index.is_some() || t.is_recipe()) }) }
 
 /// And the part that came with "BDUCK00A".
-priv fn Db.has_rules(db: Db) -> bool { db.tables.any({ t => !t.temp && (t.checks.len() > 0 || t.refs.len() > 0 || t.seq.is_some()) }) }
+priv fn Db.has_rules(db: Db) -> bool { db.tables.any({ t => db.is_own(t) && (t.checks.len() > 0 || t.refs.len() > 0 || t.seq.is_some()) }) }
+
+/// A name in a file: what is in main only has its own, as it was before there were schemas. Others have their schema in front.
+/// The name of the database is not in the file, as it can be attached under any.
+priv fn saved_name(key: str) -> str { if key.len() == 0 || schema_of(key) == MAIN { label_of(key) } else { "${schema_of(key)}$SEP${label_of(key)}" } }
+
+/// The key for that.
+priv fn key_in(base: str, saved: str) -> str { if saved.len() == 0 { "" } else if saved.contains(SEP) { "$base$SEP$saved" } else { key_of(base, MAIN, saved) } }
 
 /// The tables, and after them what "BDUCK003" added: for each table the query it is a view of, and what
 /// its columns have as DEFAULT. Then come the numbers of the row groups and what each index is of. Temporary tables are not saved.
 priv fn write_catalog(db: Db) -> Vec<u8> {
     let out: Vec<u8> = []
     let saved: u64 = 0
-    for t in db.tables { if !t.temp { saved += 1 } }
+    for t in db.tables { if db.is_own(t) { saved += 1 } }
     out.push_u64_le(saved)
     for t in db.tables {
-        if t.temp { continue }
-        put_str(mut out, t.name)
+        if !db.is_own(t) { continue }
+        put_str(mut out, saved_name(t.key))
         out.push_u64_le(t.cols.len())
         for c in t.cols { put_str(mut out, c.name); put_type(mut out, c.ty); out.push(if c.not_null { 1 } else { 0 }) }
         out.push_u64_le(t.groups.len())
@@ -602,35 +623,35 @@ priv fn write_catalog(db: Db) -> Vec<u8> {
     }
     if db.magic() >= NEW_MAGIC {
         for t in db.tables {
-            if t.temp { continue }
+            if !db.is_own(t) { continue }
             put_str(mut out, t.view)
             for c in t.cols { put_str(mut out, c.default) }
         }
     }
     if db.magic() >= KEY_MAGIC {
         for t in db.tables {
-            if t.temp { continue }
+            if !db.is_own(t) { continue }
             out.push_u64_le(t.next_id)
             for g in t.groups { out.push_u64_le(g.id) }
             let .Some(x) = t.index else { out.push(0); continue }
             out.push(1 + (if x.unique { 2u8 } else { 0u8 }) + (if x.primary { 4u8 } else { 0u8 }) + (if x.made { 8u8 } else { 0u8 }))
-            put_str(mut out, x.of)
+            put_str(mut out, saved_name(x.of))
             out.push_u64_le(x.cols.len())
             for c in x.cols { out.push_u64_le(c) }
             out.push_u64_le(x.runs.len())
             for r in x.runs { out.push_u64_le(r) }
         }
     }
-    if db.has_rules() {
+    if db.magic() >= RULE_MAGIC {
         for t in db.tables {
-            if t.temp { continue }
+            if !db.is_own(t) { continue }
             for c in t.cols { out.push(match c.auto { .No => 0, .Serial => 1, .ByDefault => 2, .Always => 3 }) }
             out.push_u64_le(t.checks.len())
             for k in t.checks { put_str(mut out, k.name); put_str(mut out, k.text) }
             out.push_u64_le(t.refs.len())
             for r in t.refs {
                 put_str(mut out, r.name)
-                put_str(mut out, r.of)
+                put_str(mut out, saved_name(r.of))
                 out.push_u64_le(r.cols.len())
                 for i in 0..r.cols.len() { out.push_u64_le(r.cols[i]); out.push_u64_le(r.to[i]) }
                 out.push(act_code(r.on_delete))
@@ -639,7 +660,7 @@ priv fn write_catalog(db: Db) -> Vec<u8> {
             let .Some(s) = t.seq else { out.push(0); continue }
             out.push(1 + (if s.cycle { 2u8 } else { 0u8 }) + (if s.called { 4u8 } else { 0u8 }))
             for v in [s.start, s.by, s.min, s.max, s.last] { out.push_u64_le(v.to_u64()) }
-            put_str(mut out, s.of)
+            put_str(mut out, saved_name(s.of))
             out.push_u64_le(s.col)
         }
     }
@@ -651,12 +672,12 @@ priv fn act_code(a: OnChange) -> u8 { match a { .Nothing => 0, .Restrict => 1, .
 priv fn act_of(b: u8) -> OnChange fails { Error } { match b { 0 => .Nothing, 1 => .Restrict, 2 => .Cascade, 3 => .SetNull, 4 => .SetDefault, _ => fail broken() } }
 
 /// What `write_catalog` wrote about the rules of tables.
-priv fn parse_rules(d: [u8], mut at: u64, mut out: Vec<Table>) fails { Error } {
+priv fn parse_rules(d: [u8], base: str, mut at: u64, mut out: Vec<Table>) fails { Error } {
     for i in 0..out.len() {
         for k in 0..out[i].cols.len() { out[i].cols[k].auto = match next_byte(d, mut at)? { 0 => .No, 1 => .Serial, 2 => .ByDefault, 3 => .Always, _ => fail broken() } }
         for _ in 0..next_u64(d, mut at)? { out[i].checks.push(Check { name: next_str(d, mut at)?, text: next_str(d, mut at)? }) }
         for _ in 0..next_u64(d, mut at)? {
-            let r = Refers { name: next_str(d, mut at)?, of: next_str(d, mut at)?, cols: [], to: [] }
+            let r = Refers { name: next_str(d, mut at)?, of: key_in(base, next_str(d, mut at)?), cols: [], to: [] }
             for _ in 0..next_u64(d, mut at)? { r.cols.push(next_u64(d, mut at)?); r.to.push(next_u64(d, mut at)?) }
             r.on_delete = act_of(next_byte(d, mut at)?)?
             r.on_update = act_of(next_byte(d, mut at)?)?
@@ -666,10 +687,10 @@ priv fn parse_rules(d: [u8], mut at: u64, mut out: Vec<Table>) fails { Error } {
         if what == 0 { continue }
         let v: Vec<i64> = []
         for _ in 0..5 { v.push(next_u64(d, mut at)?.to_i64()) }
-        out[i].seq = .Some(Sequence { start: v[0], by: v[1], min: v[2], max: v[3], last: v[4], cycle: what & 2 != 0, called: what & 4 != 0, of: next_str(d, mut at)?, col: next_u64(d, mut at)? })
+        out[i].seq = .Some(Sequence { start: v[0], by: v[1], min: v[2], max: v[3], last: v[4], cycle: what & 2 != 0, called: what & 4 != 0, of: key_in(base, next_str(d, mut at)?), col: next_u64(d, mut at)? })
     }
     for t in out { for r in t.refs {
-        let of = out.find_index({ o => o.is_seen() && same(o.name, r.of) }) ?? fail broken()
+        let of = out.find_index({ o => o.is_seen() && same(o.key, r.of) }) ?? fail broken()
         if r.cols.len() == 0 || r.cols.any({ c => c >= t.cols.len() }) || r.to.any({ c => c >= out[of].cols.len() }) { fail broken() }
     } }
 }
@@ -693,11 +714,11 @@ priv fn next_str(d: [u8], mut at: u64) -> str fails { Error } {
     std.text.from_utf8_lossy(d[at - n..at])
 }
 
-priv fn parse_catalog(d: [u8], more: bool, keyed: bool, ruled: bool, mut blocks: u64) -> Vec<Table> fails { Error } {
+priv fn parse_catalog(d: [u8], base: str, more: bool, keyed: bool, ruled: bool, mut blocks: u64) -> Vec<Table> fails { Error } {
     let at: u64 = 0
     let out: Vec<Table> = []
     for _ in 0..next_u64(d, mut at)? {
-        let t = Table { name: next_str(d, mut at)?, cols: [] }
+        let t = Table { key: key_in(base, next_str(d, mut at)?), cols: [] }
         for _ in 0..next_u64(d, mut at)? {
             let name = next_str(d, mut at)?
             let ty = next_type(d, mut at)?
@@ -735,15 +756,15 @@ priv fn parse_catalog(d: [u8], more: bool, keyed: bool, ruled: bool, mut blocks:
             for k in 0..out[i].groups.len() { out[i].groups[k].id = next_u64(d, mut at)? }
             let what = next_byte(d, mut at)?
             if what == 0 { continue }
-            let x = Index { of: next_str(d, mut at)?, cols: [], unique: what & 2 != 0, primary: what & 4 != 0, made: what & 8 != 0 }
+            let x = Index { of: key_in(base, next_str(d, mut at)?), cols: [], unique: what & 2 != 0, primary: what & 4 != 0, made: what & 8 != 0 }
             for _ in 0..next_u64(d, mut at)? { x.cols.push(next_u64(d, mut at)?) }
             let left = out[i].groups.len()
             for _ in 0..next_u64(d, mut at)? { let n = next_u64(d, mut at)?; if n > left { fail broken() }; left -= n; x.runs.push(n) }
             if left != 0 || out[i].cols.len() != 2 || out[i].cols[0].ty != .Int || out[i].cols[1].ty != .Int { fail broken() }
             out[i].index = .Some(move x)
         }
-        for t in out { if t.index is .Some(x) { let of = out.find_index({ o => o.index.is_none() && same(o.name, x.of) }) ?? fail broken(); if x.cols.len() == 0 || x.cols.any({ c => c >= out[of].cols.len() }) { fail broken() } } }
+        for t in out { if t.index is .Some(x) { let of = out.find_index({ o => o.index.is_none() && same(o.key, x.of) }) ?? fail broken(); if x.cols.len() == 0 || x.cols.any({ c => c >= out[of].cols.len() }) { fail broken() } } }
     }
-    if ruled { parse_rules(d, mut at, mut out)? }
+    if ruled { parse_rules(d, base, mut at, mut out)? }
     out
 }

@@ -205,7 +205,8 @@ priv fn Shell.run(mut s: Shell, sql: str) -> bool needs { std.sys.Clock, std.sys
         for q in all {
             Spill.check()?
             let t0 = std.perf.now_ns()
-            // Changes in a script are saved together, at its end.
+            // Changes in a script are saved together, at its end, or before another database changes.
+            if s.dirty && s.db.turns(q) { s.save(); if s.failed { return false }; leave(mut s.db, false, false)? }
             enter(mut s.db, q, s.interactive)?
             if save_or_end(mut s.db, q)? {
                 s.dirty = false
@@ -397,7 +398,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
         if console.is_some() { s.start_watching() }
         if !s.done && path.len() > 0 {
             let problem = ""
-            try { let d = open_disk(path, readonly, mut s.db)?; match move std.mem.replace(mut s.db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
+            try { open_main(mut s.db, path, readonly)? } catch { Error { msg } => { problem = msg } }
             if problem.len() > 0 { s.fail_with(problem); s.done = true }
             else if !readonly { keep_near(path) }
         }
@@ -416,7 +417,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.F
             s.save()
         }
         s.stop_watching()
-        match move std.mem.replace(mut s.db.disk, .None) { .Some(d) => d.close(), .None => {} }
+        close_files(mut s.db)
         let Shell { db, watch, failed, .. } = move s
         match move watch { .Some(w) => w.close() catch { std.sys.IoError { .. } => {} }, .None => {} }
         db.close()

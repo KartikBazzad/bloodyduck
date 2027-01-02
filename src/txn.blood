@@ -15,13 +15,15 @@ priv enum Undo {
 }
 
 /// A place in a transaction to go back to: how many changes were noted when it was set.
-priv struct Savepoint { name: str, notes: u64, saves: bool }
+priv struct Savepoint { name: str, notes: u64, saves: bool, base: str }
 
 pub struct Txn {
     undo: Vec<Undo> = []
     marks: Vec<Savepoint> = []
     /// It changed more than temporary tables.
     saves: bool = false
+    /// The database that these are in. It is only one, as two files cannot be saved as one.
+    base: str = ""
     readonly: bool = false
     /// A statement failed, so all that is left to do is end the transaction.
     broken: bool = false
@@ -77,7 +79,7 @@ pub fn Db.has_marks(db: Db) -> bool { db.txn is .Some(t) && t.marks.len() > 0 }
 pub fn Db.savepoint(mut db: Db, s: Stmt) -> str needs { Files } fails { Error } {
     let .Some(t) = std.mem.replace(mut db.txn, .None) else { fail txn_error("savepoints only live in a transaction: no transaction is active") }
     if s.kind == .Savepoint {
-        t.marks.push(Savepoint { name: s.name.clone(), notes: t.undo.len(), saves: t.saves })
+        t.marks.push(Savepoint { name: s.name.clone(), notes: t.undo.len(), saves: t.saves, base: t.base.clone() })
         db.txn = .Some(move t)
         return "savepoint set"
     }
@@ -88,6 +90,7 @@ pub fn Db.savepoint(mut db: Db, s: Stmt) -> str needs { Files } fails { Error } 
     if s.kind == .RollbackTo {
         db.undo_to(mut t.undo, notes)
         t.saves = t.marks[at].saves
+        t.base = t.marks[at].base.clone()
         t.broken = false
         // The savepoint itself stays.
         t.marks.truncate(at + 1)
@@ -124,7 +127,7 @@ pub fn Db.allow(db: Db, s: Stmt) fails { Error } {
     let at = db.find(s.name)
     let own = if s.kind is .CreateFunction | .DropFunction { db.find_recipe(s.name) } else if s.kind is .DropSequence | .AlterSequence { db.find_sequence(s.name) } else { at }
     let temp = s.temp || (own is .Some(i) && db.tables[i].temp)
-    if t.readonly && !temp && (s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge | .CreateIndex | .DropIndex | .CreateFunction | .CreateSequence | .DropSequence | .AlterSequence || (s.kind is .Drop | .DropFunction && own.is_some()) || draws(db, s)) { fail txn_error("cannot change data in a transaction that is READ ONLY") }
+    if t.readonly && !temp && (s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge | .CreateIndex | .DropIndex | .CreateFunction | .CreateSequence | .DropSequence | .AlterSequence | .CreateSchema | .DropSchema || (s.kind is .Drop | .DropFunction && own.is_some()) || draws(db, s)) { fail txn_error("cannot change data in a transaction that is READ ONLY") }
     if s.kind == .Checkpoint && t.saves { fail txn_error("cannot CHECKPOINT: the current transaction has made changes") }
 }
 
@@ -146,17 +149,24 @@ priv fn Txn.covers(t: Txn, at: u64, rows: bool) -> bool {
     false
 }
 
-priv fn Db.note(mut db: Db, move u: Undo, temp: bool) {
+/// Whether the open transaction has changed something in another database than `base`.
+pub fn Db.changed_elsewhere(db: Db, base: str) -> Option<str> { if db.txn is .Some(t) && t.saves && t.base != base { .Some(t.base.clone()) } else { .None } }
+
+/// Whether nothing would have to be taken back if the transaction, if there is one, was rolled back.
+pub fn Db.is_untouched(db: Db) -> bool { if db.txn is .Some(t) { t.undo.len() == 0 && !t.saves } else { true } }
+
+priv fn Db.note(mut db: Db, move u: Undo, key: str, temp: bool) {
     let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
     t.undo.push(move u)
-    if !temp { t.saves = true }
+    if !temp { t.saves = true; t.base = base_of(key) }
     db.txn = .Some(move t)
 }
 
 /// The open transaction has changed something that is saved with it, but not taken back with it.
-pub fn Db.must_save(mut db: Db) {
+pub fn Db.must_save(mut db: Db, key: str) {
     let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
     t.saves = true
+    t.base = base_of(key)
     db.txn = .Some(move t)
 }
 
@@ -174,7 +184,8 @@ pub fn Db.will_add(mut db: Db, at: u64) {
     if db.txn is .Some(t) && !t.covers(at, true) {
         let groups = db.tables[at].groups.len()
         let last: Vec<Chunk> = if groups > 0 && db.tables[at].groups[groups - 1].len < GROUP_ROWS { [db.tables[at].groups[groups - 1].clone()] } else { [] }
-        db.note(.Added { at, groups, last }, db.tables[at].temp)
+        let key = db.tables[at].key.clone()
+        db.note(.Added { at, groups, last }, key, db.tables[at].temp)
     }
 }
 
@@ -183,21 +194,23 @@ pub fn Db.will_change(mut db: Db, at: u64) {
     if db.txn is .Some(t) && !t.covers(at, false) {
         let was = db.tables[at].clone()
         let temp = was.temp
-        db.note(.Replaced { at, was }, temp)
+        let key = was.key.clone()
+        db.note(.Replaced { at, was }, key, temp)
     }
 }
 
 pub fn Db.put_table(mut db: Db, at: u64, move t: Table) {
     let was = std.mem.replace(mut db.tables[at], move t)
-    if db.txn is .Some(x) && !x.covers(at, false) { db.note(.Replaced { at, was }, db.tables[at].temp) }
+    if db.txn is .Some(x) && !x.covers(at, false) { let key = db.tables[at].key.clone(); db.note(.Replaced { at, was }, key, db.tables[at].temp) }
 }
 
 pub fn Db.add_table(mut db: Db, move t: Table) {
     db.tables.push(move t)
     let at = db.tables.len() - 1
-    db.note(.Created { at }, db.tables[at].temp)
+    let key = db.tables[at].key.clone()
+    db.note(.Created { at }, key, db.tables[at].temp)
 }
 
 pub fn Db.drop_table(mut db: Db, at: u64) {
-    if db.tables.try_remove(at) is .Some(was) { let temp = was.temp; db.note(.Dropped { at, was }, temp) }
+    if db.tables.try_remove(at) is .Some(was) { let temp = was.temp; let key = was.key.clone(); db.note(.Dropped { at, was }, key, temp) }
 }

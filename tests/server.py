@@ -522,6 +522,35 @@ def rules():
 
 EPOCH = 946684800000000
 
+def schemas():
+    """Schemas and attached databases, as clients see them, who say public for main."""
+    with Server("-files") as s:
+        c, d, other = s.open(), s.open(), pathlib.Path(FOLDER.name) / "other.bdb"
+        for q, tag in (("create schema raw", "CREATE SCHEMA"), ("create table raw.birds (id int primary key, name text)", "CREATE TABLE"), ("create schema if not exists public", "CREATE SCHEMA"), ("create table public.birds (id int)", "CREATE TABLE"),
+                       ("insert into raw.birds values (1, 'owl'), (2, 'tit')", "INSERT 0 2"), ("insert into public.birds values (7)", "INSERT 0 1"), ("set search_path to raw, public", "SET"), ("insert into birds values (3, 'rook')", "INSERT 0 1"),
+                       (f"attach '{other}'", "ATTACH"), ("create table other.seen as from raw.birds", "CREATE TABLE"), ("use other", "USE"), ("reset search_path", "RESET")): got = c.all(q)[-1].tag; assert got == tag, (q, got)
+        assert c.ask("select (select count(*) from raw.birds), (select count(*) from birds), (select count(*) from other.seen), (select public.birds.id from public.birds)") == [("3", "1", "3", "7")]
+        for value, shown in (("raw", "raw"), ("'raw'", "raw"), ('"$user", public', "main"), ("nothere, raw", "raw"), ("public", "main"), ("other.main", "other.main")):
+            c.all(f"set search_path = {value}"); assert c.ask("show search_path") == [(shown,)], value
+        c.all("use main"); c.all("reset all"); c.all("set schema 'raw'"); assert c.ask("select current_schema(), current_schemas(true)") == [("raw", "{pg_catalog,raw,main}")]
+        assert c.ask("select 'birds'::regclass::oid = 'raw.birds'::regclass::oid, 'birds'::regclass::oid = 'public.birds'::regclass::oid, 'public.birds'::regclass::oid::regclass, 'birds'::regclass::oid::regclass") == [("t", "f", "main.birds", "birds")]
+        c.all("discard all"); assert c.ask("show search_path") == [("main",)]
+        for code, q in (("3F000", "set search_path to nothere"), ("0A000", "set search_path to raw, other"), ("42P06", "create schema raw"), ("3F000", "create table nothere.t (x int)"), ("42P01", "select * from nothere.t"), ("2BP01", "drop schema raw"), ("3F000", "drop schema nothere"),
+                        ("42P04", f"attach '{other}'"), ("3D000", "detach nothere"), ("3D000", "create schema nothere.x")): refused(code, c.all, q)
+        c.all("set search_path to public")
+        # What clients ask about tables in schemas, as psql does
+        assert c.ask("select n.nspname, c.relname, pg_table_is_visible(c.oid) from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind = 'r' and n.nspname in ('raw', 'main') order by 1") == [("main", "birds", "t"), ("raw", "birds", "f")]
+        assert ("raw",) in c.ask("select nspname from pg_namespace") and c.ask("select table_schema from information_schema.tables where table_name = 'birds' order by 1") == [("main",), ("raw",)]
+        assert c.ask("select i.relname, conrelid::regclass from pg_constraint k join pg_class i on i.oid = k.conindid") == [("birds_id_pkey", "raw.birds")]
+        # Prepared, and by another connection, which has to attach the file for itself.
+        c.run("create schema more"); c.run("create table more.t as select $1::int x", "5"); c.run("insert into more.t values ($1)", "6"); assert [tuple(r) for r in c.run("select sum(x) from more.t where x < $1", "100").rows] == [(b"11",)]
+        refused("42P01", d.all, "select * from other.seen"); d.all(f"attach '{other}' as o (read_only)"); assert d.ask("select count(*) from o.seen") == [("3",)]; refused("25006", d.all, "delete from o.seen")
+        c.all("begin; delete from other.seen where id = 1"); assert d.ask("select count(*) from o.seen") == [("3",)]; refused("25001", c.all, "delete from birds"); d.all("insert into birds values (8)"); c.all("rollback")
+        c.all("detach other"); d.all("detach o"); c.all("drop schema more cascade; drop schema raw cascade"); assert c.ask("show tables") == [("birds",)] or c.ask("select count(*) from birds") == [("2",)]
+    with Server() as s:  # Who may not read files may not attach them either.
+        c = s.open()
+        refused("42501", c.all, f"attach '{other}'"); c.all("attach ':memory:' as m; create table m.t as select 1 x"); assert c.ask("select * from m.t") == [("1",)]
+
 def pg_list(s, at, item):
     """Reads `{1,NULL,"a b"}` from `at` on."""
     out = []
@@ -643,8 +672,9 @@ def answers(part=0, of=1):
         subprocess.run([DUCK, db, "-csv", "-c", setup.strip() or "checkpoint"], stdout=subprocess.DEVNULL, check=True, cwd=ROOT, env={**os.environ, "TZ": "UTC"})
         qs = [x for part in queries for x in re.split(r";[^;\n]*(?:\n|$)", part.strip() + "\n") if x.strip()]
         # Those that change something or set something up would be in the way of the others.
+        # The shell opens the file for reading only, which duckdb_databases() says.
         # And `[1,]` is taken for JSON, but Python cannot read it.
-        qs = [q for q in qs if "'[1,]'" not in q and "nextval" not in q and not re.search(r"(^|;)\s*(create|insert|update|delete|merge|with\b[^;]*\)\s*(?:insert|update|delete|merge)\b|truncate|alter|drop|begin|start|commit|end|abort|rollback|copy|set|pragma|reset|checkpoint|vacuum|\.)", q, re.I | re.M)]
+        qs = [q for q in qs if "'[1,]'" not in q and "duckdb_databases" not in q and "nextval" not in q and not re.search(r"(^|;)\s*(create|insert|update|delete|merge|with\b[^;]*\)\s*(?:insert|update|delete|merge)\b|truncate|alter|drop|begin|start|commit|end|abort|rollback|copy|set|use|attach|detach|pragma|reset|checkpoint|vacuum|\.)", q, re.I | re.M)]
         jobs.append((f.stem, db, qs))
     def one(job):
         name, db, qs = job
@@ -836,7 +866,7 @@ if what == "talk":
     parts = [p for p in parts if not rest or p.__name__ in rest]
     def timed(p): t = time.time(); p(); return f"{p.__name__} {time.time() - t:.1f} s"
     with ThreadPoolExecutor(3) as pool: print(", ".join(pool.map(timed, parts)))
-elif what == "tools": tools(); rules(); print("psql, SQLAlchemy and others get what they ask for")
+elif what == "tools": tools(); rules(); schemas(); print("psql, SQLAlchemy and others get what they ask for")
 elif what == "answers": answers(*(int(x) for x in rest))
 elif what == "crowd": crowd(int(rest[0]) if rest else 8)
 elif what == "odd": odd(int(rest[0]), int(rest[1]))

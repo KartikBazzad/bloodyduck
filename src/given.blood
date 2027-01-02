@@ -133,7 +133,7 @@ pub fn Db.given_name(db: Db, c: Chunk) -> str {
     ""
 }
 
-pub fn Db.find_given(db: Db, name: str) -> Option<u64> { db.given.find_index({ t => same(t.name, name) }) }
+pub fn Db.find_given(db: Db, name: str) -> Option<u64> { let own = if name.contains(SEP) { let p = name_parts(name); if p.len() == 2 && same(p[0], MAIN) { p[1].clone() } else { return .None } } else { name.clone() }; db.given.find_index({ t => same(t.name, own) }) }
 
 /// Rows `from..from + n` of an array.
 priv fn read_array(v: u64, from: u64, n: u64, ty: Type) -> Column needs { Arrow } fails { Error } {

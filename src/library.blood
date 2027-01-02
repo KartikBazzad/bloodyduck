@@ -164,7 +164,7 @@ pub fn bduck_serve(at: u64) -> i32 {
                 let readonly = Client.flags(at) & 1 != 0
                 let problem = ""
                 if path.len() > 0 {
-                    try { let d = open_disk(path, readonly, mut db)?; match move std.mem.replace(mut db.disk, .Some(move d)) { .Some(old) => old.close(), .None => {} } } catch { Error { msg } => { problem = msg } }
+                    try { open_main(mut db, path, readonly)? } catch { Error { msg } => { problem = msg } }
                     if problem.len() == 0 && !readonly { keep_near(path) }
                 }
                 Client.done(at, -1, problem)
@@ -195,7 +195,7 @@ pub fn bduck_serve(at: u64) -> i32 {
                 Spill.watch(-1)
                 db.take_back()
                 db.trim()
-                match move std.mem.replace(mut db.disk, .None) { .Some(d) => d.close(), .None => {} }
+                close_files(mut db)
                 db.close()
             }
         }

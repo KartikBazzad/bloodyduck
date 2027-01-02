@@ -355,7 +355,7 @@ pub fn extension_rows(db: Db) -> Vec<Vec<Option<str>>> { [[.Some(x.name.clone())
 pub fn extension_functions(db: Db) -> Vec<Vec<Option<str>>> {
     let out: Vec<Vec<Option<str>>> = []
     for x in db.extras { for f in x.funcs {
-        out.push([.Some("main"), .Some(f.name.clone()), .Some(if f.table { "table" } else { "scalar" }), .Some("[${std.text.join([in_quotes(p.name) for p in f.params], ", ")}]"), if f.table { .None } else { .Some(f.ty.name()) }, .Some(f.shown()), .Some("true"), .Some(x.name.clone())])
+        out.push([.Some("system"), .Some("main"), .Some(f.name.clone()), .Some(if f.table { "table" } else { "scalar" }), .Some("[${std.text.join([in_quotes(p.name) for p in f.params], ", ")}]"), if f.table { .None } else { .Some(f.ty.name()) }, .Some(f.shown()), .Some("true"), .Some(x.name.clone())])
     } }
     out
 }

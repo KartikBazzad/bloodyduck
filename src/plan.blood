@@ -5,6 +5,8 @@ pub struct Field {
     pub id: u64
     pub name: str
     pub qual: str = ""
+    /// The key of its table, if that has no other name in the query: what `raw.birds.size` needs to find it.
+    pub of: str = ""
     pub ty: Type
     /// Hidden from `*` and unqualified lookup: the second copy of a USING column.
     pub hidden: bool = false
