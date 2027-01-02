@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory() as t:
     assert formats(pathlib.Path(old).read_bytes()) == {b"BDUCK002"}
     for q in same: expect(sql(old, q), sql(new, q))
     # Files from a later version are refused with a reason.
-    for name in (b"BDUCK010", b"BDUCK00A", b"BDUCK123"):
+    for name in (b"BDUCK010", b"BDUCK00B", b"BDUCK123"):
         later = bytearray(pathlib.Path(new).read_bytes())
         for slot in (0, 4096):
             if later[slot]: later[slot : slot + 8] = name

@@ -39,12 +39,19 @@ priv fn is_tidy(len: u64) -> bool { len <= GROUP_ROWS && len * 2 >= GROUP_ROWS }
 /// What a chunk needs besides the columns that it has already.
 priv struct Fitted { cols: Vec<Option<Column>>, stats: Vec<Stat> = [] }
 
-priv fn Fit.make(f: Fit, x: Chunk) -> Fitted needs { Spill } fails { Error } {
+/// `drawn` are the values of a DEFAULT that were worked out already.
+priv fn Fit.make(f: Fit, x: Chunk, drawn: Vec<Option<Column>>) -> Fitted needs { Spill } fails { Error } {
     Spill.check()?
     let out = Fitted { cols: [] }
     let own = Batch { cols: [], len: x.len, seed: Spill.ticket() }
     for i in 0..f.cols.len() {
         let d = f.cols[i]
+        if i < drawn.len() && drawn[i] is .Some(c) {
+            check_nulls(f.name, d, c.valid)?
+            if is_tidy(x.len) { out.stats.push(c.stat()) }
+            out.cols.push(.Some(c.clone()))
+            continue
+        }
         if f.from[i] is .Some(k) && x.cols[k].ty == d.ty {
             check_nulls(f.name, d, x.cols[k].valid)?
             if is_tidy(x.len) { out.stats.push(x.cols[k].stat()) }
@@ -61,7 +68,15 @@ priv fn Fit.make(f: Fit, x: Chunk) -> Fitted needs { Spill } fails { Error } {
 
 /// Converts and checks rows. Columns that are right already are not copied.
 pub fn Fit.all(f: Fit, move chunks: Vec<Chunk>) -> Vec<Chunk> needs { std.tasks.Tasks, Spill } fails { Error } {
-    let got: Vec<Result<Fitted, Error>> = std.tasks.par_map_dynamic(chunks, 1, { x => try f.make(x) })
+    // Sequences give out their numbers in the order of the rows.
+    let drawn: Vec<Vec<Option<Column>>> = []
+    let some = f.fill.any({ e => asks_sequence(e) })
+    for x in chunks {
+        let own: Vec<Option<Column>> = []
+        if some { for e in f.fill { own.push(if asks_sequence(e) { .Some(eval_far(e, Batch { cols: [], len: x.len, seed: Spill.ticket() })?) } else { .None }) } }
+        drawn.push(move own)
+    }
+    let got: Vec<Result<Fitted, Error>> = std.tasks.par_map_dynamic(Vec.from_fn(chunks.len(), { i => i }), 1, { i => try f.make(chunks[i], drawn[i]) })
     let out: Vec<Chunk> = []
     let old = move chunks
     let k: u64 = 0

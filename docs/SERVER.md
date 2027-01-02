@@ -50,9 +50,8 @@ with psycopg.connect("host=127.0.0.1 user=me") as con:
     print(con.execute("select * from birds").fetchall())
 ```
 
-`asyncpg` and SQLAlchemy work too, and each change of the server is tested with all three. SQLAlchemy's ORM works with
-keys that the program gives, but not with numbers that the database counts up, as there is no `SERIAL`: say `autoincrement=False` for a
-primary key of whole numbers.
+`asyncpg` and SQLAlchemy work too, and each change of the server is tested with all three. SQLAlchemy's ORM can
+leave the numbers of its rows to the database, with the `SERIAL` or `IDENTITY` that it writes by itself, and its foreign keys and checks hold.
 
 Go, with `pgx`:
 
@@ -116,6 +115,6 @@ They go over the wire as text or in binary, as the client asks.
 - **Cursors** that go forward: `DECLARE`, `FETCH` and `CLOSE`, in a transaction. Their rows are all worked out at the start.
 - **`COPY`** from and to the client, as text, CSV or binary.
 - **Looking around:** `\d`, `\dt`, `\l`, `\dn` and `\du` in `psql`, and the tables of `pg_catalog` and `information_schema`
-  that tools read, with keys and indexes. Tables are in the schema `main`, and `public.birds` finds them too.
-- **Not there:** TLS, users with different rights, `LISTEN` and `NOTIFY`, `SERIAL`, functions in PL/pgSQL, and
+  that tools read, with keys, indexes, checks, foreign keys and sequences. Tables are in the schema `main`, and `public.birds` finds them too.
+- **Not there:** TLS, users with different rights, `LISTEN` and `NOTIFY`, `DEFERRABLE`, functions in PL/pgSQL, and
   advisory locks. A tool that needs one of them gets an error.

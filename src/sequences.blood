@@ -1,0 +1,379 @@
+namespace bloodyduck
+
+// Sequences: numbers that are only given out once, for nextval('s'), SERIAL and IDENTITY.
+//
+// A sequence is kept among the tables, and has no rows. While a statement runs, all of them are lent to the service
+// that its workers share, as the steps that call nextval() do not know the database. Afterwards the new numbers
+// come back. They stay used even if the statement fails or its transaction is rolled back, as others may have seen them.
+//
+// Calls are made in steps of their own, like those of extensions, so that CASE and the order of rows are kept. Such a plan
+// runs on one core: numbers are given out in the order of the rows.
+
+pub struct Sequence {
+    pub start: i64 = 1
+    pub by: i64 = 1
+    pub min: i64 = 1
+    pub max: i64 = std.i64.MAX
+    pub cycle: bool = false
+    /// The last number, or the next one if none was `called` for.
+    pub last: i64 = 1
+    pub called: bool = false
+    /// The table that it goes with, and which of its columns. It goes when they go.
+    pub of: str = ""
+    pub col: u64 = 0
+}
+
+/// A sequence while a statement runs. `own` is what this session got from it last.
+pub struct Lent { pub name: str, pub seq: Sequence, pub changed: bool = false, pub own: Option<i64> = .None }
+
+/// All of them, and the name of the one that lastval() is about.
+pub struct Lending { pub all: Vec<Lent> = [], pub last: str = "" }
+
+const SEQ_CALLS: [str; 4] = ["nextval", "currval", "setval", "lastval"]
+
+priv fn is_sequence_call(e: Expr) -> bool { (e.op == .Call && one_of(e.text, SEQ_CALLS)) || e.args.any({ a => is_sequence_call(a) }) }
+
+/// Whether `e`, which is bound, asks a sequence for something.
+pub fn asks_sequence(e: Expr) -> bool { (e.op == .Func && e.func == .Ext && e.qual.len() == 0) || e.args.any({ a => asks_sequence(a) }) }
+
+priv fn seq_error(msg: str) -> Error { Error.new("Sequence Error: $msg") }
+
+pub fn Db.find_sequence(db: Db, name: str) -> Option<u64> { for i in 0..db.tables.len() { if db.tables[i].seq.is_some() && same(db.tables[i].name, name) { return .Some(i) } }; .None }
+
+pub fn Db.has_sequences(db: Db) -> bool { db.tables.any({ t => t.seq.is_some() }) }
+
+priv fn Db.need_sequence(db: Db, name: str) -> u64 fails { Error } { db.find_sequence(name) ?? fail Error.new("Catalog Error: Sequence with name $name does not exist!") }
+
+// ---------------------------------------------------------------- numbers
+
+/// The next number.
+priv fn Lent.next(mut s: Lent) -> i64 fails { Error } {
+    if s.seq.called {
+        let v = s.seq.last.saturating_add(s.seq.by)
+        // Also if the sum did not fit.
+        let over = if s.seq.by > 0 { v > s.seq.max || s.seq.last > s.seq.max - s.seq.by } else { v < s.seq.min || s.seq.last < s.seq.min - s.seq.by }
+        if over {
+            if !s.seq.cycle { fail seq_error("nextval: reached ${if s.seq.by > 0 { "maximum" } else { "minimum" }} value of sequence \"${s.name}\" (${if s.seq.by > 0 { s.seq.max } else { s.seq.min }})") }
+            v = if s.seq.by > 0 { s.seq.min } else { s.seq.max }
+        }
+        s.seq.last = v
+    }
+    s.seq.called = true
+    s.changed = true
+    s.own = .Some(s.seq.last)
+    s.seq.last
+}
+
+priv fn Lending.find(mut l: Lending, name: str) -> u64 fails { Error } { l.all.find_index({ s => same(s.name, name) }) ?? fail Error.new("Catalog Error: Sequence with name $name does not exist!") }
+
+/// `n` numbers of a sequence.
+pub fn Lending.draw(mut l: Lending, name: str, n: u64) -> Vec<i64> fails { Error } {
+    let k = l.find(name)?
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(l.all[k].next()?) }
+    if n > 0 { l.last = l.all[k].name.clone() }
+    out
+}
+
+/// What the session got last from the sequence, or from any if there is no name.
+pub fn Lending.current(mut l: Lending, name: str) -> i64 fails { Error } {
+    if name.len() == 0 {
+        for s in l.all { if same(s.name, l.last) && s.own is .Some(v) { return v } }
+        fail seq_error("lastval is not yet defined in this session")
+    }
+    let k = l.find(name)?
+    l.all[k].own ?? fail seq_error("currval: sequence is not yet defined in this session")
+}
+
+pub fn Lending.put(mut l: Lending, name: str, v: i64, called: bool) fails { Error } {
+    let k = l.find(name)?
+    let s = l.all[k].seq
+    if v < s.min || v > s.max { fail seq_error("setval: value $v is out of bounds for sequence \"${l.all[k].name}\" (${s.min}..${s.max})") }
+    l.all[k].seq.last = v
+    l.all[k].seq.called = called
+    l.all[k].changed = true
+    if called { l.all[k].own = .Some(v) }
+}
+
+test "numbers" {
+    let l = Lending { all: [Lent { name: "up", seq: Sequence { max: 3 } }, Lent { name: "down", seq: Sequence { by: -2, last: 0, min: -3, max: 0, cycle: true } }, Lent { name: "end", seq: Sequence { last: std.i64.MAX - 1, called: true } }] }
+    assert l.draw("UP", 3)? == [1, 2, 3] && l.draw("down", 4)? == [0, -2, 0, -2] && l.current("up")? == 3 && l.current("")? == -2
+    let a = try l.draw("up", 1)
+    let b = try l.put("up", 4, true)
+    let c = try l.current("end")
+    assert a.is_err() && b.is_err() && c.is_err() && l.draw("end", 1)? == [std.i64.MAX]
+    let d = try l.draw("end", 1)
+    l.put("up", 2, false)?
+    assert d.is_err() && l.current("up")? == 3 && l.draw("up", 2)? == [2, 3]
+}
+
+/// Hands the sequences to the workers.
+pub fn Db.lend(mut db: Db) needs { Spill } {
+    if !db.has_sequences() { return }
+    let out = Lending { last: db.last_drawn.clone() }
+    for t in db.tables { if t.seq is .Some(s) { out.all.push(Lent { name: t.name.clone(), seq: s.clone(), own: if db.drawn.find_index({ d => same(d.0, t.name) }) is .Some(i) { .Some(db.drawn[i].1) } else { .None } }) } }
+    let _ = Spill.lend(out)
+}
+
+/// Takes them back. True if the file has to be saved because of them.
+pub fn Db.take_lent(mut db: Db) -> bool needs { Spill } {
+    let l = Spill.lend(Lending {})
+    if l.all.len() == 0 { return false }
+    let saves = false
+    db.last_drawn = l.last.clone()
+    for s in l.all {
+        let .Some(i) = db.find_sequence(s.name) else { continue }
+        if s.own is .Some(v) { if db.drawn.find_index({ d => same(d.0, s.name) }) is .Some(k) { db.drawn[k].1 = v } else { db.drawn.push((s.name.clone(), v)) } }
+        if !s.changed { continue }
+        db.tables[i].seq = .Some(s.seq.clone())
+        if !db.tables[i].temp { saves = true }
+    }
+    if saves { db.must_save() }
+    saves
+}
+
+// ---------------------------------------------------------------- calls
+
+/// The name in `setval(pg_get_serial_sequence('t', 'id'), 9)`, if that is what `e` is.
+priv fn serial_name(db: Db, e: Expr) -> Option<str> fails { Error } {
+    if e.op is .Call | .Cast && e.args.len() == 1 && (e.op == .Cast || e.text == "regclass") { return serial_name(db, e.args[0])? }
+    if e.op != .Call || e.text != "pg_get_serial_sequence" || e.args.len() != 2 || !e.args.all({ a => a.op == .Const && a.ty == .Str }) { return .None }
+    .Some(plain_name(db.serial_of(e.args[0].text, e.args[1].text)? ?? fail Error.new("Catalog Error: column \"${e.args[1].text}\" of \"${e.args[0].text}\" has no sequence")))
+}
+
+/// The name in `nextval('s')` or `nextval('s'::regclass)`.
+priv fn sequence_name(e: Expr) -> Option<str> {
+    if e.op == .Const && e.ty == .Str { return .Some(plain_name(e.text)) }
+    if e.op is .Call | .Cast && e.args.len() == 1 && (e.op == .Cast || e.text == "regclass") { sequence_name(e.args[0]) } else { .None }
+}
+
+/// Binds `nextval('s')` and its kin, if `e` is one of them.
+pub fn bind_sequence(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Option<Expr> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if !one_of(e.text, SEQ_CALLS) { return .None }
+    let most: u64 = match e.text { "lastval" => 0, "setval" => 3, _ => 1 }
+    if e.args.len() > most || e.args.len() < std.num.min(most, 2) { fail bad("${e.text}() takes ${match e.text { "lastval" => "no arguments", "setval" => "the name of a sequence, a number and perhaps whether that is used already", _ => "the name of a sequence" }}") }
+    let out = Expr { op: .Func, func: .Ext, ty: .Int, text: e.text.clone(), flag: true }
+    if e.text == "lastval" { return .Some(move out) }
+    if is_null_const(e.args[0]) { return .Some(null_const(.Int)) }
+    let name = serial_name(db, e.args[0])? ?? sequence_name(e.args[0]) ?? fail bad("The \"sequence_name\" argument in ${e.text} must be a constant expression")
+    out.args.push(Expr.str_const(db.tables[db.need_sequence(name)?].name.clone()))
+    if most == 3 {
+        out.args.push(coerce(bind(mut c, db, e.args[1], s)?, .Int)?)
+        if e.args.len() > 2 { out.args.push(coerce(bind(mut c, db, e.args[2], s)?, .Bool)?) }
+    }
+    .Some(move out)
+}
+
+/// What such a call gives for `n` rows, whose arguments are `args`.
+pub fn run_sequence(e: Expr, args: [Arg], n: u64) -> Column needs { Spill } fails { Error } {
+    if e.text == "nextval" { return Column { ty: .Int, len: n, ints: Spill.draw(e.args[0].text, n)? } }
+    if e.text != "setval" { return Column { ty: .Int, len: n, ints: Vec.filled<i64>(n, Spill.drawn(if e.args.len() > 0 { e.args[0].text } else { "" })?) } }
+    for i in 0..n { Spill.put_number(e.args[0].text, args[1].ints[i], args.len() < 3 || args[2].bools[i] != 0)? }
+    args[1].to_column()
+}
+
+/// Whether a statement that only seems to read can use up numbers.
+pub fn draws(db: Db, s: Stmt) -> bool {
+    if !(s.kind is .Query | .CopyTo || (s.kind == .Explain && s.analyze)) || !db.has_sequences() { return false }
+    let x = s.clone()
+    let o = Opening {}
+    open_all(mut x, db, mut o) catch { Error { .. } => return false }
+    o.draws
+}
+
+// ---------------------------------------------------------------- making and changing them
+
+/// Fills in what `d` says, and checks it.
+priv fn Sequence.change(mut q: Sequence, d: SeqDef, new: bool) fails { Error } {
+    if d.by is .Some(n) { q.by = n }
+    let up = q.by > 0
+    if new || d.no_min { q.min = if up { 1 } else { std.i64.MIN } }
+    if new || d.no_max { q.max = if up { std.i64.MAX } else { -1 } }
+    if d.min is .Some(n) { q.min = n }
+    if d.max is .Some(n) { q.max = n }
+    if d.cycle is .Some(b) { q.cycle = b }
+    if new { q.start = if up { q.min } else { q.max } }
+    if d.start is .Some(n) { q.start = n }
+    if q.max <= q.min { fail Error.new("Parser Error: MINVALUE (${q.min}) must be less than MAXVALUE (${q.max})") }
+    if q.start < q.min { fail Error.new("Parser Error: START value (${q.start}) cannot be less than MINVALUE (${q.min})") }
+    if q.start > q.max { fail Error.new("Parser Error: START value (${q.start}) cannot be greater than MAXVALUE (${q.max})") }
+    if new || d.restart {
+        q.last = d.restart_at ?? q.start
+        q.called = false
+    }
+    if q.last < q.min || q.last > q.max { fail Error.new("Parser Error: ${if d.restart { "RESTART" } else { "the last" }} value (${q.last}) is not from MINVALUE (${q.min}) to MAXVALUE (${q.max})") }
+}
+
+/// OWNED BY.
+priv fn Db.own_by(db: Db, mut q: Sequence, d: SeqDef, temp: bool) fails { Error } {
+    let .Some(o) = d.owner else { return }
+    q.of = ""
+    q.col = 0
+    if o.len() == 0 { return }
+    let t = db.tables[db.need(o[0])?]
+    if t.temp != temp { fail Error.new("Catalog Error: a sequence and the table \"${t.name}\" that owns it must both be temporary, or none of them") }
+    q.col = t.find_column(o[1]) ?? fail Error.new("Catalog Error: table \"${t.name}\" has no column \"${o[1]}\"")
+    q.of = t.name.clone()
+}
+
+pub fn create_sequence(mut db: Db, s: Stmt) -> Outcome fails { Error } {
+    let old = db.find_sequence(s.name)
+    if old.is_some() {
+        if s.if_exists { return Outcome { note: "\"${s.name}\" already exists" } }
+        if !s.replace { fail Error.new("Catalog Error: Sequence with name \"${s.name}\" already exists!") }
+    }
+    let q = Sequence {}
+    q.change(s.seqs[0], true)?
+    db.own_by(mut q, s.seqs[0], s.temp)?
+    let t = Table { name: s.name.clone(), cols: [], temp: s.temp, seq: .Some(move q) }
+    if old is .Some(i) {
+        if db.tables[i].temp != s.temp { fail Error.new("Catalog Error: \"${s.name}\" is ${if s.temp { "not " } else { "" }}temporary; drop it first") }
+        db.forget_drawn(s.name)
+        db.put_table(i, move t)
+    } else { db.add_table(move t) }
+    Outcome { note: "created \"${s.name}\"", dirty: !s.temp }
+}
+
+priv fn Db.forget_drawn(mut db: Db, name: str) { db.drawn = [d.clone() for d in db.drawn if !same(d.0, name)] }
+
+pub fn drop_sequence(mut db: Db, s: Stmt) -> Outcome fails { Error } {
+    let .Some(i) = db.find_sequence(s.name) else {
+        if s.if_exists { return Outcome {} }
+        fail Error.new("Catalog Error: Sequence with name ${s.name} does not exist!")
+    }
+    let dirty = !db.tables[i].temp
+    db.end_sequence(i, "", s.cascade)?
+    Outcome { note: "dropped \"${s.name}\"", dirty }
+}
+
+/// Drops sequence `at`. Columns that use it are in the way, unless they are in the table `goes` or CASCADE takes their DEFAULT.
+priv fn Db.end_sequence(mut db: Db, at: u64, goes: str, cascade: bool) fails { Error } {
+    let name = db.tables[at].name.clone()
+    for i in 0..db.tables.len() { for k in 0..db.tables[i].cols.len() {
+        if same(db.tables[i].name, goes) || !default_draws(db.tables[i].cols[k].default, name)? { continue }
+        if !cascade { fail Error.new("Dependency Error: the DEFAULT of \"${db.tables[i].cols[k].name}\" in \"${db.tables[i].name}\" uses the sequence \"$name\", so it cannot be dropped; CASCADE drops that too") }
+        db.will_change(i)
+        db.tables[i].cols[k].default = ""
+        db.tables[i].cols[k].auto = .No
+    } }
+    db.forget_drawn(name)
+    db.drop_table(at)
+}
+
+/// Whether the text of a DEFAULT names the sequence in one of the calls.
+priv fn default_draws(text: str, name: str) -> bool fails { Error } {
+    if text.len() == 0 { return false }
+    let p = Parser { toks: lex(text)?, src: text.clone() }
+    names_sequence(p.other()?, name)
+}
+
+priv fn names_sequence(e: Expr, name: str) -> bool { (e.op == .Call && one_of(e.text, SEQ_CALLS) && e.args.len() > 0 && sequence_name(e.args[0]) is .Some(n) && same(n, name)) || e.args.any({ a => names_sequence(a, name) }) }
+
+pub fn alter_sequence(mut db: Db, s: Stmt) -> Outcome fails { Error } {
+    let .Some(i) = db.find_sequence(s.name) else {
+        if s.if_exists { return Outcome {} }
+        fail Error.new("Catalog Error: Sequence with name ${s.name} does not exist!")
+    }
+    let done = Outcome { note: "changed \"${s.name}\"", dirty: !db.tables[i].temp }
+    let was = db.tables[i].name.clone()
+    if s.names.len() > 0 {
+        let to = s.names[0].clone()
+        if db.find_sequence(to) is .Some(k) && k != i { fail Error.new("Catalog Error: Sequence with name \"$to\" already exists!") }
+        db.will_change(i)
+        db.tables[i].name = to.clone()
+        for d in mut db.drawn { if same(d.0, was) { d.0 = to.clone() } }
+        if same(db.last_drawn, was) { db.last_drawn = to.clone() }
+        // A DEFAULT knows it by its name.
+        for t in 0..db.tables.len() { for k in 0..db.tables[t].cols.len() {
+            let text = db.tables[t].cols[k].default.clone()
+            if !default_draws(text, was)? { continue }
+            db.will_change(t)
+            db.tables[t].cols[k].default = swap_words(text, { x, j => if x[j].kind == .Text && j > 1 && is_sym(x, j - 1, "(") && one_of(x[j - 2].text.lower(), SEQ_CALLS) && same(plain_name(x[j].text), was) { .Some(in_quotes(quoted(to))) } else { .None } })?
+        } }
+        return done
+    }
+    let .Some(old) = db.tables[i].seq else { return done }
+    let q = old.clone()
+    q.change(s.seqs[0], false)?
+    db.own_by(mut q, s.seqs[0], db.tables[i].temp)?
+    db.will_change(i)
+    db.tables[i].seq = .Some(move q)
+    done
+}
+
+// ---------------------------------------------------------------- SERIAL and IDENTITY
+
+/// Makes the sequence of a column that has its own numbers, which is column `k` of a table with the name `of`. It becomes the DEFAULT.
+pub fn Db.number_column(mut db: Db, of: str, temp: bool, mut d: ColDef, k: u64, defs: Vec<SeqDef>) fails { Error } {
+    if d.auto == .No { return }
+    let name = "${of}_${d.name}_seq"
+    let n: u64 = 1
+    while db.find_sequence(name).is_some() { name = "${of}_${d.name}_seq$n"; n += 1 }
+    let q = Sequence { of: of.clone(), col: k }
+    q.change(if defs.find_index({ x => same(x.col, d.name) }) is .Some(i) { defs[i].clone() } else { SeqDef {} }, true)?
+    db.add_table(Table { name: name.clone(), cols: [], temp, seq: .Some(move q) })
+    d.default = "nextval(${in_quotes(quoted(name))})"
+}
+
+/// The sequences that go with a table, or with one of its columns.
+pub fn Db.sequences_of(db: Db, name: str, col: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..db.tables.len() { if db.tables[i].seq is .Some(q) && q.of.len() > 0 && same(q.of, name) && (col.is_none() || col == .Some(q.col)) { out.push(i) } }
+    out
+}
+
+/// Drops them.
+pub fn Db.drop_sequences(mut db: Db, name: str, col: Option<u64>, cascade: bool) fails { Error } {
+    loop {
+        let all = db.sequences_of(name, col)
+        if all.len() == 0 { return }
+        db.end_sequence(all[0], name, cascade)?
+    }
+}
+
+/// After the table or the place of a column has changed. Gives each of its sequences to what `f` says: a table and a column.
+pub fn Db.move_sequences(mut db: Db, name: str, f: u64 -> (str, u64)) {
+    for i in db.sequences_of(name, .None) {
+        let .Some(old) = db.tables[i].seq else { continue }
+        let q = old.clone()
+        let (of, col) = f(q.col)
+        q.of = of
+        q.col = col
+        db.will_change(i)
+        db.tables[i].seq = .Some(move q)
+    }
+}
+
+/// TRUNCATE ... RESTART IDENTITY.
+pub fn Db.restart_sequences(mut db: Db, name: str) {
+    for i in db.sequences_of(name, .None) {
+        let .Some(old) = db.tables[i].seq else { continue }
+        let q = old.clone()
+        q.last = q.start
+        q.called = false
+        db.will_change(i)
+        db.tables[i].seq = .Some(move q)
+    }
+}
+
+/// Fails if a column that is GENERATED ALWAYS gets a value. `given` says which of the columns `to` do.
+pub fn Table.refuse_given(t: Table, to: Vec<u64>, given: u64 -> bool, change: bool) fails { Error } {
+    for k in 0..to.len() {
+        if t.cols[to[k]].auto != .Always || !given(k) { continue }
+        fail bad(if change { "column \"${t.cols[to[k]].name}\" can only be updated to DEFAULT: it is GENERATED ALWAYS" } else { "cannot insert a value into column \"${t.cols[to[k]].name}\", as it is GENERATED ALWAYS; leave it out, or use OVERRIDING SYSTEM VALUE" })
+    }
+}
+
+// ---------------------------------------------------------------- showing them
+
+/// What a sequence says besides its name. With `all`, also what goes without saying.
+pub fn Sequence.options(q: Sequence, all: bool) -> str {
+    let out: Vec<str> = []
+    let up = q.by > 0
+    if all || q.by != 1 { out.push("INCREMENT BY ${q.by}") }
+    if all || q.min != (if up { 1 } else { std.i64.MIN }) { out.push("MINVALUE ${q.min}") }
+    if all || q.max != (if up { std.i64.MAX } else { -1 }) { out.push("MAXVALUE ${q.max}") }
+    if all || q.start != (if up { q.min } else { q.max }) { out.push("START ${if all && q.called { q.last.saturating_add(q.by) } else if all { q.last } else { q.start }}") }
+    if q.cycle { out.push("CYCLE") } else if all { out.push("NO CYCLE") }
+    std.text.join(out, " ")
+}

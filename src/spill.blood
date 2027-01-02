@@ -72,7 +72,18 @@ pub shareable service Spill {
     fn dismiss(who: u64) {}
     /// Ends all programs.
     fn disband() {}
+    /// Hands over the sequences, and returns those that were there. Then numbers of them, the last one that the session got, and
+    /// a new last one. See `sequences.blood`.
+    fn lend(all: Lending) -> Lending { Lending {} }
+    fn draw(name: str, n: u64) -> Vec<i64> fails { Error } { fail no_numbers() }
+    fn drawn(name: str) -> i64 fails { Error } { fail no_numbers() }
+    fn put_number(name: str, v: i64, called: bool) fails { Error } { fail no_numbers() }
 }
+
+priv fn no_numbers() -> Error { Error.new("Internal Error: there are no sequences here") }
+
+/// A result as the value in it, or its failure.
+priv fn kept<T>(move r: Result<T, Error>) -> T fails { Error } { match move r { .Ok(x) => move x, .Err(e) => { let Error { msg } = move e; fail Error { msg } } } }
 
 /// Which parts of the file are in use. Sizes are rounded up, so that freed parts are easy to reuse.
 pub struct Space { folder: str = "", end: u64 = 0, free: Map<u64, Vec<u64>> = Map.new() }
@@ -155,6 +166,11 @@ pub layer Spill.Disk: Spill needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.
     let tickets: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let crew: std.sync.Mutex<Crew> = std.sync.Mutex.new(Crew.new())
     defer end_crew(move crew)
+    let lent: std.sync.Mutex<Lending> = std.sync.Mutex.new(Lending {})
+    fn lend(all: Lending) -> Lending { lent.with({ mut l => std.mem.replace(mut l, all.clone()) }) }
+    fn draw(name: str, n: u64) -> Vec<i64> fails { Error } { kept(lent.with({ mut l => try l.draw(name, n) }))? }
+    fn drawn(name: str) -> i64 fails { Error } { kept(lent.with({ mut l => try l.current(name) }))? }
+    fn put_number(name: str, v: i64, called: bool) fails { Error } { passed(lent.with({ mut l => try l.put(name, v, called) }))? }
     fn room() -> u64 { left_of(most.load(.Relaxed), taken.load(.Relaxed)) }
     fn limit() -> u64 { most.load(.Relaxed) }
     fn folder() -> str { space.with({ mut s => s.folder.clone() }) }
@@ -282,6 +298,11 @@ priv fn read_temp(fd: i32, at: u64, size: u64) -> Vec<u8> needs { std.os.Libc } 
 /// No limit, and nowhere to put temporary data. For the browser.
 pub layer Spill.None: Spill {
     let tickets: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let lent: std.sync.Mutex<Lending> = std.sync.Mutex.new(Lending {})
+    fn lend(all: Lending) -> Lending { lent.with({ mut l => std.mem.replace(mut l, all.clone()) }) }
+    fn draw(name: str, n: u64) -> Vec<i64> fails { Error } { kept(lent.with({ mut l => try l.draw(name, n) }))? }
+    fn drawn(name: str) -> i64 fails { Error } { kept(lent.with({ mut l => try l.current(name) }))? }
+    fn put_number(name: str, v: i64, called: bool) fails { Error } { passed(lent.with({ mut l => try l.put(name, v, called) }))? }
     fn room() -> u64 { NONE }
     fn limit() -> u64 { NONE }
     fn folder() -> str { "" }

@@ -597,6 +597,35 @@ from ringed order by ring;
 `create index` helps to find rows by other columns. Totals over much of a table do not need one.
 The [reference](SQL.md#keys-and-indexes) has the rest, and `MERGE`.
 
+## Keeping mistakes out
+
+A table can also number its rows, and refuse values that cannot be right:
+
+```sql
+create table catches (
+  id serial primary key,
+  ring varchar references ringed (ring) on delete cascade,
+  wing int check (wing between 50 and 700)
+);
+insert into catches (ring, wing) values ('NL-1', 187), ('NL-3', 262), ('NL-1', 189);
+from catches;
+```
+
+```text
+┌────────┬─────────┬────────┐
+│ id     │ ring    │ wing   │
+│ bigint │ varchar │ bigint │
+├────────┼─────────┼────────┤
+│      1 │ NL-1    │    187 │
+│      2 │ NL-3    │    262 │
+│      3 │ NL-1    │    189 │
+└────────┴─────────┴────────┘
+3 rows
+```
+
+A wing of 1870 mm, or a ring that is not in `ringed`, gives an error and changes nothing. With `on delete cascade`, a bird that goes takes its
+catches along; without it, a bird with catches cannot go. The [reference](SQL.md#rules-and-numbers) has the rest.
+
 ## Changing data safely
 
 `INSERT`, `UPDATE` and `DELETE` are saved when the statement ends. To change several things together,

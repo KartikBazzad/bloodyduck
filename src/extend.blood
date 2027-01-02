@@ -620,7 +620,7 @@ priv fn Lifting.take_from(mut l: Lifting, mut e: Expr, guard: Option<Expr>, belo
     for a in mut e.part { l.take_from(mut a, guard, below, mut next)? }
     for o in mut e.order { l.take_from(mut o.expr, guard, below, mut next)? }
     if !is_ext(e) { return }
-    if contains_op(e, .Param) { fail Error.new("Not implemented: ${e.text}() in a lambda, as it is a function of an extension; use unnest() to get at the elements of the list") }
+    if contains_op(e, .Param) { fail Error.new("Not implemented: ${e.text}() in a lambda, as it is ${if e.qual.len() == 0 { "about a sequence" } else { "a function of an extension" }}; use unnest() to get at the elements of the list") }
     if contains_op(e, .Agg) || contains_op(e, .Window) || contains_op(e, .Unnest) { fail misplaced_call(e.text) }
     let ty = e.ty.clone()
     let name = e.text.clone()
@@ -640,7 +640,7 @@ priv fn Lifting.take_from(mut l: Lifting, mut e: Expr, guard: Option<Expr>, belo
     l.calls.push(std.mem.replace(mut e, Expr { op: .Col, ty, index: next, text: name }))
 }
 
-priv fn misplaced_call(name: str) -> Error { Error.new("Not implemented: $name() cannot be used here, as it is a function of an extension; work it out in a subquery first") }
+priv fn misplaced_call(name: str) -> Error { Error.new("Not implemented: $name() cannot be used here, as it is ${if one_of(name, SEQ_CALLS) { "about a sequence" } else { "a function of an extension" }}; work it out in a subquery first") }
 
 /// The column of a step below that has this very call. All steps in between pass their columns on.
 priv fn made_below(p: Plan, e: Expr) -> Option<u64> {
@@ -728,6 +728,11 @@ pub fn run_call(e: Expr, b: Batch) -> Column needs { Spill } fails { Error } {
             all = false
         }
     }
+    if e.qual.len() == 0 {
+        let rows = if all { n } else { sel.len() }
+        let c = run_sequence(e, if less.len() > 0 { args_of(less) } else { args }, rows)?
+        return if all { c } else { spread_back(c, sel, n) }
+    }
     let m = message(M_CALL)
     put_bytes(mut m, std.bytes.of_str(e.text))
     let rows = if all { n } else { sel.len() }
@@ -741,7 +746,11 @@ pub fn run_call(e: Expr, b: Batch) -> Column needs { Spill } fails { Error } {
     if count != rows { fail Error.new("Invalid Input Error: ${e.text}() of the extension ${got.from} got $rows rows and gave $count") }
     let c = got.column(rows, e.ty)?
     Spill.dismiss(who)
-    if all { return c }
+    if all { c } else { spread_back(c, sel, n) }
+}
+
+/// The values of `c` in the rows `sel` of `n`, with NULL in the others.
+priv fn spread_back(c: Column, sel: Vec<u32>, n: u64) -> Column {
     let back = Vec.filled<u32>(n, NO_ROW)
     for i in 0..sel.len() { back[sel[i]] = i.to_u32() }
     gather_or_null(c.arg(), back)

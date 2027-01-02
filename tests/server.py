@@ -2,7 +2,7 @@
 """Tests `bloodyduck serve` with a client that is part of these tests, `wire.py`.
 
 server.py talk            what clients say and what comes back: logins, statements, values, COPY, cursors, stopping
-server.py tools           what psql, SQLAlchemy and the drivers of other languages ask
+server.py tools           what psql, SQLAlchemy and the drivers of other languages ask, also about CHECK, foreign keys and sequences
 server.py answers [I N]   every query of tests/sql through the server, as text and in binary, against the shell
 server.py crowd [SECONDS] many connections, some of them killed, and the end of the server
 server.py odd N SEED      messages with mistakes in them
@@ -463,6 +463,61 @@ def tools():
         c.all("create table pg_class(x int)")
         assert c.ask("select * from pg_class") == []
 
+def rules():
+    """CHECK, foreign keys and the numbers of SERIAL and IDENTITY, as clients see them."""
+    with Server() as s:
+        c = s.open()
+        c.all("create table nest (id serial primary key, spot text); create table kid (id bigint generated always as identity (start with 7 increment by 2), nest int references nest (id) on delete cascade, age int constraint born check (age >= 0))")
+        assert c.ask("insert into nest (spot) values ('oak'), ('elm') returning id") == [("1",), ("2",)]
+        assert c.ask("insert into kid (nest, age) values (2, 3) returning id") == [("7",)] and c.ask("select lastval(), currval('nest_id_seq'), currval(pg_get_serial_sequence('kid', 'id'))") == [("7", "2", "7")]
+        # A prepared statement uses up no number before it runs.
+        for i in range(3): assert [tuple(r) for r in c.run("insert into kid (nest, age) values ($1, $2) returning id", "1", i).rows] == [(str(9 + 2 * i).encode(),)]
+        refused("23514", c.run, "insert into kid (nest, age) values ($1, $2)", "1", "-5")
+        # Each session has its own last number, and none gets one twice.
+        d = s.open()
+        refused("55000", d.all, "select currval('nest_id_seq')"); refused("55000", d.all, "select lastval()")
+        assert d.ask("insert into nest (spot) values ('fir') returning id") == [("3",)] and c.ask("select currval('nest_id_seq'), nextval('nest_id_seq')") == [("2", "4")]
+        for code, q in (("23514", "insert into kid (nest, age) values (1, -1)"), ("23503", "insert into kid (nest, age) values (9, 1)"), ("23502", "insert into nest values (null, 'x')"), ("23505", "insert into nest values (1, 'x')"), ("428C9", "insert into kid values (1, 1, 1)"),
+                        ("2BP01", "drop table nest"), ("2BP01", "drop sequence nest_id_seq"), ("42P01", "select nextval('nothing')"), ("42830", "create table x (a int references kid (age))"), ("42P07", "create sequence nest_id_seq"), ("22003", "select setval('nest_id_seq', -4)")): refused(code, c.all, q)
+        c.all("create sequence two maxvalue 2"); c.ask("select nextval('two'), nextval('two')"); refused("2200H", c.all, "select nextval('two')")
+        for q, tag in (("create sequence a", "CREATE SEQUENCE"), ("alter sequence a restart with 5", "ALTER SEQUENCE"), ("drop sequence a", "DROP SEQUENCE"), ("alter table kid drop constraint born", "ALTER TABLE"), ("alter table kid add constraint born check (age >= 0)", "ALTER TABLE")): assert c.all(q)[-1].tag == tag, q
+        ids = {w: c.ask(f"select '{n}'::regclass::oid")[0][0] for w, n in (("KID", "kid"), ("NEST", "nest"), ("SEQ", "kid_id_seq"))}
+        got = []
+        for q in re.sub(r"^--.*\n", "", (ROOT / "tests/server/rules.sql").read_text()).split(";\n")[:-1]:
+            for w, n in ids.items(): q = q.replace(f"'{w}'", f"'{n}'")
+            got.append(c.ask(q))
+        key = "FOREIGN KEY (nest) REFERENCES nest(id) ON DELETE CASCADE"
+        want = [[("t", "kid_nest_id_fkey", key, "kid")], [("kid_nest_id_fkey", "kid", key)], [("born", "CHECK ((age >= 0))")], [], [("bigint", "7", "1", str(2 ** 63 - 1), "2", "no", "1")], [("main.kid.id", "i")],
+                [("kid", "kid_nest_id_fkey", key, "main", None)], [("kid", "born", "CHECK ((age >= 0))", None)]]
+        for g, w in zip(got, want, strict=False): assert g == w, f"{g}\n{w}"
+        assert sorted(got[-1]) == [("kid_id_seq",), ("nest_id_seq",), ("two",)], got[-1]
+        # Columns as SQLAlchemy reads them
+        q = next(q for q in (ROOT / "tests/server/tools.sql").read_text().split(";\n") if "AS identity_options" in q)
+        kid, nest = (c.ask(q.replace("'birds'", f"'{t}'")) for t in ("kid", "nest"))
+        assert kid[0][:4] == ("id", "bigint", None, "t") and json.loads(kid[0][-1]) == {"always": True, "start": 7, "increment": 2, "minvalue": 1, "maxvalue": 2 ** 63 - 1, "cache": 1, "cycle": False}, kid
+        assert nest[0][:4] == ("id", "bigint", "nextval('nest_id_seq')", "t") and nest[0][-1] is None, nest
+        assert c.ask("select relname, relchecks, relhastriggers from pg_class where relname in ('kid', 'nest') order by 1") == [("kid", "1", "t"), ("nest", "0", "t")]
+        assert c.ask("select conname, contype, conkey, confkey, confdeltype, confrelid::regclass from pg_constraint where conrelid = 'kid'::regclass order by 1") == [("born", "c", "{3}", None, None, "-"), ("kid_nest_id_fkey", "f", "{2}", "{1}", "c", "nest")]
+        # The tables of SQLAlchemy's tutorial, as it makes and fills them
+        c.all("CREATE TABLE user_account (\n\tid SERIAL NOT NULL, \n\tname VARCHAR(30) NOT NULL, \n\tfullname VARCHAR, \n\tPRIMARY KEY (id)\n)\n\n")
+        c.all("CREATE TABLE address (\n\tid SERIAL NOT NULL, \n\temail_address VARCHAR NOT NULL, \n\tuser_id INTEGER NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(user_id) REFERENCES user_account (id)\n)\n\n")
+        assert c.run("INSERT INTO user_account (name, fullname) SELECT p0::VARCHAR, p1::VARCHAR FROM (VALUES ($1::VARCHAR, $2::VARCHAR, 0), ($3::VARCHAR, $4::VARCHAR, 1)) AS imp_sen(p0, p1, sen_counter) ORDER BY sen_counter RETURNING user_account.id, user_account.id AS id__1", "spongebob", "Spongebob Squarepants", "sandy", "Sandy Cheeks").rows == [[b"1", b"1"], [b"2", b"2"]]
+        assert c.run("INSERT INTO address (email_address, user_id) VALUES ($1::VARCHAR, $2::INTEGER) RETURNING address.id", "sandy@example.com", "2").rows == [[b"1"]]
+        refused("23503", c.run, "INSERT INTO address (email_address, user_id) VALUES ($1::VARCHAR, $2::INTEGER) RETURNING address.id", "x@example.com", "9")
+        refused("0A000", c.all, 'alter table "address" add constraint "later" foreign key ("user_id") references "user_account" ("id") deferrable initially deferred')
+
+        # Many at once: numbers stay apart, and rows never refer to what is gone.
+        def work(k):
+            r, x = random.Random(k), s.open()
+            for _ in range(40):
+                try:
+                    if r.random() < .3: x.all(f"delete from nest where id = {r.randint(1, 60)}")
+                    elif r.random() < .5: x.all("insert into nest (spot) values ('new')")
+                    else: x.all(f"insert into kid (nest, age) values ({r.randint(1, 60)}, 1)")
+                except Refused as e: assert e.code in ("23503", "40001"), e
+        with ThreadPoolExecutor(8) as pool: list(pool.map(work, range(8)))
+        assert c.ask("select count(*) from kid where nest not in (select id from nest)") == [("0",)] and c.ask("select count(*) - count(distinct id) from nest union all select count(*) - count(distinct id) from kid") == [("0",), ("0",)]
+
 # ---------------------------------------------------------------- answers
 
 EPOCH = 946684800000000
@@ -589,7 +644,7 @@ def answers(part=0, of=1):
         qs = [x for part in queries for x in re.split(r";[^;\n]*(?:\n|$)", part.strip() + "\n") if x.strip()]
         # Those that change something or set something up would be in the way of the others.
         # And `[1,]` is taken for JSON, but Python cannot read it.
-        qs = [q for q in qs if "'[1,]'" not in q and not re.search(r"(^|;)\s*(create|insert|update|delete|merge|with\b[^;]*\)\s*(?:insert|update|delete|merge)\b|truncate|alter|drop|begin|start|commit|end|abort|rollback|copy|set|pragma|reset|checkpoint|vacuum|\.)", q, re.I | re.M)]
+        qs = [q for q in qs if "'[1,]'" not in q and "nextval" not in q and not re.search(r"(^|;)\s*(create|insert|update|delete|merge|with\b[^;]*\)\s*(?:insert|update|delete|merge)\b|truncate|alter|drop|begin|start|commit|end|abort|rollback|copy|set|pragma|reset|checkpoint|vacuum|\.)", q, re.I | re.M)]
         jobs.append((f.stem, db, qs))
     def one(job):
         name, db, qs = job
@@ -781,7 +836,7 @@ if what == "talk":
     parts = [p for p in parts if not rest or p.__name__ in rest]
     def timed(p): t = time.time(); p(); return f"{p.__name__} {time.time() - t:.1f} s"
     with ThreadPoolExecutor(3) as pool: print(", ".join(pool.map(timed, parts)))
-elif what == "tools": tools(); print("psql, SQLAlchemy and others get what they ask for")
+elif what == "tools": tools(); rules(); print("psql, SQLAlchemy and others get what they ask for")
 elif what == "answers": answers(*(int(x) for x in rest))
 elif what == "crowd": crowd(int(rest[0]) if rest else 8)
 elif what == "odd": odd(int(rest[0]), int(rest[1]))

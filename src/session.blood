@@ -52,13 +52,17 @@ pub fn run_showing(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
         db.trim()
         return Outcome { note: if s.kind == .Commit { "rolled back, because a statement in the transaction failed" } else { "rolled back" } }
     }
+    // A statement that makes several changes is a transaction of its own, so that an error takes back all of them.
+    let alone = db.txn.is_none() && (s.kind is .CreateTable | .Alter | .Drop | .DropSequence | .AlterSequence || (changes_rows(s.kind) && db.has_refs()))
     try {
         db.allow(s)?
         if s.kind is .Savepoint | .RollbackTo | .Release { return Outcome { note: db.savepoint(s)? } }
         if s.kind == .Begin { db.begin(s.readonly)?; return Outcome { note: "transaction started" } }
         let own: Vec<Stmt> = if db.has_views() { [s.clone()] } else { [] }
         for x in mut own { open_views(mut x, db)? }
+        if alone { db.begin(false)? }
         let o = run_linking(mut db, if own.len() > 0 { own[0] } else { s }, show)?
+        if alone && db.keep() { o.dirty = true }
         if changes_rows(s.kind) { db.release() }
         Spill.clear()
         if db.txn.is_some() { o.dirty = false }
@@ -66,12 +70,13 @@ pub fn run_showing(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
     } catch { Error { msg } => {
         Spill.clear()
         // Nothing went wrong with a query if only nobody wants more of its rows.
-        if msg != ENOUGH { db.break_txn() }
+        if alone { db.take_back() } else if msg != ENOUGH { db.break_txn() }
         if db.txn.is_none() { db.trim() }
         fail Error { msg }
     } }
 }
 
+/// Whether a statement can change what is in tables.
 priv fn changes_rows(k: StmtKind) -> bool { k is .CreateTable | .CreateIndex | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge }
 
 /// Changes a setting, as in DuckDB.
@@ -179,11 +184,13 @@ priv fn run_linking(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, boo
             let want: Vec<ColDef> = [t.cols[i].clone() for i in pick_columns(t, s.names)?]
             db.open_texts(FileUse { from: From { kind: .Func } }, FileArgs { paths: [s.path.clone()], header: s.header, delim: s.delim, json: JsonArgs { form: s.form } }, want, NONE, s.is_json())?
         }
+        db.lend()
         let o = run_linked(mut db, s, show)?
+        if db.take_lent() { o.dirty = true }
         db.close_feeds()
         db.unlink()
         o
-    } catch { Error { msg } => { db.close_feeds(); db.unlink(); fail Error { msg } } }
+    } catch { Error { msg } => { let _ = db.take_lent(); db.close_feeds(); db.unlink(); fail Error { msg } } }
 }
 
 /// The Parquet, CSV and JSON files that a query reads, in any part of it, and whether it names a column `filename`.
@@ -295,9 +302,11 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             }
             check_twice(t)?
             check_key_defs(mut t, s.keys)?
+            if at is .Some(i) { db.free_table(i, false)?; drop_indexes(mut db, s.name); db.drop_sequences(s.name, .None, false)? }
+            for k in 0..t.cols.len() { db.number_column(s.name, s.temp, mut t.cols[k], k, s.seqs)? }
             for d in t.cols { check_default(db, d)? }
-            if at is .Some(i) { drop_indexes(mut db, s.name); db.put_table(db.find(s.name) ?? i, move t) } else { db.add_table(move t) }
-            for k in s.keys { add_key(mut db, db.need(s.name)?, k, false)? }
+            if at is .Some(i) { db.put_table(db.find(s.name) ?? i, move t) } else { db.add_table(move t) }
+            if s.keys.len() > 0 { add_rules(mut db, db.need(s.name)?, s.keys)? }
             Outcome { note: "created \"${s.name}\"", dirty: !s.temp }
         }
         .Alter => alter(mut db, s)?
@@ -309,8 +318,10 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             }
             if s.view != (db.tables[i].view.len() > 0) { fail Error.new("Catalog Error: \"${s.name}\" is a ${if s.view { "table, not a view" } else { "view, not a table; use DROP VIEW" }}") }
             let dirty = !db.tables[i].temp
+            db.free_table(i, s.cascade)?
             db.drop_table(i)
             drop_indexes(mut db, s.name)
+            db.drop_sequences(s.name, .None, s.cascade)?
             Outcome { note: "dropped \"${s.name}\"", dirty }
         }
         .Insert => insert(mut db, s)?
@@ -369,6 +380,9 @@ priv fn run_linked(mut db: Db, s: Stmt, show: (Vec<Field>, move Vec<Chunk>, bool
             if !db.cloud.drop(s.name) && !s.if_exists { fail Error.new("Catalog Error: there is no secret \"${s.name}\"") }
             Outcome { note: "dropped the secret \"${s.name}\"" }
         }
+        .CreateSequence => create_sequence(mut db, s)?
+        .DropSequence => drop_sequence(mut db, s)?
+        .AlterSequence => alter_sequence(mut db, s)?
         .Begin | .Commit | .Rollback | .Savepoint | .RollbackTo | .Release => Outcome {}
     }
 }

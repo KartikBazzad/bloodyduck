@@ -237,7 +237,7 @@ priv fn tag_of(toks: Vec<Tok>) -> str {
     if toks[i].kind != .Word { return "SELECT" }
     match w {
         "CREATE" | "DROP" | "ALTER" => {
-            for t in toks[i + 1..] { if t.kind == .Word && one_of(t.text.lower(), ["table", "view", "index", "secret", "function", "macro"]) { return "$w ${if same(t.text, "macro") { "FUNCTION" } else { t.text.upper() }}" } }
+            for t in toks[i + 1..] { if t.kind == .Word && one_of(t.text.lower(), ["table", "view", "index", "sequence", "secret", "function", "macro"]) { return "$w ${if same(t.text, "macro") { "FUNCTION" } else { t.text.upper() }}" } }
             w
         }
         "END" => "COMMIT"

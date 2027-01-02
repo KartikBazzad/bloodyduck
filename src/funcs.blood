@@ -443,7 +443,7 @@ pub fn call_func(e: Expr, b: Batch) -> Column fails { Error } {
         .DayName | .MonthName | .LastDay | .Strftime | .Strptime | .MakeTime | .EpochUs | .EpochMs | .EpochNs | .FromEpoch | .DateSub | .TimeBucket | .MakeClock | .ZonePart | .MomentMean => date_func(e, v, n)?
         .Chr | .Ascii | .Unicode | .ByteLen | .BitLen | .Levenshtein | .Hamming | .Jaccard | .ConcatWs | .Translate | .TrimSet | .LTrimSet | .RTrimSet | .Hex | .Bin | .ToBase | .Md5 | .Sha1 | .Sha256 => text_func(e, v, n)?
         .ListValue | .ListOne | .ListGet | .ListSlice | .ListLen | .ListHas | .ListAt | .ListAny | .ListCat | .ListSort | .ListGrade | .ListReverse | .ListDistinct | .ListUnique | .ListHasAny | .ListHasAll | .ListIntersect | .ListResize | .ListSelect | .ListWhere | .ListFlat | .ListJoin | .ListRepeat | .ListMath | .ListRange | .TextSplit | .TextSlice => list_func(e, v, n)?
-        .Ext => fail Error.new("Not implemented: ${e.text}() cannot be used here, as it is a function of an extension")
+        .Ext => fail Error.new("Not implemented: ${e.text}() cannot be used here, as it is ${if e.qual.len() == 0 { "about a sequence" } else { "a function of an extension" }}")
         .AsBlob | .Decode | .ToBase64 | .FromBase64 | .Unhex | .BlobSlice => blob_func(e, v, n)?
         .SpanOf | .SpanSum | .SpanTimes | .SpanEven | .SpanCut | .SpanMean | .SpanGap | .MomentLess | .Age | .MomentPlus | .SpanPart | .SpanWhole => span_func(e, v, n)?
         .MapMake | .MapGet | .MapJoin | .MapPart | .MapSize | .MapHas => map_func(e, v, n)?

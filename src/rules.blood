@@ -1,0 +1,266 @@
+namespace bloodyduck
+
+// What has to be true of the rows of a table: CHECK, and the statements that add and drop constraints of
+// any kind. NOT NULL is part of a column, keys are indexes (`keys.blood`), and foreign keys are in
+// `refs.blood`.
+//
+// A CHECK is kept as it was written. An `Edit` notes which rows are new or changed, and they are looked at
+// before anything is put in place. A CHECK that is NULL for a row lets it pass.
+
+pub struct Check { pub name: str, pub text: str }
+
+/// A CHECK that is ready to be worked out. Column `i` of the table has the number `i` + 1 in `expr`.
+priv struct ReadyCheck { expr: Expr, fields: Vec<Field>, cols: Vec<u64> }
+
+priv fn check_expr(text: str) -> Expr fails { Error } {
+    let p = Parser { toks: lex(text)?, src: text.clone() }
+    p.expr()?
+}
+
+priv fn ready_check(db: Db, t: Table, text: str) -> ReadyCheck needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let c = Ctx {}
+    let fields: Vec<Field> = []
+    for d in t.cols { fields.push(Field { id: c.id(), name: d.name.clone(), qual: t.name.clone(), ty: d.ty.in_zone(db.zone) }) }
+    let e = check_expr(text)?
+    if is_sequence_call(e) { fail bad("a CHECK cannot use a sequence") }
+    let o = Opening {}
+    open_expr(mut e, db, mut o)?
+    let x = boolean(bind(mut c, db, e, Scope { fields: fields.clone(), subqueries: false })?, "CHECK")?
+    if contains_op(x, .Agg) || contains_op(x, .Window) || contains_op(x, .Unnest) { fail bad("a CHECK cannot have aggregates, window functions or unnest()") }
+    let ids: Vec<u64> = []
+    col_ids(x, mut ids)
+    let cols: Vec<u64> = []
+    for i in ids { if !cols.contains(i - 1) { cols.push(i - 1) } }
+    ReadyCheck { expr: x, fields, cols }
+}
+
+/// Whether `show_expr` leaves something out of `e`.
+priv fn is_shortened(e: Expr) -> bool { e.op is .Case | .InList || (e.op == .Call && e.text == RECIPE_CALL) || e.args.any({ a => is_shortened(a) }) }
+
+/// A CHECK as lists and errors show it, such as `(a > 0)`.
+pub fn Check.shown(k: Check) -> str {
+    let e = check_expr(k.text) catch { Error { .. } => return "(${k.text})" }
+    if is_shortened(e) { return "(${k.text})" }
+    spell(mut e)
+    show_expr(e)
+}
+
+/// Writes the names in `e` as SQL needs them.
+priv fn spell(mut e: Expr) {
+    if e.op == .Name { e.text = if e.qual.len() > 0 { "${quoted(e.qual)}.${quoted(e.text)}" } else { quoted(e.text) } }
+    for a in mut e.args { spell(mut a) }
+}
+
+/// What a CHECK is called if the statement does not say.
+pub fn Check.usual_name(k: Check, t: Table) -> str {
+    let out = t.name.clone()
+    for c in check_columns(t, k) { out.push("_${t.cols[c].name}") }
+    "${out}_check"
+}
+
+/// The columns that a CHECK reads, in the order in which it names them.
+pub fn check_columns(t: Table, k: Check) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let e = check_expr(k.text) catch { Error { .. } => return out }
+    named_columns(t, e, mut out)
+    out
+}
+
+priv fn named_columns(t: Table, e: Expr, mut out: Vec<u64>) {
+    if e.op == .Name {
+        let i = t.find_column(e.text) ?? t.find_column(e.qual) ?? return
+        if !out.contains(i) { out.push(i) }
+    }
+    for a in e.args { named_columns(t, a, mut out) }
+}
+
+priv fn broken_check(t: Table, k: Check) -> Error { Error.new("Constraint Error: CHECK constraint failed on table \"${t.name}\" with expression CHECK(${k.shown()})") }
+
+/// Fails if one of the rows in `parts` breaks a CHECK of `t`.
+priv fn check_rows(db: Db, t: Table, checks: Vec<Check>, parts: Vec<KeyPart>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if checks.len() == 0 || parts.len() == 0 { return }
+    let at = t.groups_by_id()
+    for k in checks {
+        let r = ready_check(db, t, k.text)?
+        // With no column to read, one is read to know how many rows there are.
+        let cols: Vec<u64> = if r.cols.len() > 0 { r.cols.clone() } else { [0] }
+        let fields = [r.fields[c].clone() for c in cols]
+        let mine = [p.clone() for p in parts if !p.moved && at.contains(p.id) && (p.cols.len() == 0 || p.cols.any({ c => r.cols.contains(c) }))]
+        let bad = Expr.un(.Not, r.expr.clone())
+        bad.ty = .Bool
+        let from: u64 = 0
+        while from < mine.len() {
+            Spill.check()?
+            let now = mine[from..std.num.min(from + groups_at_once(), mine.len())].to_vec()
+            from += now.len()
+            let got: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(now, 1, { p => try {
+                let have = read_cols(db, t, t.groups[at.get_cloned(p.id) ?? 0], cols)?
+                let out: Vec<Column> = [if p.rows.len() > 0 { gather(c.arg(), p.rows) } else { c.window(p.from, p.to).to_column() } for c in have]
+                for i in 0..cols.len() { out[i].ty = fields[i].ty.clone() }
+                Chunk { len: out[0].len, cols: out }
+            } })
+            let chunks: Vec<Chunk> = []
+            for x in move got { chunks.push(match move x { .Ok(c) => move c, .Err(e) => { let Error { msg } = move e; fail Error { msg } } }) }
+            let c = Ctx { next: r.fields.len() + 1 }
+            let found = execute(choose(mut c, plan_of_rows(fields, move chunks), [bad.clone()], [Expr.int_const(1)]), db)?
+            if found.chunks.any({ c => c.len > 0 }) { fail broken_check(t, k) }
+        }
+    }
+}
+
+/// All rows of a table, as new ones.
+priv fn all_parts(t: Table) -> Vec<KeyPart> { [KeyPart { id: g.id, to: g.len } for g in t.groups] }
+
+/// Fails if a row that is there already breaks one of `checks`.
+priv fn check_all(db: Db, at: u64, checks: Vec<Check>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    if db.tables[at].groups.len() == 0 { return }
+    let t = db.tables[at].clone()
+    t.number()
+    check_rows(db, t, checks, all_parts(t))?
+}
+
+// ---------------------------------------------------------------- names
+
+/// Whether a constraint of the table has this name.
+priv fn Db.has_rule(db: Db, t: Table, name: str) -> bool {
+    t.checks.any({ k => same(k.name, name) }) || t.refs.any({ k => same(k.name, name) }) || db.indexes_of(t.name).any({ i => db.tables[i].index is .Some(x) && !x.made && same(db.tables[i].name, name) })
+}
+
+/// `name`, or the first of `name1`, `name2` and so on that is free.
+priv fn free_rule(db: Db, t: Table, name: str) -> str {
+    if !db.has_rule(t, name) { return name.clone() }
+    let n: u64 = 1
+    while db.has_rule(t, "$name$n") { n += 1 }
+    "$name$n"
+}
+
+// ---------------------------------------------------------------- adding and dropping
+
+/// Adds constraints to table `at`, whose rows have to fit them.
+pub fn add_rules(mut db: Db, at: u64, keys: Vec<KeyDef>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    // Keys come first, as a foreign key can refer to one of its own table.
+    for i in 0..keys.len() { let k = keys[i]; if k.name.len() > 0 && (db.has_rule(db.tables[at], k.name) || keys[0..i].any({ o => same(o.name, k.name) })) { fail Error.new("Catalog Error: table \"${db.tables[at].name}\" already has a constraint \"${k.name}\"") } }
+    for k in keys {
+        if k.rule != .Key { continue }
+        if k.primary { ready_primary(mut db, at, k)? }
+        add_key(mut db, at, k, false)?
+    }
+    for k in keys { if k.rule == .Check { add_check(mut db, at, k)? } }
+    for k in keys { if k.rule == .Refers { add_ref(mut db, at, k)? } }
+}
+
+/// Before a table gets a primary key: its columns are NOT NULL from now on.
+priv fn ready_primary(mut db: Db, at: u64, k: KeyDef) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let t = db.tables[at].clone()
+    if db.indexes_of(t.name).any({ i => db.tables[i].index is .Some(x) && x.primary }) { fail Error.new("Catalog Error: table \"${t.name}\" has a primary key already") }
+    for i in key_columns(t, k)? {
+        if t.cols[i].not_null { continue }
+        if has_nulls(db, t.name, t.cols[i].name)? { fail Error.new("Constraint Error: column \"${t.cols[i].name}\" of \"${t.name}\" has nulls, so it cannot be in a primary key") }
+        db.will_change(at)
+        db.tables[at].cols[i].not_null = true
+    }
+}
+
+priv fn add_check(mut db: Db, at: u64, k: KeyDef) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let t = db.tables[at].clone()
+    let x = Check { name: k.name.clone(), text: k.text.clone() }
+    let _ = ready_check(db, t, x.text)?
+    if x.name.len() == 0 {
+        x.name = free_rule(db, t, x.usual_name(t))
+    }
+    check_all(db, at, [x.clone()])?
+    db.will_change(at)
+    db.tables[at].checks.push(move x)
+}
+
+/// ALTER TABLE ... DROP CONSTRAINT.
+priv fn drop_rule(mut db: Db, at: u64, s: Stmt) -> bool fails { Error } {
+    let name = s.names[0].clone()
+    let t = db.tables[at].clone()
+    if t.checks.find_index({ k => same(k.name, name) }) is .Some(i) {
+        db.will_change(at)
+        let _ = db.tables[at].checks.try_remove(i)
+        return true
+    }
+    if t.refs.find_index({ k => same(k.name, name) }) is .Some(i) {
+        db.will_change(at)
+        let _ = db.tables[at].refs.try_remove(i)
+        return true
+    }
+    for i in db.indexes_of(t.name) {
+        if !(db.tables[i].index is .Some(x) && !x.made && same(db.tables[i].name, name)) { continue }
+        let cols = if db.tables[i].index is .Some(x) { x.cols.clone() } else { [] }
+        db.drop_table(i)
+        // Another key on the same columns does as well.
+        if unique_index(db, t.name, cols).is_none() { db.drop_refs(t.name, { r => same_columns(r.to, cols) }, s.cascade, "the constraint \"$name\"")? }
+        return true
+    }
+    if t.cols.any({ d => d.not_null && same("${t.name}_${d.name}_not_null", name) }) { fail Error.new("Catalog Error: \"$name\" is a NOT NULL; use ALTER COLUMN ... DROP NOT NULL") }
+    if s.if_column { return false }
+    fail Error.new("Catalog Error: table \"${t.name}\" has no constraint \"$name\"")
+}
+
+// ---------------------------------------------------------------- changes of the columns
+
+/// `text` with the tokens replaced for which `f` has something else.
+priv fn swap_words(text: str, f: (Vec<Tok>, u64) -> Option<str>) -> str fails { Error } {
+    let toks = lex(text)?
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    for i in 0..toks.len() {
+        if f(toks, i) is .Some(w) { out.push_bytes(b[from..toks[i].at]); out.push_bytes(std.bytes.of_str(w)); from = toks[i].end }
+    }
+    out.push_bytes(b[from..b.len()])
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_sym(t: Vec<Tok>, i: u64, s: str) -> bool { i < t.len() && t[i].kind == .Sym && t[i].text == s }
+
+/// The checks of `was` for `new`, which is the same table with one name changed. Each of them has to mean the same as before.
+priv fn renamed_checks(db: Db, was: Table, new: Table, f: (Vec<Tok>, u64) -> Option<str>) -> Vec<Check> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let out: Vec<Check> = []
+    for k in was.checks {
+        let text = swap_words(k.text, f)?
+        let old = ready_check(db, was, k.text)?
+        let now: Option<ReadyCheck> = try ready_check(db, new, text)
+        if !(now is .Some(x) && expr_eq(old.expr, x.expr)) { fail Error.new("Dependency Error: the constraint \"${k.name}\" of \"${was.name}\" uses this name, so it cannot be changed; drop the constraint first") }
+        out.push(Check { name: k.name.clone(), text })
+    }
+    out
+}
+
+/// The checks of a table after one of its columns has another name.
+priv fn checks_for_column(db: Db, was: Table, new: Table, old: str, to: str) -> Vec<Check> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    renamed_checks(db, was, new, { t, i =>
+        if !(t[i].kind is .Word | .Quoted) || !same(t[i].text, old) || is_sym(t, i + 1, "(") || is_sym(t, i + 1, ":=") || (i > 0 && is_sym(t, i - 1, "::")) { return .None }
+        // After a point it is a field of something, unless that is the table.
+        if i > 1 && is_sym(t, i - 1, ".") && !same(t[i - 2].text, was.name) { return .None }
+        .Some(quoted(to))
+    })?
+}
+
+/// And after the table itself has another name.
+priv fn checks_for_table(db: Db, was: Table, to: str) -> Vec<Check> needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let new = was.clone()
+    new.name = to.clone()
+    renamed_checks(db, was, new, { t, i => if t[i].kind is .Word | .Quoted && same(t[i].text, was.name) && is_sym(t, i + 1, ".") && !(i > 0 && is_sym(t, i - 1, ".")) { .Some(quoted(to)) } else { .None } })?
+}
+
+/// The checks that are left when column `i` goes: not those that are only about it.
+priv fn checks_without(t: Table, i: u64) -> Vec<Check> fails { Error } {
+    let out: Vec<Check> = []
+    for k in t.checks {
+        let cols = check_columns(t, k)
+        if cols == [i] { continue }
+        if cols.contains(i) { fail Error.new("Catalog Error: Cannot drop column \"${t.cols[i].name}\" because there is a CHECK constraint that depends on it") }
+        out.push(k.clone())
+    }
+    out
+}
+
+/// The table with a CHECK that calls the function.
+pub fn Db.check_with(db: Db, name: str) -> Option<str> fails { Error } {
+    for t in db.tables { for k in t.checks { if calls_name(check_expr(k.text)?, name) { return .Some(t.name.clone()) } } }
+    .None
+}

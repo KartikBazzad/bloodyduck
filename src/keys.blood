@@ -33,7 +33,8 @@ pub struct Index {
 
 /// The rows at `rows` in a row group, or those from `from` to `to`, whose keys are new. If only some
 /// columns have changed, `cols` says which.
-priv struct KeyPart { id: u64, rows: Vec<u32> = [], from: u64 = 0, to: u64 = 0, cols: Vec<u64> = [] }
+/// `moved` rows are those of before in another place.
+priv struct KeyPart { id: u64, rows: Vec<u32> = [], from: u64 = 0, to: u64 = 0, cols: Vec<u64> = [], moved: bool = false }
 
 /// Codes with the numbers of the rows that have them.
 pub struct KeyRows { codes: Vec<i64> = [], rows: Vec<i64> = [] }
@@ -46,7 +47,7 @@ pub fn Table.groups_by_id(t: Table) -> Map<u64, u64> {
 }
 
 /// Gives every row group that has none a number.
-priv fn Table.number(mut t: Table) { for i in 0..t.groups.len() { if t.groups[i].id == 0 { t.next_id += 1; t.groups[i].id = t.next_id } } }
+pub fn Table.number(mut t: Table) { for i in 0..t.groups.len() { if t.groups[i].id == 0 { t.next_id += 1; t.groups[i].id = t.next_id } } }
 
 /// The indexes of a table, as positions in `Db.tables`.
 pub fn Db.indexes_of(db: Db, name: str) -> Vec<u64> {
@@ -407,13 +408,18 @@ priv fn is_same_key(a: Vec<Column>, i: u64, b: Vec<Column>, k: u64) -> bool {
     true
 }
 
-priv fn duplicate(t: Table, x: Index, keys: Vec<Column>, i: u64) -> Error {
+/// A key as errors show it, such as `a: 1, b: duck`.
+priv fn shown_key(names: Vec<str>, keys: Vec<Column>, i: u64) -> str {
     let parts: Vec<str> = []
-    for k in 0..x.cols.len() {
+    for k in 0..names.len() {
         let shown = cast(keys[k].window(i, i + 1), .Str, true) catch { Error { .. } => Column.nulls(.Str, 1) }
-        parts.push("${t.cols[x.cols[k]].name}: ${std.text.from_utf8_lossy(shown.arg().text(0))}")
+        parts.push("${names[k]}: ${std.text.from_utf8_lossy(shown.arg().text(0))}")
     }
-    Error.new("Constraint Error: Duplicate key \"${std.text.join(parts, ", ")}\" violates ${if x.primary { "primary key" } else { "unique" }} constraint.")
+    std.text.join(parts, ", ")
+}
+
+priv fn duplicate(t: Table, x: Index, keys: Vec<Column>, i: u64) -> Error {
+    Error.new("Constraint Error: Duplicate key \"${shown_key([t.cols[c].name.clone() for c in x.cols], keys, i)}\" violates ${if x.primary { "primary key" } else { "unique" }} constraint.")
 }
 
 /// Fails if a key in `new` is there twice, or already in the index `was`, for a row that still has it.
@@ -632,15 +638,32 @@ pub struct Edit {
     parts: Vec<KeyPart> = []
     /// No row of before is left.
     cleared: bool = false
+    /// New rows have to be looked at, because of a key, a CHECK or a foreign key.
+    watched: bool = false
+    /// The columns that foreign keys refer to, and what happened to them.
+    targets: Vec<Vec<u64>> = []
+    changes: Vec<KeyChange> = []
 }
 
+/// Whether new rows of table `at` have to be looked at.
+pub fn Db.is_watched(db: Db, at: u64) -> bool { let t = db.tables[at]; t.checks.len() > 0 || t.refs.len() > 0 || db.indexes_of(t.name).len() > 0 }
+
 pub fn Db.edit(db: Db, at: u64) -> Edit {
-    let e = Edit { at, t: db.tables[at].clone(), indexes: db.indexes_of(db.tables[at].name) }
-    if e.indexes.len() > 0 { e.t.number() }
+    let e = Edit { at, t: db.tables[at].clone(), indexes: db.indexes_of(db.tables[at].name), watched: db.is_watched(at) }
+    if e.watched { e.t.number() }
+    for x in db.refs_to(e.t.name) { if db.tables[x.0].groups.len() > 0 && !e.targets.any({ k => k == x.1.to }) { e.targets.push(x.1.to.clone()) } }
     e
 }
 
-pub fn Edit.clear(mut e: Edit) { e.t.groups = []; e.parts = []; e.cleared = true }
+/// Removes all rows.
+pub fn Edit.clear(mut e: Edit, db: Db) needs { std.tasks.Tasks } fails { Error } {
+    let all: Vec<u64> = []
+    if e.targets.len() > 0 { for g in 0..e.t.groups.len() { for i in 0..e.t.groups[g].len { all.push((g << PLACE_BITS) | i) } } }
+    for k in e.targets { e.changes.push(KeyChange { cols: k.clone(), old: rows_at(db, e.t, k, all)? }) }
+    e.t.groups = []
+    e.parts = []
+    e.cleared = true
+}
 
 /// How many row groups are changed at a time, so that not all of them have to be in memory.
 priv fn groups_at_once() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.width() * 2 }
@@ -649,6 +672,8 @@ priv fn groups_at_once() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.widt
 pub fn Edit.set(mut e: Edit, mut db: Db, places: Vec<u64>, cols: Vec<u64>, vals: Vec<Column>) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     for c in 0..cols.len() { check_nulls(e.t.name, e.t.cols[cols[c]], vals[c].valid)? }
     let groups = by_group(places)
+    let first = e.changes.len()
+    for k in e.targets { if k.any({ c => cols.contains(c) }) { e.changes.push(KeyChange { cols: k.clone(), old: rows_at(db, e.t, k, places)? }) } }
     let from: u64 = 0
     while from < groups.len() {
         Spill.check()?
@@ -689,7 +714,8 @@ pub fn Edit.set(mut e: Edit, mut db: Db, places: Vec<u64>, cols: Vec<u64>, vals:
         if to.len() > 0 { db.store_groups(mut w, Vec.from_fn(to.len(), { i => i }))? }
         for i in 0..to.len() { for c in 0..cols.len() { e.t.groups[to[i]].places[cols[c]] = w.groups[i].places[c] } }
     }
-    if e.indexes.len() == 0 { return }
+    for i in first..e.changes.len() { let new = rows_at(db, e.t, e.changes[i].cols, places)?; e.changes[i].new.push(move new) }
+    if !e.watched { return }
     for g in groups { e.parts.push(KeyPart { id: e.t.groups[g.0].id, rows: [(places[i] & OFFSET).to_u32() for i in g.1..g.2], cols: cols.clone() }) }
 }
 
@@ -697,6 +723,13 @@ pub fn Edit.set(mut e: Edit, mut db: Db, places: Vec<u64>, cols: Vec<u64>, vals:
 pub fn Edit.remove(mut e: Edit, mut db: Db, marks: Marks) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
     let groups: Vec<u64> = [g for g in 0..marks.groups.len() if marks.groups[g].len() > 0]
     if groups.len() == 0 { return }
+    if e.targets.len() > 0 {
+        let places: Vec<u64> = []
+        for g in groups { for i in 0..marks.groups[g].len() { if marks.groups[g][i] == 1 { places.push((g << PLACE_BITS) | i) } } }
+        for k in e.targets { e.changes.push(KeyChange { cols: k.clone(), old: rows_at(db, e.t, k, places)? }) }
+    }
+    // Unless some of them were changed before.
+    let moved = e.parts.len() == 0
     let all = Vec.from_fn(e.t.cols.len(), { i => i })
     let old = std.mem.take(mut e.t.groups)
     let done: u64 = 0
@@ -732,10 +765,10 @@ pub fn Edit.remove(mut e: Edit, mut db: Db, marks: Marks) needs { std.tasks.Task
                 e.t.append_rows(c, all, 0, c.len)
                 let g = std.mem.replace(mut e.t.groups[n - 1], Chunk { len: 0, cols: [] })
                 e.t.groups[n - 1] = g.with_stats()
-                if e.indexes.len() > 0 { e.parts.push(KeyPart { id: e.t.groups[n - 1].id, from: before, to: before + c.len }) }
+                if e.watched { e.parts.push(KeyPart { id: e.t.groups[n - 1].id, from: before, to: before + c.len, moved }) }
                 continue
             }
-            if e.indexes.len() > 0 { e.t.next_id += 1; c.id = e.t.next_id; e.parts.push(KeyPart { id: c.id, to: c.len }) }
+            if e.watched { e.t.next_id += 1; c.id = e.t.next_id; e.parts.push(KeyPart { id: c.id, to: c.len, moved }) }
             e.t.groups.push(move c)
         }
         db.stow(mut e.t)?
@@ -744,6 +777,13 @@ pub fn Edit.remove(mut e: Edit, mut db: Db, marks: Marks) needs { std.tasks.Task
     // The last row group has to be in memory if there is room in it.
     let n = e.t.groups.len()
     if n > 0 && e.t.groups[n - 1].len < GROUP_ROWS && e.t.groups[n - 1].cols.len() == 0 { e.t.groups[n - 1].cols = [c.arg().to_column() for c in read_cols(db, e.t, e.t.groups[n - 1], all)?] }
+}
+
+/// `n` values of a new column.
+priv fn filled(table: str, d: ColDef, fill: Expr, n: u64) -> Chunk needs { Spill } fails { Error } {
+    let c = eval_far(fill, Batch { cols: [], len: n, seed: Spill.ticket() })?
+    check_nulls(table, d, c.valid)?
+    Chunk { len: n, cols: [move c] }.with_stats()
 }
 
 /// Adds a column whose values are those of `fill`.
@@ -755,11 +795,7 @@ pub fn Edit.widen(mut e: Edit, mut db: Db, d: ColDef, fill: Expr) needs { std.ta
         let now = Vec.from_fn(std.num.min(groups_at_once(), e.t.groups.len() - from), { i => from + i })
         from += now.len()
         let t: view Table = e.t
-        let made: Vec<Result<Chunk, Error>> = std.tasks.par_map_dynamic(now, 1, { g => try {
-            let c = eval_far(fill, Batch { cols: [], len: t.groups[g].len, seed: Spill.ticket() })?
-            check_nulls(t.name, d, c.valid)?
-            Chunk { len: c.len, cols: [move c] }.with_stats()
-        } })
+        let made: Vec<Result<Chunk, Error>> = if asks_sequence(fill) { [try filled(t.name, d, fill, t.groups[g].len) for g in now] } else { std.tasks.par_map_dynamic(now, 1, { g => try filled(t.name, d, fill, t.groups[g].len) }) }
         let w = Table { name: e.t.name.clone(), cols: [d.clone()] }
         let to: Vec<u64> = []
         let k: u64 = 0
@@ -784,15 +820,22 @@ pub fn Edit.add(mut e: Edit, move rows: Loaded) {
     let n = e.t.groups.len()
     let before = if n > 0 { e.t.groups[n - 1].len } else { 0 }
     rows.into(mut e.t)
-    if e.indexes.len() == 0 { return }
+    if !e.watched { return }
     e.t.number()
     if n > 0 && e.t.groups[n - 1].len > before { e.parts.push(KeyPart { id: e.t.groups[n - 1].id, from: before, to: e.t.groups[n - 1].len }) }
     for g in n..e.t.groups.len() { e.parts.push(KeyPart { id: e.t.groups[g].id, to: e.t.groups[g].len }) }
 }
 
-/// Puts the table and its indexes in place, unless a key would be there twice.
+/// Puts the table and its indexes in place, unless the rows break a constraint.
 pub fn Edit.finish(move e: Edit, mut db: Db) needs { std.tasks.Tasks, Files, Spill } fails { Error } {
-    let Edit { at, t, indexes, parts, cleared } = move e
+    let x = e.place(mut db)?
+    if db.has_refs() { settle(mut db, move x)? }
+}
+
+/// The same, but foreign keys are not looked at yet.
+pub fn Edit.place(move e: Edit, mut db: Db) -> Changed needs { std.tasks.Tasks, Files, Spill } fails { Error } {
+    let Edit { at, t, indexes, parts, cleared, changes, .. } = move e
+    check_rows(db, t, t.checks, parts)?
     let made: Vec<Option<Table>> = []
     for i in indexes {
         let x = db.tables[i].clone()
@@ -813,6 +856,7 @@ pub fn Edit.finish(move e: Edit, mut db: Db) needs { std.tasks.Tasks, Files, Spi
     db.put_table(at, move t)
     let k: u64 = 0
     for m in move made { if move m is .Some(x) { db.put_table(indexes[k], move x) }; k += 1 }
+    Changed { at, parts, changes }
 }
 
 /// Puts `t`, which has other row groups than before, in the place of table `at`, and makes its indexes anew.
@@ -845,6 +889,7 @@ pub fn new_index(mut db: Db, t: Table, was: Table) -> Table needs { std.tasks.Ta
 pub fn check_key_defs(mut t: Table, keys: Vec<KeyDef>) fails { Error } {
     let first = true
     for k in keys {
+        if k.rule != .Key { continue }
         if k.primary { if !first { fail Error.new("Parser Error: table \"${t.name}\" has more than one primary key") }; first = false }
         for i in key_columns(t, k)? { if k.primary { t.cols[i].not_null = true } }
     }

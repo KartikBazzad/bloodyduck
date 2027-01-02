@@ -516,6 +516,7 @@ priv fn bind_call(mut c: Ctx, db: Db, e: Expr, s: Scope) -> Expr needs { std.tas
     if one_of(e.text, ["count_if", "countif"]) && e.args.len() > 0 { return bind_agg(mut c, db, counted_if(e), .Sum, s)? }
     if e.args.any({ a => a.op == .Call && one_of(a.text, [ORDER_MARK, FILTER_MARK]) }) { fail bad("${e.text}() is not an aggregate, so it cannot have ORDER BY or FILTER") }
     if e.flag { fail bad("${e.text}() is not an aggregate, so it cannot have DISTINCT") }
+    if bind_sequence(mut c, db, e, s)? is .Some(x) { return x.clone() }
     if clock_value(db, e.text) is .Some(x) {
         if e.args.len() > 0 { fail bad("${e.text}() takes no arguments") }
         return x.clone()
@@ -1316,6 +1317,15 @@ priv fn table_function(mut c: Ctx, db: Db, f: From) -> Plan needs { std.tasks.Ta
         for x in file_args(db, f)?.paths { for y in if db.lists.find_index({ l => l.0 == x }) is .Some(i) { db.lists[i].1.clone() } else if is_web(x) { [] } else { Files.find(x)? } { c1.push_text(std.bytes.of_str(y)); c1.len += 1 } }
         let p = Plan { kind: .Rows, fields: [Field { id: c.id(), name: "file", ty: .Str }], est: std.num.max(c1.len, 1).to_f64() }
         if c1.len > 0 { p.rows.push(Chunk { len: c1.len, cols: [move c1] }) }
+        return p
+    }
+    if same(name, "pg_partition_ancestors") {
+        // No table is a part of another one.
+        let none = f.clone()
+        none.name = "unnest"
+        none.args = [Expr { op: .Cast, ty: Type.Int.listed(), args: [Expr { op: .Const, ty: .Null }] }]
+        let p = table_function(mut c, db, none)?
+        p.fields[0].name = "relid"
         return p
     }
     let opens = one_of(name.lower(), ["unnest", "unlist"])

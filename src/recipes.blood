@@ -28,7 +28,7 @@ const MOST_DEEP: u64 = 600
 pub fn Table.is_recipe(t: Table) -> bool { t.view.starts_with(RECIPE) }
 
 /// Whether it is a table or a view, not something else that is kept among them.
-pub fn Table.is_seen(t: Table) -> bool { t.index.is_none() && !t.is_recipe() }
+pub fn Table.is_seen(t: Table) -> bool { t.index.is_none() && t.seq.is_none() && !t.is_recipe() }
 
 pub fn Db.find_recipe(db: Db, name: str) -> Option<u64> { db.tables.find_index({ t => same(t.name, name) && t.is_recipe() }) }
 
@@ -466,6 +466,7 @@ pub fn drop_recipe(mut db: Db, s: Stmt) -> Outcome fails { Error } {
     }
     if s.view && read_recipes(db.tables[i].view)?[0].query.len() == 0 { fail Error.new("Catalog Error: ${s.name}() does not give a table; use DROP FUNCTION ${quoted(s.name)}") }
     if db.default_with(s.name)? is .Some(t) { fail Error.new("Dependency Error: the DEFAULT of a column of \"$t\" uses ${s.name}(), so it cannot be dropped") }
+    if db.check_with(s.name)? is .Some(t) { fail Error.new("Dependency Error: a CHECK of \"$t\" uses ${s.name}(), so it cannot be dropped") }
     let dirty = !db.tables[i].temp
     db.drop_table(i)
     Outcome { note: "dropped ${s.name}()", dirty }

@@ -240,6 +240,12 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         if p.eat("as") { s.alias = p.ident()? }
         if p.is("(") && !p.is_at(1, "(") && !p.is_at(1, "select") && !p.is_at(1, "with") && !p.is_at(1, "values") && !p.is_at(1, "from") { s.names = p.names()? }
         if p.eat2("by", "name") { s.by_name = true } else { let _ = p.eat2("by", "position") }
+        if p.eat("overriding") {
+            if p.is("user") { fail Error.new("Not implemented: OVERRIDING USER VALUE; leave the column out of the INSERT") }
+            p.need("system")?
+            p.need("value")?
+            s.overriding = true
+        }
         if s.by_name && s.names.len() > 0 { fail Error.new("Parser Error: BY NAME takes the names of the query, so none can be listed") }
         // One row without values.
         s.query.push(if p.eat2("default", "values") { Select { rows: [[]] } } else { p.select()? })
@@ -255,7 +261,7 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         p.i += 2
         let if_exists = p.eat2("if", "exists")
         let s = Stmt { kind: .Drop, name: p.table_name()?, if_exists, view }
-        p.end_drop()
+        s.cascade = p.end_drop()
         return s
     }
     if p.is("alter") && (p.is_at(1, "table") || p.is_at(1, "view")) { return p.alter()? }
@@ -273,7 +279,7 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         let view = p.eat("table")
         let if_exists = p.eat2("if", "exists")
         let s = Stmt { kind: .DropFunction, name: p.table_name()?, if_exists, view }
-        p.end_drop()
+        let _ = p.end_drop()
         return s
     }
     if p.is("load") && p.i + 1 < p.toks.len() && p.toks[p.i + 1].kind is .Text | .Word | .Quoted {
@@ -300,9 +306,17 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         p.i += 2
         let if_exists = p.eat2("if", "exists")
         let s = Stmt { kind: .DropIndex, name: p.table_name()?, if_exists }
-        p.end_drop()
+        let _ = p.end_drop()
         return s
     }
+    if p.is("drop") && p.is_at(1, "sequence") {
+        p.i += 2
+        let if_exists = p.eat2("if", "exists")
+        let s = Stmt { kind: .DropSequence, name: p.table_name()?, if_exists }
+        s.cascade = p.end_drop()
+        return s
+    }
+    if p.is("alter") && p.is_at(1, "sequence") { return p.alter_sequence()? }
     if p.eat("update") {
         let s = Stmt { kind: .Update, name: p.table_name()? }
         p.other_name(mut s)?
@@ -313,7 +327,14 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { Error } {
         p.returning(mut s)?
         return s
     }
-    if p.eat("truncate") { let _ = p.eat("table"); return Stmt { kind: .Delete, name: p.table_name()? } }
+    if p.eat("truncate") {
+        let _ = p.eat("table")
+        let s = Stmt { kind: .Delete, name: p.table_name()? }
+        s.restart = p.eat2("restart", "identity")
+        if !s.restart { let _ = p.eat2("continue", "identity") }
+        let _ = p.eat("restrict")
+        return s
+    }
     if p.eat2("show", "tables") { return Stmt { kind: .ShowTables } }
     // SHOW t is DESCRIBE t.
     if p.eat("show") { return Stmt { kind: .Query, query: [p.about("describe")?] } }
@@ -472,20 +493,102 @@ priv fn Parser.table_key(mut p: Parser, mut keys: Vec<KeyDef>) -> bool fails { E
     let name = if named { p.ident()? } else { "" }
     if p.eat2("primary", "key") { keys.push(KeyDef { cols: p.names()?, primary: true, name }); return true }
     if p.is("unique") && p.is_at(1, "(") { p.i += 1; keys.push(KeyDef { cols: p.names()?, name }); return true }
-    if (p.is("check") && p.is_at(1, "(")) || (p.is("foreign") && p.is_at(1, "key")) { fail no_constraint(p.toks[p.i].text) }
+    if p.is("check") && p.is_at(1, "(") { p.i += 1; keys.push(KeyDef { cols: [], rule: .Check, text: p.check_text()?, name }); return true }
+    if p.eat2("foreign", "key") {
+        let cols = p.names()?
+        p.need("references")?
+        keys.push(p.refers(cols, name)?)
+        return true
+    }
     false
 }
 
-priv fn no_constraint(what: str) -> Error { Error.new("Not implemented: ${if same(what, "check") { "CHECK" } else { "FOREIGN KEY" }} constraints are not supported") }
+/// What is in the parentheses after CHECK, which is kept as text.
+priv fn Parser.check_text(mut p: Parser) -> str fails { Error } {
+    p.need("(")?
+    let from = p.i
+    if has_query(p.expr()?) { fail Error.new("Parser Error: subqueries prohibited in CHECK constraints") }
+    p.no_open(from)?
+    let text = p.text_since(from)
+    p.need(")")?
+    text
+}
+
+/// What follows REFERENCES.
+priv fn Parser.refers(mut p: Parser, cols: Vec<str>, name: str) -> KeyDef fails { Error } {
+    let k = KeyDef { cols: cols.clone(), rule: .Refers, name: name.clone(), of: p.table_name()? }
+    if p.is("(") { k.to = p.names()? }
+    loop {
+        if p.eat("match") { if !p.eat("simple") { fail Error.new("Not implemented: MATCH FULL and MATCH PARTIAL; a key with a NULL in it refers to nothing, which is MATCH SIMPLE") }; continue }
+        if p.eat2("not", "deferrable") || p.eat2("initially", "immediate") { continue }
+        if p.is("deferrable") || p.is("initially") { fail Error.new("Not implemented: foreign keys are looked at after each statement, not at the end of a transaction") }
+        if !(p.is("on") && (p.is_at(1, "delete") || p.is_at(1, "update"))) { break }
+        p.i += 1
+        let gone = p.eat("delete")
+        if !gone { p.need("update")? }
+        let what: OnChange = if p.eat2("no", "action") { .Nothing } else if p.eat("restrict") { .Restrict } else if p.eat("cascade") { .Cascade } else if p.eat2("set", "null") { .SetNull } else if p.eat2("set", "default") { .SetDefault } else { fail p.unexpected("NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT") }
+        if gone { k.on_delete = what } else { k.on_update = what }
+    }
+    k
+}
+
+/// A whole number, as the options of a sequence have them.
+priv fn Parser.whole(mut p: Parser) -> i64 fails { Error } {
+    let minus = p.eat("-")
+    if !minus { let _ = p.eat("+") }
+    if p.toks[p.i].kind != .Number { fail p.unexpected("a whole number") }
+    let n: Option<i64> = try std.num.parse_i64("${if minus { "-" } else { "" }}${p.toks[p.i].text.replace("_", "")}")
+    let .Some(x) = n else { fail p.unexpected("a whole number of 64 bits") }
+    p.i += 1
+    x
+}
+
+priv fn once(seen: bool, what: str) fails { Error } { if seen { fail Error.new("Parser Error: $what should be passed at most once") } }
+
+/// The options of a sequence. With `change`, those of ALTER SEQUENCE too.
+priv fn Parser.seq_options(mut p: Parser, change: bool) -> SeqDef fails { Error } {
+    let d = SeqDef {}
+    loop {
+        if p.eat("start") { once(d.start.is_some(), "Start")?; let _ = p.eat("with"); d.start = .Some(p.whole()?) }
+        else if p.eat("increment") { once(d.by.is_some(), "Increment")?; let _ = p.eat("by"); d.by = .Some(p.whole()?); if d.by == .Some(0) { fail Error.new("Parser Error: Increment must not be zero") } }
+        else if p.eat("minvalue") { once(d.min.is_some() || d.no_min, "MinValue")?; d.min = .Some(p.whole()?) }
+        else if p.eat("maxvalue") { once(d.max.is_some() || d.no_max, "MaxValue")?; d.max = .Some(p.whole()?) }
+        else if p.eat2("no", "minvalue") { once(d.min.is_some() || d.no_min, "MinValue")?; d.no_min = true }
+        else if p.eat2("no", "maxvalue") { once(d.max.is_some() || d.no_max, "MaxValue")?; d.no_max = true }
+        else if p.eat("cycle") { once(d.cycle.is_some(), "Cycle value")?; d.cycle = .Some(true) }
+        else if p.eat2("no", "cycle") { once(d.cycle.is_some(), "Cycle value")?; d.cycle = .Some(false) }
+        else if p.eat("cache") { let _ = p.whole()? }
+        else if p.eat("as") { let ty = p.type_name()?; if ty != .Int { fail Error.new("Not implemented: a sequence of ${ty.name()}; they are all BIGINT") } }
+        else if change && p.eat("restart") { d.restart = true; if p.eat("with") || p.toks[p.i].kind == .Number || p.is("-") { d.restart_at = .Some(p.whole()?) } }
+        else if p.eat("owned") {
+            p.need("by")?
+            if p.eat("none") { d.owner = .Some([]) } else { let t = p.table_name()?; p.need(".")?; d.owner = .Some([move t, p.ident()?]) }
+        }
+        else { return d }
+    }
+}
+
+/// ALTER SEQUENCE.
+priv fn Parser.alter_sequence(mut p: Parser) -> Stmt fails { Error } {
+    p.i += 2
+    let s = Stmt { kind: .AlterSequence, if_exists: p.eat2("if", "exists") }
+    s.name = p.table_name()?
+    if p.eat2("rename", "to") { s.names.push(p.ident()?); return s }
+    let from = p.i
+    s.seqs.push(p.seq_options(true)?)
+    if p.i == from { fail p.unexpected("an option such as RESTART, INCREMENT BY or OWNED BY") }
+    s
+}
 
 pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
     if p.is("index") || (p.is("unique") && p.is_at(1, "index")) { return p.create_index()? }
     let s = Stmt { kind: .CreateTable, replace: p.eat2("or", "replace"), temp: p.eat("temp") || p.eat("temporary") }
     if p.is("secret") || (p.is("persistent") && p.is_at(1, "secret")) { return p.secret(move s)? }
     if p.eat("function") || p.eat("macro") { return p.create_recipe(move s)? }
-    if p.eat("view") { s.kind = .CreateView } else { p.need("table")? }
+    if p.eat("view") { s.kind = .CreateView } else if p.eat("sequence") { s.kind = .CreateSequence } else { p.need("table")? }
     if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_exists = true }
     s.name = p.table_name()?
+    if s.kind == .CreateSequence { s.seqs.push(p.seq_options(false)?); return s }
     if p.is("(") && (s.kind == .CreateView || p.is_at(2, ",") || p.is_at(2, ")")) { s.names = p.names()?; if !p.is("as") { fail p.unexpected("\"AS\"") } }
     if p.eat("as") {
         let from = p.i
@@ -497,7 +600,7 @@ pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
     }
     p.need("(")?
     loop {
-        if !p.table_key(mut s.keys)? { s.cols.push(p.column(mut s.keys)?) }
+        if !p.table_key(mut s.keys)? { s.cols.push(p.column(mut s.keys, mut s.seqs)?) }
         if !p.eat(",") { break }
     }
     p.need(")")?
@@ -530,17 +633,37 @@ priv fn Parser.secret(mut p: Parser, move s: Stmt) -> Stmt fails { Error } {
 }
 
 /// A column in CREATE TABLE or ALTER TABLE ... ADD.
-pub fn Parser.column(mut p: Parser, mut keys: Vec<KeyDef>) -> ColDef fails { Error } {
-    let d = ColDef { name: p.ident()?, ty: p.type_name()? }
+pub fn Parser.column(mut p: Parser, mut keys: Vec<KeyDef>, mut seqs: Vec<SeqDef>) -> ColDef fails { Error } {
+    let d = ColDef { name: p.ident()?, ty: .Int }
+    if p.toks[p.i].kind == .Word && !p.is_at(1, "(") && one_of(p.toks[p.i].text.lower(), ["serial", "bigserial", "smallserial", "serial2", "serial4", "serial8"]) {
+        p.i += 1
+        d.auto = .Serial
+        d.not_null = true
+    } else { d.ty = p.type_name()? }
     loop {
         let name = if p.eat("constraint") { p.ident()? } else { "" }
-        if p.eat("not") { p.need("null")?; d.not_null = true }
+        if p.is("generated") {
+            p.i += 1
+            let always = p.eat("always")
+            if !always { p.need("by")?; p.need("default")? }
+            p.need("as")?
+            if p.is("(") { fail Error.new("Not implemented: generated columns; a view can have a column that is worked out") }
+            p.need("identity")?
+            if d.auto != .No { fail Error.new("Parser Error: column \"${d.name}\" gets its numbers from two places") }
+            if d.ty != .Int { fail Error.new("Parser Error: an IDENTITY column has to be a whole number, not ${d.ty.name()}") }
+            d.auto = if always { .Always } else { .ByDefault }
+            d.not_null = true
+            if p.eat("(") { let q = p.seq_options(false)?; q.col = d.name.clone(); seqs.push(move q); p.need(")")? }
+        }
+        else if p.is("check") && p.is_at(1, "(") { p.i += 1; keys.push(KeyDef { cols: [], rule: .Check, text: p.check_text()?, name }) }
+        else if p.eat("references") { keys.push(p.refers([d.name.clone()], name)?) }
+        else if p.eat("not") { p.need("null")?; d.not_null = true }
         else if p.eat2("primary", "key") { keys.push(KeyDef { cols: [d.name.clone()], primary: true, name }) }
         else if p.eat("unique") { keys.push(KeyDef { cols: [d.name.clone()], name }) }
         else if p.eat("default") { d.default = p.default_text()? }
-        else if !p.eat("null") { break }
+        else if !p.eat("null") { if name.len() > 0 { fail p.unexpected("a constraint") }; break }
     }
-    if p.is("references") || p.is("check") { fail no_constraint(p.toks[p.i].text) }
+    if d.auto != .No && d.default.len() > 0 { fail Error.new("Parser Error: column \"${d.name}\" has its own numbers, so it cannot have a DEFAULT") }
     d
 }
 
@@ -554,8 +677,8 @@ pub fn Parser.default_text(mut p: Parser) -> str fails { Error } {
 
 pub fn has_query(e: Expr) -> bool { e.sub.len() > 0 || e.args.any({ a => has_query(a) }) || e.part.any({ a => has_query(a) }) || e.order.any({ o => has_query(o.expr) }) }
 
-/// CASCADE and RESTRICT mean nothing here: a view whose table is gone fails when it is used.
-pub fn Parser.end_drop(mut p: Parser) { if !p.eat("cascade") { let _ = p.eat("restrict") } }
+/// Whether CASCADE follows. It is about constraints and defaults: a view whose table is gone fails when it is used.
+pub fn Parser.end_drop(mut p: Parser) -> bool { if p.eat("cascade") { return true }; let _ = p.eat("restrict"); false }
 
 /// The other name in `UPDATE t AS x`.
 pub fn Parser.other_name(mut p: Parser, mut s: Stmt) fails { Error } {
@@ -575,18 +698,23 @@ pub fn Parser.alter(mut p: Parser) -> Stmt fails { Error } {
     s.name = p.table_name()?
     if s.view && !(p.is("rename") && p.is_at(1, "to")) { fail p.unexpected("RENAME TO") }
     if p.eat("add") {
-        if p.table_key(mut s.keys)? { s.alter = .AddKey; return s }
+        if p.table_key(mut s.keys)? { s.alter = .AddRule; return s }
         let _ = p.eat("column")
         if p.eat("if") { p.need("not")?; p.need("exists")?; s.if_column = true }
         s.alter = .AddColumn
-        s.cols.push(p.column(mut s.keys)?)
-        if s.keys.len() > 0 { fail Error.new("Not implemented: a new column cannot have a key right away; use ALTER TABLE ${s.name} ADD ${if s.keys[0].primary { "PRIMARY KEY" } else { "UNIQUE" }} (...) after this") }
+        s.cols.push(p.column(mut s.keys, mut s.seqs)?)
+    } else if p.is("drop") && p.is_at(1, "constraint") && !(p.toks[p.i + 2].kind == .End || p.is_at(2, ";") || p.is_at(2, "cascade")) {
+        p.i += 2
+        s.if_column = p.eat2("if", "exists")
+        s.alter = .DropRule
+        s.names.push(p.ident()?)
+        s.cascade = p.end_drop()
     } else if p.eat("drop") {
         let _ = p.eat("column")
         s.if_column = p.eat2("if", "exists")
         s.alter = .DropColumn
         s.names.push(p.ident()?)
-        p.end_drop()
+        s.cascade = p.end_drop()
     } else if p.eat("rename") {
         s.alter = .Rename
         if !p.eat("to") {

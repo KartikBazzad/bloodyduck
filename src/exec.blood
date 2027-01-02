@@ -330,6 +330,8 @@ pub fn drive_in_rounds(p: Plan, db: Db, move goal: Goal, hints: Vec<Hint>, room:
     if linked { pipe.pulls = pipe.find_pulls(db)? }
     pipe.parts = split_last(pipe)
     if pipe.parts.len() > 0 && left == NONE { pipe.width = std.num.min(std.tasks.Tasks.width(), pipe.parts.len()) }
+    // Sequences give out numbers in the order of the rows.
+    if pipe.stages.any({ s => s.kind == .Call && s.exprs.any({ e => asks_sequence(e) }) }) { pipe.width = 1 }
     if pipe.parts.len() == 0 { pipe.ready = unpack_early(pipe) }
     let next = std.sync.Atomic.new(0u64)
     if pipe.goal.round != NONE {

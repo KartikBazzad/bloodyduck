@@ -14,6 +14,8 @@ pub struct Opening {
     next: u64 = 0
     /// How many calls of functions were opened, see `recipes.blood`.
     calls: u64 = 0
+    /// Something asks a sequence for a number.
+    draws: bool = false
 }
 
 /// Whether there are views or functions written in SQL.
@@ -22,6 +24,10 @@ pub fn Db.has_views(db: Db) -> bool { db.extras.len() > 0 || db.tables.any({ t =
 /// Puts the queries of views in the place of their names.
 pub fn open_views(mut s: Stmt, db: Db) fails { Error } {
     let o = Opening {}
+    open_all(mut s, db, mut o)?
+}
+
+pub fn open_all(mut s: Stmt, db: Db, mut o: Opening) fails { Error } {
     for q in mut s.query { open_select(mut q, db, mut o)? }
     for e in mut s.filter { open_expr(mut e, db, mut o)? }
     for e in mut s.exprs { open_expr(mut e, db, mut o)? }
@@ -59,6 +65,7 @@ pub fn open_expr(mut e: Expr, db: Db, mut o: Opening) fails { Error } {
     for a in mut e.args { open_expr(mut a, db, mut o)? }
     for a in mut e.part { open_expr(mut a, db, mut o)? }
     for x in mut e.order { open_expr(mut x.expr, db, mut o)? }
+    if e.op == .Call && (e.text == "nextval" || e.text == "setval") { o.draws = true }
     if e.op is .Call | .Window && db.find_recipe(e.text) is .Some(at) { open_call(mut e, db, at, mut o)? }
 }
 

@@ -64,11 +64,15 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
             }
             "duckdb_tables" => {
                 for t in db.tables {
-                    if t.view.len() > 0 || t.index.is_some() { continue }
+                    if t.view.len() > 0 || t.index.is_some() || t.seq.is_some() { continue }
                     let keys = db.keys(.Some(t.name.clone()))
-                    rows.push([.Some("main"), .Some(t.name.clone()), .Some("${t.temp}"), .Some("${keys.any({ k => k.primary })}"), .Some("${t.rows()}"), .Some("${t.cols.len()}"), .Some("${keys.len()}"), .Some(create_text(db, t))])
+                    rows.push([.Some("main"), .Some(t.name.clone()), .Some("${t.temp}"), .Some("${keys.any({ k => k.primary })}"), .Some("${t.rows()}"), .Some("${t.cols.len()}"), .Some("${keys.len()}"), .Some("${t.checks.len()}"), .Some(create_text(db, t))])
                 }
-                return .Some(made_table(mut c, ["schema_name", "table_name", "temporary", "has_primary_key", "estimated_size", "column_count", "index_count", "sql"], "ssbbiiis", rows)?)
+                return .Some(made_table(mut c, ["schema_name", "table_name", "temporary", "has_primary_key", "estimated_size", "column_count", "index_count", "check_constraint_count", "sql"], "ssbbiiiis", rows)?)
+            }
+            "duckdb_sequences" => {
+                for t in db.tables { if t.seq is .Some(q) { rows.push([.Some("main"), .Some(t.name.clone()), .Some("${t.temp}"), .Some("${q.start}"), .Some("${q.min}"), .Some("${q.max}"), .Some("${q.by}"), .Some("${q.cycle}"), if q.called { .Some("${q.last}") } else { .None }, .Some(create_text(db, t))]) } }
+                return .Some(made_table(mut c, ["schema_name", "sequence_name", "temporary", "start_value", "min_value", "max_value", "increment_by", "cycle", "last_value", "sql"], "ssbiiiibis", rows)?)
             }
             "check_indexes" => {
                 for x in check_indexes(db)? { rows.push([.Some(x.0.clone()), .Some("${x.1}")]) }
@@ -79,7 +83,7 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
                 return .Some(made_table(mut c, ["schema_name", "index_name", "table_name", "is_unique", "is_primary", "expressions", "sql"], "sssbbss", rows)?)
             }
             "duckdb_constraints" => {
-                for x in constraints(db) { rows.push([.Some("main"), .Some(x.table.clone()), .Some("${rows.len()}"), .Some(x.kind.clone()), .Some(x.text.clone()), .None, .Some("[${std.text.join(["$i" for i in x.cols], ", ")}]"), .Some("[${std.text.join([in_quotes(n) for n in x.names], ", ")}]"), .Some(x.name.clone()), .None, .Some("[]")]) }
+                for x in constraints(db) { rows.push([.Some("main"), .Some(x.table.clone()), .Some("${rows.len()}"), .Some(x.kind.clone()), .Some(x.text.clone()), x.shown.clone(), .Some("[${std.text.join(["$i" for i in x.cols], ", ")}]"), .Some("[${std.text.join([in_quotes(n) for n in x.names], ", ")}]"), .Some(x.name.clone()), if x.of.len() > 0 { .Some(x.of.clone()) } else { .None }, .Some("[${std.text.join([in_quotes(n) for n in x.to], ", ")}]")]) }
                 return .Some(made_table(mut c, ["schema_name", "table_name", "constraint_index", "constraint_type", "constraint_text", "expression", "constraint_column_indexes", "constraint_column_names", "constraint_name", "referenced_table", "referenced_column_names"], "ssisssISssS", rows)?)
             }
             "duckdb_secrets" => {
@@ -117,9 +121,9 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
                 let d = t.cols[i]
                 let digits: Option<str> = match d.ty { .Dec { w, .. } => .Some("$w"), .Int => .Some("64"), .Float => .Some("53"), _ => .None }
                 let scale: Option<str> = match d.ty { .Dec { s, .. } => .Some("$s"), .Int | .Float => .Some("0"), _ => .None }
-                rows.push([.Some(base_name(db)), .Some("main"), .Some(t.name.clone()), .Some(d.name.clone()), .Some("${i + 1}"), default_of(d), .Some(yes_no(!d.not_null)), .Some(d.ty.name()), digits, scale, .Some(pg_name_of(d.ty))])
+                rows.push([.Some(base_name(db)), .Some("main"), .Some(t.name.clone()), .Some(d.name.clone()), .Some("${i + 1}"), default_of(d), .Some(yes_no(!d.not_null)), .Some(d.ty.name()), digits, scale, .Some(pg_name_of(d.ty)), .Some(yes_no(d.auto is .ByDefault | .Always)), match d.auto { .ByDefault => .Some("BY DEFAULT"), .Always => .Some("ALWAYS"), _ => .None }])
             } }
-            .Some(made_table(mut c, ["table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable", "data_type", "numeric_precision", "numeric_scale", "udt_name"], "ssssisssiis", rows)?)
+            .Some(made_table(mut c, ["table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable", "data_type", "numeric_precision", "numeric_scale", "udt_name", "is_identity", "identity_generation"], "ssssisssiisss", rows)?)
         }
         "views" => {
             for t in all_seen(db) { if t.kind == "VIEW" { rows.push([.Some(base_name(db)), .Some("main"), .Some(t.name.clone()), if db.find(t.name) is .Some(i) { .Some(db.tables[i].view.clone()) } else { .None }]) } }
@@ -130,29 +134,76 @@ pub fn info_table(mut c: Ctx, db: Db, f: From) -> Option<Plan> needs { std.tasks
             .Some(made_table(mut c, ["constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "constraint_type", "is_deferrable", "initially_deferred", "enforced", "nulls_distinct"], "sssssssssss", rows)?)
         }
         "key_column_usage" => {
-            for x in constraints(db) { if x.kind != "NOT NULL" { for i in 0..x.names.len() { rows.push([.Some(base_name(db)), .Some("main"), .Some(x.name.clone()), .Some(base_name(db)), .Some("main"), .Some(x.table.clone()), .Some(x.names[i].clone()), .Some("${i + 1}"), .None]) } } }
+            for x in constraints(db) { if !(x.kind is "NOT NULL" | "CHECK") { for i in 0..x.names.len() { rows.push([.Some(base_name(db)), .Some("main"), .Some(x.name.clone()), .Some(base_name(db)), .Some("main"), .Some(x.table.clone()), .Some(x.names[i].clone()), .Some("${i + 1}"), if i < x.places.len() { .Some("${x.places[i] + 1}") } else { .None }]) } } }
             .Some(made_table(mut c, ["constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "position_in_unique_constraint"], "sssssssii", rows)?)
         }
         "constraint_column_usage" => {
             for x in constraints(db) { if x.kind != "NOT NULL" { for n in x.names { rows.push([.Some(base_name(db)), .Some("main"), .Some(x.table.clone()), .Some(n.clone()), .Some(base_name(db)), .Some("main"), .Some(x.name.clone()), .Some(x.kind.clone()), .Some(x.text.clone())]) } } }
             .Some(made_table(mut c, ["table_catalog", "table_schema", "table_name", "column_name", "constraint_catalog", "constraint_schema", "constraint_name", "constraint_type", "constraint_text"], "sssssssss", rows)?)
         }
-        "referential_constraints" => .Some(made_table(mut c, ["constraint_catalog", "constraint_schema", "constraint_name", "unique_constraint_catalog", "unique_constraint_schema", "unique_constraint_name", "match_option", "update_rule", "delete_rule"], "sssssssss", rows)?)
+        "referential_constraints" => {
+            for x in constraints(db) { if x.of.len() > 0 { rows.push([.Some(base_name(db)), .Some("main"), .Some(x.name.clone()), .Some(base_name(db)), .Some("main"), .Some(x.key.clone()), .Some("NONE"), .Some(x.on_update.text()), .Some(x.on_delete.text())]) } }
+            .Some(made_table(mut c, ["constraint_catalog", "constraint_schema", "constraint_name", "unique_constraint_catalog", "unique_constraint_schema", "unique_constraint_name", "match_option", "update_rule", "delete_rule"], "sssssssss", rows)?)
+        }
+        "sequences" => {
+            for t in db.tables { if t.seq is .Some(q) { rows.push([.Some(base_name(db)), .Some("main"), .Some(t.name.clone()), .Some("BIGINT"), .Some("64"), .Some("2"), .Some("0"), .Some("${q.start}"), .Some("${q.min}"), .Some("${q.max}"), .Some("${q.by}"), .Some(yes_no(q.cycle))]) } }
+            .Some(made_table(mut c, ["sequence_catalog", "sequence_schema", "sequence_name", "data_type", "numeric_precision", "numeric_precision_radix", "numeric_scale", "start_value", "minimum_value", "maximum_value", "increment", "cycle_option"], "ssssiiiiiiis", rows)?)
+        }
         "schemata" => .Some(made_table(mut c, ["catalog_name", "schema_name"], "ss", [[.Some(base_name(db)), .Some("main")], [.Some(base_name(db)), .Some("information_schema")], [.Some(base_name(db)), .Some("pg_catalog")]])?)
-        _ => fail Error.new("Catalog Error: information_schema has tables, columns, views, schemata, table_constraints, key_column_usage, constraint_column_usage and referential_constraints, but no \"${f.name}\"")
+        _ => fail Error.new("Catalog Error: information_schema has tables, columns, views, schemata, table_constraints, key_column_usage, constraint_column_usage, referential_constraints and sequences, but no \"${f.name}\"")
     }
 }
 
-/// What has to be true of the rows of a table. `kind` is NOT NULL, UNIQUE or PRIMARY KEY.
-priv struct Constraint { table: str, name: str, kind: str, text: str, cols: Vec<u64>, names: Vec<str> }
+/// What has to be true of the rows of a table. `kind` is NOT NULL, UNIQUE, PRIMARY KEY, CHECK or FOREIGN KEY.
+priv struct Constraint {
+    table: str
+    name: str
+    kind: str
+    text: str
+    cols: Vec<u64>
+    names: Vec<str>
+    /// The formula of a CHECK.
+    shown: Option<str> = .None
+    /// What a foreign key refers to: a table, columns of it, the name of the key that is on these, and their places in that.
+    of: str = ""
+    to: Vec<str> = []
+    at: Vec<u64> = []
+    key: str = ""
+    places: Vec<u64> = []
+    on_delete: OnChange = .Nothing
+    on_update: OnChange = .Nothing
+}
 
 priv fn constraints(db: Db) -> Vec<Constraint> {
     let out: Vec<Constraint> = []
     for t in db.tables {
-        if t.index.is_some() { continue }
+        if t.index.is_some() || t.seq.is_some() { continue }
         for i in 0..t.cols.len() { if t.cols[i].not_null { out.push(Constraint { table: t.name.clone(), name: "${t.name}_${t.cols[i].name}_not_null", kind: "NOT NULL", text: "NOT NULL", cols: [i], names: [t.cols[i].name.clone()] }) } }
         for k in db.keys(.Some(t.name.clone())) { if !k.made { out.push(Constraint { table: t.name.clone(), name: k.name.clone(), kind: k.kind(), text: "${k.kind()}(${k.columns()})", cols: k.cols.clone(), names: k.names.clone() }) } }
+        for k in t.checks {
+            let cols = check_columns(t, k)
+            out.push(Constraint { table: t.name.clone(), name: k.name.clone(), kind: "CHECK", text: "CHECK(${k.shown()})", names: [t.cols[i].name.clone() for i in cols], cols, shown: .Some(k.shown()) })
+        }
+        for r in t.refs {
+            let .Some(p) = db.find(r.of) else { continue }
+            let on = db.tables[p]
+            let x = Constraint { table: t.name.clone(), name: r.name.clone(), kind: "FOREIGN KEY", text: ref_text(db, t, r), cols: r.cols.clone(), names: [t.cols[i].name.clone() for i in r.cols], of: on.name.clone(), to: [on.cols[i].name.clone() for i in r.to], at: r.to.clone(), on_delete: r.on_delete, on_update: r.on_update }
+            if unique_index(db, r.of, r.to) is .Some(i) {
+                x.key = db.tables[i].name.clone()
+                if db.tables[i].index is .Some(k) { x.places = [k.cols.find_index({ c => c == to }) ?? 0 for to in r.to] }
+            }
+            out.push(move x)
+        }
     }
+    out
+}
+
+/// A foreign key as a statement says it.
+priv fn ref_text(db: Db, t: Table, r: Refers) -> str {
+    let on = if db.find(r.of) is .Some(p) { [quoted(db.tables[p].cols[i].name) for i in r.to] } else { [] }
+    let out = "FOREIGN KEY (${std.text.join([quoted(t.cols[i].name) for i in r.cols], ", ")}) REFERENCES ${quoted(r.of)}(${std.text.join(on, ", ")})"
+    if r.on_update != .Nothing { out.push(" ON UPDATE ${r.on_update.text()}") }
+    if r.on_delete != .Nothing { out.push(" ON DELETE ${r.on_delete.text()}") }
     out
 }
 
@@ -172,24 +223,73 @@ pub fn quoted(name: str) -> str {
     if plain { name.clone() } else { "\"${name.replace("\"", "\"\"")}\"" }
 }
 
-/// The statement that makes such a table or view.
-pub fn create_text(db: Db, t: Table) -> str {
+/// The sequence that makes the numbers of a SERIAL or IDENTITY column, if that still has its own.
+pub fn Db.numbers_of(db: Db, t: Table, col: u64) -> Option<u64> {
+    if t.cols[col].auto == .No { return .None }
+    for i in db.sequences_of(t.name, .Some(col)) { if t.cols[col].default == "nextval(${in_quotes(quoted(db.tables[i].name))})" { return .Some(i) } }
+    .None
+}
+
+/// The statement that makes such a table, view or sequence.
+pub fn create_text(db: Db, t: Table) -> str { made_by(db, t, t.refs) }
+
+/// The same with only these foreign keys.
+priv fn made_by(db: Db, t: Table, refs: Vec<Refers>) -> str {
     let temp = if t.temp { "TEMP " } else { "" }
     if t.is_recipe() { return recipe_text(t) }
     if t.view.len() > 0 { return "CREATE ${temp}VIEW ${quoted(t.name)} AS ${t.view};" }
+    if t.seq is .Some(q) { return "CREATE ${temp}SEQUENCE ${quoted(t.name)} ${q.options(true)};" }
     let keys = [k.clone() for k in db.keys(.Some(t.name.clone())) if !k.made]
     let cols: Vec<str> = []
     for i in 0..t.cols.len() {
         let d = t.cols[i]
         let line = "${quoted(d.name)} ${d.ty.name()}"
-        if d.default.len() > 0 { line.push(" DEFAULT ${d.default}") }
-        // A primary key says that by itself.
-        if d.not_null && !keys.any({ k => k.primary && k.cols.contains(i) }) { line.push(" NOT NULL") }
+        let numbers = db.numbers_of(t, i)
+        if numbers is .Some(at) {
+            let how = if db.tables[at].seq is .Some(q) { q.options(false) } else { "" }
+            line = if d.auto == .Serial && how.len() == 0 { "${quoted(d.name)} BIGSERIAL" } else { "$line GENERATED ${if d.auto == .Always { "ALWAYS" } else { "BY DEFAULT" }} AS IDENTITY${if how.len() > 0 { " ($how)" } else { "" }}" }
+        } else if d.default.len() > 0 { line.push(" DEFAULT ${d.default}") }
+        // A primary key says that by itself, and so do the two above.
+        if d.not_null && numbers.is_none() && !keys.any({ k => k.primary && k.cols.contains(i) }) { line.push(" NOT NULL") }
         for k in keys { if k.cols.len() == 1 && k.cols[0] == i && !k.has_own_name() { line.push(" ${k.kind()}") } }
         cols.push(move line)
     }
     for k in keys { if k.cols.len() > 1 || k.has_own_name() { cols.push("${if k.has_own_name() { "CONSTRAINT ${quoted(k.name)} " } else { "" }}${k.kind()}(${k.columns()})") } }
+    for k in t.checks { cols.push("${named_rule(k.name, k.usual_name(t))}CHECK(${k.text})") }
+    for r in refs { cols.push("${named_rule(r.name, r.usual_name(db, t))}${ref_text(db, t, r)}") }
     "CREATE ${temp}TABLE ${quoted(t.name)}(${std.text.join(cols, ", ")});"
+}
+
+/// CONSTRAINT and the name, unless it gets that anyway.
+priv fn named_rule(name: str, usual: str) -> str { if name == usual { "" } else { "CONSTRAINT ${quoted(name)} " } }
+
+priv fn is_wanted(t: Table, only: str) -> bool { only.len() == 0 || same(only, t.name) }
+
+/// Whether a foreign key of `t` refers to one of the other tables in `left`.
+priv fn waits(r: Refers, t: Table, left: Vec<Table>) -> bool { !same(r.of, t.name) && left.any({ o => same(o.name, r.of) }) }
+
+/// The statements that make everything in the database, or what is called `only`, in an order in which they can be run.
+pub fn schema_text(db: Db, only: str) -> str {
+    let out = ""
+    let after = ""
+    for t in db.tables {
+        let .Some(q) = t.seq else { continue }
+        // Those of SERIAL and IDENTITY come with their columns.
+        if !is_wanted(t, only) || (q.of.len() > 0 && db.find(q.of) is .Some(i) && db.numbers_of(db.tables[i], q.col) is .Some(s) && same(db.tables[s].name, t.name)) { continue }
+        out.push("${create_text(db, t)}\n")
+        if q.of.len() > 0 && db.find(q.of) is .Some(i) { after.push("ALTER SEQUENCE ${quoted(t.name)} OWNED BY ${quoted(db.tables[i].name)}.${quoted(db.tables[i].cols[q.col].name)};\n") }
+    }
+    let left = [t.clone() for t in db.tables if t.index.is_none() && t.seq.is_none() && is_wanted(t, only)]
+    while left.len() > 0 {
+        // First those that only refer to what is there. In a circle, a foreign key has to come later.
+        let i = left.find_index({ t => !t.refs.any({ r => waits(r, t, left) }) }) ?? 0
+        let t = left[i].clone()
+        out.push("${made_by(db, t, [r.clone() for r in t.refs if !waits(r, t, left)])}\n")
+        for r in t.refs { if waits(r, t, left) { after.push("ALTER TABLE ${quoted(t.name)} ADD ${named_rule(r.name, r.usual_name(db, t))}${ref_text(db, t, r)};\n") } }
+        for k in db.keys(.Some(t.name.clone())) { if k.made { out.push("${k.text()}\n") } }
+        let _ = left.try_remove(i)
+    }
+    "$out$after"
 }
 
 priv fn describe(mut c: Ctx, db: Db, q: Select) -> Plan needs { std.tasks.Tasks, Files, Spill } fails { Error } {

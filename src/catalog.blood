@@ -35,6 +35,11 @@ pub struct Table {
     pub next_id: u64 = 0
     /// Set if this is an index of another table.
     pub index: Option<Index> = .None
+    /// CHECK and FOREIGN KEY. See `rules.blood` and `refs.blood`.
+    pub checks: Vec<Check> = []
+    pub refs: Vec<Refers> = []
+    /// Set if this is a sequence.
+    pub seq: Option<Sequence> = .None
 }
 
 /// All tables, and the mapped database file their saved row groups are read from.
@@ -90,6 +95,9 @@ pub linear struct Db {
     pub feeds: Vec<ExtFeed> = []
     /// Which process has each of them open, or `NONE`.
     pub opened: Vec<std.sync.Atomic<u64>> = []
+    /// The last number that this session got from each sequence, and which one was the last. See `sequences.blood`.
+    pub drawn: Vec<(str, i64)> = []
+    pub last_drawn: str = ""
 }
 
 /// Sets the time for the next statement. In a transaction it stays the time when that began.

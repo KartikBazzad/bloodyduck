@@ -119,6 +119,7 @@ priv fn set_from(mut db: Db, mut e: Edit, s: Stmt, how: Conflict, to: Vec<u64>, 
     both.cols.push(Column { ty: .Int, len: places.len(), ints: Vec.from_fn(places.len(), { i => i.to_i64() }) })
     let from = plan_of_rows(fields, [move both])
     let scope = Scope { fields: fields.clone(), subqueries: false }
+    if !how.all { e.t.refuse_given(to, { k => !is_default(how.exprs[k]) }, true)? }
     let conds: Vec<Expr> = []
     for f in how.filter { conds.push(boolean(bind(mut c, db, f, scope)?, "WHERE")?) }
     let vals: Vec<Expr> = [fields[fields.len() - 1].col()]
@@ -190,10 +191,12 @@ pub fn merge(mut db: Db, s: Stmt) -> Outcome needs { std.tasks.Tasks, Files, Spi
                 let from = given.clone()
                 if !w.by_name { from = [f.clone() for f in given if !f.hidden || s.names.any({ n => same(n, f.name) })] }
                 to = if w.by_name { pick_columns(t, [f.name.clone() for f in from])? } else { pick_columns(t, [])? }
+                t.refuse_given(to, { _ => true }, w.act == .Update)?
                 if to.len() != from.len() { fail bad("table \"${s.name}\" has ${to.len()} columns but the source has ${from.len()}") }
                 for k in 0..to.len() { made.push(coerce_to(from[k].col(), t.cols[to[k]])?) }
             } else {
                 to = if w.act == .Insert && w.exprs.len() == 0 { [] } else { pick_columns(t, w.names)? }
+                t.refuse_given(to, { k => !(k < w.exprs.len() && is_default(w.exprs[k])) }, w.act == .Update)?
                 if to.len() != w.exprs.len() { fail bad("table \"${s.name}\" needs ${to.len()} values but ${w.exprs.len()} were given") }
                 for k in 0..to.len() { made.push(bind(mut c, db, value_for(db, t, to[k], w.exprs[k])?, scope)?) }
             }

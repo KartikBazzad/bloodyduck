@@ -23,17 +23,18 @@ insert into birds values (1, 'teal', date '2024-03-01', 4), (2, 'teal', date '20
 | Statement | Notes |
 |---|---|
 | `SELECT`, `FROM ...`, `VALUES` | See [Queries](#queries) |
-| `CREATE [OR REPLACE] [TEMP] TABLE [IF NOT EXISTS] t (a INT NOT NULL DEFAULT 0, ...)` | With `NOT NULL`, `PRIMARY KEY` and `UNIQUE`, see [Keys and indexes](#keys-and-indexes) |
+| `CREATE [OR REPLACE] [TEMP] TABLE [IF NOT EXISTS] t (a INT NOT NULL DEFAULT 0, ...)` | With `NOT NULL`, [`PRIMARY KEY` and `UNIQUE`](#keys-and-indexes), and [`CHECK`, `REFERENCES`, `SERIAL` and `IDENTITY`](#rules-and-numbers) |
 | `CREATE TABLE t AS SELECT ...` | `WITH NO DATA` takes only the columns |
 | `CREATE [OR REPLACE] [TEMP] VIEW [IF NOT EXISTS] v [(a, b)] AS SELECT ...` | |
-| `DROP TABLE [IF EXISTS] t`, `DROP VIEW [IF EXISTS] v` | |
+| `DROP TABLE [IF EXISTS] t [CASCADE]`, `DROP VIEW [IF EXISTS] v` | `CASCADE` also drops foreign keys that refer to the table |
 | `CREATE [OR REPLACE] [TEMP] FUNCTION [IF NOT EXISTS] f(x, y := 1) AS ...`, `DROP FUNCTION [IF EXISTS] f` | Also with `MACRO`. See [Functions of your own](#functions-of-your-own) |
 | `LOAD 'program'` | Adds the functions of an [extension](EXTENSIONS.md). `INSTALL httpfs` and `LOAD httpfs` do nothing, as that is built in |
 | `CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (a, b)`, `DROP INDEX [IF EXISTS] i` | See [Keys and indexes](#keys-and-indexes) |
+| `CREATE [OR REPLACE] [TEMP] SEQUENCE [IF NOT EXISTS] s ...`, `ALTER SEQUENCE s ...`, `DROP SEQUENCE [IF EXISTS] s [CASCADE]` | See [Numbers that count up](#numbers-that-count-up) |
 | `ALTER TABLE t ...`, `ALTER VIEW v RENAME TO w` | See [Changing tables](#changing-tables) |
 | `INSERT INTO t [(a, b)] VALUES ...` or `SELECT ...` | Also `BY NAME`, `DEFAULT VALUES`, [`ON CONFLICT`](#rows-that-are-there-already) and `RETURNING` |
 | `UPDATE t SET a = ... [FROM ...] [WHERE ...] [RETURNING ...]` | `FROM` brings in other tables |
-| `DELETE FROM t [USING ...] [WHERE ...] [RETURNING ...]`, `TRUNCATE t` | So does `USING` |
+| `DELETE FROM t [USING ...] [WHERE ...] [RETURNING ...]`, `TRUNCATE t [RESTART IDENTITY]` | So does `USING` |
 | `MERGE INTO t USING ... ON ... WHEN ...` | See [Rows that are there already](#rows-that-are-there-already) |
 | `COPY t FROM 'file'`, `COPY t TO 'file'`, `COPY (SELECT ...) TO 'file'` | See [reading](#reading-files) and [writing](#writing-files) files |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Also around `CREATE` and `DROP` |
@@ -76,7 +77,8 @@ create view named as select * from flock where species is not null;
 ```
 
 `ALTER TABLE` makes one change at a time: `ADD COLUMN`, `DROP COLUMN`, `RENAME TO`, `RENAME COLUMN a TO b`, and
-`ALTER COLUMN a` with `TYPE ... [USING ...]`, `SET DEFAULT`, `DROP DEFAULT`, `SET NOT NULL` or `DROP NOT NULL`.
+`ALTER COLUMN a` with `TYPE ... [USING ...]`, `SET DEFAULT`, `DROP DEFAULT`, `SET NOT NULL` or `DROP NOT NULL`. `ADD [CONSTRAINT name]` and `DROP CONSTRAINT [IF EXISTS] name` are for
+[keys](#keys-and-indexes) and [rules](#rules-and-numbers).
 
 - **A view** is a stored query, and runs each time it is used.
 - **Temporary tables and views** are never in the file, and are gone when the program ends.
@@ -138,6 +140,82 @@ returning merge_action, id, hides;
 The first `WHEN` that fits a row decides. There are also `WHEN NOT MATCHED BY SOURCE`, for rows of the table that
 the others lack, `DO NOTHING` and `ERROR`, and `USING (id)` instead of `ON`. `UPDATE` and `INSERT` alone take all columns in their order, or by their names with `BY NAME`.
 
+## Rules and numbers
+
+A table can refuse rows that make no sense, and rows that refer to something that is not there:
+
+```sql
+create table nests (
+  id serial primary key,
+  spot int not null references spots (id),
+  eggs int default 0 check (eggs >= 0),
+  hatched int check (hatched <= eggs)
+);
+insert into nests (spot, eggs, hatched) values (2, 3, 1), (3, 5, null) returning id, spot;
+```
+
+`CHECK` takes any condition on the columns of a row, without subqueries or aggregates. A row passes if the condition is true or NULL, so
+`hatched` can stay open here. `REFERENCES`, or `FOREIGN KEY (a, b) REFERENCES t (c, d)` for several columns, wants the value to be in a
+`PRIMARY KEY` or `UNIQUE` of the other table, or to be NULL. Without columns it means the primary key.
+
+Rules are looked at when a statement is done, so it does not matter in which order its rows come. If one of them breaks a rule, the whole
+statement has done nothing.
+
+What happens to a row when the one that it refers to goes away or changes its key, you say with `ON DELETE` and `ON UPDATE`:
+
+| | |
+|---|---|
+| `NO ACTION`, `RESTRICT` | The change is refused. This is what you get if you say nothing |
+| `CASCADE` | The row goes too, or gets the new key |
+| `SET NULL`, `SET DEFAULT` | Its columns become NULL, or get their default |
+
+```sql
+create table tags (bird bigint references birds on delete cascade, tag varchar unique, constraint tag_form check (tag like 'NL-%'));
+alter table tags add constraint not_too_long check (length(tag) < 9);
+alter table tags drop constraint tag_form;
+```
+
+- **Names.** A rule without one gets a name like `nests_eggs_check`. Errors and `duckdb_constraints()` show it.
+- **Adding a rule** to a table looks at the rows that are there. All of them have to fit.
+- **An index on the columns that refer** makes deletes from the other table fast. Without one, each statement that deletes there reads the table
+  that refers. Inserting needs none.
+- **Dropping.** A table or key that another table refers to can only go with `CASCADE`, which drops the foreign key but no rows.
+  A column goes together with the checks that are only about it.
+
+### Numbers that count up
+
+`SERIAL` numbers the rows by itself, and so does `IDENTITY` from the SQL standard. `RETURNING` tells which number a row got:
+
+```sql
+create table trips (id int generated always as identity (start with 100 increment by 10), what varchar);
+insert into trips (what) values ('to the dunes'), ('to the lake') returning id;
+select currval('trips_id_seq');
+```
+
+- **`GENERATED ALWAYS`** refuses a number of your own, unless the `INSERT` says `OVERRIDING SYSTEM VALUE`. `GENERATED BY DEFAULT` and `SERIAL` take one.
+- **After an import with numbers of its own** the next one may be taken already. `select setval('trips_id_seq', max(id)) from trips` puts that right.
+- **`SERIAL`** makes a `BIGINT`, as `BIGSERIAL` and `SMALLSERIAL` do.
+
+Behind both is a sequence, which you can also make yourself:
+
+```sql
+create sequence ticket start 7 increment by 2;
+create table visitors (ticket int default nextval('ticket'), name varchar);
+insert into visitors (name) select unnest(['Ada', 'Ben']);
+from visitors;
+select nextval('ticket'), currval('ticket'), lastval();
+```
+
+| | |
+|---|---|
+| `nextval('s')` | The next number. Nobody else gets it, whatever happens to your transaction, so numbers can have gaps |
+| `currval('s')`, `lastval()` | The last number that you got from `s`, or from any sequence, since the program or connection started |
+| `setval('s', 9)`, `setval('s', 9, false)` | The next one is 10, or 9 |
+| `CREATE SEQUENCE s START 7 INCREMENT BY 2 MINVALUE 1 MAXVALUE 99 CYCLE` | All of them can be left out. `CYCLE` starts again at the other end instead of failing |
+| `ALTER SEQUENCE s RESTART [WITH 7]`, `RENAME TO`, `OWNED BY t.a` | Also what `CREATE` takes. An owned sequence goes when its column goes |
+
+A query that calls `nextval()` runs on one core, as its rows get their numbers in order.
+
 ## Looking around
 
 ```sql
@@ -151,10 +229,10 @@ select table_name, data_type from information_schema.columns where column_name =
 |---|---|
 | `SUMMARIZE t`, `SUMMARIZE SELECT ...` | Range, spread, quartiles and share of NULLs of each column |
 | `DESCRIBE t`, `DESCRIBE SELECT ...`, `PRAGMA table_info('t')` | Columns and their types |
-| `SHOW TABLES`, `information_schema.tables`, `.columns`, `.views` and `.schemata` | What is in the database |
+| `SHOW TABLES`, `information_schema.tables`, `.columns`, `.views`, `.sequences`, `.table_constraints` and the like | What is in the database |
 | `pg_catalog`, as in `pg_class` and `pg_attribute`, `format_type(oid, n)`, `'birds'::regclass` | The same, for tools made for PostgreSQL. See [Server](SERVER.md) |
 | `version()`, `current_database()`, `current_schema()`, `current_user` | Where a query runs |
-| `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`, `duckdb_indexes()`, `duckdb_constraints()` | The same, with the SQL that makes each one |
+| `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`, `duckdb_indexes()`, `duckdb_constraints()`, `duckdb_sequences()` | The same, with the SQL that makes each one |
 | `duckdb_functions()` | [Functions of your own](#functions-of-your-own), and those of extensions |
 | `duckdb_extensions()` | The [extensions](EXTENSIONS.md) that are loaded |
 | `duckdb_secrets()` | The [keys for S3](#files-from-the-web-and-from-s3), without what is secret in them |
@@ -726,6 +804,7 @@ digits and `-_.~` become `%2F` and the like. If anything goes wrong, the new fil
 | Time zones | `timezone(zone, t)`, the same as `t AT TIME ZONE zone`, `timezone(t)` `timezone_hour` `timezone_minute` |
 | Settings | `current_setting('timezone')`, also `memory_limit` and `temp_directory` |
 | Chance | `random` |
+| [Sequences](#numbers-that-count-up) | `nextval` `currval` `lastval` `setval` |
 | Rows from nothing | `range(n)` `range(from, to, step)` `generate_series(from, to)`, in `FROM` |
 
 ```sql
@@ -845,6 +924,12 @@ For what SQL cannot do, or for another file format, write an [extension](EXTENSI
 - **Timestamps finer than a microsecond**, like `TIMESTAMP_NS`, are not there. `TIMESTAMP_S` and `TIMESTAMP_MS` are TIMESTAMP.
 - **`approx_quantile`** gives the exact value, and `approx_count_distinct` another estimate than DuckDB's, usually
   within 5%.
+- **Foreign keys** can have `ON DELETE` and `ON UPDATE` with `CASCADE`, `SET NULL` and `SET DEFAULT`, which DuckDB refuses. Rows that refer to each
+  other can come or go in one statement, and a row can be changed or replaced while others refer to it. DuckDB refuses some of that.
+- **Constraints** keep the names that you give them, and can be added and dropped. A generated name has each column once: `t_a_check`,
+  where DuckDB may say `t_a_a_check`.
+- **`SERIAL` and `IDENTITY`** work. DuckDB has neither.
+- **`CREATE OR REPLACE SEQUENCE`** works while a table uses the sequence, and that goes on with the new one.
 - **A temporary table** cannot have the name of one in the file. In DuckDB it hides that one.
 - **A view with `PIVOT` and no `IN`** finds its columns each time it is used. DuckDB refuses it.
 - **CSV files with their columns in different orders** get types by name. DuckDB goes by place, and may end up
@@ -864,8 +949,8 @@ a fixed size, as in `INT[3]`. No UUID, ENUM, UNION or BIT, and no TIME with a ti
 
 **Time zones.** `AT TIME ZONE` takes a constant, not a column. A timestamp as text can have an offset, `Z` or `UTC`, but no other name of a zone.
 
-**Statements.** No `CHECK`, foreign keys, sequences, schemas, `ATTACH`, `PREPARE` or `EXECUTE`. No index on an expression or on
-some of the rows, and no way to take a key away from a table again.
+**Statements.** No schemas, `ATTACH`, `PREPARE` or `EXECUTE`. No index on an expression or on some of the rows. No generated columns other than
+`IDENTITY`, no `MATCH FULL`, and no rules that wait for the end of a transaction (`DEFERRABLE`).
 
 **Queries.**
 - A subquery in the `ON` of a join cannot read the query around it. Neither can a recursive query, a `LIMIT` with a

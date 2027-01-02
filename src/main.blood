@@ -261,15 +261,8 @@ priv fn Shell.command(mut s: Shell, line: str) needs { std.sys.Clock, std.sys.Fs
         }
         ".rows" => { let n: Option<u64> = try std.num.parse_u64(arg); if n is .Some(v) { s.rows = v } else { s.fail_with(".rows takes a number") } }
         ".schema" => {
-            let out = ""
             catch_up(mut s.db) catch { Error { msg } => s.fail_with(msg) }
-            for t in s.db.tables {
-                if arg.len() > 0 && !same(arg, t.name) { continue }
-                if t.index.is_some() { continue }
-                out.push("${create_text(s.db, t)}\n")
-                for k in s.db.keys(.Some(t.name.clone())) { if k.made { out.push("${k.text()}\n") } }
-            }
-            s.print(out)
+            s.print(schema_text(s.db, arg))
         }
         ".read" => {
             let text: Option<str> = try std.sys.Fs.read_text(arg)

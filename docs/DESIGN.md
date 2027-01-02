@@ -112,6 +112,7 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 | `export` `parquet_write` `partition` | Writing files, and folders of them |
 | `session` `changes` `views` | Statements, ALTER and RETURNING, views and temporary tables |
 | `keys` `merge` | [Indexes and keys](#indexes-and-keys); ON CONFLICT and MERGE |
+| `rules` `refs` `sequences` | [Rules](#rules): CHECK, foreign keys, and sequences with SERIAL and IDENTITY |
 | `looking` `trace` | SUMMARIZE, DESCRIBE and information_schema; EXPLAIN ANALYZE |
 | `recipes` `extend` `crew` | [Functions of your own](#functions-of-your-own): written in SQL, those of extensions, and the programs that these are |
 | `main` `shell` `editor` `render` `web` | The program, the shell, results, the browser |
@@ -127,7 +128,8 @@ SQL text -> lexer -> parser -> binder -> optimizer -> pipelines -> result
 
 A database is one file, at format version `BDUCK002`, or `BDUCK003` if it has views or defaults, `BDUCK004` with
 lists, `BDUCK005` with structs, `BDUCK006` with JSON, `BDUCK007` with DECIMALs of more than 18 digits, `BDUCK008` with a BLOB, TIME,
-INTERVAL, MAP or TIMESTAMP WITH TIME ZONE, and `BDUCK009` with an index:
+INTERVAL, MAP or TIMESTAMP WITH TIME ZONE, `BDUCK009` with an index, and `BDUCK00A`
+with a check, a foreign key or a sequence. An older program that wrote to such a file would not keep to its rules, so it must not open it:
 
 ```text
 header slot 0 | header slot 1 | column blocks ... | catalog | more blocks ... | catalog
@@ -373,6 +375,19 @@ An index is a hidden table with two columns: a 64-bit code for the key, and the 
 
 `check_indexes()` compares every index with its table and counts the mistakes. The tests call it after everything they do.
 
+## Rules
+
+Every change of a table goes through an `Edit`, which notes the rows that are new or have another value in some column. That is all that the rules need.
+
+- **`CHECK`** is kept as it was written, and worked out for the noted rows that have another value in one of its columns. It is the same code as that of a filter.
+- **Foreign keys.** New keys are looked up in the index of the other table, all at once. For the other direction the `Edit` notes the keys that rows
+  had before, and a join finds who refers to them. What `ON DELETE` and `ON UPDATE` do is another `Edit`, whose changes wait in a queue until nothing follows from them any more.
+  A key that is missing is only a doubt until the end, as a later change may bring it back or remove the row that needs it.
+- **All or nothing.** As several tables can change, such a statement runs in a transaction of its own if there is none.
+- **Sequences** are kept among the tables. While a statement runs they are lent to a service that its steps share, and the new numbers come back
+  even if it fails. `ROLLBACK` does not touch them. Programs that share a file draw numbers while they hold the lock for writing, so no number comes twice.
+- **SERIAL and IDENTITY** are a sequence that belongs to the column, and a `DEFAULT` that asks it.
+
 ## Several programs
 
 Any number of programs can have a database file open, and the file itself is all they share. The code is in `src/share.blood`.
@@ -578,6 +593,7 @@ kinds of processor.
 | `tests/drivers.py` | The server with `psql`, psycopg, asyncpg and SQLAlchemy, a hundred connections at a time. |
 | `tests/transactions.py` | Random statements in and out of transactions, many of which fail, one at a time in the shell and in DuckDB. Every answer must match, also after opening the file again. DuckDB has no savepoints, so it starts over and repeats what came before them. |
 | `tests/keys.py` | Random statements on tables with keys and indexes, compared with a model in Python: what is refused, what `ON CONFLICT` and `MERGE` make of each row, and what is found by a key, in transactions and after opening the file again. At the end every index must match its table. |
+| `tests/rules.py` | What `CHECK`, foreign keys, sequences, SERIAL and IDENTITY do beyond DuckDB. Random changes of four tables that refer to each other and to themselves, with every `ON DELETE` and `ON UPDATE`, compared with a model in Python. Programs that share a sequence, some of them killed. And that what `.schema` prints makes the same database again. |
 | `tests/limits.py` | 51 queries with limits of 20 KB, 1 MB and 8 MB against the same without one and against DuckDB: ties, skewed keys, every kind of join. Also that a limit really saves memory, that a file several times the size of it can be read, imported, changed and exported, and what is left when any of that cannot be written. And that deep nesting and long chains never run out of stack. `MEMORY=1KB` in front of `compare.py` or `fuzz.py` runs those under a limit too. |
 | `tests/regex.py` | Random patterns, options and texts, with patterns as constants and out of a column, compared with DuckDB. Also that what DuckDB refuses is refused. |
 | `tests/durability.py` | Kills the real program mid-write and between transactions over two tables, damages every block of a file in turn, and opens and upgrades files written before DECIMAL and before the packed blocks existed. |
@@ -587,7 +603,7 @@ kinds of processor.
 | `tests/remote.py` | Files from the web and from S3 against the same files on the disk. Its servers know no ranges, send you elsewhere, break off, are busy or slow, or give a file that changes; its S3 checks every signature and answers in pages. Also which bytes a query asks for, that it asks for none twice, that keys show up nowhere, Ctrl-C, and the same queries in DuckDB. |
 | `tests/files.py` | Patterns, lists, folders and options, and random sets of files whose columns differ in order, type and presence, as Parquet and CSV, compared with DuckDB. |
 | `tests/partition.py` | Folders written with `PARTITION_BY`: random tables in both formats, with and without a memory limit, must give the same files as DuckDB, and the same rows whoever reads them. Also every option, odd names, and what is left after a failure. |
-| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 3,124 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |
+| `tests/library.py` | A C program that uses the library as its header promises: values, parameters, results larger than memory, Arrow, several threads, stopping, files, and tables of the program that are replaced while they are read. Then the Python package: values of every type out and back in, errors, transactions, Ctrl-C, threads, `fork()` results that are left unread, and tables from pandas, numpy, pyarrow, polars and plain lists, also as if pyarrow were not there. At last the 3,295 edge cases of SQL against DuckDB, read through plain Python, pyarrow and pandas, and those that read tables once more over Arrow arrays in all kinds of layouts. |
 | `tests/extensions.py` | 35 kinds of queries in which a function of an extension must give what the same formula gives in SQL, with much and little memory. Values of every type there and back. Programs that end, hang, or send messages that are cut off, too long, or of the wrong kind. That none is left running, however the shell, a client or the server ends. And the helpers for Python and C, the latter with the checks of clang for memory errors. |
 | `tests/docs.py` | Runs every example in the guide, the reference and the pages for Python, C and extensions, compares the output that is shown, and checks that the reference names every function. |
 | `tests/shell.py` | Types into the real program through a pseudo-terminal and compares the screen and cursor with what a small terminal emulator expects: random edits at several widths, history files that are missing, damaged or locked, and the terminal's settings after every way to leave, including signals and a crash. |

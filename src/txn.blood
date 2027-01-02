@@ -122,9 +122,9 @@ pub fn Db.allow(db: Db, s: Stmt) fails { Error } {
     if t.broken && s.kind != .RollbackTo { fail txn_error("the current transaction is aborted because a statement in it failed; use ROLLBACK") }
     // Dropping a table that is not there changes nothing, and temporary ones are never saved.
     let at = db.find(s.name)
-    let own = if s.kind is .CreateFunction | .DropFunction { db.find_recipe(s.name) } else { at }
+    let own = if s.kind is .CreateFunction | .DropFunction { db.find_recipe(s.name) } else if s.kind is .DropSequence | .AlterSequence { db.find_sequence(s.name) } else { at }
     let temp = s.temp || (own is .Some(i) && db.tables[i].temp)
-    if t.readonly && !temp && (s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge | .CreateIndex | .DropIndex | .CreateFunction || (s.kind is .Drop | .DropFunction && own.is_some())) { fail txn_error("cannot change data in a transaction that is READ ONLY") }
+    if t.readonly && !temp && (s.kind is .CreateTable | .CreateView | .Alter | .Insert | .CopyFrom | .Delete | .Update | .Merge | .CreateIndex | .DropIndex | .CreateFunction | .CreateSequence | .DropSequence | .AlterSequence || (s.kind is .Drop | .DropFunction && own.is_some()) || draws(db, s)) { fail txn_error("cannot change data in a transaction that is READ ONLY") }
     if s.kind == .Checkpoint && t.saves { fail txn_error("cannot CHECKPOINT: the current transaction has made changes") }
 }
 
@@ -150,6 +150,13 @@ priv fn Db.note(mut db: Db, move u: Undo, temp: bool) {
     let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
     t.undo.push(move u)
     if !temp { t.saves = true }
+    db.txn = .Some(move t)
+}
+
+/// The open transaction has changed something that is saved with it, but not taken back with it.
+pub fn Db.must_save(mut db: Db) {
+    let .Some(t) = std.mem.replace(mut db.txn, .None) else { return }
+    t.saves = true
     db.txn = .Some(move t)
 }
 
